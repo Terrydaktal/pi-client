@@ -30,12 +30,12 @@ DESCRIPTION
     processes.
 
 	The default is the quality-gated turbo32 MTP3 lane. The agent262 profile
-	is available only through the explicit --experimental-262k switch and now
-	defaults to the experimental MTP15 lane for usable decode throughput. Use
-	--lane target to explicitly select target-only decoding. It uses FP8 E4M3 KV to fit the native
-	262,144-token window.
-    DFlash2 remains unavailable in this supervisor until its AMD correctness
-    path is qualified.
+	is available only through the explicit --experimental-262k switch and
+	uses the DFlash2 parallel-drafting lane by default. DFlash2 is the only
+	current proposal path with measured acceptance at bounded long context;
+	the custom Bole tree proposer remains an explicit compatibility control.
+	The agent262 lane combines Native-B WMMA linears, compiled FP8 Quest
+	attention, and RDNA fused GDN. It uses FP8 E4M3 KV to fit 262,144 tokens.
 
 OPTIONS
     --remote HOST
@@ -47,16 +47,17 @@ OPTIONS
     --profile PROFILE
         turbo32, fast64, or normal128. Default: turbo32.
 
-	--lane LANE
-		target, mtp3, or mtp15. Default: mtp3 for turbo32 and mtp15 for agent262;
-		agent262 MTP lanes require --experimental-262k.
+		--lane LANE
+				target, mtp3, mtp15, tree, or dflash for control profiles. The
+				agent262 Pi lane defaults to dflash and requires --experimental-262k.
 
     --thinking MODE
         Pi thinking mode: off, low, medium, or xhigh. Default: xhigh.
 
-    --experimental-262k
-        Opt into target-only agent262 with FP8 E4M3 KV and the launcher's
-        qualification-run. This is not a quality-passed production profile.
+	--experimental-262k
+		Opt into the compiled agent262 DFlash2 lane with FP8 E4M3 KV and the
+		launcher's qualification-run. This is not a quality-passed production
+		profile; it is fail-closed rather than silently falling back.
 
     --local-port PORT
         Local tunnel/API port. Default: 8000. The backend remains on remote
@@ -65,14 +66,22 @@ OPTIONS
     --no-install
         Do not install Pi; require the verified ~/.local/bin/pi already exists.
 
-    --reuse-existing
-        Do not start or stop a remote backend. Attach to the already-running
-        localhost:8000 backend after checking its health/model API. Only the
-        SSH tunnel is cleaned up on exit.
+	--reuse-existing
+		Do not start or stop a remote backend. Attach to the already-running
+		localhost:8000 backend after checking its health/model API. For the
+		agent262 dflash lane, the existing process must advertise the DFlash
+		speculative configuration; stale target/tree servers are rejected.
+		Only the SSH tunnel is cleaned up on exit.
 
-    --dry-run
-        Print the plan and validate local arguments without changing files or
-        contacting SSH, starting a tunnel, or starting a backend.
+	--dry-run
+	    Print the plan and validate local arguments without changing files or
+	    contacting SSH, starting a tunnel, or starting a backend.
+
+	--require-fast-path
+	    Pass the qualification fail-closed mode to the remote agent262
+	    launcher. The backend refuses to start if Native-B, compiled Quest/
+	    direct attention, or fused RDNA GDN is unavailable; it never silently
+	    benchmarks a Triton/SDPA fallback.
 
     --session SESSION, --session=SESSION
         Resume a Pi session. This flag and subsequent Pi options are forwarded
@@ -92,7 +101,7 @@ EXAMPLES
     scripts/pi-remote-qwen
     scripts/pi-remote-qwen --profile fast64 --thinking medium
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh
-    scripts/pi-remote-qwen --profile agent262 --experimental-262k --lane mtp15 --thinking xhigh
+    scripts/pi-remote-qwen --profile agent262 --experimental-262k --lane tree --thinking xhigh
     scripts/pi-remote-qwen --lane target --thinking off
     scripts/pi-remote-qwen --dry-run --no-install
 
@@ -167,6 +176,7 @@ thinking=$DEFAULT_THINKING
 local_port=$DEFAULT_LOCAL_PORT
 no_install=0
 dry_run=0
+require_fast_path=0
 experimental_262k=0
 reuse_existing=0
 declare -a pi_extra_args=()
@@ -216,6 +226,10 @@ while (($# > 0)); do
 		dry_run=1
 		shift
 		;;
+	--require-fast-path)
+		require_fast_path=1
+		shift
+		;;
 	--experimental-262k)
 		experimental_262k=1
 		shift
@@ -246,23 +260,35 @@ turbo32 | fast64 | normal128 | agent262) ;;
 *) die "unsupported profile: $profile (use turbo32, fast64, normal128, or agent262)" ;;
 esac
 case $lane in
-target | mtp3 | mtp15) ;;
-*) die "unsupported lane: $lane (use target, mtp3, or mtp15)" ;;
+target | mtp3 | mtp15 | tree | dflash) ;;
+*) die "unsupported lane: $lane (use target, mtp3, mtp15, tree, or dflash)" ;;
 esac
 if [[ $profile == agent262 && $lane_explicit == 0 ]]; then
-	lane=mtp15
+	# The default must exercise the proposal path that has actually shown
+	# acceptance: DFlash2 parallel drafting plus Native-B/Quest/RDNA GDN.
+	# The custom Bole tree remains an explicit compatibility control because
+	# its n-gram proposer accepted 0/80 drafts in the latest bounded smoke.
+	lane=dflash
 fi
-if [[ ( $lane == mtp3 || $lane == mtp15 ) && $profile != turbo32 && $profile != agent262 ]]; then
+if [[ ($lane == mtp3 || $lane == mtp15 || $lane == dflash) && $profile != turbo32 && $profile != agent262 ]]; then
 	die "$lane is unavailable for profile: $profile"
 fi
-if [[ $lane == mtp15 && $profile != agent262 ]]; then
-	die 'mtp15 is available only for agent262'
+if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 ]]; then
+	die "$lane is available only for agent262"
 fi
 if [[ $profile == agent262 ]]; then
 	((experimental_262k == 1)) || die 'agent262 requires --experimental-262k'
-	[[ $lane == target || $lane == mtp3 || $lane == mtp15 ]] || die 'agent262 lane must be target, mtp3, or mtp15'
+	[[ $lane == dflash ]] || die 'agent262 Pi lane defaults to DFlash2; use --lane tree only for an explicit compatibility control'
+	# Never let the 262K Pi lane silently benchmark Triton/SDPA/GDN
+	# fallbacks.  Use --require-fast-path explicitly only for other launcher
+	# integrations; Pi's experimental lane is always a qualification lane.
+	require_fast_path=1
 elif ((experimental_262k == 1)); then
 	die '--experimental-262k requires --profile agent262'
+fi
+if ((require_fast_path == 1)); then
+	[[ $profile == agent262 ]] || die '--require-fast-path is only valid with --profile agent262'
+	((experimental_262k == 1)) || die '--require-fast-path requires --experimental-262k'
 fi
 case $thinking in
 off | low | medium | xhigh) ;;
@@ -295,6 +321,7 @@ local API:    http://127.0.0.1:$local_port/v1
 model:        $PI_MODEL
 context cap:  $context_window
 	262K opt-in:  $experimental_262k
+	fast path:    $require_fast_path
 reuse existing: $reuse_existing
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
@@ -361,7 +388,7 @@ fi
 
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
-		"$remote_project" "$profile" "$lane" "$reuse_existing" <<'REMOTE_PREFLIGHT'
+	"$remote_project" "$profile" "$lane" "$reuse_existing" <<'REMOTE_PREFLIGHT'
 set -euo pipefail
 project=$1
 profile=$2
@@ -381,6 +408,14 @@ if [[ $lane == mtp3 && $profile != agent262 ]]; then
 		"$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-tool-reasoning-low-v1.json"; do
 		[[ -r $path ]] || { printf 'MTP gate missing: %s\n' "$path" >&2; exit 4; }
 	done
+fi
+if [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
+	# Reuse is deliberately fail-closed for the production 262K lane.  A
+	# previously running target/tree process would silently put Pi back on a
+	# slower backend even though the caller requested the DFlash2 lane.
+	backend_args=$(ps -eo args= | grep '[v]llm serve' | grep -F -- 'Qwen3.8-27B-int4-AutoRound' | grep -F -- '--port 8000' || true)
+	[[ $backend_args == *'"method":"dflash"'* ]] ||
+		die 'remote port 8000 is not the agent262 DFlash2 backend; omit --reuse-existing to replace it'
 fi
 REMOTE_PREFLIGHT
 
@@ -411,15 +446,19 @@ fi
 
 if ((reuse_existing == 0)); then
 	ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-		"$remote_host" bash -s -- "$remote_project" "$profile" "$lane" \
+		"$remote_host" bash -s -- "$remote_project" "$profile" "$lane" "$require_fast_path" \
 		>"$backend_log" 2>&1 <<'REMOTE_BACKEND' &
 set -euo pipefail
 project=$1
 profile=$2
 lane=$3
+require_fast_path=$4
 args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
 if [[ $profile == agent262 ]]; then
 	args+=(--experimental --qualification-run)
+	if [[ $require_fast_path == 1 ]]; then
+		args+=(--require-fast-path)
+	fi
 elif [[ $lane == mtp3 ]]; then
 	args+=(--experimental
 		--gate "mtp-functional=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-quality-v3.json"

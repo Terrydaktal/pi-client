@@ -61,10 +61,19 @@ def test_pi_model_maps_only_supported_thinking_modes() -> None:
         "xhigh": "xhigh",
         "max": None,
     }
-    assert model["contextWindow"] == 32768
+    assert model["contextWindow"] == 262144
     assert model["maxTokens"] == 16384
     assert model["input"] == ["text"]
     assert model["samplingParams"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+
+
+def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert "lane=dflash" in launcher
+    assert "agent262 Pi lane defaults to DFlash2" in launcher
+    assert '"method":"dflash"' in launcher
+    assert "not the agent262 DFlash2 backend" in launcher
 
 
 def run_deployer(
