@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+readonly PI_VERSION='0.84.2'
+readonly PI_MODEL='qwen-r9700/qwen3.8-27b-frozenlock'
+readonly SERVED_MODEL='qwen3.8-27b-frozenlock'
+readonly REMOTE_PORT='8000'
+readonly DEFAULT_REMOTE='pi-user@backend.example.invalid'
+readonly DEFAULT_REMOTE_PROJECT='/home/example/projects/qwen-r9700'
+readonly DEFAULT_LOCAL_PORT='8000'
+readonly DEFAULT_PROFILE='turbo32'
+readonly DEFAULT_LANE='mtp3'
+readonly DEFAULT_THINKING='xhigh'
+
+usage() {
+	cat <<'EOF'
+NAME
+    pi-remote-qwen - run Pi locally against the Qwen backend on backend.example.invalid
+
+SYNOPSIS
+    pi-remote-qwen [OPTIONS] [-- PI_OPTIONS...]
+    pi-remote-qwen --help
+
+DESCRIPTION
+    Installs and verifies Pi 0.84.2, merges the qwen-r9700 provider into the
+    local Pi configuration, starts the selected validated Frozenlock backend
+    on pi-user@backend.example.invalid, opens a localhost-only SSH tunnel, waits for the OpenAI API,
+    and launches Pi in the foreground. Ctrl-C stops Pi and both supervisor
+    processes.
+
+	The default is the quality-gated turbo32 MTP3 lane. The agent262 profile
+	is available only through the explicit --experimental-262k switch and now
+	defaults to the experimental MTP15 lane for usable decode throughput. Use
+	--lane target to explicitly select target-only decoding. It uses FP8 E4M3 KV to fit the native
+	262,144-token window.
+    DFlash2 remains unavailable in this supervisor until its AMD correctness
+    path is qualified.
+
+OPTIONS
+    --remote HOST
+        SSH destination. Default: pi-user@backend.example.invalid.
+
+    --remote-project PATH
+        Remote qwen-r9700 project. Default: /home/example/projects/qwen-r9700.
+
+    --profile PROFILE
+        turbo32, fast64, or normal128. Default: turbo32.
+
+	--lane LANE
+		target, mtp3, or mtp15. Default: mtp3 for turbo32 and mtp15 for agent262;
+		agent262 MTP lanes require --experimental-262k.
+
+    --thinking MODE
+        Pi thinking mode: off, low, medium, or xhigh. Default: xhigh.
+
+    --experimental-262k
+        Opt into target-only agent262 with FP8 E4M3 KV and the launcher's
+        qualification-run. This is not a quality-passed production profile.
+
+    --local-port PORT
+        Local tunnel/API port. Default: 8000. The backend remains on remote
+        loopback port 8000.
+
+    --no-install
+        Do not install Pi; require the verified ~/.local/bin/pi already exists.
+
+    --reuse-existing
+        Do not start or stop a remote backend. Attach to the already-running
+        localhost:8000 backend after checking its health/model API. Only the
+        SSH tunnel is cleaned up on exit.
+
+    --dry-run
+        Print the plan and validate local arguments without changing files or
+        contacting SSH, starting a tunnel, or starting a backend.
+
+    --session SESSION, --session=SESSION
+        Resume a Pi session. This flag and subsequent Pi options are forwarded
+        to Pi; the literal `--` separator remains supported for other options.
+
+    -h, --help
+        Show this help text and exit.
+
+OPERATION
+    Pi is installed with scripts/install-pi-coding-agent and configured with
+    scripts/deploy-pi-models-config. The provider base URL and context window
+    are adjusted atomically for the selected local port/profile. The remote
+    launcher is supervised over SSH, and a separate SSH forward maps
+    LOCAL_PORT to 127.0.0.1:8000 on the remote host.
+
+EXAMPLES
+    scripts/pi-remote-qwen
+    scripts/pi-remote-qwen --profile fast64 --thinking medium
+    scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh
+    scripts/pi-remote-qwen --profile agent262 --experimental-262k --lane mtp15 --thinking xhigh
+    scripts/pi-remote-qwen --lane target --thinking off
+    scripts/pi-remote-qwen --dry-run --no-install
+
+FILES
+    integrations/pi/models.json
+        Tracked provider/model contract used for the local Pi configuration.
+    scripts/install-pi-coding-agent
+        Rootless, pinned Pi installer.
+    scripts/deploy-pi-models-config
+        Atomic, non-clobbering provider deployment.
+    ~/.local/state/qwen-r9700/pi-remote/
+        Tunnel, backend, and supervisor logs.
+
+PATHS
+    Pi runtime: ~/.local/share/qwen-r9700/pi/0.84.2
+    Pi command: ~/.local/bin/pi (symbolic link)
+    Local API: http://127.0.0.1:LOCAL_PORT/v1
+    Remote API: http://127.0.0.1:8000/v1 on backend.example.invalid
+
+SECURITY NOTES
+    The backend is never exposed beyond remote loopback. The SSH tunnel binds
+    to local loopback only. Logs are mode 0600. No credentials are written.
+
+EXIT STATUS
+    0 when Pi exits successfully; 2 for validation/startup/configuration
+    failure; Pi's exit status otherwise.
+
+AUTHORS
+    Qwen R9700 inference lab maintainers.
+EOF
+}
+
+die() {
+	printf 'pi-remote-qwen: %s\n' "$*" >&2
+	exit 2
+}
+
+require_command() {
+	command -v "$1" >/dev/null 2>&1 || die "$1 is required"
+}
+
+is_port() {
+	[[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 1024 && 10#$1 <= 65535))
+}
+
+profile_context() {
+	case $1 in
+	turbo32) printf '32768' ;;
+	fast64) printf '65536' ;;
+	normal128) printf '131072' ;;
+	agent262) printf '262144' ;;
+	*) return 1 ;;
+	esac
+}
+
+script_path=${BASH_SOURCE[0]}
+while [[ -L $script_path ]]; do
+	script_dir=$(cd -- "$(dirname -- "$script_path")" && pwd -P)
+	script_path=$(readlink -- "$script_path")
+	[[ $script_path == /* ]] || script_path="$script_dir/$script_path"
+done
+script_dir=$(cd -- "$(dirname -- "$script_path")" && pwd -P)
+project_root=$(cd -- "$script_dir/.." && pwd -P)
+: "${HOME:?HOME must be set}"
+
+remote_host=$DEFAULT_REMOTE
+remote_project=$DEFAULT_REMOTE_PROJECT
+profile=$DEFAULT_PROFILE
+lane=$DEFAULT_LANE
+lane_explicit=0
+thinking=$DEFAULT_THINKING
+local_port=$DEFAULT_LOCAL_PORT
+no_install=0
+dry_run=0
+experimental_262k=0
+reuse_existing=0
+declare -a pi_extra_args=()
+
+while (($# > 0)); do
+	case $1 in
+	--remote)
+		(($# >= 2)) || die '--remote requires a value'
+		remote_host=$2
+		shift 2
+		;;
+	--remote-project)
+		(($# >= 2)) || die '--remote-project requires a value'
+		remote_project=$2
+		shift 2
+		;;
+	--profile)
+		(($# >= 2)) || die '--profile requires a value'
+		profile=$2
+		shift 2
+		;;
+	--lane)
+		(($# >= 2)) || die '--lane requires a value'
+		lane=$2
+		lane_explicit=1
+		shift 2
+		;;
+	--thinking)
+		(($# >= 2)) || die '--thinking requires a value'
+		thinking=$2
+		shift 2
+		;;
+	--local-port)
+		(($# >= 2)) || die '--local-port requires a value'
+		local_port=$2
+		shift 2
+		;;
+	--no-install)
+		no_install=1
+		shift
+		;;
+	--reuse-existing)
+		reuse_existing=1
+		shift
+		;;
+	--dry-run)
+		dry_run=1
+		shift
+		;;
+	--experimental-262k)
+		experimental_262k=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		pi_extra_args=("$@")
+		break
+		;;
+	--session | --session=*)
+		# Pi's resume flag is common enough to accept directly. Preserve the
+		# remainder verbatim so the session id and later Pi options reach Pi.
+		pi_extra_args=("$@")
+		break
+		;;
+	*)
+		die "unknown launcher option: $1 (pass other Pi options after --)"
+		;;
+	esac
+done
+
+case $profile in
+turbo32 | fast64 | normal128 | agent262) ;;
+*) die "unsupported profile: $profile (use turbo32, fast64, normal128, or agent262)" ;;
+esac
+case $lane in
+target | mtp3 | mtp15) ;;
+*) die "unsupported lane: $lane (use target, mtp3, or mtp15)" ;;
+esac
+if [[ $profile == agent262 && $lane_explicit == 0 ]]; then
+	lane=mtp15
+fi
+if [[ ( $lane == mtp3 || $lane == mtp15 ) && $profile != turbo32 && $profile != agent262 ]]; then
+	die "$lane is unavailable for profile: $profile"
+fi
+if [[ $lane == mtp15 && $profile != agent262 ]]; then
+	die 'mtp15 is available only for agent262'
+fi
+if [[ $profile == agent262 ]]; then
+	((experimental_262k == 1)) || die 'agent262 requires --experimental-262k'
+	[[ $lane == target || $lane == mtp3 || $lane == mtp15 ]] || die 'agent262 lane must be target, mtp3, or mtp15'
+elif ((experimental_262k == 1)); then
+	die '--experimental-262k requires --profile agent262'
+fi
+case $thinking in
+off | low | medium | xhigh) ;;
+*) die "unsupported thinking mode: $thinking (use off, low, medium, or xhigh)" ;;
+esac
+is_port "$local_port" || die "local port must be an integer from 1024 to 65535: $local_port"
+[[ $remote_project == /* ]] || die 'remote project must be an absolute path'
+
+for command_name in curl jq mkdir mktemp node npm readlink ssh; do
+	require_command "$command_name"
+done
+node -e '
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (major < 22 || (major === 22 && minor < 19)) process.exit(1);
+' || die 'Node.js 22.19.0 or newer is required'
+
+pi_link="$HOME/.local/bin/pi"
+install_script="$project_root/scripts/install-pi-coding-agent"
+deploy_script="$project_root/scripts/deploy-pi-models-config"
+[[ -x $install_script && -x $deploy_script ]] || die 'Pi installer/deployer scripts are missing'
+context_window=$(profile_context "$profile")
+
+if ((dry_run)); then
+	cat <<EOF
+remote:       $remote_host
+project:      $remote_project
+profile/lane: $profile / $lane
+thinking:     $thinking
+local API:    http://127.0.0.1:$local_port/v1
+model:        $PI_MODEL
+context cap:  $context_window
+	262K opt-in:  $experimental_262k
+reuse existing: $reuse_existing
+Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
+backend:      $remote_project/scripts/stock-vllm-frozenlock
+EOF
+	exit 0
+fi
+
+state_root="$HOME/.local/state/qwen-r9700/pi-remote"
+mkdir -p -- "$state_root"
+chmod 0700 -- "$state_root"
+config_tmp=''
+tunnel_pid=''
+backend_pid=''
+
+cleanup() {
+	local status=$?
+	trap - EXIT INT TERM
+	if [[ -n $backend_pid ]] && kill -0 "$backend_pid" 2>/dev/null; then
+		kill TERM "$backend_pid" 2>/dev/null || true
+		wait "$backend_pid" 2>/dev/null || true
+	fi
+	if [[ -n $tunnel_pid ]] && kill -0 "$tunnel_pid" 2>/dev/null; then
+		kill TERM "$tunnel_pid" 2>/dev/null || true
+		wait "$tunnel_pid" 2>/dev/null || true
+	fi
+	if [[ -n $config_tmp && -e $config_tmp ]]; then
+		rm -f -- "$config_tmp"
+	fi
+	exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+if ((no_install)); then
+	[[ -L $pi_link && -x $pi_link ]] ||
+		die "verified Pi link is missing: $pi_link (remove --no-install)"
+else
+	if [[ -L $pi_link && -x $pi_link ]] && "$pi_link" --version 2>/dev/null | grep -qx "$PI_VERSION"; then
+		printf 'verified existing Pi %s\n' "$PI_VERSION" >&2
+	else
+		"$install_script" >/dev/null
+	fi
+fi
+[[ -L $pi_link && -x $pi_link ]] || die "Pi command is not an executable symbolic link: $pi_link"
+pi_version=$("$pi_link" --version) || die 'Pi command did not run'
+[[ $pi_version == "$PI_VERSION" ]] || die "Pi version is $pi_version, expected $PI_VERSION"
+
+pi_agent_dir="$HOME/.pi/agent"
+config_destination="$pi_agent_dir/models.json"
+config_source="$project_root/integrations/pi/models.json"
+if [[ $local_port != 8000 || $context_window != 32768 ]]; then
+	pi_agent_dir="$state_root/agent-$profile-$local_port"
+	config_destination="$pi_agent_dir/models.json"
+	mkdir -p -- "$pi_agent_dir"
+	chmod 0700 -- "$pi_agent_dir"
+	config_tmp=$(mktemp "$state_root/models.json.XXXXXX") ||
+		die 'cannot create temporary Pi configuration'
+	jq --arg base "http://127.0.0.1:$local_port/v1" --argjson context "$context_window" '
+        .providers["qwen-r9700"].baseUrl = $base
+        | .providers["qwen-r9700"].models[0].contextWindow = $context
+    ' "$config_source" >"$config_tmp" || die 'cannot render Pi configuration'
+	config_source="$config_tmp"
+fi
+"$deploy_script" --source "$config_source" --destination "$config_destination" >/dev/null
+
+printf 'checking %s...\n' "$remote_host" >&2
+ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
+		"$remote_project" "$profile" "$lane" "$reuse_existing" <<'REMOTE_PREFLIGHT'
+set -euo pipefail
+project=$1
+profile=$2
+lane=$3
+reuse_existing=$4
+[[ -d $project ]] || { printf 'remote project missing: %s\n' "$project" >&2; exit 2; }
+[[ -x $project/scripts/stock-vllm-frozenlock ]] ||
+	{ printf 'remote launcher missing: %s\n' "$project/scripts/stock-vllm-frozenlock" >&2; exit 2; }
+if [[ $reuse_existing != 1 ]] && command -v ss >/dev/null 2>&1 && ss -Hln 'sport = :8000' | grep -q .; then
+	printf 'remote port 8000 is already in use\n' >&2
+	exit 3
+fi
+if [[ $lane == mtp3 && $profile != agent262 ]]; then
+	for path in \
+		"$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-quality-v3.json" \
+		"$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-reasoning-low-v1.json" \
+		"$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-tool-reasoning-low-v1.json"; do
+		[[ -r $path ]] || { printf 'MTP gate missing: %s\n' "$path" >&2; exit 4; }
+	done
+fi
+REMOTE_PREFLIGHT
+
+timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+tunnel_log="$state_root/tunnel-$timestamp.log"
+backend_log="$state_root/backend-$timestamp.log"
+: >"$tunnel_log"
+: >"$backend_log"
+chmod 0600 -- "$tunnel_log" "$backend_log"
+
+if ((reuse_existing == 0)) && command -v ss >/dev/null 2>&1 &&
+	ss -Hln "sport = :$local_port" | grep -q .; then
+	die "local port $local_port is already in use"
+fi
+if ((reuse_existing == 1)) && command -v ss >/dev/null 2>&1 &&
+	ss -Hln "sport = :$local_port" | grep -q .; then
+	printf 'reusing existing local port %s; not creating a second SSH tunnel\n' \
+		"$local_port" >&2
+else
+	ssh -N -T -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+		-o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+		-L "$local_port:127.0.0.1:$REMOTE_PORT" "$remote_host" \
+		>"$tunnel_log" 2>&1 &
+	tunnel_pid=$!
+	sleep 1
+	kill -0 "$tunnel_pid" 2>/dev/null || die "SSH tunnel failed; see $tunnel_log"
+fi
+
+if ((reuse_existing == 0)); then
+	ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+		"$remote_host" bash -s -- "$remote_project" "$profile" "$lane" \
+		>"$backend_log" 2>&1 <<'REMOTE_BACKEND' &
+set -euo pipefail
+project=$1
+profile=$2
+lane=$3
+args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
+if [[ $profile == agent262 ]]; then
+	args+=(--experimental --qualification-run)
+elif [[ $lane == mtp3 ]]; then
+	args+=(--experimental
+		--gate "mtp-functional=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-quality-v3.json"
+		--gate "mtp-reasoning-low=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-reasoning-low-v1.json"
+		--gate "mtp-tool-reasoning=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-tool-reasoning-low-v1.json")
+fi
+exec "${args[@]}"
+REMOTE_BACKEND
+	backend_pid=$!
+fi
+
+printf 'starting %s/%s on %s; waiting for health...\n' "$profile" "$lane" "$remote_host" >&2
+ready=0
+for ((attempt = 1; attempt <= 180; attempt++)); do
+	if [[ -n $backend_pid ]] && ! kill -0 "$backend_pid" 2>/dev/null; then
+		tail -n 80 -- "$backend_log" >&2 || true
+		die 'remote backend exited before becoming healthy'
+	fi
+	if curl --fail --silent --show-error --max-time 3 \
+		"http://127.0.0.1:$local_port/health" >/dev/null 2>&1; then
+		ready=1
+		break
+	fi
+	sleep 1
+done
+((ready == 1)) || {
+	tail -n 80 -- "$backend_log" >&2 || true
+	die 'backend health timeout'
+}
+
+models_json=$(curl --fail --silent --show-error --max-time 10 \
+	"http://127.0.0.1:$local_port/v1/models") || die 'backend model endpoint is unavailable'
+jq -e --arg model "$SERVED_MODEL" '.data | any(.[]; .id == $model)' \
+	<<<"$models_json" >/dev/null || die "backend did not advertise $SERVED_MODEL"
+printf 'backend ready; launching Pi %s (logs: %s)\n' "$PI_MODEL" "$backend_log" >&2
+
+PI_CODING_AGENT_DIR="$pi_agent_dir" "$pi_link" --model "$PI_MODEL" --thinking "$thinking" "${pi_extra_args[@]}"
