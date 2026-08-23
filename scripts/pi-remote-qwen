@@ -35,7 +35,8 @@ DESCRIPTION
 	current proposal path with measured acceptance at bounded long context;
 	the custom Bole tree proposer remains an explicit compatibility control.
 	The agent262 lane combines Native-B WMMA linears, compiled FP8 Quest
-	attention, and RDNA fused GDN. It uses FP8 E4M3 KV to fit 262,144 tokens.
+	attention, and RDNA fused GDN. Its qualified live ceiling is 253,792
+	tokens, leaving generation headroom above an occupied 249,957-token prefix.
 
 OPTIONS
     --remote HOST
@@ -152,7 +153,7 @@ profile_context() {
 	turbo32) printf '32768' ;;
 	fast64) printf '65536' ;;
 	normal128) printf '131072' ;;
-	agent262) printf '262144' ;;
+	agent262) printf '253792' ;;
 	*) return 1 ;;
 	esac
 }
@@ -297,7 +298,7 @@ esac
 is_port "$local_port" || die "local port must be an integer from 1024 to 65535: $local_port"
 [[ $remote_project == /* ]] || die 'remote project must be an absolute path'
 
-for command_name in curl jq mkdir mktemp node npm readlink ssh; do
+for command_name in chmod cmp cp curl id jq mkdir mktemp mv node npm readlink ssh stat; do
 	require_command "$command_name"
 done
 node -e '
@@ -333,6 +334,7 @@ state_root="$HOME/.local/state/qwen-r9700/pi-remote"
 mkdir -p -- "$state_root"
 chmod 0700 -- "$state_root"
 config_tmp=''
+config_publish=''
 tunnel_pid=''
 backend_pid=''
 
@@ -349,6 +351,9 @@ cleanup() {
 	fi
 	if [[ -n $config_tmp && -e $config_tmp ]]; then
 		rm -f -- "$config_tmp"
+	fi
+	if [[ -n $config_publish && -e $config_publish ]]; then
+		rm -f -- "$config_publish"
 	fi
 	exit "$status"
 }
@@ -371,7 +376,9 @@ pi_version=$("$pi_link" --version) || die 'Pi command did not run'
 pi_agent_dir="$HOME/.pi/agent"
 config_destination="$pi_agent_dir/models.json"
 config_source="$project_root/integrations/pi/models.json"
+generated_config=0
 if [[ $local_port != 8000 || $context_window != 32768 ]]; then
+	generated_config=1
 	pi_agent_dir="$state_root/agent-$profile-$local_port"
 	config_destination="$pi_agent_dir/models.json"
 	mkdir -p -- "$pi_agent_dir"
@@ -384,7 +391,25 @@ if [[ $local_port != 8000 || $context_window != 32768 ]]; then
     ' "$config_source" >"$config_tmp" || die 'cannot render Pi configuration'
 	config_source="$config_tmp"
 fi
-"$deploy_script" --source "$config_source" --destination "$config_destination" >/dev/null
+if ((generated_config == 1)) && [[ -e $config_destination ]]; then
+	# This per-profile/per-port file is generated exclusively by this wrapper.
+	# Refresh it atomically when the tracked provider contract changes instead
+	# of treating an older generated context cap as a user-owned conflict.
+	[[ -f $config_destination && ! -L $config_destination ]] ||
+		die "generated Pi configuration is not a regular file: $config_destination"
+	[[ $(stat -c '%u' -- "$config_destination") == "$(id -u)" ]] ||
+		die "generated Pi configuration has the wrong owner: $config_destination"
+	if ! cmp -s -- "$config_source" "$config_destination"; then
+		config_publish=$(mktemp "$pi_agent_dir/models.json.next.XXXXXX") ||
+			die 'cannot create generated Pi configuration replacement'
+		cp -- "$config_source" "$config_publish"
+		chmod 0600 -- "$config_publish"
+		mv -fT -- "$config_publish" "$config_destination"
+		config_publish=''
+	fi
+else
+	"$deploy_script" --source "$config_source" --destination "$config_destination" >/dev/null
+fi
 
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \

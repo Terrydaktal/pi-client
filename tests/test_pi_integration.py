@@ -61,7 +61,7 @@ def test_pi_model_maps_only_supported_thinking_modes() -> None:
         "xhigh": "xhigh",
         "max": None,
     }
-    assert model["contextWindow"] == 262144
+    assert model["contextWindow"] == 253792
     assert model["maxTokens"] == 16384
     assert model["input"] == ["text"]
     assert model["samplingParams"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
@@ -74,6 +74,16 @@ def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
     assert "agent262 Pi lane defaults to DFlash2" in launcher
     assert '"method":"dflash"' in launcher
     assert "not the agent262 DFlash2 backend" in launcher
+
+
+def test_generated_profile_config_refresh_is_atomic_and_scoped() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert "generated_config=1" in launcher
+    assert '[[ -f $config_destination && ! -L $config_destination ]]' in launcher
+    assert "generated Pi configuration has the wrong owner" in launcher
+    assert 'mktemp "$pi_agent_dir/models.json.next.XXXXXX"' in launcher
+    assert 'mv -fT -- "$config_publish" "$config_destination"' in launcher
 
 
 def run_deployer(
