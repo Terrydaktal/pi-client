@@ -393,7 +393,10 @@ if [[ $local_port != 8000 || $context_window != 32768 ]]; then
 	chmod 0700 -- "$pi_agent_dir"
 	config_tmp=$(mktemp "$state_root/models.json.XXXXXX") ||
 		die 'cannot create temporary Pi configuration'
-	jq --arg base "http://127.0.0.1:$local_port/v1" --argjson context "$context_window" '
+	# Sort generated JSON so a resumed profile is byte-stable.  Without -S,
+	# jq's object insertion order differs from the first deployment and every
+	# invocation needlessly rewrites the private profile file before Pi starts.
+	jq -S --arg base "http://127.0.0.1:$local_port/v1" --argjson context "$context_window" '
         .providers["qwen-r9700"].baseUrl = $base
         | .providers["qwen-r9700"].models[0].contextWindow = $context
     ' "$config_source" >"$config_tmp" || die 'cannot render Pi configuration'
