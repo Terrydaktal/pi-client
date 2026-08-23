@@ -76,6 +76,16 @@ def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
     assert "not the agent262 DFlash2 backend" in launcher
 
 
+def test_pi_client_stops_when_reused_backend_dies() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert "watch_backend()" in launcher
+    assert '"http://127.0.0.1:$local_port/health"' in launcher
+    assert "backend health lost; stopping Pi" in launcher
+    assert "backend_watch_pid" in launcher
+    assert 'wait "$pi_pid"' in launcher
+
+
 def test_generated_profile_config_refresh_is_atomic_and_scoped() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 

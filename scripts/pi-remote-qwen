@@ -337,7 +337,11 @@ config_tmp=''
 config_publish=''
 tunnel_pid=''
 backend_pid=''
+pi_pid=''
+backend_watch_pid=''
 
+# Invoked indirectly through the EXIT/INT/TERM trap.
+# shellcheck disable=SC2329
 cleanup() {
 	local status=$?
 	trap - EXIT INT TERM
@@ -348,6 +352,10 @@ cleanup() {
 	if [[ -n $tunnel_pid ]] && kill -0 "$tunnel_pid" 2>/dev/null; then
 		kill TERM "$tunnel_pid" 2>/dev/null || true
 		wait "$tunnel_pid" 2>/dev/null || true
+	fi
+	if [[ -n $backend_watch_pid ]] && kill -0 "$backend_watch_pid" 2>/dev/null; then
+		kill TERM "$backend_watch_pid" 2>/dev/null || true
+		wait "$backend_watch_pid" 2>/dev/null || true
 	fi
 	if [[ -n $config_tmp && -e $config_tmp ]]; then
 		rm -f -- "$config_tmp"
@@ -520,4 +528,35 @@ jq -e --arg model "$SERVED_MODEL" '.data | any(.[]; .id == $model)' \
 	<<<"$models_json" >/dev/null || die "backend did not advertise $SERVED_MODEL"
 printf 'backend ready; launching Pi %s (logs: %s)\n' "$PI_MODEL" "$backend_log" >&2
 
-PI_CODING_AGENT_DIR="$pi_agent_dir" "$pi_link" --model "$PI_MODEL" --thinking "$thinking" "${pi_extra_args[@]}"
+# Keep the foreground client tied to the backend it was validated against.  A
+# remote EngineCore can die after /health succeeds (for example, an async GPU
+# fault during the first long-context request) while the SSH tunnel remains
+# listening locally.  Without this watcher Pi stays on a stale "Working"
+# screen forever because its request socket has already been reset.  The
+# watcher is deliberately coarse: it polls only while Pi is alive and asks Pi
+# to exit with a clear diagnostic as soon as the backend disappears.
+watch_backend() {
+	while [[ -n $pi_pid ]] && kill -0 "$pi_pid" 2>/dev/null; do
+		if ! curl --fail --silent --show-error --max-time 3 \
+			"http://127.0.0.1:$local_port/health" >/dev/null 2>&1; then
+			printf 'pi-remote-qwen: backend health lost; stopping Pi (see %s)\n' \
+				"$backend_log" >&2
+			kill TERM "$pi_pid" 2>/dev/null || true
+			return 1
+		fi
+		sleep 2
+	done
+}
+
+PI_CODING_AGENT_DIR="$pi_agent_dir" "$pi_link" --model "$PI_MODEL" \
+	--thinking "$thinking" "${pi_extra_args[@]}" &
+pi_pid=$!
+watch_backend &
+backend_watch_pid=$!
+wait "$pi_pid"
+pi_status=$?
+if [[ -n $backend_watch_pid ]] && kill -0 "$backend_watch_pid" 2>/dev/null; then
+	kill TERM "$backend_watch_pid" 2>/dev/null || true
+	wait "$backend_watch_pid" 2>/dev/null || true
+fi
+exit "$pi_status"
