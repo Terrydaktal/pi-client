@@ -571,6 +571,22 @@ jq -e --arg model "$SERVED_MODEL" '.data | any(.[]; .id == $model)' \
 	<<<"$models_json" >/dev/null || die "backend did not advertise $SERVED_MODEL"
 printf 'backend ready; launching Pi %s (logs: %s)\n' "$PI_MODEL" "$backend_log" >&2
 
+# The first DFlash request otherwise JIT-compiles the fixed rejection/resample
+# kernels in the request's critical path.  Pay that cost once before Pi opens
+# the interactive session; the one-token result is discarded and does not
+# alter the user's conversation or prefix-cache history materially.
+if [[ $profile == agent262 && $lane == dflash && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
+	warmup_payload=$(printf '%s' \
+		'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":1,"temperature":0.0,"stream":false}')
+	curl --fail --silent --show-error --max-time 300 \
+		-H 'Content-Type: application/json' \
+		-H 'X-Request-ID: pi-remote-startup-warmup' \
+		-d "$warmup_payload" \
+		"http://127.0.0.1:$local_port/v1/completions" >/dev/null ||
+		die 'agent262 backend warmup failed; refusing to start Pi on a cold or unhealthy lane'
+	printf 'backend warmup complete; launching Pi\n' >&2
+fi
+
 # Keep the foreground client tied to the backend it was validated against.  A
 # remote EngineCore can die after /health succeeds (for example, an async GPU
 # fault during the first long-context request) while the SSH tunnel remains

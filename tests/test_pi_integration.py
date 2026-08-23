@@ -89,6 +89,8 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     assert "backend health lost; stopping Pi" in launcher
     assert "backend_watch_pid" in launcher
     assert 'wait "$pi_pid"' in launcher
+    assert "pi-remote-startup-warmup" in launcher
+    assert "backend warmup complete; launching Pi" in launcher
 
 
 def test_remote_backend_cleanup_terminates_engine_children() -> None:
