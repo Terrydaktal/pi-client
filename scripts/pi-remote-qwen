@@ -494,6 +494,31 @@ profile=$2
 lane=$3
 require_fast_path=$4
 args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
+
+# vLLM's API process owns a separate EngineCore child.  If the SSH supervisor
+# is terminated while the API is starting or serving, killing only the parent
+# leaves that child holding the GPU and makes the next launch fail with zero
+# free memory.  Keep the backend in one supervised process tree and terminate
+# descendants before the SSH session exits.
+kill_tree() {
+	local root=$1
+	local child
+	for child in $(pgrep -P "$root" 2>/dev/null || true); do
+		kill_tree "$child"
+	done
+	kill TERM "$root" 2>/dev/null || true
+}
+server_pid=''
+cleanup_backend() {
+	local status=$?
+	trap - EXIT INT TERM
+	if [[ -n $server_pid ]] && kill -0 "$server_pid" 2>/dev/null; then
+		kill_tree "$server_pid"
+		wait "$server_pid" 2>/dev/null || true
+	fi
+	exit "$status"
+}
+trap cleanup_backend EXIT INT TERM
 if [[ $profile == agent262 ]]; then
 	# The experimental 262K Pi profile is only useful with nested-prefix reuse.
 	# Keep this explicit at the launcher boundary so a normal restart cannot
@@ -507,9 +532,16 @@ elif [[ $lane == mtp3 ]]; then
 	args+=(--experimental
 		--gate "mtp-functional=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-quality-v3.json"
 		--gate "mtp-reasoning-low=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-reasoning-low-v1.json"
-		--gate "mtp-tool-reasoning=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-tool-reasoning-low-v1.json")
+			--gate "mtp-tool-reasoning=$project/results/c1/stock-vllm-d626108b-patched-w4a16-mtp3-tool-reasoning-low-v1.json")
 fi
-exec "${args[@]}"
+"${args[@]}" &
+server_pid=$!
+set +e
+wait "$server_pid"
+server_status=$?
+set -e
+trap - EXIT INT TERM
+exit "$server_status"
 REMOTE_BACKEND
 	backend_pid=$!
 fi

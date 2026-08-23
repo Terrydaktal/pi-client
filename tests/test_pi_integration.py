@@ -91,6 +91,16 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     assert 'wait "$pi_pid"' in launcher
 
 
+def test_remote_backend_cleanup_terminates_engine_children() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert "kill_tree()" in launcher
+    assert "pgrep -P \"$root\"" in launcher
+    assert "trap cleanup_backend EXIT INT TERM" in launcher
+    assert '"${args[@]}" &' in launcher
+    assert 'wait "$server_pid"' in launcher
+
+
 def test_generated_profile_config_refresh_is_atomic_and_scoped() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
