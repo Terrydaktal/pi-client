@@ -90,6 +90,7 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     assert "backend_watch_pid" in launcher
     assert 'wait "$pi_pid"' in launcher
     assert "pi-remote-startup-warmup" in launcher
+    assert '"max_tokens":9' in launcher
     assert "backend warmup complete; launching Pi" in launcher
 
 
