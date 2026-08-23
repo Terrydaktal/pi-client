@@ -74,6 +74,11 @@ def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
     assert "agent262 Pi lane defaults to DFlash2" in launcher
     assert '"method":"dflash"' in launcher
     assert "not the agent262 DFlash2 backend" in launcher
+    assert "QWEN_DFLASH_PREFIX_CACHING=1" in launcher
+    assert "--enable-prefix-caching" in launcher
+    assert "--mamba-cache-mode align" in launcher
+    assert "prefix caching disabled" in launcher
+    assert "not using aligned Mamba retention" in launcher
 
 
 def test_pi_client_stops_when_reused_backend_dies() -> None:

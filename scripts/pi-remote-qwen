@@ -452,6 +452,10 @@ if [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 	backend_args=$(ps -eo args= | grep '[v]llm serve' | grep -F -- 'Qwen3.8-27B-int4-AutoRound' | grep -F -- '--port 8000' || true)
 	[[ $backend_args == *'"method":"dflash"'* ]] ||
 		die 'remote port 8000 is not the agent262 DFlash2 backend; omit --reuse-existing to replace it'
+	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
+		die 'remote agent262 backend has prefix caching disabled; restart without --reuse-existing'
+	[[ $backend_args == *'--mamba-cache-mode align'* ]] ||
+		die 'remote agent262 backend is not using aligned Mamba retention; restart without --reuse-existing'
 fi
 REMOTE_PREFLIGHT
 
@@ -491,6 +495,10 @@ lane=$3
 require_fast_path=$4
 args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
 if [[ $profile == agent262 ]]; then
+	# The experimental 262K Pi profile is only useful with nested-prefix reuse.
+	# Keep this explicit at the launcher boundary so a normal restart cannot
+	# silently fall back to a cold, mode-none backend.
+	export QWEN_DFLASH_PREFIX_CACHING=1
 	args+=(--experimental --qualification-run)
 	if [[ $require_fast_path == 1 ]]; then
 		args+=(--require-fast-path)
