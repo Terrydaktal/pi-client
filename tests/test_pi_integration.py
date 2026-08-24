@@ -81,6 +81,128 @@ def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
     assert "not using aligned Mamba retention" in launcher
 
 
+def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
+    launcher_path = ROOT / "scripts" / "pi-remote-qwen"
+    launcher = launcher_path.read_text(encoding="utf-8")
+
+    assert "--qualification-greedy-sampling" in launcher
+    assert "QWEN_PI_QUALIFICATION_GREEDY" in launcher
+    assert "agent262 default greedy (0/1/1)" in launcher
+    assert "tracked stochastic (1.0/0.95/20)" in launcher
+    assert "requires the experimental agent262 DFlash lane" in launcher
+    assert 'expected_sampling=\'{"temperature":0,"top_p":1,"top_k":1}\'' in launcher
+    assert '"${sampling_deploy_args[@]}"' in launcher
+
+    environment = os.environ.copy()
+    environment.pop("QWEN_PI_QUALIFICATION_GREEDY", None)
+    result = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "agent262",
+            "--experimental-262k",
+            "--reuse-existing",
+            "--thinking",
+            "xhigh",
+            "--local-port",
+            "8001",
+            "--no-install",
+            "--session",
+            "01940001-0000-7000-8000-000000000001",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "sampling:     agent262 default greedy (0/1/1)" in result.stdout
+    assert "thinking:     xhigh" in result.stdout
+    assert "reuse existing: 1" in result.stdout
+
+    environment["QWEN_PI_QUALIFICATION_GREEDY"] = "0"
+    stochastic_control = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--profile",
+            "agent262",
+            "--experimental-262k",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert stochastic_control.returncode == 0, stochastic_control.stderr
+    assert "sampling:     tracked stochastic (1.0/0.95/20)" in stochastic_control.stdout
+
+    environment.pop("QWEN_PI_QUALIFICATION_GREEDY")
+    flag_result = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--profile",
+            "agent262",
+            "--experimental-262k",
+            "--qualification-greedy-sampling",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert flag_result.returncode == 0, flag_result.stderr
+    assert "sampling:     explicit greedy (0/1/1)" in flag_result.stdout
+
+    other_profile = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--profile",
+            "fast64",
+            "--lane",
+            "tree",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert other_profile.returncode == 0, other_profile.stderr
+    assert "sampling:     tracked stochastic (1.0/0.95/20)" in other_profile.stdout
+
+
+def test_qualification_greedy_sampling_environment_is_fail_closed() -> None:
+    launcher_path = ROOT / "scripts" / "pi-remote-qwen"
+    environment = os.environ.copy()
+    environment["QWEN_PI_QUALIFICATION_GREEDY"] = "true"
+    invalid_environment = subprocess.run(
+        [str(launcher_path), "--dry-run"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert invalid_environment.returncode == 2
+    assert "must be exactly 0 or 1" in invalid_environment.stderr
+
+    wrong_lane = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--qualification-greedy-sampling",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert wrong_lane.returncode == 2
+    assert "requires the experimental agent262 DFlash lane" in wrong_lane.stderr
+
+
 def test_pi_client_stops_when_reused_backend_dies() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
@@ -88,17 +210,174 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     assert '"http://127.0.0.1:$local_port/health"' in launcher
     assert "backend health lost; stopping Pi" in launcher
     assert "backend_watch_pid" in launcher
+    assert 'set +e\nwait "$pi_pid"\npi_status=$?\nset -e' in launcher
     assert 'wait "$pi_pid"' in launcher
     assert "pi-remote-startup-warmup" in launcher
     assert '"max_tokens":9' in launcher
     assert "backend warmup complete; launching Pi" in launcher
 
 
+def test_reuse_existing_never_submits_the_startup_warmup() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert "$reuse_existing == 0" in launcher
+    assert "reused backend validated; skipping mutating startup warmup" in launcher
+    assert "do not submit a speculative request" in launcher
+    assert "attaching to existing %s/%s" in launcher
+    assert "existing backend ready; launching Pi" in launcher
+
+
+def test_pi_starts_offline_and_tunnel_wait_has_no_fixed_one_second_delay() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert 'PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1' in launcher
+    assert "[[ -t 0 && -t 1 ]]" in launcher
+    assert '"${pi_extra_args[@]}" </dev/tty &' in launcher
+    assert "made Pi see stdinIsTTY=false" in launcher
+    assert "sleep 0.05" in launcher
+    assert "tunnel_ready=1" in launcher
+    assert "tunnel_pid=$!\n\tsleep 1\n" not in launcher
+
+
+def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+    extension = PI_DIR / "qwen-progress.mjs"
+    source = extension.read_text(encoding="utf-8")
+
+    assert 'progress_extension="$project_root/integrations/pi/qwen-progress.mjs"' in launcher
+    assert '--extension "$progress_extension"' in launcher
+    assert "ctx.getContextUsage()?.tokens" in source
+    assert 'phase = "KV lookup/prefill"' in source
+    assert 'update.type === "thinking_delta"' in source
+    assert "continuous_usage_stats" in source
+    assert "exactOutputTokens" in source
+    assert "tok/s post-first" in source
+    assert "setWorkingMessage" in source
+    assert "setStatus" in source
+    assert "setInterval" in source
+    assert "clearInterval" in source
+    assert 'pi.on("message_end"' in source
+    assert 'pi.on("session_shutdown"' in source
+    assert "event?.payload" in source
+
+
+def test_pi_progress_extension_lifecycle() -> None:
+    extension_url = (PI_DIR / "qwen-progress.mjs").as_uri()
+    harness = f"""
+import progress from {json.dumps(extension_url)};
+
+let now = 1_000;
+Object.defineProperty(globalThis, "performance", {{
+  value: {{ now() {{ return now; }} }},
+  configurable: true,
+}});
+
+const handlers = new Map();
+progress({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+
+const messages = [];
+const statuses = [];
+const ctx = {{
+  mode: "tui",
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+  getContextUsage() {{ return {{ tokens: 59_417 }}; }},
+  ui: {{
+    setWorkingMessage(message) {{ messages.push(message); }},
+    setStatus(key, message) {{ statuses.push([key, message]); }},
+  }},
+}};
+
+await handlers.get("agent_start")({{}}, ctx);
+const replacement = await handlers.get("before_provider_request")({{
+  payload: {{
+    stream: true,
+    stream_options: {{ include_usage: true, retained: "yes" }},
+  }},
+}}, ctx);
+if (replacement.stream_options.include_usage !== true) process.exit(9);
+if (replacement.stream_options.continuous_usage_stats !== true) process.exit(10);
+if (replacement.stream_options.retained !== "yes") process.exit(11);
+if (!messages.at(-1).includes("KV lookup/prefill (~59.4K ctx)")) process.exit(10);
+await handlers.get("after_provider_response")({{}}, ctx);
+if (!messages.at(-1).includes("KV lookup/prefill (accepted)")) process.exit(12);
+
+now = 11_000;
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{
+    type: "thinking_delta",
+    delta: "content is not counted",
+    partial: {{ usage: {{ output: 8 }} }},
+  }},
+}}, ctx);
+if (!messages.at(-1).includes("Qwen reasoning: 8 tok")) process.exit(13);
+if (!messages.at(-1).includes("measuring exact post-first t/s")) process.exit(14);
+
+now = 12_000;
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{
+    type: "thinking_delta",
+    delta: "still not counted",
+    partial: {{ usage: {{ output: 79 }} }},
+  }},
+}}, ctx);
+if (!messages.at(-1).includes("78.0 tok/s post-first")) process.exit(15);
+if (!messages.at(-1).includes("first data")) process.exit(16);
+
+now = 13_000;
+await handlers.get("message_end")({{
+  message: {{ role: "assistant", usage: {{ output: 157 }} }},
+}}, ctx);
+if (!statuses.at(-1)[1].includes("78.0 tok/s post-first")) process.exit(17);
+if (!statuses.at(-1)[1].includes("157 output tok")) process.exit(18);
+
+await handlers.get("agent_settled")({{}}, ctx);
+if (messages.at(-1) !== undefined) process.exit(19);
+
+const malformed = await handlers.get("before_provider_request")({{
+  payload: {{ stream: true, stream_options: "invalid" }},
+}}, ctx);
+if (malformed !== undefined) process.exit(20);
+await handlers.get("agent_settled")({{}}, ctx);
+
+const otherCtx = {{
+  ...ctx,
+  model: {{ provider: "other", api: "openai-completions" }},
+}};
+const untouched = await handlers.get("before_provider_request")({{
+  payload: {{ stream: true, stream_options: {{ include_usage: true }} }},
+}}, otherCtx);
+if (untouched !== undefined) process.exit(21);
+await handlers.get("agent_settled")({{}}, otherCtx);
+
+const printMessages = [];
+const printCtx = {{
+  ...ctx,
+  mode: "print",
+  ui: {{ setWorkingMessage(message) {{ printMessages.push(message); }} }},
+}};
+await handlers.get("agent_start")({{}}, printCtx);
+await handlers.get("before_provider_request")({{}}, printCtx);
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{ type: "text_delta", delta: "not rendered" }},
+}}, printCtx);
+await handlers.get("agent_end")({{}}, printCtx);
+if (printMessages.length !== 0) process.exit(22);
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_remote_backend_cleanup_terminates_engine_children() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
     assert "kill_tree()" in launcher
-    assert "pgrep -P \"$root\"" in launcher
+    assert 'pgrep -P "$root"' in launcher
     assert "trap cleanup_backend EXIT INT TERM" in launcher
     assert '"${args[@]}" &' in launcher
     assert 'wait "$server_pid"' in launcher
@@ -108,10 +387,146 @@ def test_generated_profile_config_refresh_is_atomic_and_scoped() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
     assert "generated_config=1" in launcher
-    assert '[[ -f $config_destination && ! -L $config_destination ]]' in launcher
+    assert "[[ -f $config_destination && ! -L $config_destination ]]" in launcher
     assert "generated Pi configuration has the wrong owner" in launcher
-    assert 'mktemp "$pi_agent_dir/models.json.next.XXXXXX"' in launcher
-    assert 'mv -fT -- "$config_publish" "$config_destination"' in launcher
+    assert '"$deploy_script" --replace-provider --source "$config_source"' in launcher
+    assert "preserves unrelated Pi providers and top-level state atomically" in launcher
+
+
+def prepare_fake_pi_launcher(home: Path) -> dict[str, str]:
+    fake_bin = home / "fake-bin"
+    fake_bin.mkdir(parents=True)
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+    fake_ssh.chmod(0o755)
+
+    fake_pi = home / "fake-pi"
+    fake_pi.write_text(
+        "#!/bin/sh\nif [ \"${1-}\" = --version ]; then\n    printf '%s\\n' 0.84.2\nfi\n",
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+    pi_link = home / ".local" / "bin" / "pi"
+    pi_link.parent.mkdir(parents=True)
+    pi_link.symlink_to(fake_pi)
+
+    environment = os.environ.copy()
+    environment["HOME"] = str(home)
+    environment["PATH"] = f"{fake_bin}:{environment['PATH']}"
+    environment.pop("QWEN_PI_QUALIFICATION_GREEDY", None)
+    return environment
+
+
+def run_pi_launcher_to_remote_preflight(
+    home: Path, *arguments: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            str(ROOT / "scripts" / "pi-remote-qwen"),
+            "--no-install",
+            *arguments,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=prepare_fake_pi_launcher(home),
+    )
+
+
+def test_agent262_generated_settings_disable_idle_timeout_without_clobbering(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    settings = home / ".local/state/qwen-r9700/pi-remote/agent-agent262-8001/settings.json"
+    settings.parent.mkdir(parents=True)
+    original = {
+        "theme": "keep-me",
+        "retry": {"enabled": False, "maxRetries": 7},
+        "httpIdleTimeoutMs": 300_000,
+    }
+    settings.write_text(json.dumps(original), encoding="utf-8")
+
+    result = run_pi_launcher_to_remote_preflight(
+        home,
+        "--profile",
+        "agent262",
+        "--experimental-262k",
+        "--reuse-existing",
+        "--local-port",
+        "8001",
+    )
+
+    assert result.returncode == 17, result.stderr
+    assert "Pi HTTP idle timeout: disabled for agent262 cold prefill" in result.stderr
+    deployed = load_json(settings)
+    assert deployed["httpIdleTimeoutMs"] == 0
+    assert deployed["theme"] == original["theme"]
+    assert deployed["retry"] == original["retry"]
+    assert settings.stat().st_mode & 0o777 == 0o600
+
+
+def test_agent262_generated_settings_fail_closed_on_malformed_json(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    settings = home / ".local/state/qwen-r9700/pi-remote/agent-agent262-8001/settings.json"
+    settings.parent.mkdir(parents=True)
+    original = b'{"theme":"keep",not-json'
+    settings.write_bytes(original)
+
+    result = run_pi_launcher_to_remote_preflight(
+        home,
+        "--profile",
+        "agent262",
+        "--experimental-262k",
+        "--reuse-existing",
+        "--local-port",
+        "8001",
+    )
+
+    assert result.returncode == 2
+    assert "generated Pi settings are not a valid JSON object" in result.stderr
+    assert settings.read_bytes() == original
+
+
+def test_agent262_generated_settings_refuse_symlinks(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    settings = home / ".local/state/qwen-r9700/pi-remote/agent-agent262-8001/settings.json"
+    settings.parent.mkdir(parents=True)
+    target = home / "user-settings.json"
+    original = b'{"httpIdleTimeoutMs":300000,"theme":"keep"}'
+    target.write_bytes(original)
+    settings.symlink_to(target)
+
+    result = run_pi_launcher_to_remote_preflight(
+        home,
+        "--profile",
+        "agent262",
+        "--experimental-262k",
+        "--reuse-existing",
+        "--local-port",
+        "8001",
+    )
+
+    assert result.returncode == 2
+    assert "generated Pi settings are not a regular file" in result.stderr
+    assert settings.is_symlink()
+    assert target.read_bytes() == original
+
+
+def test_default_pi_profile_does_not_change_http_idle_timeout(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    settings = home / ".pi" / "agent" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    original = {"theme": "keep-me", "httpIdleTimeoutMs": 300_000}
+    original_bytes = json.dumps(original).encode()
+    settings.write_bytes(original_bytes)
+
+    result = run_pi_launcher_to_remote_preflight(home)
+
+    assert result.returncode == 17, result.stderr
+    assert settings.read_bytes() == original_bytes
+    assert "Pi HTTP idle timeout" not in result.stderr
 
 
 def run_deployer(
@@ -158,6 +573,78 @@ def test_pi_config_deployment_merges_without_clobbering(tmp_path: Path) -> None:
     )
 
 
+def test_pi_config_qualification_sampling_changes_only_target_model_sampling(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / ".pi" / "agent" / "models.json"
+    destination.parent.mkdir(parents=True)
+    unrelated = {
+        "customSetting": {"keep": True},
+        "providers": {"existing": {"name": "keep-me", "models": []}},
+    }
+    destination.write_text(json.dumps(unrelated), encoding="utf-8")
+    environment = os.environ.copy()
+    environment["HOME"] = str(tmp_path)
+
+    result = subprocess.run(
+        [
+            str(ROOT / "scripts" / "deploy-pi-models-config"),
+            "--source",
+            str(PI_DIR / "models.json"),
+            "--qualification-greedy-sampling",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+
+    deployed = load_json(destination)
+    tracked_provider = load_json(PI_DIR / "models.json")["providers"]["qwen-r9700"]
+    qualified_provider = deployed["providers"]["qwen-r9700"]
+    assert deployed["customSetting"] == unrelated["customSetting"]
+    assert deployed["providers"]["existing"] == unrelated["providers"]["existing"]
+    assert qualified_provider["models"][0]["samplingParams"] == {
+        "temperature": 0,
+        "top_p": 1,
+        "top_k": 1,
+    }
+
+    tracked_without_sampling = json.loads(json.dumps(tracked_provider))
+    qualified_without_sampling = json.loads(json.dumps(qualified_provider))
+    tracked_without_sampling["models"][0].pop("samplingParams")
+    qualified_without_sampling["models"][0].pop("samplingParams")
+    assert qualified_without_sampling == tracked_without_sampling
+
+
+def test_pi_config_qualification_sampling_refuses_changed_baseline(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "changed-models.json"
+    changed = load_json(PI_DIR / "models.json")
+    changed["providers"]["qwen-r9700"]["models"][0]["samplingParams"]["temperature"] = 0.7
+    source.write_text(json.dumps(changed), encoding="utf-8")
+    environment = os.environ.copy()
+    environment["HOME"] = str(tmp_path / "home")
+
+    result = subprocess.run(
+        [
+            str(ROOT / "scripts" / "deploy-pi-models-config"),
+            "--source",
+            str(source),
+            "--qualification-greedy-sampling",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 2
+    assert "baseline is not the tracked 1.0/0.95/20 tuple" in result.stderr
+    assert not (tmp_path / "home" / ".pi" / "agent" / "models.json").exists()
+
+
 def test_pi_config_deployment_refuses_provider_conflict(tmp_path: Path) -> None:
     destination = tmp_path / ".pi" / "agent" / "models.json"
     destination.parent.mkdir(parents=True)
@@ -168,3 +655,43 @@ def test_pi_config_deployment_refuses_provider_conflict(tmp_path: Path) -> None:
     assert result.returncode == 3
     assert "conflict" in result.stderr
     assert load_json(destination) == original
+
+
+def test_pi_config_explicit_reconciliation_preserves_unrelated_state(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / ".pi" / "agent" / "models.json"
+    destination.parent.mkdir(parents=True)
+    original = {
+        "customSetting": {"keep": True},
+        "providers": {
+            "qwen-r9700": {"name": "stale-generated-provider"},
+            "existing": {"name": "keep-me", "models": []},
+        },
+    }
+    destination.write_text(json.dumps(original), encoding="utf-8")
+    environment = os.environ.copy()
+    environment["HOME"] = str(tmp_path)
+
+    result = subprocess.run(
+        [
+            str(ROOT / "scripts" / "deploy-pi-models-config"),
+            "--source",
+            str(PI_DIR / "models.json"),
+            "--replace-provider",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "reconciled provider" in result.stdout
+    deployed = load_json(destination)
+    assert deployed["customSetting"] == original["customSetting"]
+    assert deployed["providers"]["existing"] == original["providers"]["existing"]
+    assert (
+        deployed["providers"]["qwen-r9700"]
+        == load_json(PI_DIR / "models.json")["providers"]["qwen-r9700"]
+    )

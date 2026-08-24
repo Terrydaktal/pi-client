@@ -78,11 +78,21 @@ OPTIONS
 	    Print the plan and validate local arguments without changing files or
 	    contacting SSH, starting a tunnel, or starting a backend.
 
-	--require-fast-path
-	    Pass the qualification fail-closed mode to the remote agent262
-	    launcher. The backend refuses to start if Native-B, compiled Quest/
-	    direct attention, or fused RDNA GDN is unavailable; it never silently
-	    benchmarks a Triton/SDPA fallback.
+    --require-fast-path
+        Pass the qualification fail-closed mode to the remote agent262
+        launcher. The backend refuses to start if Native-B, compiled Quest/
+        direct attention, or fused RDNA GDN is unavailable; it never silently
+        benchmarks a Triton/SDPA fallback.
+
+    --qualification-greedy-sampling
+        Explicitly select the agent262 DFlash tuple temperature=0, top_p=1,
+        and top_k=1. This is already the default for that one lane; the option
+        remains as a fail-closed assertion for qualification commands. It
+        changes only static samplingParams; --thinking xhigh, reasoning replay,
+        chat-template arguments, and tool behavior are retained. Equivalent
+        environment switch: QWEN_PI_QUALIFICATION_GREEDY=1. Set it to 0 to opt
+        that lane back into the tracked 1.0/0.95/20 stochastic control. The only
+        accepted environment values are exactly 0 and 1.
 
     --session SESSION, --session=SESSION
         Resume a Pi session. This flag and subsequent Pi options are forwarded
@@ -102,6 +112,8 @@ EXAMPLES
     scripts/pi-remote-qwen
     scripts/pi-remote-qwen --profile fast64 --thinking medium
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh
+    scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh \
+        --qualification-greedy-sampling --reuse-existing
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --lane tree --thinking xhigh
     scripts/pi-remote-qwen --lane target --thinking off
     scripts/pi-remote-qwen --dry-run --no-install
@@ -109,6 +121,8 @@ EXAMPLES
 FILES
     integrations/pi/models.json
         Tracked provider/model contract used for the local Pi configuration.
+    integrations/pi/qwen-progress.mjs
+        TUI-only phase/elapsed progress for long prefix prefill and reasoning.
     scripts/install-pi-coding-agent
         Rootless, pinned Pi installer.
     scripts/deploy-pi-models-config
@@ -180,6 +194,16 @@ dry_run=0
 require_fast_path=0
 experimental_262k=0
 reuse_existing=0
+qualification_greedy_sampling=0
+qualification_greedy_explicit=0
+if [[ -v QWEN_PI_QUALIFICATION_GREEDY ]]; then
+	case $QWEN_PI_QUALIFICATION_GREEDY in
+	0 | 1) ;;
+	*) die 'QWEN_PI_QUALIFICATION_GREEDY must be exactly 0 or 1' ;;
+	esac
+	qualification_greedy_sampling=$QWEN_PI_QUALIFICATION_GREEDY
+	qualification_greedy_explicit=1
+fi
 declare -a pi_extra_args=()
 
 while (($# > 0)); do
@@ -229,6 +253,11 @@ while (($# > 0)); do
 		;;
 	--require-fast-path)
 		require_fast_path=1
+		shift
+		;;
+	--qualification-greedy-sampling)
+		qualification_greedy_sampling=1
+		qualification_greedy_explicit=1
 		shift
 		;;
 	--experimental-262k)
@@ -291,6 +320,23 @@ if ((require_fast_path == 1)); then
 	[[ $profile == agent262 ]] || die '--require-fast-path is only valid with --profile agent262'
 	((experimental_262k == 1)) || die '--require-fast-path requires --experimental-262k'
 fi
+if ((qualification_greedy_explicit == 0)) &&
+	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]]; then
+	# Pi's stochastic 1.0/0.95/20 path measured 50.22 tok/s at warm 60K,
+	# while this otherwise-identical greedy path measured 68.22--68.53 tok/s.
+	# Scope the promoted default to the qualification lane that produced that
+	# evidence; the tracked template and every other profile remain unchanged.
+	qualification_greedy_sampling=1
+	qualification_sampling_label='agent262 default greedy (0/1/1)'
+elif ((qualification_greedy_sampling == 1)); then
+	qualification_sampling_label='explicit greedy (0/1/1)'
+else
+	qualification_sampling_label='tracked stochastic (1.0/0.95/20)'
+fi
+if ((qualification_greedy_sampling == 1)); then
+	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]] ||
+		die '--qualification-greedy-sampling requires the experimental agent262 DFlash lane'
+fi
 case $thinking in
 off | low | medium | xhigh) ;;
 *) die "unsupported thinking mode: $thinking (use off, low, medium, or xhigh)" ;;
@@ -309,7 +355,9 @@ if (major < 22 || (major === 22 && minor < 19)) process.exit(1);
 pi_link="$HOME/.local/bin/pi"
 install_script="$project_root/scripts/install-pi-coding-agent"
 deploy_script="$project_root/scripts/deploy-pi-models-config"
+progress_extension="$project_root/integrations/pi/qwen-progress.mjs"
 [[ -x $install_script && -x $deploy_script ]] || die 'Pi installer/deployer scripts are missing'
+[[ -r $progress_extension ]] || die "Pi progress extension is missing: $progress_extension"
 context_window=$(profile_context "$profile")
 
 if ((dry_run)); then
@@ -323,6 +371,7 @@ model:        $PI_MODEL
 context cap:  $context_window
 	262K opt-in:  $experimental_262k
 	fast path:    $require_fast_path
+	sampling:     $qualification_sampling_label
 reuse existing: $reuse_existing
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
@@ -334,7 +383,7 @@ state_root="$HOME/.local/state/qwen-r9700/pi-remote"
 mkdir -p -- "$state_root"
 chmod 0700 -- "$state_root"
 config_tmp=''
-config_publish=''
+settings_tmp=''
 tunnel_pid=''
 backend_pid=''
 pi_pid=''
@@ -360,8 +409,8 @@ cleanup() {
 	if [[ -n $config_tmp && -e $config_tmp ]]; then
 		rm -f -- "$config_tmp"
 	fi
-	if [[ -n $config_publish && -e $config_publish ]]; then
-		rm -f -- "$config_publish"
+	if [[ -n $settings_tmp && -e $settings_tmp ]]; then
+		rm -f -- "$settings_tmp"
 	fi
 	exit "$status"
 }
@@ -385,7 +434,7 @@ pi_agent_dir="$HOME/.pi/agent"
 config_destination="$pi_agent_dir/models.json"
 config_source="$project_root/integrations/pi/models.json"
 generated_config=0
-if [[ $local_port != 8000 || $context_window != 32768 ]]; then
+if [[ $local_port != 8000 || $context_window != 32768 || $qualification_greedy_sampling == 1 ]]; then
 	generated_config=1
 	pi_agent_dir="$state_root/agent-$profile-$local_port"
 	config_destination="$pi_agent_dir/models.json"
@@ -402,24 +451,84 @@ if [[ $local_port != 8000 || $context_window != 32768 ]]; then
     ' "$config_source" >"$config_tmp" || die 'cannot render Pi configuration'
 	config_source="$config_tmp"
 fi
+declare -a sampling_deploy_args=()
+if ((qualification_greedy_sampling == 1)); then
+	sampling_deploy_args+=(--qualification-greedy-sampling)
+fi
 if ((generated_config == 1)) && [[ -e $config_destination ]]; then
 	# This per-profile/per-port file is generated exclusively by this wrapper.
-	# Refresh it atomically when the tracked provider contract changes instead
-	# of treating an older generated context cap as a user-owned conflict.
+	# Reconcile only qwen-r9700 when the tracked contract changes instead of
+	# treating an older generated context cap as a user-owned conflict. The
+	# deployer preserves unrelated Pi providers and top-level state atomically.
 	[[ -f $config_destination && ! -L $config_destination ]] ||
 		die "generated Pi configuration is not a regular file: $config_destination"
 	[[ $(stat -c '%u' -- "$config_destination") == "$(id -u)" ]] ||
 		die "generated Pi configuration has the wrong owner: $config_destination"
-	if ! cmp -s -- "$config_source" "$config_destination"; then
-		config_publish=$(mktemp "$pi_agent_dir/models.json.next.XXXXXX") ||
-			die 'cannot create generated Pi configuration replacement'
-		cp -- "$config_source" "$config_publish"
-		chmod 0600 -- "$config_publish"
-		mv -fT -- "$config_publish" "$config_destination"
-		config_publish=''
-	fi
+	"$deploy_script" --replace-provider --source "$config_source" \
+		"${sampling_deploy_args[@]}" \
+		--destination "$config_destination" >/dev/null
 else
-	"$deploy_script" --source "$config_source" --destination "$config_destination" >/dev/null
+	"$deploy_script" --source "$config_source" "${sampling_deploy_args[@]}" \
+		--destination "$config_destination" >/dev/null
+fi
+if ((qualification_greedy_sampling == 1)); then
+	expected_sampling='{"temperature":0,"top_p":1,"top_k":1}'
+else
+	expected_sampling='{"temperature":1.0,"top_p":0.95,"top_k":20}'
+fi
+jq -e --arg model "$SERVED_MODEL" --argjson expected "$expected_sampling" '
+    [.providers["qwen-r9700"].models[]? | select(.id == $model)] as $models
+    | (($models | length) == 1 and $models[0].samplingParams == $expected)
+' "$config_destination" >/dev/null ||
+	die "deployed Pi sampling parameters do not match the selected mode: $config_destination"
+if ((qualification_greedy_sampling == 1)); then
+	printf 'Pi sampling: %s; thinking=%s\n' "$qualification_sampling_label" "$thinking" >&2
+fi
+
+# Pi 0.84.2 aborts an otherwise healthy streaming request when no response
+# bytes arrive for its default five-minute HTTP idle interval.  A genuinely
+# cold 249,957-token prefill can exceed that interval before the first SSE
+# event, so disable only this generated qualification profile's idle timer.
+# The normal ~/.pi/agent settings and every other generated profile retain
+# Pi's bounded default.
+if [[ $profile == agent262 && $experimental_262k == 1 && $generated_config == 1 ]]; then
+	settings_destination="$pi_agent_dir/settings.json"
+	settings_exists=0
+	settings_needs_write=1
+	if [[ -e $settings_destination || -L $settings_destination ]]; then
+		settings_exists=1
+		[[ -f $settings_destination && ! -L $settings_destination ]] ||
+			die "generated Pi settings are not a regular file: $settings_destination"
+		[[ $(stat -c '%u' -- "$settings_destination") == "$(id -u)" ]] ||
+			die "generated Pi settings have the wrong owner: $settings_destination"
+		jq -e 'type == "object"' "$settings_destination" >/dev/null ||
+			die "generated Pi settings are not a valid JSON object: $settings_destination"
+		if jq -e '.httpIdleTimeoutMs == 0' "$settings_destination" >/dev/null; then
+			settings_needs_write=0
+		fi
+	fi
+	if ((settings_needs_write == 1)); then
+		settings_tmp=$(mktemp "$pi_agent_dir/settings.json.next.XXXXXX") ||
+			die 'cannot create generated Pi settings replacement'
+		if ((settings_exists == 1)); then
+			jq -S '.httpIdleTimeoutMs = 0' "$settings_destination" >"$settings_tmp" ||
+				die 'cannot reconcile generated Pi settings'
+		else
+			jq -n -S '{httpIdleTimeoutMs: 0}' >"$settings_tmp" ||
+				die 'cannot render generated Pi settings'
+		fi
+		chmod 0600 -- "$settings_tmp"
+		mv -fT -- "$settings_tmp" "$settings_destination"
+		settings_tmp=''
+	fi
+	[[ -f $settings_destination && ! -L $settings_destination ]] ||
+		die "generated Pi settings did not publish as a regular file: $settings_destination"
+	[[ $(stat -c '%u' -- "$settings_destination") == "$(id -u)" ]] ||
+		die "published Pi settings have the wrong owner: $settings_destination"
+	jq -e 'type == "object" and .httpIdleTimeoutMs == 0' \
+		"$settings_destination" >/dev/null ||
+		die "published Pi settings did not disable the HTTP idle timeout: $settings_destination"
+	printf 'Pi HTTP idle timeout: disabled for agent262 cold prefill\n' >&2
 fi
 
 printf 'checking %s...\n' "$remote_host" >&2
@@ -480,8 +589,16 @@ else
 		-L "$local_port:127.0.0.1:$REMOTE_PORT" "$remote_host" \
 		>"$tunnel_log" 2>&1 &
 	tunnel_pid=$!
-	sleep 1
-	kill -0 "$tunnel_pid" 2>/dev/null || die "SSH tunnel failed; see $tunnel_log"
+	tunnel_ready=0
+	for ((attempt = 1; attempt <= 40; attempt++)); do
+		kill -0 "$tunnel_pid" 2>/dev/null || die "SSH tunnel failed; see $tunnel_log"
+		if command -v ss >/dev/null 2>&1 && ss -Hln "sport = :$local_port" | grep -q .; then
+			tunnel_ready=1
+			break
+		fi
+		sleep 0.05
+	done
+	((tunnel_ready == 1)) || die "SSH tunnel did not bind local port $local_port; see $tunnel_log"
 fi
 
 if ((reuse_existing == 0)); then
@@ -546,7 +663,12 @@ REMOTE_BACKEND
 	backend_pid=$!
 fi
 
-printf 'starting %s/%s on %s; waiting for health...\n' "$profile" "$lane" "$remote_host" >&2
+if ((reuse_existing == 1)); then
+	printf 'attaching to existing %s/%s on %s; checking health...\n' \
+		"$profile" "$lane" "$remote_host" >&2
+else
+	printf 'starting %s/%s on %s; waiting for health...\n' "$profile" "$lane" "$remote_host" >&2
+fi
 ready=0
 for ((attempt = 1; attempt <= 180; attempt++)); do
 	if [[ -n $backend_pid ]] && ! kill -0 "$backend_pid" 2>/dev/null; then
@@ -569,14 +691,19 @@ models_json=$(curl --fail --silent --show-error --max-time 10 \
 	"http://127.0.0.1:$local_port/v1/models") || die 'backend model endpoint is unavailable'
 jq -e --arg model "$SERVED_MODEL" '.data | any(.[]; .id == $model)' \
 	<<<"$models_json" >/dev/null || die "backend did not advertise $SERVED_MODEL"
-printf 'backend ready; launching Pi %s (logs: %s)\n' "$PI_MODEL" "$backend_log" >&2
+if ((reuse_existing == 1)); then
+	printf 'existing backend ready; launching Pi %s (tunnel log: %s)\n' \
+		"$PI_MODEL" "$tunnel_log" >&2
+else
+	printf 'backend ready; launching Pi %s (logs: %s)\n' "$PI_MODEL" "$backend_log" >&2
+fi
 
 # The first DFlash request otherwise JIT-compiles the fixed rejection/resample
 # kernels in the request's critical path.  A one-token probe is insufficient:
 # it does not exercise the full eight-draft rejection envelope.  Pay that cost
 # once with exactly one proposal plus bonus token before Pi opens; the result is
 # discarded and does not alter the user's conversation or prefix-cache history.
-if [[ $profile == agent262 && $lane == dflash && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
+if [[ $profile == agent262 && $lane == dflash && $reuse_existing == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
 	warmup_payload=$(printf '%s' \
 		'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":0.0,"stream":false}')
 	curl --fail --silent --show-error --max-time 300 \
@@ -586,6 +713,11 @@ if [[ $profile == agent262 && $lane == dflash && ${QWEN_PI_SKIP_WARMUP:-0} != 1 
 		"http://127.0.0.1:$local_port/v1/completions" >/dev/null ||
 		die 'agent262 backend warmup failed; refusing to start Pi on a cold or unhealthy lane'
 	printf 'backend warmup complete; launching Pi\n' >&2
+elif [[ $profile == agent262 && $lane == dflash && $reuse_existing == 1 ]]; then
+	# --reuse-existing is an attachment operation.  Health/model/process checks
+	# above are read-only; do not submit a speculative request that can compile a
+	# cold kernel, evict useful prefix blocks, or kill a backend Pi did not start.
+	printf 'reused backend validated; skipping mutating startup warmup\n' >&2
 fi
 
 # Keep the foreground client tied to the backend it was validated against.  A
@@ -608,13 +740,27 @@ watch_backend() {
 	done
 }
 
-PI_CODING_AGENT_DIR="$pi_agent_dir" "$pi_link" --model "$PI_MODEL" \
-	--thinking "$thinking" "${pi_extra_args[@]}" &
+# Bash gives an asynchronous command /dev/null as stdin when job control is
+# disabled.  That made Pi see stdinIsTTY=false, select print mode, replay the
+# last assistant error from a resumed session, and exit before the user could
+# type anything.  Keep Pi supervised in the background, but explicitly reopen
+# the controlling terminal for an interactive invocation.
+if [[ -t 0 && -t 1 ]]; then
+	PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1 "$pi_link" --model "$PI_MODEL" \
+		--thinking "$thinking" --extension "$progress_extension" \
+		"${pi_extra_args[@]}" </dev/tty &
+else
+	PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1 "$pi_link" --model "$PI_MODEL" \
+		--thinking "$thinking" --extension "$progress_extension" \
+		"${pi_extra_args[@]}" &
+fi
 pi_pid=$!
 watch_backend &
 backend_watch_pid=$!
+set +e
 wait "$pi_pid"
 pi_status=$?
+set -e
 if [[ -n $backend_watch_pid ]] && kill -0 "$backend_watch_pid" 2>/dev/null; then
 	kill TERM "$backend_watch_pid" 2>/dev/null || true
 	wait "$backend_watch_pid" 2>/dev/null || true
