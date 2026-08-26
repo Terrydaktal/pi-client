@@ -29,14 +29,18 @@ DESCRIPTION
     and launches Pi in the foreground. Ctrl-C stops Pi and both supervisor
     processes.
 
-	The default is the quality-gated turbo32 MTP3 lane. The agent262 profile
-	is available only through the explicit --experimental-262k switch and
-	uses the DFlash2 parallel-drafting lane by default. DFlash2 is the only
-	current proposal path with measured acceptance at bounded long context;
-	the custom Bole tree proposer remains an explicit compatibility control.
-	The agent262 lane combines Native-B WMMA linears, compiled FP8 Quest
-	attention, and RDNA fused GDN. Its qualified live ceiling is 253,792
-	tokens, leaving generation headroom above an occupied 249,957-token prefix.
+    The default is the quality-gated turbo32 MTP3 lane. The agent262 profile
+    is available only through the explicit --experimental-262k switch and
+    uses the DFlash2 parallel-drafting lane by default. DFlash2 is the only
+    current proposal path with measured acceptance at bounded long context;
+    the custom Bole tree proposer remains an explicit compatibility control.
+    The separately named coding-turbo-quest96 profile selects that 262K DFlash
+    stack with Quest96, the stock Qwen thinking sampler (1.0/0.95/20), and a
+    server-side 64-token provisional holdback. Normal launch remains locked
+    until its backend parity and independent AA >=51 promotion record passes.
+    The agent262 lane combines Native-B WMMA linears, compiled FP8 Quest
+    attention, and RDNA fused GDN. Its qualified live ceiling is 253,792
+    tokens, leaving generation headroom above an occupied 249,957-token prefix.
 
 OPTIONS
     --remote HOST
@@ -46,19 +50,27 @@ OPTIONS
         Remote qwen-r9700 project. Default: /home/example/projects/qwen-r9700.
 
     --profile PROFILE
-        turbo32, fast64, or normal128. Default: turbo32.
+        turbo32, fast64, normal128, agent262, or coding-turbo-quest96.
+        Default: turbo32.
 
-		--lane LANE
-				target, mtp3, mtp15, tree, or dflash for control profiles. The
-				agent262 Pi lane defaults to dflash and requires --experimental-262k.
+    --lane LANE
+        target, mtp3, mtp15, tree, or dflash for control profiles. The
+        agent262 Pi lane defaults to dflash and requires --experimental-262k.
 
     --thinking MODE
         Pi thinking mode: off, low, medium, or xhigh. Default: xhigh.
 
-	--experimental-262k
-		Opt into the compiled agent262 DFlash2 lane with FP8 E4M3 KV and the
-		launcher's qualification-run. This is not a quality-passed production
-		profile; it is fail-closed rather than silently falling back.
+    --experimental-262k
+        Opt into the compiled agent262 DFlash2 lane with FP8 E4M3 KV and the
+        launcher's qualification-run. This is not a quality-passed production
+        profile; it is fail-closed rather than silently falling back.
+        The explicit coding-turbo-quest96 profile implies this opt-in.
+
+    coding-turbo-quest96 promotion
+        A non-dry-run launch requires the immutable self-hashed record at
+        results/coding-turbo-quest96/promotion.json. The record must prove
+        component parity, both lifecycle contexts, zero containment leakage,
+        visible >=70 t/s, and an independent Artificial Analysis score >=51.
 
     --local-port PORT
         Local tunnel/API port. Default: 8000. The backend remains on remote
@@ -67,16 +79,16 @@ OPTIONS
     --no-install
         Do not install Pi; require the verified ~/.local/bin/pi already exists.
 
-	--reuse-existing
-		Do not start or stop a remote backend. Attach to the already-running
-		localhost:8000 backend after checking its health/model API. For the
-		agent262 dflash lane, the existing process must advertise the DFlash
-		speculative configuration; stale target/tree servers are rejected.
-		Only the SSH tunnel is cleaned up on exit.
+    --reuse-existing
+        Do not start or stop a remote backend. Attach to the already-running
+        localhost:8000 backend after checking its health/model API. For the
+        agent262 dflash lane, the existing process must advertise the DFlash
+        speculative configuration; stale target/tree servers are rejected.
+        Only the SSH tunnel is cleaned up on exit.
 
-	--dry-run
-	    Print the plan and validate local arguments without changing files or
-	    contacting SSH, starting a tunnel, or starting a backend.
+    --dry-run
+        Print the plan and validate local arguments without changing files or
+        contacting SSH, starting a tunnel, or starting a backend.
 
     --require-fast-path
         Pass the qualification fail-closed mode to the remote agent262
@@ -112,6 +124,7 @@ EXAMPLES
     scripts/pi-remote-qwen
     scripts/pi-remote-qwen --profile fast64 --thinking medium
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh
+    scripts/pi-remote-qwen --profile coding-turbo-quest96 --thinking xhigh
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh \
         --qualification-greedy-sampling --reuse-existing
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --lane tree --thinking xhigh
@@ -123,6 +136,8 @@ FILES
         Tracked provider/model contract used for the local Pi configuration.
     integrations/pi/qwen-progress.mjs
         TUI-only phase/elapsed progress for long prefix prefill and reasoning.
+    integrations/pi/qwen-repetition-guard.mjs
+        Server repetition detection and one bounded stochastic recovery attempt.
     scripts/install-pi-coding-agent
         Rootless, pinned Pi installer.
     scripts/deploy-pi-models-config
@@ -168,6 +183,7 @@ profile_context() {
 	fast64) printf '65536' ;;
 	normal128) printf '131072' ;;
 	agent262) printf '253792' ;;
+	coding-turbo-quest96) printf '253792' ;;
 	*) return 1 ;;
 	esac
 }
@@ -286,27 +302,36 @@ while (($# > 0)); do
 done
 
 case $profile in
-turbo32 | fast64 | normal128 | agent262) ;;
-*) die "unsupported profile: $profile (use turbo32, fast64, normal128, or agent262)" ;;
+turbo32 | fast64 | normal128 | agent262 | coding-turbo-quest96) ;;
+*) die "unsupported profile: $profile (use turbo32, fast64, normal128, agent262, or coding-turbo-quest96)" ;;
 esac
 case $lane in
 target | mtp3 | mtp15 | tree | dflash) ;;
 *) die "unsupported lane: $lane (use target, mtp3, mtp15, tree, or dflash)" ;;
 esac
-if [[ $profile == agent262 && $lane_explicit == 0 ]]; then
+if [[ ($profile == agent262 || $profile == coding-turbo-quest96) && $lane_explicit == 0 ]]; then
 	# The default must exercise the proposal path that has actually shown
 	# acceptance: DFlash2 parallel drafting plus Native-B/Quest/RDNA GDN.
 	# The custom Bole tree remains an explicit compatibility control because
 	# its n-gram proposer accepted 0/80 drafts in the latest bounded smoke.
 	lane=dflash
 fi
-if [[ ($lane == mtp3 || $lane == mtp15 || $lane == dflash) && $profile != turbo32 && $profile != agent262 ]]; then
+if [[ ($lane == mtp3 || $lane == mtp15 || $lane == dflash) &&
+	$profile != turbo32 && $profile != agent262 && $profile != coding-turbo-quest96 ]]; then
 	die "$lane is unavailable for profile: $profile"
 fi
-if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 ]]; then
+if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 && $profile != coding-turbo-quest96 ]]; then
 	die "$lane is available only for agent262"
 fi
-if [[ $profile == agent262 ]]; then
+coding_turbo_quest96=0
+backend_profile=$profile
+if [[ $profile == coding-turbo-quest96 ]]; then
+	coding_turbo_quest96=1
+	backend_profile=agent262
+	experimental_262k=1
+	[[ $lane == dflash ]] || die 'coding-turbo-quest96 requires the DFlash lane'
+	require_fast_path=1
+elif [[ $profile == agent262 ]]; then
 	((experimental_262k == 1)) || die 'agent262 requires --experimental-262k'
 	[[ $lane == dflash ]] || die 'agent262 Pi lane defaults to DFlash2; use --lane tree only for an explicit compatibility control'
 	# Never let the 262K Pi lane silently benchmark Triton/SDPA/GDN
@@ -317,10 +342,15 @@ elif ((experimental_262k == 1)); then
 	die '--experimental-262k requires --profile agent262'
 fi
 if ((require_fast_path == 1)); then
-	[[ $profile == agent262 ]] || die '--require-fast-path is only valid with --profile agent262'
+	[[ $profile == agent262 || $profile == coding-turbo-quest96 ]] ||
+		die '--require-fast-path is only valid with --profile agent262 or coding-turbo-quest96'
 	((experimental_262k == 1)) || die '--require-fast-path requires --experimental-262k'
 fi
-if ((qualification_greedy_explicit == 0)) &&
+if ((coding_turbo_quest96 == 1)); then
+	((qualification_greedy_sampling == 0)) ||
+		die 'coding-turbo-quest96 requires stock stochastic sampling, not greedy'
+	qualification_sampling_label='coding-turbo-quest96 stock sampled (1.0/0.95/20)'
+elif ((qualification_greedy_explicit == 0)) &&
 	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]]; then
 	# Pi's stochastic 1.0/0.95/20 path measured 50.22 tok/s at warm 60K,
 	# while this otherwise-identical greedy path measured 68.22--68.53 tok/s.
@@ -344,7 +374,7 @@ esac
 is_port "$local_port" || die "local port must be an integer from 1024 to 65535: $local_port"
 [[ $remote_project == /* ]] || die 'remote project must be an absolute path'
 
-for command_name in chmod cmp cp curl id jq mkdir mktemp mv node npm readlink ssh stat; do
+for command_name in chmod cmp cp curl id jq mkdir mktemp mv node npm python3 readlink ssh stat; do
 	require_command "$command_name"
 done
 node -e '
@@ -356,8 +386,10 @@ pi_link="$HOME/.local/bin/pi"
 install_script="$project_root/scripts/install-pi-coding-agent"
 deploy_script="$project_root/scripts/deploy-pi-models-config"
 progress_extension="$project_root/integrations/pi/qwen-progress.mjs"
+repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"
 [[ -x $install_script && -x $deploy_script ]] || die 'Pi installer/deployer scripts are missing'
 [[ -r $progress_extension ]] || die "Pi progress extension is missing: $progress_extension"
+[[ -r $repetition_guard_extension ]] || die "Pi repetition guard extension is missing: $repetition_guard_extension"
 context_window=$(profile_context "$profile")
 
 if ((dry_run)); then
@@ -369,14 +401,26 @@ thinking:     $thinking
 local API:    http://127.0.0.1:$local_port/v1
 model:        $PI_MODEL
 context cap:  $context_window
-	262K opt-in:  $experimental_262k
-	fast path:    $require_fast_path
-	sampling:     $qualification_sampling_label
+262K opt-in:  $experimental_262k
+fast path:    $require_fast_path
+sampling:     $qualification_sampling_label
+turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromoted)'; else printf 'disabled'; fi)
 reuse existing: $reuse_existing
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
 EOF
 	exit 0
+fi
+
+if ((coding_turbo_quest96 == 1)); then
+	promotion_qualifier="$project_root/experiments/coding-turbo-quest96/qualify.py"
+	promotion_record="$project_root/results/coding-turbo-quest96/promotion.json"
+	[[ -r $promotion_qualifier ]] || die "turbo promotion verifier is missing: $promotion_qualifier"
+	[[ -f $promotion_record && ! -L $promotion_record ]] ||
+		die "coding-turbo-quest96 is unpromoted; missing immutable promotion record: $promotion_record"
+	python3 "$promotion_qualifier" --verify "$promotion_record" >/dev/null ||
+		die 'coding-turbo-quest96 promotion record failed verification'
+	printf 'coding-turbo-quest96 promotion: verified AA>=51/parity/lifecycle/containment/performance gates\n' >&2
 fi
 
 state_root="$HOME/.local/state/qwen-r9700/pi-remote"
@@ -491,7 +535,8 @@ fi
 # event, so disable only this generated qualification profile's idle timer.
 # The normal ~/.pi/agent settings and every other generated profile retain
 # Pi's bounded default.
-if [[ $profile == agent262 && $experimental_262k == 1 && $generated_config == 1 ]]; then
+if [[ ($profile == agent262 || $profile == coding-turbo-quest96) &&
+	$experimental_262k == 1 && $generated_config == 1 ]]; then
 	settings_destination="$pi_agent_dir/settings.json"
 	settings_exists=0
 	settings_needs_write=1
@@ -528,17 +573,23 @@ if [[ $profile == agent262 && $experimental_262k == 1 && $generated_config == 1 
 	jq -e 'type == "object" and .httpIdleTimeoutMs == 0' \
 		"$settings_destination" >/dev/null ||
 		die "published Pi settings did not disable the HTTP idle timeout: $settings_destination"
-	printf 'Pi HTTP idle timeout: disabled for agent262 cold prefill\n' >&2
+	if ((coding_turbo_quest96 == 1)); then
+		printf 'Pi HTTP idle timeout: disabled for coding-turbo-quest96 cold prefill\n' >&2
+	else
+		printf 'Pi HTTP idle timeout: disabled for agent262 cold prefill\n' >&2
+	fi
 fi
 
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
-	"$remote_project" "$profile" "$lane" "$reuse_existing" <<'REMOTE_PREFLIGHT'
+	"$remote_project" "$backend_profile" "$lane" "$reuse_existing" \
+	"$coding_turbo_quest96" <<'REMOTE_PREFLIGHT'
 set -euo pipefail
 project=$1
 profile=$2
 lane=$3
 reuse_existing=$4
+coding_turbo_quest96=$5
 [[ -d $project ]] || { printf 'remote project missing: %s\n' "$project" >&2; exit 2; }
 [[ -x $project/scripts/stock-vllm-frozenlock ]] ||
 	{ printf 'remote launcher missing: %s\n' "$project/scripts/stock-vllm-frozenlock" >&2; exit 2; }
@@ -565,6 +616,30 @@ if [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 		die 'remote agent262 backend has prefix caching disabled; restart without --reuse-existing'
 	[[ $backend_args == *'--mamba-cache-mode align'* ]] ||
 		die 'remote agent262 backend is not using aligned Mamba retention; restart without --reuse-existing'
+	if [[ $coding_turbo_quest96 == 1 ]]; then
+		api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
+		[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
+			die 'cannot identify the reused coding-turbo-quest96 API process'
+		api_env=$(tr '\0' '\n' <"/proc/$api_pid/environ")
+		grep -qx 'QWEN_CODING_TURBO_QUEST96=1' <<<"$api_env" ||
+			die 'reused backend is not the named coding-turbo-quest96 profile'
+		grep -qx 'QWEN_CODING_TURBO_HOLDBACK_TOKENS=64' <<<"$api_env" ||
+			die 'reused coding-turbo backend does not have the 64-token server holdback'
+		grep -qx 'QWEN_QUEST_PAGE_BUDGET=96' <<<"$api_env" ||
+			die 'reused coding-turbo backend is not Quest96'
+		grep -qx 'QWEN_QUEST_M8_DUALPHASE=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend lacks the M8 dual-phase path'
+		grep -qx 'QWEN_QUEST_M8_ROW_LOCAL=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend lacks row-local Quest semantics'
+		grep -qx 'QWEN_GDN_RECOVERSSM_TRUSTED_REPLAY=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend lacks trusted accepted-prefix GDN replay'
+		grep -qx 'QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend lacks split-K'
+		grep -qx 'QWEN_RDNA_W4A16_COMMON_SPLIT_K=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend lacks common M1/M8 W4 arithmetic'
+		grep -qx 'QWEN_RDNA_W4A16_ACTIVATION_PRECAST=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend lacks activation precast'
+	fi
 fi
 REMOTE_PREFLIGHT
 
@@ -603,13 +678,15 @@ fi
 
 if ((reuse_existing == 0)); then
 	ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-		"$remote_host" bash -s -- "$remote_project" "$profile" "$lane" "$require_fast_path" \
+		"$remote_host" bash -s -- "$remote_project" "$backend_profile" "$lane" \
+		"$require_fast_path" "$coding_turbo_quest96" \
 		>"$backend_log" 2>&1 <<'REMOTE_BACKEND' &
 set -euo pipefail
 project=$1
 profile=$2
 lane=$3
 require_fast_path=$4
+coding_turbo_quest96=$5
 args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
 
 # vLLM's API process owns a separate EngineCore child.  If the SSH supervisor
@@ -641,6 +718,18 @@ if [[ $profile == agent262 ]]; then
 	# Keep this explicit at the launcher boundary so a normal restart cannot
 	# silently fall back to a cold, mode-none backend.
 	export QWEN_DFLASH_PREFIX_CACHING=1
+	if [[ $coding_turbo_quest96 == 1 ]]; then
+		export QWEN_CODING_TURBO_QUEST96=1
+			export QWEN_QUEST_PAGE_BUDGET=96
+			export QWEN_QUEST_M8_DUALPHASE=1
+			export QWEN_QUEST_M8_ROW_LOCAL=1
+			export QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1
+		export QWEN_RDNA_W4A16_COMMON_SPLIT_K=1
+		export QWEN_RDNA_W4A16_ACTIVATION_PRECAST=1
+		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_TRITON=1
+		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_MIN_M=64
+		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_BLOCK_K=16
+	fi
 	args+=(--experimental --qualification-run)
 	if [[ $require_fast_path == 1 ]]; then
 		args+=(--require-fast-path)
@@ -703,9 +792,14 @@ fi
 # it does not exercise the full eight-draft rejection envelope.  Pay that cost
 # once with exactly one proposal plus bonus token before Pi opens; the result is
 # discarded and does not alter the user's conversation or prefix-cache history.
-if [[ $profile == agent262 && $lane == dflash && $reuse_existing == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
-	warmup_payload=$(printf '%s' \
-		'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":0.0,"stream":false}')
+if [[ ($backend_profile == agent262) && $lane == dflash && $reuse_existing == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
+	if ((coding_turbo_quest96 == 1)); then
+		warmup_payload=$(printf '%s' \
+			'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":1.0,"top_p":0.95,"top_k":20,"stream":false}')
+	else
+		warmup_payload=$(printf '%s' \
+			'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":0.0,"stream":false}')
+	fi
 	curl --fail --silent --show-error --max-time 300 \
 		-H 'Content-Type: application/json' \
 		-H 'X-Request-ID: pi-remote-startup-warmup' \
@@ -713,7 +807,7 @@ if [[ $profile == agent262 && $lane == dflash && $reuse_existing == 0 && ${QWEN_
 		"http://127.0.0.1:$local_port/v1/completions" >/dev/null ||
 		die 'agent262 backend warmup failed; refusing to start Pi on a cold or unhealthy lane'
 	printf 'backend warmup complete; launching Pi\n' >&2
-elif [[ $profile == agent262 && $lane == dflash && $reuse_existing == 1 ]]; then
+elif [[ $backend_profile == agent262 && $lane == dflash && $reuse_existing == 1 ]]; then
 	# --reuse-existing is an attachment operation.  Health/model/process checks
 	# above are read-only; do not submit a speculative request that can compile a
 	# cold kernel, evict useful prefix blocks, or kill a backend Pi did not start.
@@ -748,10 +842,12 @@ watch_backend() {
 if [[ -t 0 && -t 1 ]]; then
 	PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1 "$pi_link" --model "$PI_MODEL" \
 		--thinking "$thinking" --extension "$progress_extension" \
+		--extension "$repetition_guard_extension" \
 		"${pi_extra_args[@]}" </dev/tty &
 else
 	PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1 "$pi_link" --model "$PI_MODEL" \
 		--thinking "$thinking" --extension "$progress_extension" \
+		--extension "$repetition_guard_extension" \
 		"${pi_extra_args[@]}" &
 fi
 pi_pid=$!

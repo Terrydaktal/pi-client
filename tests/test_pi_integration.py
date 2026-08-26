@@ -81,6 +81,61 @@ def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
     assert "not using aligned Mamba retention" in launcher
 
 
+def test_coding_turbo_quest96_is_named_sampled_and_provisional() -> None:
+    launcher_path = ROOT / "scripts" / "pi-remote-qwen"
+    result = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "coding-turbo-quest96",
+            "--thinking",
+            "xhigh",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "profile/lane: coding-turbo-quest96 / dflash" in result.stdout
+    assert "coding-turbo-quest96 stock sampled (1.0/0.95/20)" in result.stdout
+    assert "turbo holdback: 64 tokens (unpromoted)" in result.stdout
+
+    source = launcher_path.read_text(encoding="utf-8")
+    for required in (
+        "QWEN_CODING_TURBO_QUEST96=1",
+        "QWEN_QUEST_PAGE_BUDGET=96",
+        "QWEN_QUEST_M8_DUALPHASE=1",
+        "QWEN_QUEST_M8_ROW_LOCAL=1",
+        "QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1",
+        "QWEN_RDNA_W4A16_COMMON_SPLIT_K=1",
+        "QWEN_RDNA_W4A16_ACTIVATION_PRECAST=1",
+        "QWEN_CODING_TURBO_HOLDBACK_TOKENS=64",
+        "QWEN_GDN_RECOVERSSM_TRUSTED_REPLAY=1",
+    ):
+        assert required in source
+
+
+def test_coding_turbo_quest96_refuses_normal_launch_without_promotion() -> None:
+    launcher_path = ROOT / "scripts" / "pi-remote-qwen"
+    result = subprocess.run(
+        [
+            str(launcher_path),
+            "--no-install",
+            "--profile",
+            "coding-turbo-quest96",
+            "--thinking",
+            "xhigh",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "coding-turbo-quest96 is unpromoted" in result.stderr
+
+
 def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
     launcher_path = ROOT / "scripts" / "pi-remote-qwen"
     launcher = launcher_path.read_text(encoding="utf-8")
@@ -259,6 +314,138 @@ def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
     assert 'pi.on("message_end"' in source
     assert 'pi.on("session_shutdown"' in source
     assert "event?.payload" in source
+
+
+def test_pi_repetition_guard_is_loaded_after_progress() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+    progress = '--extension "$progress_extension"'
+    guard = '--extension "$repetition_guard_extension"'
+
+    guard_definition = (
+        'repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"'
+    )
+    assert guard_definition in launcher
+    assert launcher.count(guard) == 2
+    assert launcher.index(progress) < launcher.index(guard)
+    assert "Server repetition detection and one bounded stochastic recovery attempt" in launcher
+
+
+def test_pi_repetition_guard_lifecycle() -> None:
+    extension_url = (PI_DIR / "qwen-repetition-guard.mjs").as_uri()
+    harness = f"""
+import guard, {{ REPETITION_DETECTION }} from {json.dumps(extension_url)};
+
+const handlers = new Map();
+guard({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+
+const statuses = [];
+const ctx = {{
+  mode: "tui",
+  model: {{
+    provider: "qwen-r9700",
+    api: "openai-completions",
+  }},
+  ui: {{ setStatus(key, message) {{ statuses.push([key, message]); }} }},
+}};
+
+const greedyPayload = {{
+  model: "qwen3.8-27b-frozenlock",
+  stream: true,
+  temperature: 0,
+  top_p: 1,
+  top_k: 1,
+  messages: [{{ role: "user", content: "private payload is not inspected" }}],
+}};
+const initial = await handlers.get("before_provider_request")({{ payload: greedyPayload }}, ctx);
+if (initial.temperature !== 0 || initial.top_p !== 1 || initial.top_k !== 1) process.exit(9);
+if (
+  JSON.stringify(initial.repetition_detection) !== JSON.stringify(REPETITION_DETECTION)
+) process.exit(10);
+if (initial.messages !== greedyPayload.messages) process.exit(11);
+
+const repeated = {{
+  role: "assistant",
+  provider: "qwen-r9700",
+  api: "openai-completions",
+  model: "qwen3.8-27b-frozenlock",
+  stopReason: "error",
+  rawStopReason: "repetition",
+  errorMessage: "Provider finish_reason: repetition",
+  content: [
+    {{ type: "thinking", thinking: "discard me" }},
+    {{ type: "toolCall", id: "unsafe", name: "bash", arguments: {{ command: "false" }} }},
+  ],
+  usage: {{ input: 1, output: 8 }},
+}};
+const firstFailure = await handlers.get("message_end")({{ message: repeated }}, ctx);
+if (firstFailure.message.content.length !== 0) process.exit(12);
+if (firstFailure.message.stopReason !== "error") process.exit(13);
+if (!firstFailure.message.errorMessage.includes("server error")) process.exit(14);
+if (!statuses.at(-1)[1].includes("retrying once")) process.exit(15);
+
+const fallback = await handlers.get("before_provider_request")({{ payload: greedyPayload }}, ctx);
+if (
+  fallback.temperature !== 1 || fallback.top_p !== 0.95 || fallback.top_k !== 20
+) process.exit(16);
+if (
+  JSON.stringify(fallback.repetition_detection) !== JSON.stringify(REPETITION_DETECTION)
+) process.exit(17);
+
+const recovered = {{
+  ...repeated,
+  stopReason: "stop",
+  rawStopReason: "stop",
+  errorMessage: undefined,
+  content: [{{ type: "text", text: "valid recovery" }}],
+}};
+const success = await handlers.get("message_end")({{ message: recovered }}, ctx);
+if (success !== undefined) process.exit(18);
+if (!statuses.at(-1)[1].includes("recovery succeeded")) process.exit(19);
+
+await handlers.get("before_provider_request")({{ payload: greedyPayload }}, ctx);
+await handlers.get("message_end")({{ message: repeated }}, ctx);
+const secondFallback = await handlers.get("before_provider_request")(
+  {{ payload: greedyPayload }}, ctx
+);
+if (secondFallback.temperature !== 1) process.exit(20);
+const secondFailure = await handlers.get("message_end")({{ message: repeated }}, ctx);
+if (secondFailure.message.content.length !== 0) process.exit(21);
+if (secondFailure.message.errorMessage.includes("server error")) process.exit(22);
+if (!statuses.at(-1)[1].includes("stopped safely")) process.exit(23);
+
+await handlers.get("agent_settled")({{}}, ctx);
+const nextTurn = await handlers.get("before_provider_request")({{ payload: greedyPayload }}, ctx);
+if (nextTurn.temperature !== 0 || nextTurn.top_p !== 1 || nextTurn.top_k !== 1) process.exit(24);
+
+const stochastic = await handlers.get("before_provider_request")({{
+  payload: {{ ...greedyPayload, temperature: 1, top_p: 0.95, top_k: 20 }},
+}}, ctx);
+if (
+  stochastic.temperature !== 1 || stochastic.repetition_detection.min_count !== 7
+) process.exit(25);
+const stochasticFailure = await handlers.get("message_end")({{ message: repeated }}, ctx);
+if (!stochasticFailure.message.errorMessage.includes("server error")) process.exit(26);
+const stochasticRetry = await handlers.get("before_provider_request")({{
+  payload: {{ ...greedyPayload, temperature: 1, top_p: 0.95, top_k: 20 }},
+}}, ctx);
+if (
+  stochasticRetry.temperature !== 1 || stochasticRetry.top_p !== 0.95 ||
+  stochasticRetry.top_k !== 20
+) process.exit(28);
+
+const untouched = await handlers.get("before_provider_request")({{
+  payload: greedyPayload,
+}}, {{ ...ctx, model: {{ provider: "other", api: "openai-completions" }} }});
+if (untouched !== undefined) process.exit(27);
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_pi_progress_extension_lifecycle() -> None:
