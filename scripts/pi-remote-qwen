@@ -625,6 +625,8 @@ if [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 			die 'reused backend is not the named coding-turbo-quest96 profile'
 		grep -qx 'QWEN_CODING_TURBO_HOLDBACK_TOKENS=64' <<<"$api_env" ||
 			die 'reused coding-turbo backend does not have the 64-token server holdback'
+		grep -qx 'QWEN_LM_HEAD_SERIAL_M8=1' <<<"$api_env" ||
+			die 'reused coding-turbo backend does not have serial-equivalent M8 logits'
 		grep -qx 'QWEN_QUEST_PAGE_BUDGET=96' <<<"$api_env" ||
 			die 'reused coding-turbo backend is not Quest96'
 		grep -qx 'QWEN_QUEST_M8_DUALPHASE=1' <<<"$api_env" ||
@@ -726,10 +728,22 @@ if [[ $profile == agent262 ]]; then
 			export QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1
 		export QWEN_RDNA_W4A16_COMMON_SPLIT_K=1
 		export QWEN_RDNA_W4A16_ACTIVATION_PRECAST=1
-		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_TRITON=1
-		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_MIN_M=64
-		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_BLOCK_K=16
-	fi
+			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_TRITON=1
+			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_MIN_M=64
+			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_BLOCK_K=16
+			export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
+			export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
+			export QWEN_DFLASH_PERSISTENT_KV=1
+			export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
+			export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
+			export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
+			export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
+			export QWEN_DFLASH_ENFORCE_EAGER=1
+			export QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1
+			export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
+			export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
+			export QWEN_GEMMA_RMS_FP32_KERNEL=1
+		fi
 	args+=(--experimental --qualification-run)
 	if [[ $require_fast_path == 1 ]]; then
 		args+=(--require-fast-path)
