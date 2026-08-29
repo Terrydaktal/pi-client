@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+
 const TARGET_PROVIDER = "qwen-r9700";
 const TARGET_API = "openai-completions";
 const TARGET_MODEL = "qwen3.8-27b-frozenlock";
@@ -5,13 +8,19 @@ const ENABLE_ENV = "QWEN_PI_FIXED_SLOT_RESUME";
 const SESSION_ENV = "QWEN_PI_FIXED_SLOT_SESSION_ID";
 const BRANCH_ENV = "QWEN_PI_FIXED_SLOT_BRANCH";
 const MANIFEST_ENV = "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256";
+const MODE_ENV = "QWEN_PI_FIXED_SLOT_MODE";
+const BOOTSTRAP_BASE_URL_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL";
+const BOOTSTRAP_OUTPUT_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_OUTPUT";
+const PREFIX_SHA256_ENV = "QWEN_PI_FIXED_SLOT_PREFIX_SHA256";
+const SNAPSHOT_TOKENS = 60_298;
+const TOKEN_DIGEST_DOMAIN = Buffer.from("qwen-r9700-token-ids-u32be-v1\0", "utf8");
 
 function isRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function isIdentifier(value) {
-	return typeof value === "string" && value.length >= 1 && value.length <= 128 && !/\s/.test(value);
+	return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 }
 
 function isSha256(value) {
@@ -23,14 +32,32 @@ function loadContract() {
 	const sessionId = process.env[SESSION_ENV];
 	const branch = process.env[BRANCH_ENV];
 	const manifest = process.env[MANIFEST_ENV];
+	const mode = process.env[MODE_ENV] ?? "resume";
+	const prefixSha256 = process.env[PREFIX_SHA256_ENV];
 	if (!isIdentifier(sessionId)) throw new Error(`${SESSION_ENV} is missing or invalid`);
 	if (!isIdentifier(branch)) throw new Error(`${BRANCH_ENV} is missing or invalid`);
-	if (!isSha256(manifest)) throw new Error(`${MANIFEST_ENV} is missing or invalid`);
+	if (mode !== "resume" && mode !== "capture") {
+		throw new Error(`${MODE_ENV} must be exactly resume or capture`);
+	}
+	if (mode === "resume" && !isSha256(manifest)) {
+		throw new Error(`${MANIFEST_ENV} is missing or invalid`);
+	}
+	if (mode === "resume" && !isSha256(prefixSha256)) {
+		throw new Error(`${PREFIX_SHA256_ENV} is missing or invalid`);
+	}
+	if (mode === "capture" && manifest !== undefined && manifest !== "") {
+		throw new Error(`${MANIFEST_ENV} must be absent in capture mode`);
+	}
+	if (mode === "capture" && prefixSha256 !== undefined && prefixSha256 !== "") {
+		throw new Error(`${PREFIX_SHA256_ENV} must be absent in capture mode`);
+	}
 	return Object.freeze({
+		mode,
+		prefixSha256,
 		qwen_250k_cache: Object.freeze({
 			branch,
-			manifest_sha256: manifest,
-			mode: "resume",
+			manifest_sha256: mode === "capture" ? null : manifest,
+			mode,
 			session_id: sessionId,
 		}),
 	});
@@ -54,23 +81,190 @@ function sameContract(value, contract) {
 		Object.keys(cache).length === 4 &&
 		cache.branch === contract.qwen_250k_cache.branch &&
 		cache.manifest_sha256 === contract.qwen_250k_cache.manifest_sha256 &&
-		cache.mode === "resume" &&
+		cache.mode === contract.qwen_250k_cache.mode &&
 		cache.session_id === contract.qwen_250k_cache.session_id
+	);
+}
+
+function tokenDigest(tokens) {
+	const hash = createHash("sha256");
+	hash.update(TOKEN_DIGEST_DOMAIN);
+	const length = Buffer.allocUnsafe(8);
+	length.writeBigUInt64BE(BigInt(tokens.length));
+	hash.update(length);
+	const encoded = Buffer.allocUnsafe(tokens.length * 4);
+	for (let index = 0; index < tokens.length; index += 1) {
+		const token = tokens[index];
+		if (!Number.isInteger(token) || token < 0 || token > 0xffffffff) {
+			throw new Error("tokenizer returned an invalid token ID");
+		}
+		encoded.writeUInt32BE(token, index * 4);
+	}
+	hash.update(encoded);
+	return hash.digest("hex");
+}
+
+async function postJson(url, body, headers = {}) {
+	const response = await fetch(url, {
+		body: JSON.stringify(body),
+		headers: { "content-type": "application/json", ...headers },
+		method: "POST",
+	});
+	const text = await response.text();
+	if (!response.ok) {
+		throw new Error(`snapshot bootstrap POST ${url} failed with HTTP ${response.status}`);
+	}
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new Error(`snapshot bootstrap POST ${url} returned invalid JSON`);
+	}
+	return parsed;
+}
+
+function tokenizePayload(payload) {
+	const result = { model: payload.model, messages: payload.messages };
+	for (const key of [
+		"add_generation_prompt",
+		"add_special_tokens",
+		"chat_template",
+		"chat_template_kwargs",
+		"continue_final_message",
+		"tools",
+	]) {
+		if (payload[key] !== undefined) result[key] = payload[key];
+	}
+	return result;
+}
+
+function scrubbedAbortPayload(payload) {
+	return {
+		max_tokens: 1,
+		messages: [{ content: ".", role: "user" }],
+		model: payload.model,
+		stream: false,
+		temperature: 0,
+		top_p: 1,
+	};
+}
+
+function stopProviderRequest(ctx, payload, error) {
+	if (error !== undefined) {
+		const message = error instanceof Error ? error.message : String(error);
+		process.stderr.write(`pi-remote-qwen: ${message}\n`);
+	}
+	ctx.abort();
+	ctx.shutdown();
+	return scrubbedAbortPayload(payload);
+}
+
+async function validateResumePrefix(payload, contract) {
+	const baseUrl = process.env[BOOTSTRAP_BASE_URL_ENV];
+	if (typeof baseUrl !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) {
+		throw new Error(`${BOOTSTRAP_BASE_URL_ENV} is missing or invalid`);
+	}
+	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
+	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < SNAPSHOT_TOKENS) {
+		throw new Error(
+			`snapshot resume prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
+				`need at least ${SNAPSHOT_TOKENS}`,
+		);
+	}
+	const observed = tokenDigest(tokenized.tokens.slice(0, SNAPSHOT_TOKENS));
+	if (observed !== contract.prefixSha256) {
+		throw new Error("snapshot resume prefix digest differs; refusing a cold fallback");
+	}
+}
+
+async function bootstrapSnapshot(payload, contract) {
+	const baseUrl = process.env[BOOTSTRAP_BASE_URL_ENV];
+	const output = process.env[BOOTSTRAP_OUTPUT_ENV];
+	if (typeof baseUrl !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) {
+		throw new Error(`${BOOTSTRAP_BASE_URL_ENV} is missing or invalid`);
+	}
+	if (typeof output !== "string" || !output.startsWith("/")) {
+		throw new Error(`${BOOTSTRAP_OUTPUT_ENV} is missing or invalid`);
+	}
+	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
+	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < SNAPSHOT_TOKENS) {
+		throw new Error(
+			`snapshot bootstrap prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
+				`need at least ${SNAPSHOT_TOKENS}`,
+		);
+	}
+	const prefix = tokenized.tokens.slice(0, SNAPSHOT_TOKENS);
+	const requestId = `pi-snapshot-${contract.qwen_250k_cache.session_id}`;
+	const captured = await postJson(
+		`${baseUrl}/v1/completions`,
+		{
+			kv_transfer_params: { qwen_250k_cache: contract.qwen_250k_cache },
+			max_tokens: 1,
+			model: payload.model,
+			prompt: prefix,
+			stream: false,
+			temperature: 0,
+			top_p: 1,
+		},
+		{ "x-request-id": requestId },
+	);
+	if (captured?.usage?.prompt_tokens !== SNAPSHOT_TOKENS) {
+		throw new Error("snapshot bootstrap completion did not consume exactly 60,298 prompt tokens");
+	}
+	writeFileSync(
+		output,
+		`${JSON.stringify(
+			{
+				branch: contract.qwen_250k_cache.branch,
+				prefix_token_ids_sha256: tokenDigest(prefix),
+				prompt_tokens: tokenized.tokens.length,
+				schema: "urn:qwen-r9700:pi-fixed-slot-bootstrap:v1",
+				session_id: contract.qwen_250k_cache.session_id,
+				snapshot_tokens: SNAPSHOT_TOKENS,
+			},
+			null,
+			2,
+		)}\n`,
+		{ encoding: "utf8", flag: "wx", mode: 0o600 },
 	);
 }
 
 export default function qwenFixedSlotResume(pi) {
 	const contract = loadContract();
-	pi.on("before_provider_request", (event, ctx) => {
+	let bootstrapPromise;
+	pi.on("before_provider_request", async (event, ctx) => {
 		const payload = event?.payload;
 		if (contract === undefined || !isTarget(ctx, payload)) return undefined;
+		if (contract.mode === "capture") {
+			bootstrapPromise ??= bootstrapSnapshot(payload, contract);
+			try {
+				await bootstrapPromise;
+				return stopProviderRequest(ctx, payload);
+			} catch (error) {
+				return stopProviderRequest(ctx, payload, error);
+			}
+		}
+		try {
+			// Revalidate every outgoing request. A branch edit can change tokens
+			// before the fixed boundary after an earlier request has succeeded.
+			await validateResumePrefix(payload, contract);
+		} catch (error) {
+			return stopProviderRequest(ctx, payload, error);
+		}
 		if (payload.kv_transfer_params !== undefined) {
 			const existing = payload.kv_transfer_params;
 			if (!sameContract(existing, contract)) {
-				throw new Error("fixed-slot resume request already contains a different kv_transfer_params contract");
+				return stopProviderRequest(
+					ctx,
+					payload,
+					new Error("fixed-slot resume request already contains a different kv_transfer_params contract"),
+				);
 			}
 			return payload;
 		}
-		return { ...payload, kv_transfer_params: contract };
+		return {
+			...payload,
+			kv_transfer_params: { qwen_250k_cache: contract.qwen_250k_cache },
+		};
 	});
 }

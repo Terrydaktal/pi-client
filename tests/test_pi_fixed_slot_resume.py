@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
@@ -9,6 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = ROOT / "integrations" / "pi" / "qwen-fixed-slot-resume.mjs"
 LAUNCHER = ROOT / "scripts" / "pi-remote-qwen"
 BACKEND_LAUNCHER = ROOT / "scripts" / "stock-vllm-frozenlock"
+
+
+def _token_digest(tokens: range) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"qwen-r9700-token-ids-u32be-v1\x00")
+    digest.update(struct.pack(">Q", len(tokens)))
+    for token in tokens:
+        digest.update(struct.pack(">I", token))
+    return digest.hexdigest()
 
 
 def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
@@ -27,6 +38,9 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
     assert 'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"' in source
     assert "expected at least 60298" in source
+    assert "snapshot mismatch cold-fill; restart it" in source
+    assert "QWEN_PI_FIXED_SLOT_PREFIX_SHA256" in source
+    assert "snapshot manifest self-authentication failed" in source
 
     # Snapshot mode uses the same accepted DFlash/B7 configuration as ordinary
     # live47; only the authenticated fixed-slot request contract is added.
@@ -111,6 +125,24 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "snapshot transcript is not a regular file" in invalid.stderr
     assert "checking pi-user@backend.example.invalid" not in invalid.stderr
 
+    traversal = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--snapshot-resume",
+            "--snapshot-session-id",
+            "../wrong",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert traversal.returncode == 2
+    assert "safe identifier characters" in traversal.stderr
+
 
 def test_snapshot_resume_extension_injects_only_the_authenticated_contract() -> None:
     extension_url = EXTENSION.as_uri()
@@ -134,28 +166,37 @@ if (first !== undefined) process.exit(11);
     assert disabled.returncode == 0, disabled.stderr
 
     enabled_harness = f"""
+globalThis.fetch = async (url) => {{
+  if (!url.endsWith("/tokenize")) throw new Error("unexpected URL");
+  return {{ ok: true, status: 200, async text() {{
+    return JSON.stringify({{ tokens: Array.from({{ length: 60310 }}, (_, index) => index) }});
+  }} }};
+}};
 const extension = (await import({json.dumps(extension_url)})).default;
 const handlers = new Map();
 extension({{ on(name, handler) {{ handlers.set(name, handler); }} }});
 const payload = {{ model: "qwen3.8-27b-frozenlock", stream: true, messages: [] }};
-const ctx = {{ model: {{ provider: "qwen-r9700", api: "openai-completions" }} }};
+let aborts = 0;
+let shutdowns = 0;
+const ctx = {{
+  abort() {{ aborts += 1; }},
+  shutdown() {{ shutdowns += 1; }},
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+}};
 const result = await handlers.get("before_provider_request")({{ payload }}, ctx);
 const cache = result?.kv_transfer_params?.qwen_250k_cache;
 if (cache?.branch !== "main" || cache?.mode !== "resume") process.exit(20);
 if (cache?.session_id !== "public-60298-fixed-slot-corrected-root-v2") process.exit(21);
 if (cache?.manifest_sha256 !== "653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9") process.exit(22);
-if (payload.kv_transfer_params !== undefined) process.exit(23);
+if (payload.kv_transfer_params !== undefined || aborts !== 0 || shutdowns !== 0) process.exit(23);
 const same = await handlers.get("before_provider_request")({{
   payload: {{ ...payload, kv_transfer_params: result.kv_transfer_params }}
 }}, ctx);
 if (same?.kv_transfer_params?.qwen_250k_cache?.manifest_sha256 !== cache.manifest_sha256) process.exit(24);
-let rejected = false;
-try {{
-  await handlers.get("before_provider_request")({{
-    payload: {{ ...payload, kv_transfer_params: {{ qwen_250k_cache: {{ ...cache, branch: "wrong" }} }} }}
-  }}, ctx);
-}} catch {{ rejected = true; }}
-if (!rejected) process.exit(25);
+const rejected = await handlers.get("before_provider_request")({{
+  payload: {{ ...payload, kv_transfer_params: {{ qwen_250k_cache: {{ ...cache, branch: "wrong" }} }} }}
+}}, ctx);
+if (rejected.messages?.[0]?.content !== "." || aborts !== 1 || shutdowns !== 1) process.exit(25);
 """
     enabled = os.environ.copy()
     enabled.update(
@@ -164,6 +205,8 @@ if (!rejected) process.exit(25);
             "QWEN_PI_FIXED_SLOT_SESSION_ID": "public-60298-fixed-slot-corrected-root-v2",
             "QWEN_PI_FIXED_SLOT_BRANCH": "main",
             "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256": "653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9",
+            "QWEN_PI_FIXED_SLOT_PREFIX_SHA256": _token_digest(range(60_298)),
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": "http://127.0.0.1:8001",
         }
     )
     enabled_result = subprocess.run(
@@ -174,3 +217,132 @@ if (!rejected) process.exit(25);
         env=enabled,
     )
     assert enabled_result.returncode == 0, enabled_result.stderr
+
+
+def test_snapshot_resume_prefix_mismatch_aborts_before_provider_request() -> None:
+    extension_url = EXTENSION.as_uri()
+    harness = f"""
+let fetches = 0;
+globalThis.fetch = async (url) => {{
+  fetches += 1;
+  if (!url.endsWith("/tokenize")) process.exit(30);
+  return {{ ok: true, status: 200, async text() {{
+    return JSON.stringify({{ tokens: Array.from({{ length: 60310 }}, (_, index) => index) }});
+  }} }};
+}};
+const extension = (await import({json.dumps(extension_url)})).default;
+const handlers = new Map();
+extension({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+const payload = {{
+  messages: [{{ role: "user", content: "must never reach the provider" }}],
+  model: "qwen3.8-27b-frozenlock",
+  stream: true,
+}};
+let aborts = 0;
+let shutdowns = 0;
+const ctx = {{
+  abort() {{ aborts += 1; }},
+  shutdown() {{ shutdowns += 1; }},
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+}};
+const stopped = await handlers.get("before_provider_request")({{ payload }}, ctx);
+if (fetches !== 1 || aborts !== 1 || shutdowns !== 1) process.exit(31);
+if (stopped.messages?.[0]?.content !== "." || stopped.max_tokens !== 1) process.exit(32);
+if (stopped.kv_transfer_params !== undefined) process.exit(33);
+if (JSON.stringify(stopped).includes("must never reach")) process.exit(34);
+if (payload.kv_transfer_params !== undefined) process.exit(35);
+"""
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "QWEN_PI_FIXED_SLOT_RESUME": "1",
+            "QWEN_PI_FIXED_SLOT_SESSION_ID": "pi-session-test",
+            "QWEN_PI_FIXED_SLOT_BRANCH": "main",
+            "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256": "a" * 64,
+            "QWEN_PI_FIXED_SLOT_PREFIX_SHA256": "f" * 64,
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": "http://127.0.0.1:8001",
+        }
+    )
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "prefix digest differs; refusing a cold fallback" in result.stderr
+
+
+def test_snapshot_bootstrap_captures_exact_prefix_without_sending_chat(tmp_path: Path) -> None:
+    extension_url = EXTENSION.as_uri()
+    output = tmp_path / "bootstrap.json"
+    harness = f"""
+const calls = [];
+globalThis.fetch = async (url, options) => {{
+  const body = JSON.parse(options.body);
+  calls.push({{ url, body, headers: options.headers }});
+  if (url.endsWith("/tokenize")) {{
+    return {{ ok: true, status: 200, async text() {{
+      return JSON.stringify({{ tokens: Array.from({{ length: 60310 }}, (_, index) => index) }});
+    }} }};
+  }}
+  if (url.endsWith("/v1/completions")) {{
+    return {{ ok: true, status: 200, async text() {{
+      return JSON.stringify({{ usage: {{ prompt_tokens: 60298 }} }});
+    }} }};
+  }}
+  throw new Error("unexpected URL");
+}};
+const extension = (await import({json.dumps(extension_url)})).default;
+const handlers = new Map();
+extension({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+const payload = {{
+  messages: [{{ role: "user", content: "private chat stays in memory" }}],
+  model: "qwen3.8-27b-frozenlock",
+  stream: true,
+  tools: [{{ type: "function", function: {{ name: "read" }} }}],
+}};
+let aborts = 0;
+let shutdowns = 0;
+const ctx = {{
+  abort() {{ aborts += 1; }},
+  shutdown() {{ shutdowns += 1; }},
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+}};
+const stopped = await handlers.get("before_provider_request")({{ payload }}, ctx);
+if (calls.length !== 2 || aborts !== 1 || shutdowns !== 1) process.exit(30);
+if (!calls[0].url.endsWith("/tokenize") || calls[0].body.tools.length !== 1) process.exit(31);
+const capture = calls[1].body;
+if (!calls[1].url.endsWith("/v1/completions") || capture.prompt.length !== 60298) process.exit(32);
+if (capture.prompt[0] !== 0 || capture.prompt[60297] !== 60297) process.exit(33);
+const contract = capture.kv_transfer_params.qwen_250k_cache;
+if (contract.mode !== "capture" || contract.manifest_sha256 !== null) process.exit(34);
+if (payload.kv_transfer_params !== undefined) process.exit(35);
+if (JSON.stringify(stopped).includes("private chat") || stopped.messages?.[0]?.content !== ".") process.exit(36);
+"""
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "QWEN_PI_FIXED_SLOT_RESUME": "1",
+            "QWEN_PI_FIXED_SLOT_MODE": "capture",
+            "QWEN_PI_FIXED_SLOT_SESSION_ID": "pi-session-test",
+            "QWEN_PI_FIXED_SLOT_BRANCH": "main",
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": "http://127.0.0.1:8001",
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_OUTPUT": str(output),
+        }
+    )
+    environment.pop("QWEN_PI_FIXED_SLOT_MANIFEST_SHA256", None)
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(output.read_text(encoding="utf-8"))
+    assert receipt["schema"] == "urn:qwen-r9700:pi-fixed-slot-bootstrap:v1"
+    assert receipt["prompt_tokens"] == 60_310
+    assert receipt["snapshot_tokens"] == 60_298
+    assert receipt["prefix_token_ids_sha256"] == _token_digest(range(60_298))
