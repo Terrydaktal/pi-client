@@ -8,16 +8,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = ROOT / "integrations" / "pi" / "qwen-fixed-slot-resume.mjs"
 LAUNCHER = ROOT / "scripts" / "pi-remote-qwen"
+BACKEND_LAUNCHER = ROOT / "scripts" / "stock-vllm-frozenlock"
 
 
-def test_snapshot_resume_is_explicit_and_live47_accepts_prefix_backend() -> None:
+def test_snapshot_resume_is_explicit_and_live47_uses_full_dflash() -> None:
     source = LAUNCHER.read_text(encoding="utf-8")
     assert "--snapshot-resume" in source
     assert "stops only one process" in source
     assert "exact live47 identity" in source
     assert "stop_live47_for_snapshot" in source
     assert "snapshot replacement target failed live47 identity check" in source
-    assert "prefix-caching 262K DFlash compatibility lane" in source
+    assert "prefix-caching 262K full DFlash lane" in source
     assert "live47 backend has prefix caching disabled; refusing to attach" in source
     assert "target-only fixed-slot backend" in source
     assert "QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1" in source
@@ -25,6 +26,14 @@ def test_snapshot_resume_is_explicit_and_live47_accepts_prefix_backend() -> None
     assert "QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1" in source
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
     assert 'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"' in source
+
+    # The target-only snapshot still needs the trained D7/M8 draft config for
+    # vLLM's engine validation; the runtime oracle suppresses proposals after
+    # restore.  This must not regress to a zero-spec-token startup failure.
+    backend_source = BACKEND_LAUNCHER.read_text(encoding="utf-8")
+    dflash_block = backend_source[backend_source.index("elif [[ $lane == 'dflash' ]]"):]
+    assert "QWEN_FIXED_SLOT_SNAPSHOT_EXPORT" in dflash_block
+    assert '--speculative-config' in dflash_block
 
     normal = subprocess.run(
         [str(LAUNCHER), "--dry-run", "--no-install", "--profile", "live47", "--reuse-existing"],
@@ -34,7 +43,9 @@ def test_snapshot_resume_is_explicit_and_live47_accepts_prefix_backend() -> None
     )
     assert normal.returncode == 0, normal.stderr
     assert "snapshot resume: 0" in normal.stdout
-    assert "profile/lane: live47 / target" in normal.stdout
+    assert "profile/lane: live47 / dflash" in normal.stdout
+    assert "fast path:    1" in normal.stdout
+    assert "turbo holdback: 64 tokens (accepted-path compatibility)" in normal.stdout
 
     snapshot = subprocess.run(
         [

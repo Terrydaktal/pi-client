@@ -37,11 +37,13 @@ DESCRIPTION
     uses the DFlash2 parallel-drafting lane by default. DFlash2 is the only
     current proposal path with measured acceptance at bounded long context;
     the custom Bole tree proposer remains an explicit compatibility control.
-    The separately named live47 profile attaches to the separately launched,
-    prefix-caching 262K DFlash compatibility lane. Ordinary attachment remains
-    read-only: use --reuse-existing, and the remote process must advertise the
-    exact prefix command tuple (DFlash, FP8 KV, mamba none, 3303 batched tokens,
-    and the qualified KV arena).
+	The separately named live47 profile attaches to the separately launched,
+	prefix-caching 262K full DFlash lane. Ordinary attachment remains read-only:
+	with --reuse-existing it attaches read-only, and the remote process must
+	advertise the authenticated accepted-path tuple (DFlash, FP8 KV, mamba none,
+	Quest96, B7 graph, and the qualified KV arena). Without --reuse-existing it
+	starts that same tuple when port 8000 is free. The old target-only process is
+	not a live47 backend.
     --snapshot-resume is the authenticated live47 fixed-slot snapshot
     sub-mode. It uses the target-only restore oracle, not the agent262
     speculative/B7/UNIQUE lane: the snapshot supplies the authenticated prefix
@@ -57,6 +59,10 @@ DESCRIPTION
     stack with Quest96, the stock Qwen thinking sampler (1.0/0.95/20), and a
     server-side 64-token provisional holdback. Normal launch remains locked
     until its backend parity and independent AA >=51 promotion record passes.
+    The separately named unique profile attaches to a prevalidated 262K
+    DFlash/B7/UNIQUE backend. It is attachment-only until a fresh end-to-end
+    UNIQUE quality and throughput qualification is promoted; it refuses to
+    start a target-only or generic agent262 process.
     The agent262 lane combines Native-B WMMA linears, compiled FP8 Quest
     attention, and RDNA fused GDN. Its qualified live ceiling is 253,792
     tokens, leaving generation headroom above an occupied 249,957-token prefix.
@@ -69,7 +75,8 @@ OPTIONS
         Remote qwen-r9700 project. Default: /home/example/projects/qwen-r9700.
 
     --profile PROFILE
-        turbo32, fast64, normal128, agent262, live47, or coding-turbo-quest96.
+        turbo32, fast64, normal128, agent262, live47, unique, or
+        coding-turbo-quest96.
         Default: turbo32.
 
     --lane LANE
@@ -103,7 +110,9 @@ OPTIONS
         localhost:8000 backend after checking its health/model API. For the
         agent262 dflash lane, the existing process must advertise the DFlash
         speculative configuration; stale target/tree servers are rejected.
-        Only the SSH tunnel is cleaned up on exit.
+        The unique profile additionally requires B7, UNIQUE depth-mixed,
+        Quest96, and authenticated fixed-slot controls in the backend
+        environment. Only the SSH tunnel is cleaned up on exit.
 
     --snapshot-resume
         Enable authenticated fixed-slot snapshot resume for --profile live47.
@@ -175,6 +184,7 @@ EXAMPLES
     scripts/pi-remote-qwen --profile live47 --snapshot-resume --reuse-existing \
         --thinking xhigh --session /path/to/pi-session.jsonl
     scripts/pi-remote-qwen --profile coding-turbo-quest96 --thinking xhigh
+    scripts/pi-remote-qwen --profile unique --reuse-existing --thinking xhigh
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh \
         --qualification-greedy-sampling --reuse-existing
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --lane tree --thinking xhigh
@@ -237,6 +247,7 @@ profile_context() {
 	normal128) printf '131072' ;;
 	agent262) printf '253792' ;;
 	live47) printf '253792' ;;
+	unique) printf '253792' ;;
 	coding-turbo-quest96) printf '253792' ;;
 	*) return 1 ;;
 	esac
@@ -379,8 +390,8 @@ while (($# > 0)); do
 done
 
 case $profile in
-turbo32 | fast64 | normal128 | agent262 | live47 | coding-turbo-quest96) ;;
-*) die "unsupported profile: $profile (use turbo32, fast64, normal128, agent262, live47, or coding-turbo-quest96)" ;;
+turbo32 | fast64 | normal128 | agent262 | live47 | unique | coding-turbo-quest96) ;;
+*) die "unsupported profile: $profile (use turbo32, fast64, normal128, agent262, live47, unique, or coding-turbo-quest96)" ;;
 esac
 case $lane in
 target | mtp3 | mtp15 | tree | dflash) ;;
@@ -393,30 +404,37 @@ if [[ ($profile == agent262 || $profile == coding-turbo-quest96) && $lane_explic
 	# its n-gram proposer accepted 0/80 drafts in the latest bounded smoke.
 	lane=dflash
 fi
+if [[ $profile == unique && $lane_explicit == 0 ]]; then
+	lane=dflash
+fi
 if ((snapshot_resume == 1)); then
 	[[ $profile == live47 ]] || die '--snapshot-resume is only valid with --profile live47'
 	[[ $lane_explicit == 0 || $lane == target ]] ||
 		die '--snapshot-resume uses the authenticated DFlash lane; do not override --lane'
 	lane=dflash
 elif [[ $profile == live47 && $lane_explicit == 0 ]]; then
-	lane=target
+	# Normal live47 is the restored accepted-path lane. Snapshot resume is the
+	# separate target-only mode selected explicitly above.
+	lane=dflash
 fi
-if [[ $profile == live47 && $snapshot_resume == 0 && $lane != target ]]; then
-	die 'live47 requires the target lane; it is an attachment-only prefix-cache compatibility backend'
+if [[ $profile == live47 && $snapshot_resume == 0 && $lane != dflash ]]; then
+	die 'live47 requires the full DFlash lane; use --snapshot-resume for target-only restore'
 fi
-if [[ $profile == live47 && $snapshot_resume == 0 && $reuse_existing == 0 ]]; then
-	die 'live47 is attachment-only; pass --reuse-existing to attach to the validated prefix-cache backend'
+if [[ $profile == unique && $reuse_existing == 0 ]]; then
+	die 'unique is attachment-only until its fresh quality/throughput promotion; pass --reuse-existing to attach to a validated UNIQUE backend'
 fi
 if [[ ($lane == mtp3 || $lane == mtp15 || $lane == dflash) &&
-	$profile != turbo32 && $profile != agent262 && $profile != coding-turbo-quest96 &&
+	$profile != turbo32 && $profile != agent262 && $profile != live47 && $profile != unique && $profile != coding-turbo-quest96 &&
 	$snapshot_resume == 0 ]]; then
 	die "$lane is unavailable for profile: $profile"
 fi
-if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 &&
+if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 && $profile != live47 && $profile != unique &&
 	$profile != coding-turbo-quest96 && $snapshot_resume == 0 ]]; then
-	die "$lane is available only for agent262"
+	die "$lane is available only for agent262 or unique"
 fi
 coding_turbo_quest96=0
+unique_lane=0
+live47_fast_lane=0
 backend_profile=$profile
 if ((snapshot_resume == 1)); then
 	# The fixed-slot cache ABI is implemented by the DFlash launcher, but this
@@ -439,12 +457,28 @@ elif [[ $profile == agent262 ]]; then
 	# fallbacks.  Use --require-fast-path explicitly only for other launcher
 	# integrations; Pi's experimental lane is always a qualification lane.
 	require_fast_path=1
+elif [[ $profile == live47 ]]; then
+	# live47 is the named compatibility handle for the previously qualified
+	# accepted-path DFlash command. Keep snapshot resume target-only above.
+	backend_profile=agent262
+	experimental_262k=1
+	require_fast_path=1
+	live47_fast_lane=1
+elif [[ $profile == unique ]]; then
+	# UNIQUE is an explicit attachment lane.  It reuses the agent262 DFlash
+	# backend identity, but the remote preflight additionally requires the
+	# authenticated B7/UNIQUE environment before Pi is started.
+	[[ $lane == dflash ]] || die 'unique requires the DFlash lane'
+	unique_lane=1
+	backend_profile=agent262
+	experimental_262k=1
+	require_fast_path=1
 elif ((experimental_262k == 1)); then
 	die '--experimental-262k requires --profile agent262'
 fi
 if ((require_fast_path == 1)); then
-	[[ $profile == agent262 || $profile == coding-turbo-quest96 || $snapshot_resume == 1 ]] ||
-		die '--require-fast-path is only valid with --profile agent262, live47 snapshot, or coding-turbo-quest96'
+	[[ $profile == agent262 || $profile == live47 || $profile == unique || $profile == coding-turbo-quest96 || $snapshot_resume == 1 ]] ||
+		die '--require-fast-path is only valid with --profile agent262, unique, live47 snapshot, or coding-turbo-quest96'
 	((experimental_262k == 1)) || die '--require-fast-path requires --experimental-262k'
 fi
 if ((coding_turbo_quest96 == 1)); then
@@ -523,11 +557,11 @@ context cap:  $context_window
 262K opt-in:  $experimental_262k
 fast path:    $require_fast_path
 sampling:     $qualification_sampling_label
-turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromoted)'; else printf 'disabled'; fi)
+turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromoted)'; elif ((live47_fast_lane)); then printf '64 tokens (accepted-path compatibility)'; else printf 'disabled'; fi)
 reuse existing: $reuse_existing
 snapshot resume: $snapshot_resume
 snapshot contract: $snapshot_session_id / $snapshot_branch / $snapshot_manifest_sha256
-decoder:       $(if ((snapshot_resume)); then printf 'live47 target-only (no DFlash/B7/UNIQUE)'; else printf 'profile default'; fi)
+decoder:       $(if ((snapshot_resume)); then printf 'live47 target-only (no DFlash/B7/UNIQUE)'; elif ((unique_lane)); then printf 'authenticated B7/UNIQUE attachment'; else printf 'profile default'; fi)
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
 EOF
@@ -657,7 +691,7 @@ fi
 # event, so disable only this generated qualification profile's idle timer.
 # The normal ~/.pi/agent settings and every other generated profile retain
 # Pi's bounded default.
-if [[ ($profile == agent262 || $profile == coding-turbo-quest96) &&
+if [[ ($profile == agent262 || $profile == live47 || $profile == unique || $profile == coding-turbo-quest96) &&
 	$experimental_262k == 1 && $generated_config == 1 ]]; then
 	settings_destination="$pi_agent_dir/settings.json"
 	settings_exists=0
@@ -697,6 +731,8 @@ if [[ ($profile == agent262 || $profile == coding-turbo-quest96) &&
 		die "published Pi settings did not disable the HTTP idle timeout: $settings_destination"
 	if ((coding_turbo_quest96 == 1)); then
 		printf 'Pi HTTP idle timeout: disabled for coding-turbo-quest96 cold prefill\n' >&2
+	elif ((unique_lane == 1)); then
+		printf 'Pi HTTP idle timeout: disabled for UNIQUE cold prefill\n' >&2
 	else
 		printf 'Pi HTTP idle timeout: disabled for agent262 cold prefill\n' >&2
 	fi
@@ -779,7 +815,7 @@ validate_snapshot_session_reference
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
 	"$remote_project" "$backend_profile" "$lane" "$reuse_existing" \
-	"$coding_turbo_quest96" "$snapshot_resume" <<'REMOTE_PREFLIGHT'
+	"$coding_turbo_quest96" "$snapshot_resume" "$unique_lane" "$live47_fast_lane" <<'REMOTE_PREFLIGHT'
 set -euo pipefail
 die() {
 	printf 'pi-remote-qwen: %s\n' "$*" >&2
@@ -791,6 +827,8 @@ lane=$3
 reuse_existing=$4
 coding_turbo_quest96=$5
 snapshot_resume=$6
+unique_lane=$7
+live47_fast_lane=$8
 [[ -d $project ]] || { printf 'remote project missing: %s\n' "$project" >&2; exit 2; }
 [[ -x $project/scripts/stock-vllm-frozenlock ]] ||
 	{ printf 'remote launcher missing: %s\n' "$project/scripts/stock-vllm-frozenlock" >&2; exit 2; }
@@ -822,7 +860,7 @@ stop_live47_for_snapshot() {
 		'--mamba-cache-mode none' \
 		'--max-num-batched-tokens 3303' \
 		'--kv-cache-memory-bytes 8728018944' \
-		'"method":"dflash"; do
+		'"method":"dflash"' ; do
 		[[ $backend_args == *"$required"* ]] || {
 			printf 'snapshot replacement target failed live47 identity check: %s\n' "$required" >&2
 			exit 3
@@ -926,9 +964,89 @@ elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 		die 'remote port 8000 is not the agent262 DFlash2 backend; omit --reuse-existing to replace it'
 	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
 		die 'remote agent262 backend has prefix caching disabled; restart without --reuse-existing'
-	[[ $backend_args == *'--mamba-cache-mode align'* ]] ||
-		die 'remote agent262 backend is not using aligned Mamba retention; restart without --reuse-existing'
-	if [[ $coding_turbo_quest96 == 1 ]]; then
+	if [[ $unique_lane == 1 || $live47_fast_lane == 1 || $coding_turbo_quest96 == 1 ]]; then
+		[[ $backend_args == *'--mamba-cache-mode none'* ]] || {
+			if [[ $unique_lane == 1 ]]; then
+				die 'remote UNIQUE backend is not using fixed-slot mamba cache mode none'
+			fi
+			die 'remote accepted-path backend is not using fixed-slot mamba cache mode none'
+		}
+	else
+		[[ $backend_args == *'--mamba-cache-mode align'* ]] ||
+			die 'remote agent262 backend is not using aligned Mamba retention; restart without --reuse-existing'
+	fi
+	if [[ $unique_lane == 1 ]]; then
+		api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3\.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
+		[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
+			die 'cannot identify the reused UNIQUE API process'
+		api_env=$(tr '\0' '\n' <"/proc/$api_pid/environ")
+		for required_env in \
+			'QWEN_DFLASH_PREFIX_CACHING=1' \
+			'QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1' \
+			'QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1' \
+			'QWEN_CODING_TURBO_QUEST96=1' \
+			'QWEN_UNIQUE_DEPTH_MIXED=1' \
+			'QWEN_UNIQUE_DEPTH_MIXED_REQUIRED=1' \
+			'QWEN_UNIQUE_DEPTH_MIXED_EXPERIMENTAL=1' \
+			'QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0' \
+			'QWEN_FIXED_SLOT_CORRECTED_GENERATION=1' \
+			'QWEN_DFLASH_RAW_FILL_MODE_NONE=1' \
+			'QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1' \
+			'QWEN_DFLASH_PERSISTENT_KV=1' \
+			'QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1' \
+			'QWEN_DFLASH_ENFORCE_EAGER=1' \
+			'QWEN_QUEST_PAGE_BUDGET=96' \
+			'QWEN_QUEST_M8_DUALPHASE=1' \
+			'QWEN_QUEST_M8_ROW_LOCAL=1' \
+			'QWEN_QUEST_CACHED_GEMM_SELECTOR=1' \
+			'QWEN_QUEST_CACHED_GEMM_COLD_SEED=0' \
+			'QWEN_DFLASH_GREEDY_M8_VERIFIER=1'; do
+			grep -qx "$required_env" <<<"$api_env" ||
+				die "reused UNIQUE backend is missing $required_env"
+		done
+		for pair in \
+			'QWEN_UNIQUE_DEPTH_MIXED_CAPABILITY QWEN_UNIQUE_DEPTH_MIXED_CAPABILITY_SHA256' \
+			'QWEN_UNIQUE_PAGE64_EXTENSION QWEN_UNIQUE_PAGE64_EXTENSION_SHA256' \
+			'QWEN_UNIQUE_ATTENTION_EXTENSION QWEN_UNIQUE_ATTENTION_EXTENSION_SHA256'; do
+			read -r path_env sha_env <<<"$pair"
+			path_value=$(awk -F= -v key="$path_env" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' <<<"$api_env")
+			sha_value=$(awk -F= -v key="$sha_env" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' <<<"$api_env")
+			[[ $path_value == /* && -f $path_value && ! -L $path_value ]] ||
+				die "reused UNIQUE backend has no authenticated regular $path_env"
+			[[ $sha_value =~ ^[0-9a-f]{64}$ ]] ||
+				die "reused UNIQUE backend has an invalid authenticated $sha_env"
+			observed_sha=$(sha256sum -- "$path_value" | awk '{print $1}')
+			[[ $observed_sha == "$sha_value" ]] ||
+				die "reused UNIQUE backend $path_env hash does not match $sha_env"
+		done
+	elif [[ $live47_fast_lane == 1 ]]; then
+		api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3\.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
+		[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
+			die 'cannot identify the reused live47 API process'
+		api_env=$(tr '\0' '\n' <"/proc/$api_pid/environ")
+		for required_env in \
+			'QWEN_CODING_TURBO_QUEST96=1' \
+			'QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1' \
+			'QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED=1' \
+			'QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0' \
+			'QWEN_FIXED_SLOT_CORRECTED_GENERATION=1' \
+			'QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1' \
+			'QWEN_DFLASH_RAW_FILL_MODE_NONE=1' \
+			'QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1' \
+			'QWEN_DFLASH_PERSISTENT_KV=1' \
+			'QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1' \
+			'QWEN_QUEST_PAGE_BUDGET=96' \
+			'QWEN_QUEST_M8_DUALPHASE=1' \
+			'QWEN_QUEST_M8_ROW_LOCAL=1' \
+			'QWEN_QUEST_CACHED_GEMM_SELECTOR=1' \
+			'QWEN_QUEST_CACHED_GEMM_COLD_SEED=0' \
+			'QWEN_DFLASH_GREEDY_M8_VERIFIER=1'; do
+			grep -qx "$required_env" <<<"$api_env" ||
+				die "reused live47 backend is missing $required_env"
+		done
+		! grep -qx 'QWEN_UNIQUE_DEPTH_MIXED=1' <<<"$api_env" ||
+			die 'reused live47 backend unexpectedly enables UNIQUE'
+	elif [[ $coding_turbo_quest96 == 1 ]]; then
 		api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
 		[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
 			die 'cannot identify the reused coding-turbo-quest96 API process'
@@ -993,7 +1111,7 @@ fi
 if ((reuse_existing == 0)); then
 	ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
 		"$remote_host" bash -s -- "$remote_project" "$backend_profile" "$lane" \
-		"$require_fast_path" "$coding_turbo_quest96" "$snapshot_resume" \
+		"$require_fast_path" "$coding_turbo_quest96" "$snapshot_resume" "$live47_fast_lane" \
 		>"$backend_log" 2>&1 <<'REMOTE_BACKEND' &
 set -euo pipefail
 project=$1
@@ -1002,6 +1120,7 @@ lane=$3
 require_fast_path=$4
 coding_turbo_quest96=$5
 snapshot_resume=$6
+live47_fast_lane=$7
 args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
 
 # vLLM's API process owns a separate EngineCore child.  If the SSH supervisor
@@ -1033,11 +1152,18 @@ if [[ $profile == agent262 ]]; then
 	# Keep this explicit at the launcher boundary so a normal restart cannot
 	# silently fall back to a cold, mode-none backend.
 	export QWEN_DFLASH_PREFIX_CACHING=1
-	if [[ $coding_turbo_quest96 == 1 ]]; then
-		export QWEN_CODING_TURBO_QUEST96=1
-			export QWEN_QUEST_PAGE_BUDGET=96
-			export QWEN_QUEST_M8_DUALPHASE=1
-			export QWEN_QUEST_M8_ROW_LOCAL=1
+		if [[ $coding_turbo_quest96 == 1 || $live47_fast_lane == 1 ]]; then
+			export QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0
+			export QWEN_CODING_TURBO_QUEST96=1
+			export QWEN_CODING_TURBO_HOLDBACK_TOKENS=64
+				export QWEN_QUEST_PAGE_BUDGET=96
+				export QWEN_QUEST_M8_DUALPHASE=1
+				export QWEN_QUEST_M8_ROW_LOCAL=1
+			export QWEN_QUEST_CACHED_GEMM_SELECTOR=1
+			export QWEN_QUEST_CACHED_GEMM_COLD_SEED=0
+			export QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1
+			export QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED=1
+			export QWEN_DFLASH_GREEDY_M8_VERIFIER=1
 			export QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1
 		export QWEN_RDNA_W4A16_COMMON_SPLIT_K=1
 		export QWEN_RDNA_W4A16_ACTIVATION_PRECAST=1
@@ -1142,7 +1268,7 @@ fi
 # once with exactly one proposal plus bonus token before Pi opens; the result is
 # discarded and does not alter the user's conversation or prefix-cache history.
 if [[ ($backend_profile == agent262) && $lane == dflash && $reuse_existing == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
-	if ((coding_turbo_quest96 == 1)); then
+	if ((coding_turbo_quest96 == 1 || live47_fast_lane == 1)); then
 		warmup_payload=$(printf '%s' \
 			'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":1.0,"top_p":0.95,"top_k":20,"stream":false}')
 	else
