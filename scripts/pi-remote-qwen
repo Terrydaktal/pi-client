@@ -42,14 +42,17 @@ DESCRIPTION
     read-only: use --reuse-existing, and the remote process must advertise the
     exact prefix command tuple (DFlash, FP8 KV, mamba none, 3303 batched tokens,
     and the qualified KV arena).
-    --snapshot-resume is the authenticated fixed-slot snapshot sub-mode. With
-    --reuse-existing it attaches only to an already matching snapshot backend.
-    Without --reuse-existing it owns the live47 transition: if port 8000 is
-    occupied, it stops only one process that passes the exact live47 identity
-    checks, refuses to touch any unrelated service, and starts the snapshot
-    backend. The backend still validates the prompt token digest, so a
-    transcript that does not match the selected snapshot is rejected instead
-    of being cold-filled.
+    --snapshot-resume is the authenticated live47 fixed-slot snapshot
+    sub-mode. It uses the target-only restore oracle, not the agent262
+    speculative/B7/UNIQUE lane: the snapshot supplies the authenticated prefix
+    and the live47 target decoder supplies the response. With --reuse-existing
+    it attaches only to an already matching snapshot backend. Without
+    --reuse-existing it owns the live47 transition: if port 8000 is occupied,
+    it stops only one process that passes the exact live47 identity checks,
+    refuses to touch any unrelated service, and starts the snapshot backend.
+    The backend still validates the prompt token digest, so a transcript that
+    does not match the selected snapshot is rejected instead of being
+    cold-filled.
     The separately named coding-turbo-quest96 profile selects that 262K DFlash
     stack with Quest96, the stock Qwen thinking sampler (1.0/0.95/20), and a
     server-side 64-token provisional holdback. Normal launch remains locked
@@ -108,11 +111,12 @@ OPTIONS
         transcript whose last recorded input-token count is not 60,298 before
         Pi can submit a request; the backend performs the final token-digest
         check and never silently cold-fills a mismatch.
-        With --reuse-existing it attaches only to a matching snapshot backend;
-        without it, the wrapper stops one exact live47-compatible backend (if
-        present), refuses unrelated port occupants, and starts the snapshot
-        backend. This is the replacement mode for converting live47 to
-        snapshot-capable operation.
+        With --reuse-existing it attaches only to a matching live47 target-only
+        snapshot backend; without it, the wrapper stops one exact
+        live47-compatible backend (if present), refuses unrelated port
+        occupants, and starts the target-only snapshot backend. This is the
+        replacement mode for converting live47 to snapshot-capable operation;
+        it never enables agent262 DFlash speculation, B7, or UNIQUE.
         The default contract is the public 60,298-token corrected snapshot;
         override its fields with the three options below.
 
@@ -415,6 +419,10 @@ fi
 coding_turbo_quest96=0
 backend_profile=$profile
 if ((snapshot_resume == 1)); then
+	# The fixed-slot cache ABI is implemented by the DFlash launcher, but this
+	# Pi mode is deliberately target-only. It is a separate live47 lane: no
+	# speculative proposals, B7, UNIQUE, or accepted-replay controls are
+	# inherited from the experimental agent262/coding-turbo profiles.
 	backend_profile=agent262
 	experimental_262k=1
 	require_fast_path=1
@@ -519,6 +527,7 @@ turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromote
 reuse existing: $reuse_existing
 snapshot resume: $snapshot_resume
 snapshot contract: $snapshot_session_id / $snapshot_branch / $snapshot_manifest_sha256
+decoder:       $(if ((snapshot_resume)); then printf 'live47 target-only (no DFlash/B7/UNIQUE)'; else printf 'profile default'; fi)
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
 EOF
@@ -860,7 +869,7 @@ if [[ $lane == mtp3 && $profile != agent262 ]]; then
 fi
 if [[ $reuse_existing == 1 && $snapshot_resume == 1 ]]; then
 	backend_args=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print; exit}' || true)
-	[[ -n $backend_args ]] || die 'snapshot resume requires a running agent262 DFlash backend'
+	[[ -n $backend_args ]] || die 'live47 snapshot resume requires a running target-only fixed-slot backend'
 	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
 		die 'live47 backend is not prefix-enabled and snapshot-capable; refusing cold fallback'
 	[[ $backend_args == *'--mamba-cache-mode none'* ]] ||
@@ -869,8 +878,6 @@ if [[ $reuse_existing == 1 && $snapshot_resume == 1 ]]; then
 		die 'snapshot backend has the wrong batched-token envelope'
 	[[ $backend_args == *'--kv-cache-memory-bytes 8728018944'* ]] ||
 		die 'snapshot backend has the wrong fixed-slot KV arena'
-	[[ $backend_args == *'"method":"dflash"'* ]] ||
-		die 'snapshot backend is not using DFlash2'
 	api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
 	[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
 		die 'cannot identify the snapshot backend API process'
@@ -883,12 +890,19 @@ if [[ $reuse_existing == 1 && $snapshot_resume == 1 ]]; then
 		'QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1' \
 		'QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1' \
 		'QWEN_FIXED_SLOT_CORRECTED_GENERATION=1' \
+		'QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1' \
+		'QWEN_DFLASH_ENFORCE_EAGER=1'; do
+		grep -qx "$required_env" <<<"$api_env" ||
+			die "snapshot backend is missing $required_env"
+	done
+	for forbidden_env in \
 		'QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1' \
 		'QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1' \
 		'QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1' \
-		'QWEN_GDN_BA_SERIAL_ROW_EXACT=1'; do
-		grep -qx "$required_env" <<<"$api_env" ||
-			die "snapshot backend is missing $required_env"
+		'QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1' \
+		'QWEN_UNIQUE_DEPTH_MIXED=1'; do
+		! grep -qx "$forbidden_env" <<<"$api_env" ||
+			die "live47 snapshot backend unexpectedly enables $forbidden_env"
 	done
 elif [[ $reuse_existing == 1 && $profile == live47 && $lane == target ]]; then
 	backend_args=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print; exit}' || true)
@@ -1044,17 +1058,26 @@ if [[ $profile == agent262 ]]; then
 			export QWEN_GEMMA_RMS_FP32_KERNEL=1
 	fi
 	if [[ $snapshot_resume == 1 ]]; then
+		# This is the live47 target-only snapshot lane. Clear inherited
+		# experimental flags before the stock launcher validates its environment;
+		# otherwise a user's shell could silently turn this mode into agent262.
+		unset QWEN_CODING_TURBO_QUEST96 QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED \
+			QWEN_DFLASH_D7_C1_DRAFT_GRAPH QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED \
+			QWEN_UNIQUE_DEPTH_MIXED QWEN_UNIQUE_DEPTH_MIXED_REQUIRED \
+			QWEN_UNIQUE_DEPTH_MIXED_EXPERIMENTAL QWEN_UNIQUE_DEPTH_MIXED_CAPABILITY \
+			QWEN_UNIQUE_DEPTH_MIXED_CAPABILITY_SHA256 QWEN_UNIQUE_PAGE64_EXTENSION \
+			QWEN_UNIQUE_PAGE64_EXTENSION_SHA256 QWEN_UNIQUE_ATTENTION_EXTENSION \
+			QWEN_UNIQUE_ATTENTION_EXTENSION_SHA256 QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY \
+			QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT \
+			QWEN_GDN_BA_SERIAL_ROW_EXACT
 		export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
 		export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
 		export QWEN_DFLASH_PERSISTENT_KV=1
 		export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
 		export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
 		export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
-		export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
+		export QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1
 		export QWEN_DFLASH_ENFORCE_EAGER=1
-		export QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1
-		export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
-		export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
 	fi
 	args+=(--experimental --qualification-run)
 	if [[ $require_fast_path == 1 ]]; then
@@ -1131,7 +1154,7 @@ if [[ ($backend_profile == agent262) && $lane == dflash && $reuse_existing == 0 
 		-H 'X-Request-ID: pi-remote-startup-warmup' \
 		-d "$warmup_payload" \
 		"http://127.0.0.1:$local_port/v1/completions" >/dev/null ||
-		die 'agent262 backend warmup failed; refusing to start Pi on a cold or unhealthy lane'
+		die 'backend warmup failed; refusing to start Pi on a cold or unhealthy lane'
 	printf 'backend warmup complete; launching Pi\n' >&2
 elif [[ $backend_profile == agent262 && $lane == dflash && $reuse_existing == 1 ]]; then
 	# --reuse-existing is an attachment operation.  Health/model/process checks

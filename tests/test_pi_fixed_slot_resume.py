@@ -19,6 +19,10 @@ def test_snapshot_resume_is_explicit_and_live47_accepts_prefix_backend() -> None
     assert "snapshot replacement target failed live47 identity check" in source
     assert "prefix-caching 262K DFlash compatibility lane" in source
     assert "live47 backend has prefix caching disabled; refusing to attach" in source
+    assert "target-only fixed-slot backend" in source
+    assert "QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1" in source
+    assert "live47 snapshot backend unexpectedly enables" in source
+    assert "QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1" in source
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
     assert 'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"' in source
 
