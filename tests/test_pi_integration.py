@@ -155,8 +155,9 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
     assert "--qualification-greedy-sampling" in launcher
     assert "QWEN_PI_QUALIFICATION_GREEDY" in launcher
     assert "agent262 default greedy (0/1/1)" in launcher
+    assert "live47 default greedy (0/1/1)" in launcher
     assert "tracked stochastic (1.0/0.95/20)" in launcher
-    assert "requires the experimental agent262 DFlash lane" in launcher
+    assert "requires the experimental agent262/live47 DFlash lane" in launcher
     assert 'expected_sampling=\'{"temperature":0,"top_p":1,"top_k":1}\'' in launcher
     assert '"${sampling_deploy_args[@]}"' in launcher
 
@@ -188,6 +189,24 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
     assert "sampling:     agent262 default greedy (0/1/1)" in result.stdout
     assert "thinking:     xhigh" in result.stdout
     assert "reuse existing: 1" in result.stdout
+
+    live47 = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--profile",
+            "live47",
+            "--reuse-existing",
+            "--local-port",
+            "8001",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert live47.returncode == 0, live47.stderr
+    assert "sampling:     live47 default greedy (0/1/1)" in live47.stdout
 
     environment["QWEN_PI_QUALIFICATION_GREEDY"] = "0"
     stochastic_control = subprocess.run(
@@ -267,7 +286,7 @@ def test_qualification_greedy_sampling_environment_is_fail_closed() -> None:
         text=True,
     )
     assert wrong_lane.returncode == 2
-    assert "requires the experimental agent262 DFlash lane" in wrong_lane.stderr
+    assert "requires the experimental agent262/live47 DFlash lane" in wrong_lane.stderr
 
 
 def test_pi_client_stops_when_reused_backend_dies() -> None:

@@ -11,7 +11,7 @@ LAUNCHER = ROOT / "scripts" / "pi-remote-qwen"
 BACKEND_LAUNCHER = ROOT / "scripts" / "stock-vllm-frozenlock"
 
 
-def test_snapshot_resume_is_explicit_and_live47_uses_full_dflash() -> None:
+def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     source = LAUNCHER.read_text(encoding="utf-8")
     assert "--snapshot-resume" in source
     assert "stops only one process" in source
@@ -20,16 +20,16 @@ def test_snapshot_resume_is_explicit_and_live47_uses_full_dflash() -> None:
     assert "snapshot replacement target failed live47 identity check" in source
     assert "prefix-caching 262K full DFlash lane" in source
     assert "live47 backend has prefix caching disabled; refusing to attach" in source
-    assert "target-only fixed-slot backend" in source
-    assert "QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1" in source
-    assert "live47 snapshot backend unexpectedly enables" in source
+    assert "accepted-path snapshot backend" in source
+    assert "QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0" in source
+    assert "live47 session detected; enabling authenticated snapshot resume" in source
     assert "QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1" in source
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
     assert 'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"' in source
+    assert "expected at least 60298" in source
 
-    # The target-only snapshot still needs the trained D7/M8 draft config for
-    # vLLM's engine validation; the runtime oracle suppresses proposals after
-    # restore.  This must not regress to a zero-spec-token startup failure.
+    # Snapshot mode uses the same accepted DFlash/B7 configuration as ordinary
+    # live47; only the authenticated fixed-slot request contract is added.
     backend_source = BACKEND_LAUNCHER.read_text(encoding="utf-8")
     dflash_block = backend_source[backend_source.index("elif [[ $lane == 'dflash' ]]"):]
     assert "QWEN_FIXED_SLOT_SNAPSHOT_EXPORT" in dflash_block
@@ -46,6 +46,28 @@ def test_snapshot_resume_is_explicit_and_live47_uses_full_dflash() -> None:
     assert "profile/lane: live47 / dflash" in normal.stdout
     assert "fast path:    1" in normal.stdout
     assert "turbo holdback: 64 tokens (accepted-path compatibility)" in normal.stdout
+
+    # A live47 Pi session is a resume request even when the caller omits the
+    # long-form wrapper flag. This prevents the common command-line mistake
+    # from silently launching a full 60K cold prefill.
+    implied = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--reuse-existing",
+            "--session",
+            "/tmp/pi-session-placeholder.jsonl",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert implied.returncode == 0, implied.stderr
+    assert "snapshot resume: 1" in implied.stdout
+    assert "decoder:       live47 accepted DFlash/B7 snapshot prefix" in implied.stdout
 
     snapshot = subprocess.run(
         [

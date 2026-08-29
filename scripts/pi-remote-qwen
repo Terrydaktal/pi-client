@@ -44,14 +44,15 @@ DESCRIPTION
 	Quest96, B7 graph, and the qualified KV arena). Without --reuse-existing it
 	starts that same tuple when port 8000 is free. The old target-only process is
 	not a live47 backend.
-    --snapshot-resume is the authenticated live47 fixed-slot snapshot
-    sub-mode. It uses the target-only restore oracle, not the agent262
-    speculative/B7/UNIQUE lane: the snapshot supplies the authenticated prefix
-    and the live47 target decoder supplies the response. With --reuse-existing
-    it attaches only to an already matching snapshot backend. Without
-    --reuse-existing it owns the live47 transition: if port 8000 is occupied,
-    it stops only one process that passes the exact live47 identity checks,
-    refuses to touch any unrelated service, and starts the snapshot backend.
+	--snapshot-resume is the authenticated live47 fixed-slot snapshot
+	sub-mode on the full accepted-path DFlash/B7 lane. The snapshot supplies
+	the authenticated prefix while the accepted DFlash decoder supplies the
+	response. Supplying --session with --profile live47 selects this sub-mode
+	automatically. With --reuse-existing it attaches only to an already
+	matching accepted-path backend. Without --reuse-existing it owns the live47
+	transition: if port 8000 is occupied, it stops only one process that passes
+	the exact live47 identity checks, refuses to touch any unrelated service,
+	and starts the accepted-path backend.
     The backend still validates the prompt token digest, so a transcript that
     does not match the selected snapshot is rejected instead of being
     cold-filled.
@@ -116,16 +117,18 @@ OPTIONS
 
     --snapshot-resume
         Enable authenticated fixed-slot snapshot resume for --profile live47.
-        It requires exactly one --session transcript. The wrapper rejects a
-        transcript whose last recorded input-token count is not 60,298 before
-        Pi can submit a request; the backend performs the final token-digest
-        check and never silently cold-fills a mismatch.
-        With --reuse-existing it attaches only to a matching live47 target-only
-        snapshot backend; without it, the wrapper stops one exact
-        live47-compatible backend (if present), refuses unrelated port
-        occupants, and starts the target-only snapshot backend. This is the
-        replacement mode for converting live47 to snapshot-capable operation;
-        it never enables agent262 DFlash speculation, B7, or UNIQUE.
+        Supplying --session with --profile live47 enables this mode
+        automatically, so a resumed live47 chat cannot silently cold-fill.
+        It requires exactly one --session transcript with at least 60,298
+        recorded input tokens. The backend authenticates the first 60,298
+        tokens, restores that snapshot, and computes only any suffix. A
+        prefix-digest mismatch fails closed; it never silently uses the
+        snapshot for a different conversation.
+        With --reuse-existing it attaches only to a matching live47 accepted
+        DFlash backend; without it, the wrapper stops one exact live47-compatible
+        backend (if present), refuses unrelated port occupants, and starts the
+        accepted-path snapshot backend. Snapshot mode retains DFlash proposals,
+        B7, and accepted replay; it does not enable UNIQUE.
         The default contract is the public 60,298-token corrected snapshot;
         override its fields with the three options below.
 
@@ -151,13 +154,14 @@ OPTIONS
         benchmarks a Triton/SDPA fallback.
 
     --qualification-greedy-sampling
-        Explicitly select the agent262 DFlash tuple temperature=0, top_p=1,
-        and top_k=1. This is already the default for that one lane; the option
-        remains as a fail-closed assertion for qualification commands. It
+        Explicitly select the accepted DFlash tuple temperature=0, top_p=1,
+        and top_k=1 for agent262/live47. This is already the default for those
+        speed lanes; the option remains as a fail-closed assertion for
+        qualification commands. It
         changes only static samplingParams; --thinking xhigh, reasoning replay,
         chat-template arguments, and tool behavior are retained. Equivalent
         environment switch: QWEN_PI_QUALIFICATION_GREEDY=1. Set it to 0 to opt
-        that lane back into the tracked 1.0/0.95/20 stochastic control. The only
+        either lane back into the tracked 1.0/0.95/20 stochastic control. The only
         accepted environment values are exactly 0 and 1.
 
     --session SESSION, --session=SESSION
@@ -276,6 +280,7 @@ require_fast_path=0
 experimental_262k=0
 reuse_existing=0
 snapshot_resume=0
+session_arg_present=0
 snapshot_session_id=$DEFAULT_SNAPSHOT_SESSION_ID
 snapshot_branch=$DEFAULT_SNAPSHOT_BRANCH
 snapshot_manifest_sha256=$DEFAULT_SNAPSHOT_MANIFEST_SHA256
@@ -380,6 +385,7 @@ while (($# > 0)); do
 	--session | --session=*)
 		# Pi's resume flag is common enough to accept directly. Preserve the
 		# remainder verbatim so the session id and later Pi options reach Pi.
+		session_arg_present=1
 		pi_extra_args=("$@")
 		break
 		;;
@@ -388,6 +394,15 @@ while (($# > 0)); do
 		;;
 	esac
 done
+
+# A live47 invocation carrying a Pi session is a resume operation, not an
+# opt-in cold prefill. Select the authenticated snapshot sub-mode before the
+# profile/lane contract is derived. The explicit flag remains accepted for
+# callers that prefer to state the mode themselves.
+if [[ $profile == live47 && $session_arg_present == 1 && $snapshot_resume == 0 ]]; then
+	snapshot_resume=1
+	printf 'live47 session detected; enabling authenticated snapshot resume\n' >&2
+fi
 
 case $profile in
 turbo32 | fast64 | normal128 | agent262 | live47 | unique | coding-turbo-quest96) ;;
@@ -413,12 +428,12 @@ if ((snapshot_resume == 1)); then
 		die '--snapshot-resume uses the authenticated DFlash lane; do not override --lane'
 	lane=dflash
 elif [[ $profile == live47 && $lane_explicit == 0 ]]; then
-	# Normal live47 is the restored accepted-path lane. Snapshot resume is the
-	# separate target-only mode selected explicitly above.
+	# Normal live47 is the restored accepted-path lane. Snapshot resume uses the
+	# same lane and adds only the authenticated fixed-slot request contract.
 	lane=dflash
 fi
 if [[ $profile == live47 && $snapshot_resume == 0 && $lane != dflash ]]; then
-	die 'live47 requires the full DFlash lane; use --snapshot-resume for target-only restore'
+	die 'live47 requires the full DFlash lane'
 fi
 if [[ $profile == unique && $reuse_existing == 0 ]]; then
 	die 'unique is attachment-only until its fresh quality/throughput promotion; pass --reuse-existing to attach to a validated UNIQUE backend'
@@ -437,13 +452,13 @@ unique_lane=0
 live47_fast_lane=0
 backend_profile=$profile
 if ((snapshot_resume == 1)); then
-	# The fixed-slot cache ABI is implemented by the DFlash launcher, but this
-	# Pi mode is deliberately target-only. It is a separate live47 lane: no
-	# speculative proposals, B7, UNIQUE, or accepted-replay controls are
-	# inherited from the experimental agent262/coding-turbo profiles.
+	# The fixed-slot cache ABI is implemented by the accepted-path DFlash
+	# launcher. Snapshot resume is the same full lane with an authenticated
+	# prefix contract; it must retain proposals, B7, and accepted replay.
 	backend_profile=agent262
 	experimental_262k=1
 	require_fast_path=1
+	live47_fast_lane=1
 elif [[ $profile == coding-turbo-quest96 ]]; then
 	coding_turbo_quest96=1
 	backend_profile=agent262
@@ -459,7 +474,7 @@ elif [[ $profile == agent262 ]]; then
 	require_fast_path=1
 elif [[ $profile == live47 ]]; then
 	# live47 is the named compatibility handle for the previously qualified
-	# accepted-path DFlash command. Keep snapshot resume target-only above.
+	# accepted-path DFlash command.
 	backend_profile=agent262
 	experimental_262k=1
 	require_fast_path=1
@@ -486,21 +501,24 @@ if ((coding_turbo_quest96 == 1)); then
 		die 'coding-turbo-quest96 requires stock stochastic sampling, not greedy'
 	qualification_sampling_label='coding-turbo-quest96 stock sampled (1.0/0.95/20)'
 elif ((qualification_greedy_explicit == 0)) &&
-	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]]; then
-	# Pi's stochastic 1.0/0.95/20 path measured 50.22 tok/s at warm 60K,
-	# while this otherwise-identical greedy path measured 68.22--68.53 tok/s.
-	# Scope the promoted default to the qualification lane that produced that
-	# evidence; the tracked template and every other profile remain unchanged.
+	[[ ($profile == agent262 || $profile == live47) && $lane == dflash && $experimental_262k == 1 ]]; then
+	# The accepted DFlash speed lanes use the measured greedy contract by
+	# default.  The tracked stochastic control remains available explicitly via
+	# QWEN_PI_QUALIFICATION_GREEDY=0.
 	qualification_greedy_sampling=1
-	qualification_sampling_label='agent262 default greedy (0/1/1)'
+	if [[ $profile == live47 ]]; then
+		qualification_sampling_label='live47 default greedy (0/1/1)'
+	else
+		qualification_sampling_label='agent262 default greedy (0/1/1)'
+	fi
 elif ((qualification_greedy_sampling == 1)); then
 	qualification_sampling_label='explicit greedy (0/1/1)'
 else
 	qualification_sampling_label='tracked stochastic (1.0/0.95/20)'
 fi
 if ((qualification_greedy_sampling == 1)); then
-	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]] ||
-		die '--qualification-greedy-sampling requires the experimental agent262 DFlash lane'
+	[[ ($profile == agent262 || $profile == live47) && $lane == dflash && $experimental_262k == 1 ]] ||
+		die '--qualification-greedy-sampling requires the experimental agent262/live47 DFlash lane'
 fi
 if ((snapshot_resume == 1)); then
 	[[ $snapshot_session_id =~ ^[^[:space:]]{1,128}$ ]] ||
@@ -561,7 +579,7 @@ turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromote
 reuse existing: $reuse_existing
 snapshot resume: $snapshot_resume
 snapshot contract: $snapshot_session_id / $snapshot_branch / $snapshot_manifest_sha256
-decoder:       $(if ((snapshot_resume)); then printf 'live47 target-only (no DFlash/B7/UNIQUE)'; elif ((unique_lane)); then printf 'authenticated B7/UNIQUE attachment'; else printf 'profile default'; fi)
+decoder:       $(if ((snapshot_resume)); then printf 'live47 accepted DFlash/B7 snapshot prefix'; elif ((unique_lane)); then printf 'authenticated B7/UNIQUE attachment'; else printf 'profile default'; fi)
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
 EOF
@@ -731,6 +749,8 @@ if [[ ($profile == agent262 || $profile == live47 || $profile == unique || $prof
 		die "published Pi settings did not disable the HTTP idle timeout: $settings_destination"
 	if ((coding_turbo_quest96 == 1)); then
 		printf 'Pi HTTP idle timeout: disabled for coding-turbo-quest96 cold prefill\n' >&2
+	elif ((snapshot_resume == 1)); then
+		printf 'Pi HTTP idle timeout: disabled for live47 snapshot resume\n' >&2
 	elif ((unique_lane == 1)); then
 		printf 'Pi HTTP idle timeout: disabled for UNIQUE cold prefill\n' >&2
 	else
@@ -741,7 +761,8 @@ fi
 # Validate a snapshot transcript before doing any remote preflight or starting
 # a model.  A bad session must fail locally; otherwise a snapshot invocation
 # would spend minutes loading the backend only to discover that its transcript
-# cannot match the authenticated 60,298-token cache.
+# cannot match the authenticated 60,298-token prefix. Extra transcript tokens
+# are allowed: the backend restores the prefix and computes only that suffix.
 # Pi stores sessions below the generated profile directory.  A profile's
 # local port is part of that directory name, so changing --local-port can
 # make an otherwise valid UUID look missing even though the session exists
@@ -806,8 +827,12 @@ validate_snapshot_session_reference() {
 		select(.type == "message" and (.message.usage.input? // null) != null)
 		| .message.usage.input
 	' "$session_file" | tail -n 1)
-	[[ $observed_input == 60298 ]] ||
-		die "snapshot transcript has input token count ${observed_input:-unknown}; expected 60298"
+	if [[ ! $observed_input =~ ^[0-9]+$ ]]; then
+		die "snapshot transcript has input token count ${observed_input:-unknown}; expected at least 60298"
+	fi
+	if ((10#$observed_input < 60298)); then
+		die "snapshot transcript has input token count $observed_input; expected at least 60298"
+	fi
 }
 resolve_session_reference
 validate_snapshot_session_reference
@@ -905,44 +930,7 @@ if [[ $lane == mtp3 && $profile != agent262 ]]; then
 		[[ -r $path ]] || { printf 'MTP gate missing: %s\n' "$path" >&2; exit 4; }
 	done
 fi
-if [[ $reuse_existing == 1 && $snapshot_resume == 1 ]]; then
-	backend_args=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print; exit}' || true)
-	[[ -n $backend_args ]] || die 'live47 snapshot resume requires a running target-only fixed-slot backend'
-	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
-		die 'live47 backend is not prefix-enabled and snapshot-capable; refusing cold fallback'
-	[[ $backend_args == *'--mamba-cache-mode none'* ]] ||
-		die 'snapshot backend must use fixed-slot mamba cache mode none'
-	[[ $backend_args == *'--max-num-batched-tokens 3303'* ]] ||
-		die 'snapshot backend has the wrong batched-token envelope'
-	[[ $backend_args == *'--kv-cache-memory-bytes 8728018944'* ]] ||
-		die 'snapshot backend has the wrong fixed-slot KV arena'
-	api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
-	[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
-		die 'cannot identify the snapshot backend API process'
-	api_env=$(tr '\0' '\n' <"/proc/$api_pid/environ")
-	for required_env in \
-		'QWEN_DFLASH_PREFIX_CACHING=1' \
-		'QWEN_DFLASH_RAW_FILL_MODE_NONE=1' \
-		'QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1' \
-		'QWEN_DFLASH_PERSISTENT_KV=1' \
-		'QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1' \
-		'QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1' \
-		'QWEN_FIXED_SLOT_CORRECTED_GENERATION=1' \
-		'QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1' \
-		'QWEN_DFLASH_ENFORCE_EAGER=1'; do
-		grep -qx "$required_env" <<<"$api_env" ||
-			die "snapshot backend is missing $required_env"
-	done
-	for forbidden_env in \
-		'QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1' \
-		'QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1' \
-		'QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1' \
-		'QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1' \
-		'QWEN_UNIQUE_DEPTH_MIXED=1'; do
-		! grep -qx "$forbidden_env" <<<"$api_env" ||
-			die "live47 snapshot backend unexpectedly enables $forbidden_env"
-	done
-elif [[ $reuse_existing == 1 && $profile == live47 && $lane == target ]]; then
+if [[ $reuse_existing == 1 && $profile == live47 && $lane == target ]]; then
 	backend_args=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print; exit}' || true)
 	[[ -n $backend_args ]] || die 'remote port 8000 is not the live47 prefix-cache backend'
 	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
@@ -1182,28 +1170,6 @@ if [[ $profile == agent262 ]]; then
 			export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
 			export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
 			export QWEN_GEMMA_RMS_FP32_KERNEL=1
-	fi
-	if [[ $snapshot_resume == 1 ]]; then
-		# This is the live47 target-only snapshot lane. Clear inherited
-		# experimental flags before the stock launcher validates its environment;
-		# otherwise a user's shell could silently turn this mode into agent262.
-		unset QWEN_CODING_TURBO_QUEST96 QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED \
-			QWEN_DFLASH_D7_C1_DRAFT_GRAPH QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED \
-			QWEN_UNIQUE_DEPTH_MIXED QWEN_UNIQUE_DEPTH_MIXED_REQUIRED \
-			QWEN_UNIQUE_DEPTH_MIXED_EXPERIMENTAL QWEN_UNIQUE_DEPTH_MIXED_CAPABILITY \
-			QWEN_UNIQUE_DEPTH_MIXED_CAPABILITY_SHA256 QWEN_UNIQUE_PAGE64_EXTENSION \
-			QWEN_UNIQUE_PAGE64_EXTENSION_SHA256 QWEN_UNIQUE_ATTENTION_EXTENSION \
-			QWEN_UNIQUE_ATTENTION_EXTENSION_SHA256 QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY \
-			QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT \
-			QWEN_GDN_BA_SERIAL_ROW_EXACT
-		export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
-		export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
-		export QWEN_DFLASH_PERSISTENT_KV=1
-		export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
-		export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
-		export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
-		export QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=1
-		export QWEN_DFLASH_ENFORCE_EAGER=1
 	fi
 	args+=(--experimental --qualification-run)
 	if [[ $require_fast_path == 1 ]]; then
