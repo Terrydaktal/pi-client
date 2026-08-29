@@ -155,7 +155,7 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
     assert "--qualification-greedy-sampling" in launcher
     assert "QWEN_PI_QUALIFICATION_GREEDY" in launcher
     assert "agent262 default greedy (0/1/1)" in launcher
-    assert "live47 default greedy (0/1/1)" in launcher
+    assert "live47 accepted-path holdback requires stock stochastic sampling" in launcher
     assert "tracked stochastic (1.0/0.95/20)" in launcher
     assert "requires the experimental agent262/live47 DFlash lane" in launcher
     assert 'expected_sampling=\'{"temperature":0,"top_p":1,"top_k":1}\'' in launcher
@@ -206,7 +206,24 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
         env=environment,
     )
     assert live47.returncode == 0, live47.stderr
-    assert "sampling:     live47 default greedy (0/1/1)" in live47.stdout
+    assert "sampling:     tracked stochastic (1.0/0.95/20)" in live47.stdout
+
+    live47_greedy = subprocess.run(
+        [
+            str(launcher_path),
+            "--dry-run",
+            "--profile",
+            "live47",
+            "--reuse-existing",
+            "--qualification-greedy-sampling",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert live47_greedy.returncode == 2
+    assert "holdback requires stock stochastic sampling" in live47_greedy.stderr
 
     environment["QWEN_PI_QUALIFICATION_GREEDY"] = "0"
     stochastic_control = subprocess.run(

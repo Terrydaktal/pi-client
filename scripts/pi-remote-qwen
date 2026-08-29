@@ -155,13 +155,14 @@ OPTIONS
 
     --qualification-greedy-sampling
         Explicitly select the accepted DFlash tuple temperature=0, top_p=1,
-        and top_k=1 for agent262/live47. This is already the default for those
-        speed lanes; the option remains as a fail-closed assertion for
-        qualification commands. It
+        and top_k=1 for the standalone experimental agent262 lane. This is
+        already its default and remains a fail-closed qualification assertion.
+        It
         changes only static samplingParams; --thinking xhigh, reasoning replay,
-        chat-template arguments, and tool behavior are retained. Equivalent
-        environment switch: QWEN_PI_QUALIFICATION_GREEDY=1. Set it to 0 to opt
-        either lane back into the tracked 1.0/0.95/20 stochastic control. The only
+        chat-template arguments, and tool behavior are retained. The live47
+        accepted-path holdback always requires 1.0/0.95/20 and rejects this flag.
+        Equivalent environment switch: QWEN_PI_QUALIFICATION_GREEDY=1. Set it
+        to 0 to select the tracked stochastic control explicitly. The only
         accepted environment values are exactly 0 and 1.
 
     --session SESSION, --session=SESSION
@@ -501,20 +502,21 @@ if ((coding_turbo_quest96 == 1)); then
 		die 'coding-turbo-quest96 requires stock stochastic sampling, not greedy'
 	qualification_sampling_label='coding-turbo-quest96 stock sampled (1.0/0.95/20)'
 elif ((qualification_greedy_explicit == 0)) &&
-	[[ ($profile == agent262 || $profile == live47) && $lane == dflash && $experimental_262k == 1 ]]; then
-	# The accepted DFlash speed lanes use the measured greedy contract by
-	# default.  The tracked stochastic control remains available explicitly via
-	# QWEN_PI_QUALIFICATION_GREEDY=0.
+	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]]; then
+	# The standalone agent262 qualification lane has no coding-turbo stream
+	# holdback, so it may use the measured greedy contract by default. live47
+	# deliberately retains the accepted-path holdback and therefore uses the
+	# stock sampled tuple below; the server rejects greedy live47 streams after
+	# they begin, which otherwise surfaces in Pi as repeated "terminated" errors.
 	qualification_greedy_sampling=1
-	if [[ $profile == live47 ]]; then
-		qualification_sampling_label='live47 default greedy (0/1/1)'
-	else
-		qualification_sampling_label='agent262 default greedy (0/1/1)'
-	fi
+	qualification_sampling_label='agent262 default greedy (0/1/1)'
 elif ((qualification_greedy_sampling == 1)); then
 	qualification_sampling_label='explicit greedy (0/1/1)'
 else
 	qualification_sampling_label='tracked stochastic (1.0/0.95/20)'
+fi
+if ((live47_fast_lane == 1 && qualification_greedy_sampling == 1)); then
+	die 'live47 accepted-path holdback requires stock stochastic sampling (1.0/0.95/20); remove --qualification-greedy-sampling or set QWEN_PI_QUALIFICATION_GREEDY=0'
 fi
 if ((qualification_greedy_sampling == 1)); then
 	[[ ($profile == agent262 || $profile == live47) && $lane == dflash && $experimental_262k == 1 ]] ||
@@ -824,7 +826,11 @@ validate_snapshot_session_reference() {
 	[[ -f $session_file && ! -L $session_file ]] ||
 		die "snapshot transcript is not a regular file: $session_file"
 	observed_input=$(jq -r '
-		select(.type == "message" and (.message.usage.input? // null) != null)
+		select(
+			.type == "message"
+			and ((.message.usage.input? // null) | type) == "number"
+			and (.message.usage.input > 0)
+		)
 		| .message.usage.input
 	' "$session_file" | tail -n 1)
 	if [[ ! $observed_input =~ ^[0-9]+$ ]]; then
