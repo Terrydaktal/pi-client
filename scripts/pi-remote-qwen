@@ -53,9 +53,10 @@ DESCRIPTION
 	transition: if port 8000 is occupied, it stops only one process that passes
 	the exact live47 identity checks, refuses to touch any unrelated service,
 	and starts the accepted-path backend.
-    The backend still validates the prompt token digest, so a transcript that
-    does not match the selected snapshot is rejected instead of being
-    cold-filled.
+    The backend validates the prompt token digest.  A matching transcript uses
+    the snapshot; a mismatch is safely downgraded to ordinary prefix lookup
+    and full prompt computation, never to the wrong snapshot.  This keeps the
+    remote EngineCore alive when a session belongs to another snapshot.
     The separately named coding-turbo-quest96 profile selects that 262K DFlash
     stack with Quest96, the stock Qwen thinking sampler (1.0/0.95/20), and a
     server-side 64-token provisional holdback. Normal launch remains locked
@@ -121,9 +122,11 @@ OPTIONS
         automatically, so a resumed live47 chat cannot silently cold-fill.
         It requires exactly one --session transcript with at least 60,298
         recorded input tokens. The backend authenticates the first 60,298
-        tokens, restores that snapshot, and computes only any suffix. A
-        prefix-digest mismatch fails closed; it never silently uses the
-        snapshot for a different conversation.
+        tokens, restores that snapshot, and computes only any suffix. If the
+        prefix digest differs, the authenticated fixed-slot claim is omitted
+        and the request cold-fills (or uses only independently matching
+        ordinary prefix blocks); it never combines the wrong snapshot with a
+        different conversation.
         With --reuse-existing it attaches only to a matching live47 accepted
         DFlash backend; without it, the wrapper stops one exact live47-compatible
         backend (if present), refuses unrelated port occupants, and starts the
@@ -761,10 +764,10 @@ if [[ ($profile == agent262 || $profile == live47 || $profile == unique || $prof
 fi
 
 # Validate a snapshot transcript before doing any remote preflight or starting
-# a model.  A bad session must fail locally; otherwise a snapshot invocation
-# would spend minutes loading the backend only to discover that its transcript
-# cannot match the authenticated 60,298-token prefix. Extra transcript tokens
-# are allowed: the backend restores the prefix and computes only that suffix.
+# a model.  This catches malformed/short sessions locally.  The remote runtime
+# still authenticates token identity: matching sessions restore 60,298 tokens,
+# while a valid-but-different transcript takes the explicit safe cold-fill
+# fallback and never claims the selected snapshot.
 # Pi stores sessions below the generated profile directory.  A profile's
 # local port is part of that directory name, so changing --local-port can
 # make an otherwise valid UUID look missing even though the session exists
@@ -1149,14 +1152,12 @@ if [[ $profile == agent262 ]]; then
 		if [[ $coding_turbo_quest96 == 1 || $live47_fast_lane == 1 ]]; then
 			export QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0
 			export QWEN_CODING_TURBO_QUEST96=1
-			export QWEN_CODING_TURBO_HOLDBACK_TOKENS=64
 				export QWEN_QUEST_PAGE_BUDGET=96
 				export QWEN_QUEST_M8_DUALPHASE=1
 				export QWEN_QUEST_M8_ROW_LOCAL=1
 			export QWEN_QUEST_CACHED_GEMM_SELECTOR=1
 			export QWEN_QUEST_CACHED_GEMM_COLD_SEED=0
 			export QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1
-			export QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED=1
 			export QWEN_DFLASH_GREEDY_M8_VERIFIER=1
 			export QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1
 		export QWEN_RDNA_W4A16_COMMON_SPLIT_K=1
@@ -1166,12 +1167,15 @@ if [[ $profile == agent262 ]]; then
 			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_BLOCK_K=16
 			export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
 			export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
-			export QWEN_DFLASH_PERSISTENT_KV=1
-			export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
-			export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
-			export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
-			export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
-			export QWEN_DFLASH_ENFORCE_EAGER=1
+				export QWEN_DFLASH_PERSISTENT_KV=1
+				export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
+				export QWEN_GDN_FIXED_SLOT_SERIAL_CONV_M8=1
+					export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
+				export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
+				if [[ $snapshot_resume == 1 ]]; then
+					export QWEN_FIXED_SLOT_RESUME_MISMATCH_FALLBACK=1
+				fi
+				export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
 			export QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1
 			export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
 			export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
