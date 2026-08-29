@@ -1239,7 +1239,8 @@ fi
 # it does not exercise the full eight-draft rejection envelope.  Pay that cost
 # once with exactly one proposal plus bonus token before Pi opens; the result is
 # discarded and does not alter the user's conversation or prefix-cache history.
-if [[ ($backend_profile == agent262) && $lane == dflash && $reuse_existing == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
+if [[ ($backend_profile == agent262) && $lane == dflash && $reuse_existing == 0 &&
+	$snapshot_resume == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
 	if ((coding_turbo_quest96 == 1 || live47_fast_lane == 1)); then
 		warmup_payload=$(printf '%s' \
 			'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":1.0,"top_p":0.95,"top_k":20,"stream":false}')
@@ -1259,6 +1260,12 @@ elif [[ $backend_profile == agent262 && $lane == dflash && $reuse_existing == 1 
 	# above are read-only; do not submit a speculative request that can compile a
 	# cold kernel, evict useful prefix blocks, or kill a backend Pi did not start.
 	printf 'reused backend validated; skipping mutating startup warmup\n' >&2
+elif ((snapshot_resume == 1)); then
+	# A fixed-slot snapshot backend cannot accept an arbitrary short warmup:
+	# its admission contract authenticates the selected 60,298-token prefix.
+	# The first Pi request carries that authenticated transcript, so never send
+	# an unauthenticated probe that could be mistaken for a digest mismatch.
+	printf 'snapshot backend validated; skipping unauthenticated startup warmup\n' >&2
 fi
 
 # Keep the foreground client tied to the backend it was validated against.  A
