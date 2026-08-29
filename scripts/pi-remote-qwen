@@ -38,18 +38,18 @@ DESCRIPTION
     current proposal path with measured acceptance at bounded long context;
     the custom Bole tree proposer remains an explicit compatibility control.
     The separately named live47 profile attaches to the separately launched,
-    prefix-caching 262K DFlash compatibility lane. It is attachment-only: use
-    --reuse-existing, and the remote process must advertise the exact prefix
-    command tuple (DFlash, FP8 KV, mamba none, 3303 batched tokens, and the
-    qualified KV arena). This profile never starts or replaces that backend.
-    --snapshot-resume is an explicit live47 sub-mode for the authenticated
-    fixed-slot snapshot lane. It never trusts an ordinary live47 process unless
-    --reuse-existing identifies the matching agent262 DFlash
-    backend with persistent fixed-slot state. Without --reuse-existing it may
-    start that backend only when remote port 8000 is already free; it never
-    stops or replaces an existing process. The backend still validates the
-    prompt token digest, so a transcript that does not match the selected
-    snapshot is rejected instead of being cold-filled.
+    prefix-caching 262K DFlash compatibility lane. Ordinary attachment remains
+    read-only: use --reuse-existing, and the remote process must advertise the
+    exact prefix command tuple (DFlash, FP8 KV, mamba none, 3303 batched tokens,
+    and the qualified KV arena).
+    --snapshot-resume is the authenticated fixed-slot snapshot sub-mode. With
+    --reuse-existing it attaches only to an already matching snapshot backend.
+    Without --reuse-existing it owns the live47 transition: if port 8000 is
+    occupied, it stops only one process that passes the exact live47 identity
+    checks, refuses to touch any unrelated service, and starts the snapshot
+    backend. The backend still validates the prompt token digest, so a
+    transcript that does not match the selected snapshot is rejected instead
+    of being cold-filled.
     The separately named coding-turbo-quest96 profile selects that 262K DFlash
     stack with Quest96, the stock Qwen thinking sampler (1.0/0.95/20), and a
     server-side 64-token provisional holdback. Normal launch remains locked
@@ -109,8 +109,10 @@ OPTIONS
         Pi can submit a request; the backend performs the final token-digest
         check and never silently cold-fills a mismatch.
         With --reuse-existing it attaches only to a matching snapshot backend;
-        without it, a new snapshot backend is started only on a free remote
-        port. It never stops/replaces an existing live47 process.
+        without it, the wrapper stops one exact live47-compatible backend (if
+        present), refuses unrelated port occupants, and starts the snapshot
+        backend. This is the replacement mode for converting live47 to
+        snapshot-capable operation.
         The default contract is the public 60,298-token corrected snapshot;
         override its fields with the three options below.
 
@@ -783,9 +785,70 @@ snapshot_resume=$6
 [[ -d $project ]] || { printf 'remote project missing: %s\n' "$project" >&2; exit 2; }
 [[ -x $project/scripts/stock-vllm-frozenlock ]] ||
 	{ printf 'remote launcher missing: %s\n' "$project/scripts/stock-vllm-frozenlock" >&2; exit 2; }
+kill_tree() {
+	local root=$1 child
+	while read -r child; do
+		[[ $child =~ ^[0-9]+$ ]] && kill_tree "$child"
+	done < <(pgrep -P "$root" 2>/dev/null || true)
+	kill TERM "$root" 2>/dev/null || true
+}
+stop_live47_for_snapshot() {
+	local backend_args api_pid
+	local -a backend_pids=()
+	mapfile -t backend_pids < <(
+		ps -eo pid=,args= |
+			awk '/[v]llm serve/ && /Qwen3\.8-27B-int4-AutoRound/ && /--port 8000/ {print $1}'
+	)
+	((${#backend_pids[@]} == 1)) || {
+		printf 'snapshot replacement found %s matching Qwen backends; refusing to stop an ambiguous target\n' \
+			"${#backend_pids[@]}" >&2
+		exit 3
+	}
+	api_pid=${backend_pids[0]}
+	backend_args=$(ps -p "$api_pid" -o args=)
+	for required in \
+		'Qwen3.8-27B-int4-AutoRound' \
+		'--port 8000' \
+		'--enable-prefix-caching' \
+		'--mamba-cache-mode none' \
+		'--max-num-batched-tokens 3303' \
+		'--kv-cache-memory-bytes 8728018944' \
+		'"method":"dflash"; do
+		[[ $backend_args == *"$required"* ]] || {
+			printf 'snapshot replacement target failed live47 identity check: %s\n' "$required" >&2
+			exit 3
+		}
+	done
+	printf 'snapshot replacement: stopping exact live47 backend pid %s\n' "$api_pid" >&2
+	kill_tree "$api_pid"
+	for _ in {1..30}; do
+		if ! kill -0 "$api_pid" 2>/dev/null; then
+			break
+		fi
+		sleep 1
+	done
+	if kill -0 "$api_pid" 2>/dev/null; then
+		printf 'snapshot replacement target pid %s did not exit\n' "$api_pid" >&2
+		exit 3
+	fi
+	if command -v ss >/dev/null 2>&1; then
+		for _ in {1..30}; do
+			ss -Hln 'sport = :8000' | grep -q . || break
+			sleep 1
+		done
+		ss -Hln 'sport = :8000' | grep -q . && {
+			printf 'snapshot replacement: remote port 8000 remained occupied\n' >&2
+			exit 3
+		}
+	fi
+}
 if [[ $reuse_existing != 1 ]] && command -v ss >/dev/null 2>&1 && ss -Hln 'sport = :8000' | grep -q .; then
-	printf 'remote port 8000 is already in use\n' >&2
-	exit 3
+	if [[ $snapshot_resume == 1 ]]; then
+		stop_live47_for_snapshot
+	else
+		printf 'remote port 8000 is already in use\n' >&2
+		exit 3
+	fi
 fi
 if [[ $lane == mtp3 && $profile != agent262 ]]; then
 	for path in \

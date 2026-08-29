@@ -13,7 +13,10 @@ LAUNCHER = ROOT / "scripts" / "pi-remote-qwen"
 def test_snapshot_resume_is_explicit_and_live47_accepts_prefix_backend() -> None:
     source = LAUNCHER.read_text(encoding="utf-8")
     assert "--snapshot-resume" in source
-    assert "stops or replaces an existing process" in source
+    assert "stops only one process" in source
+    assert "exact live47 identity" in source
+    assert "stop_live47_for_snapshot" in source
+    assert "snapshot replacement target failed live47 identity check" in source
     assert "prefix-caching 262K DFlash compatibility lane" in source
     assert "live47 backend has prefix caching disabled; refusing to attach" in source
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
