@@ -297,7 +297,8 @@ def test_reuse_existing_never_submits_the_startup_warmup() -> None:
 def test_pi_starts_offline_and_tunnel_wait_has_no_fixed_one_second_delay() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
-    assert 'PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1' in launcher
+    assert '"PI_CODING_AGENT_DIR=$pi_agent_dir"' in launcher
+    assert "'PI_OFFLINE=1'" in launcher
     assert "[[ -t 0 && -t 1 ]]" in launcher
     assert '"${pi_extra_args[@]}" </dev/tty &' in launcher
     assert "made Pi see stdinIsTTY=false" in launcher
@@ -337,8 +338,9 @@ def test_pi_repetition_guard_is_loaded_after_progress() -> None:
         'repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"'
     )
     assert guard_definition in launcher
-    assert launcher.count(guard) == 2
+    assert launcher.count(guard) == 1
     assert launcher.index(progress) < launcher.index(guard)
+    assert '"${pi_extensions[@]}"' in launcher
     assert "Server repetition detection and one bounded stochastic recovery attempt" in launcher
 
 

@@ -12,6 +12,9 @@ readonly DEFAULT_LOCAL_PORT='8000'
 readonly DEFAULT_PROFILE='turbo32'
 readonly DEFAULT_LANE='mtp3'
 readonly DEFAULT_THINKING='xhigh'
+readonly DEFAULT_SNAPSHOT_SESSION_ID='public-60298-fixed-slot-corrected-root-v2'
+readonly DEFAULT_SNAPSHOT_BRANCH='main'
+readonly DEFAULT_SNAPSHOT_MANIFEST_SHA256='653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9'
 
 usage() {
 	cat <<'EOF'
@@ -34,6 +37,19 @@ DESCRIPTION
     uses the DFlash2 parallel-drafting lane by default. DFlash2 is the only
     current proposal path with measured acceptance at bounded long context;
     the custom Bole tree proposer remains an explicit compatibility control.
+    The separately named live47 profile attaches to the separately launched,
+    prefix-caching 262K DFlash compatibility lane. It is attachment-only: use
+    --reuse-existing, and the remote process must advertise the exact prefix
+    command tuple (DFlash, FP8 KV, mamba none, 3303 batched tokens, and the
+    qualified KV arena). This profile never starts or replaces that backend.
+    --snapshot-resume is an explicit live47 sub-mode for the authenticated
+    fixed-slot snapshot lane. It never trusts an ordinary live47 process unless
+    --reuse-existing identifies the matching agent262 DFlash
+    backend with persistent fixed-slot state. Without --reuse-existing it may
+    start that backend only when remote port 8000 is already free; it never
+    stops or replaces an existing process. The backend still validates the
+    prompt token digest, so a transcript that does not match the selected
+    snapshot is rejected instead of being cold-filled.
     The separately named coding-turbo-quest96 profile selects that 262K DFlash
     stack with Quest96, the stock Qwen thinking sampler (1.0/0.95/20), and a
     server-side 64-token provisional holdback. Normal launch remains locked
@@ -50,7 +66,7 @@ OPTIONS
         Remote qwen-r9700 project. Default: /home/example/projects/qwen-r9700.
 
     --profile PROFILE
-        turbo32, fast64, normal128, agent262, or coding-turbo-quest96.
+        turbo32, fast64, normal128, agent262, live47, or coding-turbo-quest96.
         Default: turbo32.
 
     --lane LANE
@@ -85,6 +101,29 @@ OPTIONS
         agent262 dflash lane, the existing process must advertise the DFlash
         speculative configuration; stale target/tree servers are rejected.
         Only the SSH tunnel is cleaned up on exit.
+
+    --snapshot-resume
+        Enable authenticated fixed-slot snapshot resume for --profile live47.
+        It requires exactly one --session transcript. The wrapper rejects a
+        transcript whose last recorded input-token count is not 60,298 before
+        Pi can submit a request; the backend performs the final token-digest
+        check and never silently cold-fills a mismatch.
+        With --reuse-existing it attaches only to a matching snapshot backend;
+        without it, a new snapshot backend is started only on a free remote
+        port. It never stops/replaces an existing live47 process.
+        The default contract is the public 60,298-token corrected snapshot;
+        override its fields with the three options below.
+
+    --snapshot-session-id ID
+        Fixed-slot cache session identity. Default:
+        public-60298-fixed-slot-corrected-root-v2.
+
+    --snapshot-branch NAME
+        Fixed-slot cache branch. Default: main.
+
+    --snapshot-manifest-sha256 SHA256
+        Lowercase SHA-256 of the fixed-slot manifest. Default:
+        653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9.
 
     --dry-run
         Print the plan and validate local arguments without changing files or
@@ -124,6 +163,11 @@ EXAMPLES
     scripts/pi-remote-qwen
     scripts/pi-remote-qwen --profile fast64 --thinking medium
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh
+    scripts/pi-remote-qwen --profile live47 --reuse-existing --thinking xhigh
+    scripts/pi-remote-qwen --profile live47 --snapshot-resume \
+        --thinking xhigh --session /path/to/pi-session.jsonl
+    scripts/pi-remote-qwen --profile live47 --snapshot-resume --reuse-existing \
+        --thinking xhigh --session /path/to/pi-session.jsonl
     scripts/pi-remote-qwen --profile coding-turbo-quest96 --thinking xhigh
     scripts/pi-remote-qwen --profile agent262 --experimental-262k --thinking xhigh \
         --qualification-greedy-sampling --reuse-existing
@@ -138,6 +182,9 @@ FILES
         TUI-only phase/elapsed progress for long prefix prefill and reasoning.
     integrations/pi/qwen-repetition-guard.mjs
         Server repetition detection and one bounded stochastic recovery attempt.
+    integrations/pi/qwen-fixed-slot-resume.mjs
+        Explicit fixed-slot resume contract injection; loaded only by
+        --snapshot-resume and never enabled for ordinary live47 attachment.
     scripts/install-pi-coding-agent
         Rootless, pinned Pi installer.
     scripts/deploy-pi-models-config
@@ -183,6 +230,7 @@ profile_context() {
 	fast64) printf '65536' ;;
 	normal128) printf '131072' ;;
 	agent262) printf '253792' ;;
+	live47) printf '253792' ;;
 	coding-turbo-quest96) printf '253792' ;;
 	*) return 1 ;;
 	esac
@@ -210,6 +258,10 @@ dry_run=0
 require_fast_path=0
 experimental_262k=0
 reuse_existing=0
+snapshot_resume=0
+snapshot_session_id=$DEFAULT_SNAPSHOT_SESSION_ID
+snapshot_branch=$DEFAULT_SNAPSHOT_BRANCH
+snapshot_manifest_sha256=$DEFAULT_SNAPSHOT_MANIFEST_SHA256
 qualification_greedy_sampling=0
 qualification_greedy_explicit=0
 if [[ -v QWEN_PI_QUALIFICATION_GREEDY ]]; then
@@ -263,6 +315,25 @@ while (($# > 0)); do
 		reuse_existing=1
 		shift
 		;;
+	--snapshot-resume)
+		snapshot_resume=1
+		shift
+		;;
+	--snapshot-session-id)
+		(($# >= 2)) || die '--snapshot-session-id requires a value'
+		snapshot_session_id=$2
+		shift 2
+		;;
+	--snapshot-branch)
+		(($# >= 2)) || die '--snapshot-branch requires a value'
+		snapshot_branch=$2
+		shift 2
+		;;
+	--snapshot-manifest-sha256)
+		(($# >= 2)) || die '--snapshot-manifest-sha256 requires a value'
+		snapshot_manifest_sha256=$2
+		shift 2
+		;;
 	--dry-run)
 		dry_run=1
 		shift
@@ -302,8 +373,8 @@ while (($# > 0)); do
 done
 
 case $profile in
-turbo32 | fast64 | normal128 | agent262 | coding-turbo-quest96) ;;
-*) die "unsupported profile: $profile (use turbo32, fast64, normal128, agent262, or coding-turbo-quest96)" ;;
+turbo32 | fast64 | normal128 | agent262 | live47 | coding-turbo-quest96) ;;
+*) die "unsupported profile: $profile (use turbo32, fast64, normal128, agent262, live47, or coding-turbo-quest96)" ;;
 esac
 case $lane in
 target | mtp3 | mtp15 | tree | dflash) ;;
@@ -316,16 +387,36 @@ if [[ ($profile == agent262 || $profile == coding-turbo-quest96) && $lane_explic
 	# its n-gram proposer accepted 0/80 drafts in the latest bounded smoke.
 	lane=dflash
 fi
+if ((snapshot_resume == 1)); then
+	[[ $profile == live47 ]] || die '--snapshot-resume is only valid with --profile live47'
+	[[ $lane_explicit == 0 || $lane == target ]] ||
+		die '--snapshot-resume uses the authenticated DFlash lane; do not override --lane'
+	lane=dflash
+elif [[ $profile == live47 && $lane_explicit == 0 ]]; then
+	lane=target
+fi
+if [[ $profile == live47 && $snapshot_resume == 0 && $lane != target ]]; then
+	die 'live47 requires the target lane; it is an attachment-only prefix-cache compatibility backend'
+fi
+if [[ $profile == live47 && $snapshot_resume == 0 && $reuse_existing == 0 ]]; then
+	die 'live47 is attachment-only; pass --reuse-existing to attach to the validated prefix-cache backend'
+fi
 if [[ ($lane == mtp3 || $lane == mtp15 || $lane == dflash) &&
-	$profile != turbo32 && $profile != agent262 && $profile != coding-turbo-quest96 ]]; then
+	$profile != turbo32 && $profile != agent262 && $profile != coding-turbo-quest96 &&
+	$snapshot_resume == 0 ]]; then
 	die "$lane is unavailable for profile: $profile"
 fi
-if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 && $profile != coding-turbo-quest96 ]]; then
+if [[ ($lane == mtp15 || $lane == dflash) && $profile != agent262 &&
+	$profile != coding-turbo-quest96 && $snapshot_resume == 0 ]]; then
 	die "$lane is available only for agent262"
 fi
 coding_turbo_quest96=0
 backend_profile=$profile
-if [[ $profile == coding-turbo-quest96 ]]; then
+if ((snapshot_resume == 1)); then
+	backend_profile=agent262
+	experimental_262k=1
+	require_fast_path=1
+elif [[ $profile == coding-turbo-quest96 ]]; then
 	coding_turbo_quest96=1
 	backend_profile=agent262
 	experimental_262k=1
@@ -342,8 +433,8 @@ elif ((experimental_262k == 1)); then
 	die '--experimental-262k requires --profile agent262'
 fi
 if ((require_fast_path == 1)); then
-	[[ $profile == agent262 || $profile == coding-turbo-quest96 ]] ||
-		die '--require-fast-path is only valid with --profile agent262 or coding-turbo-quest96'
+	[[ $profile == agent262 || $profile == coding-turbo-quest96 || $snapshot_resume == 1 ]] ||
+		die '--require-fast-path is only valid with --profile agent262, live47 snapshot, or coding-turbo-quest96'
 	((experimental_262k == 1)) || die '--require-fast-path requires --experimental-262k'
 fi
 if ((coding_turbo_quest96 == 1)); then
@@ -367,6 +458,19 @@ if ((qualification_greedy_sampling == 1)); then
 	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]] ||
 		die '--qualification-greedy-sampling requires the experimental agent262 DFlash lane'
 fi
+if ((snapshot_resume == 1)); then
+	[[ $snapshot_session_id =~ ^[^[:space:]]{1,128}$ ]] ||
+		die '--snapshot-session-id must be 1..128 non-whitespace characters'
+	[[ $snapshot_branch =~ ^[^[:space:]]{1,128}$ ]] ||
+		die '--snapshot-branch must be 1..128 non-whitespace characters'
+	[[ $snapshot_manifest_sha256 =~ ^[0-9a-f]{64}$ ]] ||
+		die '--snapshot-manifest-sha256 must be 64 lowercase hexadecimal characters'
+else
+	[[ $snapshot_session_id == "$DEFAULT_SNAPSHOT_SESSION_ID" &&
+		$snapshot_branch == "$DEFAULT_SNAPSHOT_BRANCH" &&
+		$snapshot_manifest_sha256 == "$DEFAULT_SNAPSHOT_MANIFEST_SHA256" ]] ||
+		die 'snapshot contract options require --snapshot-resume'
+fi
 case $thinking in
 off | low | medium | xhigh) ;;
 *) die "unsupported thinking mode: $thinking (use off, low, medium, or xhigh)" ;;
@@ -374,7 +478,7 @@ esac
 is_port "$local_port" || die "local port must be an integer from 1024 to 65535: $local_port"
 [[ $remote_project == /* ]] || die 'remote project must be an absolute path'
 
-for command_name in chmod cmp cp curl id jq mkdir mktemp mv node npm python3 readlink ssh stat; do
+for command_name in chmod cmp cp curl env find id jq mkdir mktemp mv node npm python3 readlink ssh stat; do
 	require_command "$command_name"
 done
 node -e '
@@ -387,9 +491,14 @@ install_script="$project_root/scripts/install-pi-coding-agent"
 deploy_script="$project_root/scripts/deploy-pi-models-config"
 progress_extension="$project_root/integrations/pi/qwen-progress.mjs"
 repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"
+fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"
 [[ -x $install_script && -x $deploy_script ]] || die 'Pi installer/deployer scripts are missing'
 [[ -r $progress_extension ]] || die "Pi progress extension is missing: $progress_extension"
 [[ -r $repetition_guard_extension ]] || die "Pi repetition guard extension is missing: $repetition_guard_extension"
+if ((snapshot_resume == 1)); then
+	[[ -r $fixed_slot_resume_extension ]] ||
+		die "fixed-slot resume extension is missing: $fixed_slot_resume_extension"
+fi
 context_window=$(profile_context "$profile")
 
 if ((dry_run)); then
@@ -406,6 +515,8 @@ fast path:    $require_fast_path
 sampling:     $qualification_sampling_label
 turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromoted)'; else printf 'disabled'; fi)
 reuse existing: $reuse_existing
+snapshot resume: $snapshot_resume
+snapshot contract: $snapshot_session_id / $snapshot_branch / $snapshot_manifest_sha256
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
 backend:      $remote_project/scripts/stock-vllm-frozenlock
 EOF
@@ -580,16 +691,95 @@ if [[ ($profile == agent262 || $profile == coding-turbo-quest96) &&
 	fi
 fi
 
+# Validate a snapshot transcript before doing any remote preflight or starting
+# a model.  A bad session must fail locally; otherwise a snapshot invocation
+# would spend minutes loading the backend only to discover that its transcript
+# cannot match the authenticated 60,298-token cache.
+# Pi stores sessions below the generated profile directory.  A profile's
+# local port is part of that directory name, so changing --local-port can
+# make an otherwise valid UUID look missing even though the session exists
+# in another generated port store.  Resolve an ID across this wrapper's own
+# state root before invoking Pi; explicit paths remain untouched.
+resolve_session_reference() {
+	local i arg value candidate base
+	local -a matches=()
+	for ((i = 0; i < ${#pi_extra_args[@]}; i++)); do
+		arg=${pi_extra_args[i]}
+		if [[ $arg == --session=* ]]; then
+			value=${arg#--session=}
+		elif [[ $arg == --session ]] && ((i + 1 < ${#pi_extra_args[@]})); then
+			i=$((i + 1))
+			value=${pi_extra_args[i]}
+		else
+			continue
+		fi
+		[[ $value =~ ^[[:xdigit:]-]{4,}$ ]] || continue
+		matches=()
+		while IFS= read -r -d '' candidate; do
+			base=${candidate##*/}
+			if [[ $base == *_${value}.jsonl || $base == *"$value"*.jsonl ]]; then
+				matches+=("$candidate")
+			fi
+		done < <(find "$state_root" -type f -path '*/sessions/*' -name '*.jsonl' -print0)
+		if ((${#matches[@]} > 1)); then
+			die "session reference is ambiguous across Pi stores: $value"
+		elif ((${#matches[@]} == 1)); then
+			if [[ $arg == --session=* ]]; then
+				pi_extra_args[i]=--session=${matches[0]}
+			else
+				pi_extra_args[i]=${matches[0]}
+			fi
+			printf 'resolved Pi session %s to %s\n' "$value" "${matches[0]}" >&2
+		fi
+	done
+}
+
+validate_snapshot_session_reference() {
+	((snapshot_resume == 1)) || return 0
+	local i arg value session_file observed_input
+	local session_count=0
+	for ((i = 0; i < ${#pi_extra_args[@]}; i++)); do
+		arg=${pi_extra_args[i]}
+		if [[ $arg == --session=* ]]; then
+			value=${arg#--session=}
+		elif [[ $arg == --session ]] && ((i + 1 < ${#pi_extra_args[@]})); then
+			i=$((i + 1))
+			value=${pi_extra_args[i]}
+		else
+			continue
+		fi
+		session_count=$((session_count + 1))
+		session_file=$value
+	done
+	((session_count == 1)) ||
+		die '--snapshot-resume requires exactly one --session transcript'
+	[[ -f $session_file && ! -L $session_file ]] ||
+		die "snapshot transcript is not a regular file: $session_file"
+	observed_input=$(jq -r '
+		select(.type == "message" and (.message.usage.input? // null) != null)
+		| .message.usage.input
+	' "$session_file" | tail -n 1)
+	[[ $observed_input == 60298 ]] ||
+		die "snapshot transcript has input token count ${observed_input:-unknown}; expected 60298"
+}
+resolve_session_reference
+validate_snapshot_session_reference
+
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
 	"$remote_project" "$backend_profile" "$lane" "$reuse_existing" \
-	"$coding_turbo_quest96" <<'REMOTE_PREFLIGHT'
+	"$coding_turbo_quest96" "$snapshot_resume" <<'REMOTE_PREFLIGHT'
 set -euo pipefail
+die() {
+	printf 'pi-remote-qwen: %s\n' "$*" >&2
+	exit 2
+}
 project=$1
 profile=$2
 lane=$3
 reuse_existing=$4
 coding_turbo_quest96=$5
+snapshot_resume=$6
 [[ -d $project ]] || { printf 'remote project missing: %s\n' "$project" >&2; exit 2; }
 [[ -x $project/scripts/stock-vllm-frozenlock ]] ||
 	{ printf 'remote launcher missing: %s\n' "$project/scripts/stock-vllm-frozenlock" >&2; exit 2; }
@@ -605,7 +795,52 @@ if [[ $lane == mtp3 && $profile != agent262 ]]; then
 		[[ -r $path ]] || { printf 'MTP gate missing: %s\n' "$path" >&2; exit 4; }
 	done
 fi
-if [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
+if [[ $reuse_existing == 1 && $snapshot_resume == 1 ]]; then
+	backend_args=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print; exit}' || true)
+	[[ -n $backend_args ]] || die 'snapshot resume requires a running agent262 DFlash backend'
+	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
+		die 'live47 backend is not prefix-enabled and snapshot-capable; refusing cold fallback'
+	[[ $backend_args == *'--mamba-cache-mode none'* ]] ||
+		die 'snapshot backend must use fixed-slot mamba cache mode none'
+	[[ $backend_args == *'--max-num-batched-tokens 3303'* ]] ||
+		die 'snapshot backend has the wrong batched-token envelope'
+	[[ $backend_args == *'--kv-cache-memory-bytes 8728018944'* ]] ||
+		die 'snapshot backend has the wrong fixed-slot KV arena'
+	[[ $backend_args == *'"method":"dflash"'* ]] ||
+		die 'snapshot backend is not using DFlash2'
+	api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
+	[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
+		die 'cannot identify the snapshot backend API process'
+	api_env=$(tr '\0' '\n' <"/proc/$api_pid/environ")
+	for required_env in \
+		'QWEN_DFLASH_PREFIX_CACHING=1' \
+		'QWEN_DFLASH_RAW_FILL_MODE_NONE=1' \
+		'QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1' \
+		'QWEN_DFLASH_PERSISTENT_KV=1' \
+		'QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1' \
+		'QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1' \
+		'QWEN_FIXED_SLOT_CORRECTED_GENERATION=1' \
+		'QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1' \
+		'QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1' \
+		'QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1' \
+		'QWEN_GDN_BA_SERIAL_ROW_EXACT=1'; do
+		grep -qx "$required_env" <<<"$api_env" ||
+			die "snapshot backend is missing $required_env"
+	done
+elif [[ $reuse_existing == 1 && $profile == live47 && $lane == target ]]; then
+	backend_args=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print; exit}' || true)
+	[[ -n $backend_args ]] || die 'remote port 8000 is not the live47 prefix-cache backend'
+	[[ $backend_args == *'--enable-prefix-caching'* ]] ||
+		die 'live47 backend has prefix caching disabled; refusing to attach'
+	[[ $backend_args == *'--mamba-cache-mode none'* ]] ||
+		die 'live47 backend is not using mamba cache mode none; refusing to attach'
+	[[ $backend_args == *'--max-num-batched-tokens 3303'* ]] ||
+		die 'live47 backend has the wrong batched-token envelope; refusing to attach'
+	[[ $backend_args == *'--kv-cache-memory-bytes 8728018944'* ]] ||
+		die 'live47 backend has the wrong KV arena; refusing to attach'
+	[[ $backend_args == *'"method":"dflash"'* ]] ||
+		die 'live47 backend is not using DFlash2; refusing to attach'
+elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 	# Reuse is deliberately fail-closed for the production 262K lane.  A
 	# previously running target/tree process would silently put Pi back on a
 	# slower backend even though the caller requested the DFlash2 lane.
@@ -681,7 +916,7 @@ fi
 if ((reuse_existing == 0)); then
 	ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
 		"$remote_host" bash -s -- "$remote_project" "$backend_profile" "$lane" \
-		"$require_fast_path" "$coding_turbo_quest96" \
+		"$require_fast_path" "$coding_turbo_quest96" "$snapshot_resume" \
 		>"$backend_log" 2>&1 <<'REMOTE_BACKEND' &
 set -euo pipefail
 project=$1
@@ -689,6 +924,7 @@ profile=$2
 lane=$3
 require_fast_path=$4
 coding_turbo_quest96=$5
+snapshot_resume=$6
 args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
 
 # vLLM's API process owns a separate EngineCore child.  If the SSH supervisor
@@ -743,7 +979,20 @@ if [[ $profile == agent262 ]]; then
 			export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
 			export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
 			export QWEN_GEMMA_RMS_FP32_KERNEL=1
-		fi
+	fi
+	if [[ $snapshot_resume == 1 ]]; then
+		export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
+		export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
+		export QWEN_DFLASH_PERSISTENT_KV=1
+		export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
+		export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
+		export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
+		export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
+		export QWEN_DFLASH_ENFORCE_EAGER=1
+		export QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1
+		export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
+		export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
+	fi
 	args+=(--experimental --qualification-run)
 	if [[ $require_fast_path == 1 ]]; then
 		args+=(--require-fast-path)
@@ -848,20 +1097,43 @@ watch_backend() {
 	done
 }
 
+declare -a pi_extensions=(
+	--extension "$progress_extension"
+	--extension "$repetition_guard_extension"
+)
+declare -a pi_environment=(
+	"PI_CODING_AGENT_DIR=$pi_agent_dir"
+	'PI_OFFLINE=1'
+)
+if ((snapshot_resume == 1)); then
+	# The extension is loaded before the progress/repetition handlers so their
+	# payload replacements preserve the authenticated cache contract.
+	pi_extensions=(
+		--extension "$fixed_slot_resume_extension"
+		"${pi_extensions[@]}"
+	)
+	pi_environment+=(
+		'QWEN_PI_FIXED_SLOT_RESUME=1'
+		"QWEN_PI_FIXED_SLOT_SESSION_ID=$snapshot_session_id"
+		"QWEN_PI_FIXED_SLOT_BRANCH=$snapshot_branch"
+		"QWEN_PI_FIXED_SLOT_MANIFEST_SHA256=$snapshot_manifest_sha256"
+	)
+	printf 'fixed-slot snapshot resume enabled for %s/%s/%s\n' \
+		"$snapshot_session_id" "$snapshot_branch" "$snapshot_manifest_sha256" >&2
+fi
+
 # Bash gives an asynchronous command /dev/null as stdin when job control is
 # disabled.  That made Pi see stdinIsTTY=false, select print mode, replay the
 # last assistant error from a resumed session, and exit before the user could
 # type anything.  Keep Pi supervised in the background, but explicitly reopen
 # the controlling terminal for an interactive invocation.
 if [[ -t 0 && -t 1 ]]; then
-	PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1 "$pi_link" --model "$PI_MODEL" \
-		--thinking "$thinking" --extension "$progress_extension" \
-		--extension "$repetition_guard_extension" \
+	env "${pi_environment[@]}" "$pi_link" --model "$PI_MODEL" \
+		--thinking "$thinking" "${pi_extensions[@]}" \
 		"${pi_extra_args[@]}" </dev/tty &
 else
-	PI_CODING_AGENT_DIR="$pi_agent_dir" PI_OFFLINE=1 "$pi_link" --model "$PI_MODEL" \
-		--thinking "$thinking" --extension "$progress_extension" \
-		--extension "$repetition_guard_extension" \
+	env "${pi_environment[@]}" "$pi_link" --model "$PI_MODEL" \
+		--thinking "$thinking" "${pi_extensions[@]}" \
 		"${pi_extra_args[@]}" &
 fi
 pi_pid=$!
