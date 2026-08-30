@@ -155,7 +155,10 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
     assert "--qualification-greedy-sampling" in launcher
     assert "QWEN_PI_QUALIFICATION_GREEDY" in launcher
     assert "agent262 default greedy (0/1/1)" in launcher
-    assert "live47 accepted-path holdback requires stock stochastic sampling" in launcher
+    assert "live47 default greedy (0/1/1)" in launcher
+    assert "QWEN_LIVE47_GREEDY_STREAM=1" in launcher
+    assert "QWEN_CODING_TURBO_HOLDBACK_TOKENS=0" in launcher
+    assert "live47-quest96-d7-frozenlock" in launcher
     assert "tracked stochastic (1.0/0.95/20)" in launcher
     assert "requires the experimental agent262/live47 DFlash lane" in launcher
     assert 'expected_sampling=\'{"temperature":0,"top_p":1,"top_k":1}\'' in launcher
@@ -206,7 +209,8 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
         env=environment,
     )
     assert live47.returncode == 0, live47.stderr
-    assert "sampling:     tracked stochastic (1.0/0.95/20)" in live47.stdout
+    assert "sampling:     live47 default greedy (0/1/1)" in live47.stdout
+    assert "turbo holdback: disabled" in live47.stdout
 
     live47_greedy = subprocess.run(
         [
@@ -222,8 +226,8 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
         text=True,
         env=environment,
     )
-    assert live47_greedy.returncode == 2
-    assert "holdback requires stock stochastic sampling" in live47_greedy.stderr
+    assert live47_greedy.returncode == 0, live47_greedy.stderr
+    assert "sampling:     explicit greedy (0/1/1)" in live47_greedy.stdout
 
     environment["QWEN_PI_QUALIFICATION_GREEDY"] = "0"
     stochastic_control = subprocess.run(
@@ -312,6 +316,11 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     assert "watch_backend()" in launcher
     assert '"http://127.0.0.1:$local_port/health"' in launcher
     assert "backend health lost; stopping Pi" in launcher
+    assert "remote backend stderr tail follows" in launcher
+    assert 'tail -n 160 -- "$backend_log"' in launcher
+    assert 'tail -n 160 -- "$remote_backend_log"' in launcher
+    assert 'target=$(readlink -e -- "/proc/$api_pid/fd/2"' in launcher
+    assert "no owned backend stderr was captured by this attachment" in launcher
     assert "backend_watch_pid" in launcher
     assert 'set +e\nwait "$pi_pid"\npi_status=$?\nset -e' in launcher
     assert 'wait "$pi_pid"' in launcher
@@ -618,6 +627,14 @@ def test_remote_backend_cleanup_terminates_engine_children() -> None:
     assert "trap cleanup_backend EXIT INT TERM" in launcher
     assert '"${args[@]}" &' in launcher
     assert 'wait "$server_pid"' in launcher
+
+
+def test_rolling_snapshot_mode_does_not_pin_the_parent_manifest() -> None:
+    launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+
+    assert "snapshot_pi_mode=resume_checkpoint" in launcher
+    assert "if [[ $snapshot_pi_mode == resume ]]; then" in launcher
+    assert '"QWEN_PI_FIXED_SLOT_MANIFEST_SHA256=$snapshot_manifest_sha256"' in launcher
 
 
 def test_generated_profile_config_refresh_is_atomic_and_scoped() -> None:

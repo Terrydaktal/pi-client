@@ -9,10 +9,10 @@ const SESSION_ENV = "QWEN_PI_FIXED_SLOT_SESSION_ID";
 const BRANCH_ENV = "QWEN_PI_FIXED_SLOT_BRANCH";
 const MANIFEST_ENV = "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256";
 const MODE_ENV = "QWEN_PI_FIXED_SLOT_MODE";
+const SNAPSHOT_TOKENS_ENV = "QWEN_PI_FIXED_SLOT_SNAPSHOT_TOKENS";
 const BOOTSTRAP_BASE_URL_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL";
 const BOOTSTRAP_OUTPUT_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_OUTPUT";
 const PREFIX_SHA256_ENV = "QWEN_PI_FIXED_SLOT_PREFIX_SHA256";
-const SNAPSHOT_TOKENS = 60_298;
 const TOKEN_DIGEST_DOMAIN = Buffer.from("qwen-r9700-token-ids-u32be-v1\0", "utf8");
 
 function isRecord(value) {
@@ -34,18 +34,22 @@ function loadContract() {
 	const manifest = process.env[MANIFEST_ENV];
 	const mode = process.env[MODE_ENV] ?? "resume";
 	const prefixSha256 = process.env[PREFIX_SHA256_ENV];
+	const snapshotTokens = Number(process.env[SNAPSHOT_TOKENS_ENV] ?? "60298");
 	if (!isIdentifier(sessionId)) throw new Error(`${SESSION_ENV} is missing or invalid`);
 	if (!isIdentifier(branch)) throw new Error(`${BRANCH_ENV} is missing or invalid`);
-	if (mode !== "resume" && mode !== "capture") {
-		throw new Error(`${MODE_ENV} must be exactly resume or capture`);
+	if (mode !== "resume" && mode !== "capture" && mode !== "resume_checkpoint") {
+		throw new Error(`${MODE_ENV} must be exactly resume, resume_checkpoint, or capture`);
+	}
+	if (!Number.isSafeInteger(snapshotTokens) || snapshotTokens < 60_298 || snapshotTokens > 253_792) {
+		throw new Error(`${SNAPSHOT_TOKENS_ENV} is missing or invalid`);
 	}
 	if (mode === "resume" && !isSha256(manifest)) {
 		throw new Error(`${MANIFEST_ENV} is missing or invalid`);
 	}
-	if (mode === "resume" && !isSha256(prefixSha256)) {
+	if ((mode === "resume" || mode === "resume_checkpoint") && !isSha256(prefixSha256)) {
 		throw new Error(`${PREFIX_SHA256_ENV} is missing or invalid`);
 	}
-	if (mode === "capture" && manifest !== undefined && manifest !== "") {
+	if ((mode === "capture" || mode === "resume_checkpoint") && manifest !== undefined && manifest !== "") {
 		throw new Error(`${MANIFEST_ENV} must be absent in capture mode`);
 	}
 	if (mode === "capture" && prefixSha256 !== undefined && prefixSha256 !== "") {
@@ -54,9 +58,11 @@ function loadContract() {
 	return Object.freeze({
 		mode,
 		prefixSha256,
+		snapshotTokens,
 		qwen_250k_cache: Object.freeze({
 			branch,
-			manifest_sha256: mode === "capture" ? null : manifest,
+			checkpoint_tokens: null,
+			manifest_sha256: mode === "capture" || mode === "resume_checkpoint" ? null : manifest,
 			mode,
 			session_id: sessionId,
 		}),
@@ -72,17 +78,18 @@ function isTarget(ctx, payload) {
 	);
 }
 
-function sameContract(value, contract) {
+function sameContract(value, expected) {
 	const cache = value?.qwen_250k_cache;
 	return (
 		isRecord(value) &&
 		Object.keys(value).length === 1 &&
 		isRecord(cache) &&
-		Object.keys(cache).length === 4 &&
-		cache.branch === contract.qwen_250k_cache.branch &&
-		cache.manifest_sha256 === contract.qwen_250k_cache.manifest_sha256 &&
-		cache.mode === contract.qwen_250k_cache.mode &&
-		cache.session_id === contract.qwen_250k_cache.session_id
+		Object.keys(cache).length === 5 &&
+		cache.branch === expected.branch &&
+		cache.checkpoint_tokens === expected.checkpoint_tokens &&
+		cache.manifest_sha256 === expected.manifest_sha256 &&
+		cache.mode === expected.mode &&
+		cache.session_id === expected.session_id
 	);
 }
 
@@ -165,16 +172,21 @@ async function validateResumePrefix(payload, contract) {
 		throw new Error(`${BOOTSTRAP_BASE_URL_ENV} is missing or invalid`);
 	}
 	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
-	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < SNAPSHOT_TOKENS) {
+	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.snapshotTokens) {
 		throw new Error(
 			`snapshot resume prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
-				`need at least ${SNAPSHOT_TOKENS}`,
+				`need at least ${contract.snapshotTokens}`,
 		);
 	}
-	const observed = tokenDigest(tokenized.tokens.slice(0, SNAPSHOT_TOKENS));
+	const observed = tokenDigest(tokenized.tokens.slice(0, contract.snapshotTokens));
 	if (observed !== contract.prefixSha256) {
-		throw new Error("snapshot resume prefix digest differs; refusing a cold fallback");
+		throw new Error(
+			`snapshot resume prefix digest differs: observed=${observed} ` +
+				`expected=${contract.prefixSha256} prompt_tokens=${tokenized.tokens.length}; ` +
+				"refusing a cold fallback",
+		);
 	}
+	return tokenized.tokens;
 }
 
 async function bootstrapSnapshot(payload, contract) {
@@ -187,13 +199,13 @@ async function bootstrapSnapshot(payload, contract) {
 		throw new Error(`${BOOTSTRAP_OUTPUT_ENV} is missing or invalid`);
 	}
 	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
-	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < SNAPSHOT_TOKENS) {
+	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.snapshotTokens) {
 		throw new Error(
 			`snapshot bootstrap prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
-				`need at least ${SNAPSHOT_TOKENS}`,
+				`need at least ${contract.snapshotTokens}`,
 		);
 	}
-	const prefix = tokenized.tokens.slice(0, SNAPSHOT_TOKENS);
+	const prefix = tokenized.tokens.slice(0, contract.snapshotTokens);
 	const requestId = `pi-snapshot-${contract.qwen_250k_cache.session_id}`;
 	const captured = await postJson(
 		`${baseUrl}/v1/completions`,
@@ -208,8 +220,8 @@ async function bootstrapSnapshot(payload, contract) {
 		},
 		{ "x-request-id": requestId },
 	);
-	if (captured?.usage?.prompt_tokens !== SNAPSHOT_TOKENS) {
-		throw new Error("snapshot bootstrap completion did not consume exactly 60,298 prompt tokens");
+	if (captured?.usage?.prompt_tokens !== contract.snapshotTokens) {
+		throw new Error("snapshot bootstrap completion did not consume the exact snapshot prefix");
 	}
 	writeFileSync(
 		output,
@@ -220,7 +232,7 @@ async function bootstrapSnapshot(payload, contract) {
 				prompt_tokens: tokenized.tokens.length,
 				schema: "urn:qwen-r9700:pi-fixed-slot-bootstrap:v1",
 				session_id: contract.qwen_250k_cache.session_id,
-				snapshot_tokens: SNAPSHOT_TOKENS,
+				snapshot_tokens: contract.snapshotTokens,
 			},
 			null,
 			2,
@@ -244,16 +256,21 @@ export default function qwenFixedSlotResume(pi) {
 				return stopProviderRequest(ctx, payload, error);
 			}
 		}
+		let tokenIds;
 		try {
 			// Revalidate every outgoing request. A branch edit can change tokens
 			// before the fixed boundary after an earlier request has succeeded.
-			await validateResumePrefix(payload, contract);
+			tokenIds = await validateResumePrefix(payload, contract);
 		} catch (error) {
 			return stopProviderRequest(ctx, payload, error);
 		}
+		const requestContract =
+			contract.mode === "resume_checkpoint"
+				? { ...contract.qwen_250k_cache, checkpoint_tokens: tokenIds.length }
+				: contract.qwen_250k_cache;
 		if (payload.kv_transfer_params !== undefined) {
 			const existing = payload.kv_transfer_params;
-			if (!sameContract(existing, contract)) {
+			if (!sameContract(existing, requestContract)) {
 				return stopProviderRequest(
 					ctx,
 					payload,
@@ -264,7 +281,7 @@ export default function qwenFixedSlotResume(pi) {
 		}
 		return {
 			...payload,
-			kv_transfer_params: { qwen_250k_cache: contract.qwen_250k_cache },
+			kv_transfer_params: { qwen_250k_cache: requestContract },
 		};
 	});
 }

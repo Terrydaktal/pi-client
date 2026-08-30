@@ -46,7 +46,7 @@ DESCRIPTION
 	starts that same tuple when port 8000 is free. The old target-only process is
 	not a live47 backend.
 	--snapshot-resume is the authenticated live47 fixed-slot snapshot
-	sub-mode on the full accepted-path DFlash/B7 lane. The snapshot supplies
+	sub-mode on the pre-UNIQUE Quest96/D7 lane. The snapshot supplies
 	the authenticated prefix while the accepted DFlash decoder supplies the
 	response. Supplying --session with --profile live47 selects this sub-mode
 	automatically. With --reuse-existing it attaches only to an already
@@ -133,8 +133,10 @@ OPTIONS
         backend (if present), refuses unrelated port occupants, and starts the
         accepted-path snapshot backend. Snapshot mode retains DFlash proposals,
         B7, and accepted replay; it does not enable UNIQUE.
-        The default contract is the public 60,298-token corrected snapshot;
-        override its fields with the three options below.
+	        For a resumed Pi transcript, the wrapper derives pi-<session UUID>
+	        and authenticates that remote branch head automatically. This avoids
+	        accidentally comparing a private chat with the public fixture. Supply
+	        all three contract options below only for an explicit override.
 
     --snapshot-bootstrap
         Create the missing session-specific 60,298-token snapshot from Pi's
@@ -145,16 +147,18 @@ OPTIONS
         --snapshot-session-id. After the capture, seal the reported selection
         and use --snapshot-resume with its manifest SHA-256.
 
-    --snapshot-session-id ID
-        Fixed-slot cache session identity. Default:
-        public-60298-fixed-slot-corrected-root-v2.
+	    --snapshot-session-id ID
+	        Explicit fixed-slot cache session identity. When resuming a Pi
+	        transcript, the default is pi-<session UUID> discovered from its
+	        filename. Must be supplied together with --snapshot-branch and
+	        --snapshot-manifest-sha256 when overriding automatic selection.
 
     --snapshot-branch NAME
         Fixed-slot cache branch. Default: main.
 
-    --snapshot-manifest-sha256 SHA256
-        Lowercase SHA-256 of the fixed-slot manifest. Default:
-        653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9.
+	    --snapshot-manifest-sha256 SHA256
+	        Lowercase SHA-256 of an explicitly selected fixed-slot manifest. In
+	        automatic mode, the authenticated branch head supplies this value.
 
     --dry-run
         Print the plan and validate local arguments without changing files or
@@ -168,12 +172,12 @@ OPTIONS
 
     --qualification-greedy-sampling
         Explicitly select the accepted DFlash tuple temperature=0, top_p=1,
-        and top_k=1 for the standalone experimental agent262 lane. This is
-        already its default and remains a fail-closed qualification assertion.
-        It
+        and top_k=1 for the agent262/live47 speed lanes. This is already their
+        default and remains a fail-closed qualification assertion. It
         changes only static samplingParams; --thinking xhigh, reasoning replay,
-        chat-template arguments, and tool behavior are retained. The live47
-        accepted-path holdback always requires 1.0/0.95/20 and rejects this flag.
+		chat-template arguments, and tool behavior are retained. Live47 disables
+		the server holdback so the snapshot-bound server source remains unchanged;
+		the Pi repetition guard still provides one bounded stochastic retry.
         Equivalent environment switch: QWEN_PI_QUALIFICATION_GREEDY=1. Set it
         to 0 to select the tracked stochastic control explicitly. The only
         accepted environment values are exactly 0 and 1.
@@ -214,6 +218,9 @@ FILES
         Tracked provider/model contract used for the local Pi configuration.
     integrations/pi/qwen-progress.mjs
         TUI-only phase/elapsed progress for long prefix prefill and reasoning.
+    integrations/pi/qwen-tool-output-condense.mjs
+        Retains large tool output outside model context and supplies a bounded
+        head/tail/error summary plus focused-command guidance.
     integrations/pi/qwen-repetition-guard.mjs
         Server repetition detection and one bounded stochastic recovery attempt.
     integrations/pi/qwen-fixed-slot-resume.mjs
@@ -299,6 +306,10 @@ session_arg_present=0
 snapshot_session_id=$DEFAULT_SNAPSHOT_SESSION_ID
 snapshot_branch=$DEFAULT_SNAPSHOT_BRANCH
 snapshot_manifest_sha256=$DEFAULT_SNAPSHOT_MANIFEST_SHA256
+snapshot_session_explicit=0
+snapshot_branch_explicit=0
+snapshot_manifest_explicit=0
+snapshot_contract_auto=0
 qualification_greedy_sampling=0
 qualification_greedy_explicit=0
 if [[ -v QWEN_PI_QUALIFICATION_GREEDY ]]; then
@@ -364,16 +375,19 @@ while (($# > 0)); do
 	--snapshot-session-id)
 		(($# >= 2)) || die '--snapshot-session-id requires a value'
 		snapshot_session_id=$2
+		snapshot_session_explicit=1
 		shift 2
 		;;
 	--snapshot-branch)
 		(($# >= 2)) || die '--snapshot-branch requires a value'
 		snapshot_branch=$2
+		snapshot_branch_explicit=1
 		shift 2
 		;;
 	--snapshot-manifest-sha256)
 		(($# >= 2)) || die '--snapshot-manifest-sha256 requires a value'
 		snapshot_manifest_sha256=$2
+		snapshot_manifest_explicit=1
 		shift 2
 		;;
 	--dry-run)
@@ -422,6 +436,14 @@ done
 if [[ $profile == live47 && $session_arg_present == 1 && $snapshot_resume == 0 ]]; then
 	snapshot_resume=1
 	printf 'live47 session detected; enabling authenticated snapshot resume\n' >&2
+fi
+
+snapshot_override_count=$((snapshot_session_explicit + snapshot_branch_explicit + snapshot_manifest_explicit))
+if ((snapshot_override_count != 0 && snapshot_override_count != 3)); then
+	die 'override snapshot selection with all three --snapshot-session-id, --snapshot-branch, and --snapshot-manifest-sha256 options'
+fi
+if ((snapshot_resume == 1 && snapshot_capture == 0 && session_arg_present == 1 && snapshot_override_count == 0)); then
+	snapshot_contract_auto=1
 fi
 
 case $profile in
@@ -524,21 +546,21 @@ if ((coding_turbo_quest96 == 1)); then
 		die 'coding-turbo-quest96 requires stock stochastic sampling, not greedy'
 	qualification_sampling_label='coding-turbo-quest96 stock sampled (1.0/0.95/20)'
 elif ((qualification_greedy_explicit == 0)) &&
-	[[ $profile == agent262 && $lane == dflash && $experimental_262k == 1 ]]; then
-	# The standalone agent262 qualification lane has no coding-turbo stream
-	# holdback, so it may use the measured greedy contract by default. live47
-	# deliberately retains the accepted-path holdback and therefore uses the
-	# stock sampled tuple below; the server rejects greedy live47 streams after
-	# they begin, which otherwise surfaces in Pi as repeated "terminated" errors.
+	[[ ($profile == agent262 || $profile == live47) && $lane == dflash && $experimental_262k == 1 ]]; then
+	# Both speed lanes use the measured greedy contract by default. live47 keeps
+	# the snapshot-bound server preimage and disables its optional stream holdback;
+	# the Pi guard still retries a detected periodic suffix once with the explicit
+	# stochastic control.
 	qualification_greedy_sampling=1
-	qualification_sampling_label='agent262 default greedy (0/1/1)'
+	if [[ $profile == live47 ]]; then
+		qualification_sampling_label='live47 default greedy (0/1/1)'
+	else
+		qualification_sampling_label='agent262 default greedy (0/1/1)'
+	fi
 elif ((qualification_greedy_sampling == 1)); then
 	qualification_sampling_label='explicit greedy (0/1/1)'
 else
 	qualification_sampling_label='tracked stochastic (1.0/0.95/20)'
-fi
-if ((live47_fast_lane == 1 && qualification_greedy_sampling == 1)); then
-	die 'live47 accepted-path holdback requires stock stochastic sampling (1.0/0.95/20); remove --qualification-greedy-sampling or set QWEN_PI_QUALIFICATION_GREEDY=0'
 fi
 if ((qualification_greedy_sampling == 1)); then
 	[[ ($profile == agent262 || $profile == live47) && $lane == dflash && $experimental_262k == 1 ]] ||
@@ -578,10 +600,13 @@ pi_link="$HOME/.local/bin/pi"
 install_script="$project_root/scripts/install-pi-coding-agent"
 deploy_script="$project_root/scripts/deploy-pi-models-config"
 progress_extension="$project_root/integrations/pi/qwen-progress.mjs"
+tool_output_condense_extension="$project_root/integrations/pi/qwen-tool-output-condense.mjs"
 repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"
 fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"
 [[ -x $install_script && -x $deploy_script ]] || die 'Pi installer/deployer scripts are missing'
 [[ -r $progress_extension ]] || die "Pi progress extension is missing: $progress_extension"
+[[ -r $tool_output_condense_extension ]] ||
+	die "Pi tool-output condensation extension is missing: $tool_output_condense_extension"
 [[ -r $repetition_guard_extension ]] || die "Pi repetition guard extension is missing: $repetition_guard_extension"
 if ((snapshot_resume == 1)); then
 	[[ -r $fixed_slot_resume_extension ]] ||
@@ -601,13 +626,13 @@ context cap:  $context_window
 262K opt-in:  $experimental_262k
 fast path:    $require_fast_path
 sampling:     $qualification_sampling_label
-turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromoted)'; elif ((live47_fast_lane)); then printf '64 tokens (accepted-path compatibility)'; else printf 'disabled'; fi)
+turbo holdback: $(if ((coding_turbo_quest96)); then printf '64 tokens (unpromoted)'; else printf 'disabled'; fi)
 reuse existing: $reuse_existing
 snapshot resume: $snapshot_resume
 snapshot contract: $snapshot_session_id / $snapshot_branch / $snapshot_manifest_sha256
-decoder:       $(if ((snapshot_resume)); then printf 'live47 accepted DFlash/B7 snapshot prefix'; elif ((unique_lane)); then printf 'authenticated B7/UNIQUE attachment'; else printf 'profile default'; fi)
+decoder:       $(if ((snapshot_resume)); then printf 'live47 pre-UNIQUE Quest96/D7 snapshot prefix'; elif ((unique_lane)); then printf 'authenticated B7/UNIQUE attachment'; else printf 'profile default'; fi)
 Pi install:   $(if ((no_install)); then printf 'disabled'; else printf 'enabled if needed'; fi)
-backend:      $remote_project/scripts/stock-vllm-frozenlock
+	backend:      $(if ((live47_fast_lane)); then printf '%s/scripts/live47-quest96-d7-frozenlock' "$remote_project"; else printf '%s/scripts/stock-vllm-frozenlock' "$remote_project"; fi)
 EOF
 	exit 0
 fi
@@ -628,6 +653,8 @@ mkdir -p -- "$state_root"
 chmod 0700 -- "$state_root"
 snapshot_bootstrap_output=''
 snapshot_prefix_sha256=''
+snapshot_tokens=60298
+resolved_snapshot_session_file=''
 if ((snapshot_capture == 1)); then
 	[[ $snapshot_session_id != "$DEFAULT_SNAPSHOT_SESSION_ID" ]] ||
 		die '--snapshot-bootstrap requires a distinct --snapshot-session-id'
@@ -641,6 +668,7 @@ fi
 config_tmp=''
 settings_tmp=''
 backend_log=''
+remote_backend_log=''
 tunnel_pid=''
 backend_pid=''
 pi_pid=''
@@ -939,7 +967,7 @@ resolve_session_reference() {
 
 validate_snapshot_session_reference() {
 	((snapshot_resume == 1)) || return 0
-	local i arg value session_file observed_input
+	local i arg value observed_input
 	local session_count=0
 	for ((i = 0; i < ${#pi_extra_args[@]}; i++)); do
 		arg=${pi_extra_args[i]}
@@ -952,12 +980,12 @@ validate_snapshot_session_reference() {
 			continue
 		fi
 		session_count=$((session_count + 1))
-		session_file=$value
+		resolved_snapshot_session_file=$value
 	done
 	((session_count == 1)) ||
 		die '--snapshot-resume requires exactly one --session transcript'
-	[[ -f $session_file && ! -L $session_file ]] ||
-		die "snapshot transcript is not a regular file: $session_file"
+	[[ -f $resolved_snapshot_session_file && ! -L $resolved_snapshot_session_file ]] ||
+		die "snapshot transcript is not a regular file: $resolved_snapshot_session_file"
 	observed_input=$(jq -r '
 		select(
 			.type == "message"
@@ -965,7 +993,7 @@ validate_snapshot_session_reference() {
 			and (.message.usage.input > 0)
 		)
 		| .message.usage.input
-	' "$session_file" | tail -n 1)
+	' "$resolved_snapshot_session_file" | tail -n 1)
 	if [[ ! $observed_input =~ ^[0-9]+$ ]]; then
 		die "snapshot transcript has input token count ${observed_input:-unknown}; expected at least 60298"
 	fi
@@ -973,13 +1001,33 @@ validate_snapshot_session_reference() {
 		die "snapshot transcript has input token count $observed_input; expected at least 60298"
 	fi
 }
+
+select_snapshot_contract_for_session() {
+	((snapshot_contract_auto == 1)) || return 0
+	local base session_uuid
+	base=${resolved_snapshot_session_file##*/}
+	if [[ $base =~ _([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.jsonl$ ]]; then
+		session_uuid=${BASH_REMATCH[1],,}
+	else
+		die "cannot derive a Pi session UUID from snapshot transcript filename: $base"
+	fi
+	snapshot_session_id="pi-$session_uuid"
+	snapshot_branch=$DEFAULT_SNAPSHOT_BRANCH
+	# An empty expected manifest instructs the remote verifier to select and
+	# authenticate this session's current immutable branch head.
+	snapshot_manifest_sha256=''
+	printf 'selecting chat-specific snapshot branch %s/%s\n' \
+		"$snapshot_session_id" "$snapshot_branch" >&2
+}
 resolve_session_reference
 validate_snapshot_session_reference
+select_snapshot_contract_for_session
 
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
 	"$remote_project" "$backend_profile" "$lane" "$reuse_existing" \
-	"$coding_turbo_quest96" "$snapshot_resume" "$unique_lane" "$live47_fast_lane" <<'REMOTE_PREFLIGHT'
+	"$coding_turbo_quest96" "$snapshot_resume" "$unique_lane" "$live47_fast_lane" \
+	"$snapshot_session_id" "$snapshot_branch" "$REMOTE_FIXED_SLOT_CACHE_ROOT" <<'REMOTE_PREFLIGHT'
 set -euo pipefail
 die() {
 	printf 'pi-remote-qwen: %s\n' "$*" >&2
@@ -993,6 +1041,9 @@ coding_turbo_quest96=$5
 snapshot_resume=$6
 unique_lane=$7
 live47_fast_lane=$8
+snapshot_session_id=$9
+snapshot_branch=${10}
+fixed_slot_cache_root=${11}
 [[ -d $project ]] || { printf 'remote project missing: %s\n' "$project" >&2; exit 2; }
 [[ -x $project/scripts/stock-vllm-frozenlock ]] ||
 	{ printf 'remote launcher missing: %s\n' "$project/scripts/stock-vllm-frozenlock" >&2; exit 2; }
@@ -1053,6 +1104,19 @@ stop_live47_for_snapshot() {
 		}
 	fi
 }
+if [[ $snapshot_resume == 1 ]]; then
+	[[ $snapshot_session_id =~ ^[A-Za-z0-9._-]+$ && $snapshot_branch =~ ^[A-Za-z0-9._-]+$ ]] ||
+		die 'snapshot identity is unsafe during remote preflight'
+	ref="$fixed_slot_cache_root/.qwen-250k-cache-v1/refs/$snapshot_session_id/$snapshot_branch.json"
+	if [[ -f $ref && ! -L $ref ]]; then
+		generation=$(jq -er '.generation | select(type == "number" and floor == . and . >= 0)' "$ref") ||
+			die 'snapshot ref generation is invalid during remote preflight'
+		printf -v next_generation '%020d' "$((generation + 1))"
+		next_selection="/home/example/.local/share/qwen-r9700/cache-selections/dflash-agent262-fixed-slot-corrected-v1/selections/$snapshot_session_id/$snapshot_branch/generation-$next_generation.json"
+		[[ ! -e $next_selection && ! -L $next_selection ]] ||
+			die "next immutable snapshot selection already exists; refusing a launch that would crash EngineCore: $next_selection"
+	fi
+fi
 if [[ $reuse_existing != 1 ]] && command -v ss >/dev/null 2>&1 && ss -Hln 'sport = :8000' | grep -q .; then
 	if [[ $snapshot_resume == 1 ]]; then
 		stop_live47_for_snapshot
@@ -1146,18 +1210,21 @@ elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 			[[ $observed_sha == "$sha_value" ]] ||
 				die "reused UNIQUE backend $path_env hash does not match $sha_env"
 		done
-		elif [[ $live47_fast_lane == 1 ]]; then
+	elif [[ $live47_fast_lane == 1 ]]; then
 		api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3\.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
 		[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
 			die 'cannot identify the reused live47 API process'
 		api_env=$(tr '\0' '\n' <"/proc/$api_pid/environ")
 		for required_env in \
 			'QWEN_CODING_TURBO_QUEST96=1' \
+			'QWEN_LIVE47_GREEDY_STREAM=1' \
+			'QWEN_CODING_TURBO_HOLDBACK_TOKENS=0' \
 			'QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1' \
 			'QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED=1' \
 			'QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0' \
 			'QWEN_FIXED_SLOT_CORRECTED_GENERATION=1' \
 			'QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1' \
+			'QWEN_FIXED_SLOT_ROLLING_CHECKPOINT=1' \
 			'QWEN_DFLASH_RAW_FILL_MODE_NONE=1' \
 			'QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1' \
 			'QWEN_DFLASH_PERSISTENT_KV=1' \
@@ -1171,12 +1238,12 @@ elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 			grep -qx "$required_env" <<<"$api_env" ||
 				die "reused live47 backend is missing $required_env"
 		done
-			! grep -qx 'QWEN_UNIQUE_DEPTH_MIXED=1' <<<"$api_env" ||
-				die 'reused live47 backend unexpectedly enables UNIQUE'
-			if [[ $snapshot_resume == 1 ]]; then
-				! grep -qx 'QWEN_FIXED_SLOT_RESUME_MISMATCH_FALLBACK=1' <<<"$api_env" ||
-					die 'reused live47 backend permits snapshot mismatch cold-fill; restart it without --reuse-existing'
-			fi
+		! grep -qx 'QWEN_UNIQUE_DEPTH_MIXED=1' <<<"$api_env" ||
+			die 'reused live47 backend unexpectedly enables UNIQUE'
+		if [[ $snapshot_resume == 1 ]]; then
+			! grep -qx 'QWEN_FIXED_SLOT_RESUME_MISMATCH_FALLBACK=1' <<<"$api_env" ||
+				die 'reused live47 backend permits snapshot mismatch cold-fill; restart it without --reuse-existing'
+		fi
 	elif [[ $coding_turbo_quest96 == 1 ]]; then
 		api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
 		[[ $api_pid =~ ^[1-9][0-9]*$ && -r /proc/$api_pid/environ ]] ||
@@ -1206,11 +1273,29 @@ elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 fi
 REMOTE_PREFLIGHT
 
+if ((reuse_existing == 1)); then
+	remote_backend_log=$(
+		ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 \
+			"$remote_host" /bin/bash -s <<'REMOTE_BACKEND_LOG'
+set -euo pipefail
+api_pid=$(ps -eo pid=,args= | awk '/[v]llm serve/ && /Qwen3\.8-27B-int4-AutoRound/ && /--port 8000/ {print $1; exit}')
+[[ $api_pid =~ ^[1-9][0-9]*$ ]] || exit 0
+target=$(readlink -e -- "/proc/$api_pid/fd/2" 2>/dev/null || true)
+[[ $target == /home/example/* && -f $target && ! -L $target ]] || exit 0
+[[ $(stat -c %u -- "$target") == "$UID" ]] || exit 0
+printf '%s\n' "$target"
+REMOTE_BACKEND_LOG
+	)
+fi
+
 if ((snapshot_resume == 1 && snapshot_capture == 0)); then
-	if ! snapshot_prefix_sha256=$(
+	snapshot_manifest_record=''
+	snapshot_manifest_request=$snapshot_manifest_sha256
+	[[ -n $snapshot_manifest_request ]] || snapshot_manifest_request='AUTO'
+	if ! snapshot_manifest_record=$(
 		ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
 			"$REMOTE_FIXED_SLOT_CACHE_ROOT" "$snapshot_session_id" "$snapshot_branch" \
-			"$snapshot_manifest_sha256" <<'REMOTE_SNAPSHOT_MANIFEST'
+			"$snapshot_manifest_request" <<'REMOTE_SNAPSHOT_MANIFEST'
 set -euo pipefail
 python3 - "$@" <<'PY'
 from __future__ import annotations
@@ -1218,6 +1303,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -1259,7 +1345,12 @@ def owned_file(path: Path, mode: int, maximum_size: int) -> dict[str, object]:
 if len(sys.argv) != 5:
     fail("internal snapshot manifest verifier argument mismatch")
 root = Path(sys.argv[1])
-session_id, branch, expected_manifest = sys.argv[2:]
+session_id, branch, requested_manifest = sys.argv[2:]
+if requested_manifest != "AUTO" and (
+    len(requested_manifest) != 64
+    or any(character not in "0123456789abcdef" for character in requested_manifest)
+):
+    fail("requested snapshot manifest digest is invalid")
 if not root.is_absolute():
     fail("snapshot root is not absolute")
 metadata = root / ".qwen-250k-cache-v1"
@@ -1269,7 +1360,36 @@ session_refs = refs / session_id
 for directory in (root, metadata, manifests, refs, session_refs):
     owned_directory(directory)
 
-manifest_path = manifests / f"{expected_manifest}.json"
+ref = owned_file(session_refs / f"{branch}.json", 0o600, 4096)
+expected_ref_keys = {
+    "branch",
+    "generation",
+    "manifest_sha256",
+    "schema",
+    "session_id",
+    "updated_at",
+}
+if set(ref) != expected_ref_keys:
+    fail("snapshot branch head keys are invalid")
+if ref.get("schema") != "urn:qwen-r9700:cache-ref:v1":
+    fail("snapshot branch head schema is invalid")
+if ref.get("session_id") != session_id or ref.get("branch") != branch:
+    fail("snapshot branch head identity differs")
+if not isinstance(ref.get("generation"), int) or ref["generation"] < 1:
+    fail("snapshot branch head generation is invalid")
+if not isinstance(ref.get("updated_at"), str) or re.fullmatch(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", ref["updated_at"]
+) is None:
+    fail("snapshot branch head timestamp is invalid")
+selected_manifest = ref.get("manifest_sha256")
+if not isinstance(selected_manifest, str) or len(selected_manifest) != 64:
+    fail("snapshot branch head manifest digest is invalid")
+if any(character not in "0123456789abcdef" for character in selected_manifest):
+    fail("snapshot branch head manifest digest is invalid")
+if requested_manifest != "AUTO" and selected_manifest != requested_manifest:
+    fail("snapshot branch head does not select the requested manifest")
+
+manifest_path = manifests / f"{selected_manifest}.json"
 manifest = owned_file(manifest_path, 0o400, 2 * 1024 * 1024)
 claimed = manifest.get("manifest_sha256")
 unsigned = dict(manifest)
@@ -1277,7 +1397,7 @@ unsigned.pop("manifest_sha256", None)
 actual = hashlib.sha256(
     json.dumps(unsigned, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
 ).hexdigest()
-if claimed != expected_manifest or actual != expected_manifest:
+if claimed != selected_manifest or actual != selected_manifest:
     fail("snapshot manifest self-authentication failed")
 if manifest.get("schema") != "urn:qwen-r9700:cache-generation:p8:v1":
     fail("snapshot manifest schema is invalid")
@@ -1286,41 +1406,72 @@ if manifest.get("session") != {"branch": branch, "session_id": session_id}:
 request = manifest.get("request")
 if not isinstance(request, dict):
     fail("snapshot manifest request is invalid")
+prompt_tokens = request.get("prompt_tokens")
+if (
+	not isinstance(prompt_tokens, int)
+	or isinstance(prompt_tokens, bool)
+	or not 60298 <= prompt_tokens <= 253792
+):
+	fail("snapshot manifest prompt length is invalid")
+hash_aligned_tokens = prompt_tokens // 8 * 8
+replay_boundary_tokens = hash_aligned_tokens - 8
 expected_request = {
-    "hash_aligned_tokens": 60296,
-    "prompt_tokens": 60298,
-    "replay_boundary_tokens": 60288,
-    "store_drained": True,
+	"hash_aligned_tokens": hash_aligned_tokens,
+	"prompt_tokens": prompt_tokens,
+	"replay_boundary_tokens": replay_boundary_tokens,
+	"store_drained": True,
 }
 if any(request.get(key) != value for key, value in expected_request.items()):
-    fail("snapshot manifest fixed-slot geometry is invalid")
+	fail("snapshot manifest rolling geometry is invalid")
+geometry = manifest.get("geometry")
+if not isinstance(geometry, dict):
+	fail("snapshot manifest geometry is missing")
+expected_geometry = {
+	"hash_aligned_tokens": hash_aligned_tokens,
+	"prompt_tokens": prompt_tokens,
+	"replay_boundary_tokens": replay_boundary_tokens,
+	"tokens_per_hash": 8,
+}
+if any(geometry.get(key) != value for key, value in expected_geometry.items()):
+	fail("snapshot manifest geometry and request differ")
+if prompt_tokens == 60298:
+	if geometry.get("profile") != "qwen-dflash-fixed-slot-p8-60298-v1":
+		fail("snapshot root profile is invalid")
+elif geometry.get("profile") != "qwen-dflash-fixed-slot-rolling-p8-v1":
+	fail("snapshot rolling profile is invalid")
 prefix_sha256 = request.get("prompt_token_ids_sha256")
 if not isinstance(prefix_sha256, str) or len(prefix_sha256) != 64:
     fail("snapshot manifest token digest is invalid")
 if any(character not in "0123456789abcdef" for character in prefix_sha256):
     fail("snapshot manifest token digest is invalid")
 
-ref = owned_file(session_refs / f"{branch}.json", 0o600, 4096)
 expected_ref = {
     "branch": branch,
     "generation": manifest.get("generation"),
-    "manifest_sha256": expected_manifest,
+    "manifest_sha256": selected_manifest,
     "schema": "urn:qwen-r9700:cache-ref:v1",
     "session_id": session_id,
 }
 if any(ref.get(key) != value for key, value in expected_ref.items()):
     fail("snapshot branch head does not select the requested manifest")
-print(prefix_sha256)
+print(f"{selected_manifest}\t{prefix_sha256}\t{prompt_tokens}")
 PY
 REMOTE_SNAPSHOT_MANIFEST
 	); then
 		die 'remote snapshot manifest authentication failed'
 	fi
+	IFS=$'\t' read -r snapshot_manifest_sha256 snapshot_prefix_sha256 snapshot_tokens <<<"$snapshot_manifest_record"
+	[[ $snapshot_manifest_sha256 =~ ^[0-9a-f]{64}$ ]] ||
+		die 'remote snapshot manifest returned an invalid manifest digest'
 	[[ $snapshot_prefix_sha256 =~ ^[0-9a-f]{64}$ ]] ||
 		die 'remote snapshot manifest returned an invalid token digest'
-	printf 'authenticated snapshot prefix %s/%s/%s (%s)\n' \
+	if [[ ! $snapshot_tokens =~ ^[0-9]+$ ]] ||
+		((10#$snapshot_tokens < 60298 || 10#$snapshot_tokens > 253792)); then
+		die 'remote snapshot manifest returned an invalid prompt length'
+	fi
+	printf 'authenticated snapshot prefix %s/%s/%s (%s, %s tokens)\n' \
 		"$snapshot_session_id" "$snapshot_branch" "$snapshot_manifest_sha256" \
-		"$snapshot_prefix_sha256" >&2
+		"$snapshot_prefix_sha256" "$snapshot_tokens" >&2
 fi
 
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -1371,7 +1522,11 @@ snapshot_resume=$6
 live47_fast_lane=$7
 printf 'PI_REMOTE_BACKEND_SUPERVISOR pid=%s start_ticks=%s\n' \
 	"$$" "$(awk '{print $22}' /proc/$$/stat)"
-args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
+if [[ $live47_fast_lane == 1 ]]; then
+	args=("$project/scripts/live47-quest96-d7-frozenlock")
+else
+	args=("$project/scripts/stock-vllm-frozenlock" --profile "$profile" --lane "$lane")
+fi
 
 # vLLM's API process owns a separate EngineCore child.  If the SSH supervisor
 # is terminated while the API is starting or serving, killing only the parent
@@ -1402,38 +1557,43 @@ if [[ $profile == agent262 ]]; then
 	# Keep this explicit at the launcher boundary so a normal restart cannot
 	# silently fall back to a cold, mode-none backend.
 	export QWEN_DFLASH_PREFIX_CACHING=1
-		if [[ $coding_turbo_quest96 == 1 || $live47_fast_lane == 1 ]]; then
-			export QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0
-			export QWEN_CODING_TURBO_QUEST96=1
-				export QWEN_QUEST_PAGE_BUDGET=96
-				export QWEN_QUEST_M8_DUALPHASE=1
-				export QWEN_QUEST_M8_ROW_LOCAL=1
-			export QWEN_QUEST_CACHED_GEMM_SELECTOR=1
-			export QWEN_QUEST_CACHED_GEMM_COLD_SEED=0
-			export QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1
-			export QWEN_DFLASH_GREEDY_M8_VERIFIER=1
-			export QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1
+	if [[ $coding_turbo_quest96 == 1 || $live47_fast_lane == 1 ]]; then
+		export QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0
+		export QWEN_CODING_TURBO_QUEST96=1
+		if ((live47_fast_lane == 1)); then
+			export QWEN_LIVE47_GREEDY_STREAM=1
+		fi
+		export QWEN_QUEST_PAGE_BUDGET=96
+		export QWEN_QUEST_M8_DUALPHASE=1
+		export QWEN_QUEST_M8_ROW_LOCAL=1
+		export QWEN_QUEST_CACHED_GEMM_SELECTOR=1
+		export QWEN_QUEST_CACHED_GEMM_COLD_SEED=0
+		export QWEN_DFLASH_D7_C1_DRAFT_GRAPH=1
+		export QWEN_DFLASH_GREEDY_M8_VERIFIER=1
+		export QWEN_RDNA_ENABLE_EXPERIMENTAL_SPLIT_K=1
 		export QWEN_RDNA_W4A16_COMMON_SPLIT_K=1
 		export QWEN_RDNA_W4A16_ACTIVATION_PRECAST=1
-			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_TRITON=1
-			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_MIN_M=64
-			export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_BLOCK_K=16
-			export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
-			export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
-				export QWEN_DFLASH_PERSISTENT_KV=1
-				export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
-				export QWEN_GDN_FIXED_SLOT_SERIAL_CONV_M8=1
-					export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
-				export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
-					export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
-			export QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1
-			export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
-			export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
-			export QWEN_GEMMA_RMS_FP32_KERNEL=1
+		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_TRITON=1
+		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_MIN_M=64
+		export QWEN_RDNA_W4A16_NATIVE_B_PREFILL_BLOCK_K=16
+		export QWEN_DFLASH_RAW_FILL_MODE_NONE=1
+		export QWEN_DFLASH_ROCM_OFFLOADING_CONNECTOR=1
+		export QWEN_DFLASH_PERSISTENT_KV=1
+		export QWEN_DFLASH_PERSISTENT_EAGLE_TAIL=1
+		export QWEN_GDN_FIXED_SLOT_SERIAL_CONV_M8=1
+		export QWEN_FIXED_SLOT_SNAPSHOT_EXPORT=1
+		export QWEN_FIXED_SLOT_CORRECTED_GENERATION=1
+		export QWEN_DFLASH_FIXED_SLOT_TRUSTED_REPLAY=1
+		export QWEN_DFLASH_WHOLE_MODEL_ACCEPTED_REPLAY=1
+		export QWEN_GDN_FIXED_SLOT_CACHED_ACCEPTED_COMMIT=1
+		export QWEN_GDN_BA_SERIAL_ROW_EXACT=1
+		export QWEN_GEMMA_RMS_FP32_KERNEL=1
 	fi
-	args+=(--experimental --qualification-run)
-	if [[ $require_fast_path == 1 ]]; then
-		args+=(--require-fast-path)
+	if [[ $live47_fast_lane == 0 ]]; then
+		args+=(--experimental --qualification-run)
+		if [[ $require_fast_path == 1 ]]; then
+			args+=(--require-fast-path)
+		fi
 	fi
 elif [[ $lane == mtp3 ]]; then
 	args+=(--experimental
@@ -1497,7 +1657,7 @@ fi
 # discarded and does not alter the user's conversation or prefix-cache history.
 if [[ ($backend_profile == agent262) && $lane == dflash && $reuse_existing == 0 &&
 	$snapshot_resume == 0 && ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
-	if ((coding_turbo_quest96 == 1 || live47_fast_lane == 1)); then
+	if ((coding_turbo_quest96 == 1)); then
 		warmup_payload=$(printf '%s' \
 			'{"model":"qwen3.8-27b-frozenlock","prompt":"Return one token:","max_tokens":9,"temperature":1.0,"top_p":0.95,"top_k":20,"stream":false}')
 	else
@@ -1535,8 +1695,20 @@ watch_backend() {
 	while [[ -n $pi_pid ]] && kill -0 "$pi_pid" 2>/dev/null; do
 		if ! curl --fail --silent --show-error --max-time 3 \
 			"http://127.0.0.1:$local_port/health" >/dev/null 2>&1; then
-			printf 'pi-remote-qwen: backend health lost; stopping Pi (see %s)\n' \
-				"$backend_log" >&2
+			printf 'pi-remote-qwen: backend health lost; stopping Pi\n' >&2
+			if [[ -s $backend_log ]]; then
+				printf 'pi-remote-qwen: remote backend stderr tail follows (full log: %s)\n' \
+					"$backend_log" >&2
+				tail -n 160 -- "$backend_log" >&2 || true
+			elif [[ -n $remote_backend_log ]]; then
+				printf 'pi-remote-qwen: remote backend stderr tail follows (remote log: %s)\n' \
+					"$remote_backend_log" >&2
+				ssh -T -o ConnectTimeout=10 "$remote_host" \
+					tail -n 160 -- "$remote_backend_log" >&2 || true
+			else
+				printf 'pi-remote-qwen: no owned backend stderr was captured by this attachment; diagnostic log: %s\n' \
+					"$backend_log" >&2
+			fi
 			kill TERM "$pi_pid" 2>/dev/null || true
 			return 1
 		fi
@@ -1546,6 +1718,7 @@ watch_backend() {
 
 declare -a pi_extensions=(
 	--extension "$progress_extension"
+	--extension "$tool_output_condense_extension"
 	--extension "$repetition_guard_extension"
 )
 declare -a pi_environment=(
@@ -1559,11 +1732,18 @@ if ((snapshot_resume == 1)); then
 		--extension "$fixed_slot_resume_extension"
 		"${pi_extensions[@]}"
 	)
+	snapshot_pi_mode=resume
+	if ((snapshot_capture == 1)); then
+		snapshot_pi_mode=capture
+	elif ((snapshot_contract_auto == 1)); then
+		snapshot_pi_mode=resume_checkpoint
+	fi
 	pi_environment+=(
 		'QWEN_PI_FIXED_SLOT_RESUME=1'
 		"QWEN_PI_FIXED_SLOT_SESSION_ID=$snapshot_session_id"
 		"QWEN_PI_FIXED_SLOT_BRANCH=$snapshot_branch"
-		"QWEN_PI_FIXED_SLOT_MODE=$([[ $snapshot_capture == 1 ]] && printf capture || printf resume)"
+		"QWEN_PI_FIXED_SLOT_MODE=$snapshot_pi_mode"
+		"QWEN_PI_FIXED_SLOT_SNAPSHOT_TOKENS=$snapshot_tokens"
 		"QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL=http://127.0.0.1:$local_port"
 	)
 	if ((snapshot_capture == 1)); then
@@ -1574,9 +1754,13 @@ if ((snapshot_resume == 1)); then
 			"$snapshot_session_id" "$snapshot_branch" "$snapshot_bootstrap_output" >&2
 	else
 		pi_environment+=(
-			"QWEN_PI_FIXED_SLOT_MANIFEST_SHA256=$snapshot_manifest_sha256"
 			"QWEN_PI_FIXED_SLOT_PREFIX_SHA256=$snapshot_prefix_sha256"
 		)
+		if [[ $snapshot_pi_mode == resume ]]; then
+			pi_environment+=(
+				"QWEN_PI_FIXED_SLOT_MANIFEST_SHA256=$snapshot_manifest_sha256"
+			)
+		fi
 		printf 'fixed-slot snapshot resume enabled for %s/%s/%s\n' \
 			"$snapshot_session_id" "$snapshot_branch" "$snapshot_manifest_sha256" >&2
 	fi

@@ -34,15 +34,19 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "accepted-path snapshot backend" in source
     assert "QWEN_FIXED_SLOT_TARGET_ONLY_ORACLE=0" in source
     assert "live47 session detected; enabling authenticated snapshot resume" in source
-    assert "QWEN_DFLASH2_BEST_FIRST_B7_REQUIRED=1" in source
+    assert "QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED=1" in source
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
     assert 'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"' in source
     assert "expected at least 60298" in source
     assert "snapshot mismatch cold-fill; restart it" in source
     assert "QWEN_PI_FIXED_SLOT_PREFIX_SHA256" in source
     assert "snapshot manifest self-authentication failed" in source
+    assert 'snapshot_session_id="pi-$session_uuid"' in source
+    assert "snapshot branch head keys are invalid" in source
+    assert "selected_manifest = ref.get(\"manifest_sha256\")" in source
+    assert "snapshot_manifest_sha256 snapshot_prefix_sha256" in source
 
-    # Snapshot mode uses the same accepted DFlash/B7 configuration as ordinary
+    # Snapshot mode uses the same pre-UNIQUE Quest96/D7 configuration as ordinary
     # live47; only the authenticated fixed-slot request contract is added.
     backend_source = BACKEND_LAUNCHER.read_text(encoding="utf-8")
     dflash_block = backend_source[backend_source.index("elif [[ $lane == 'dflash' ]]"):]
@@ -59,7 +63,7 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "snapshot resume: 0" in normal.stdout
     assert "profile/lane: live47 / dflash" in normal.stdout
     assert "fast path:    1" in normal.stdout
-    assert "turbo holdback: 64 tokens (accepted-path compatibility)" in normal.stdout
+    assert "turbo holdback: disabled" in normal.stdout
 
     # A live47 Pi session is a resume request even when the caller omits the
     # long-form wrapper flag. This prevents the common command-line mistake
@@ -81,7 +85,7 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     )
     assert implied.returncode == 0, implied.stderr
     assert "snapshot resume: 1" in implied.stdout
-    assert "decoder:       live47 accepted DFlash/B7 snapshot prefix" in implied.stdout
+    assert "decoder:       live47 pre-UNIQUE Quest96/D7 snapshot prefix" in implied.stdout
 
     snapshot = subprocess.run(
         [
@@ -101,6 +105,24 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "snapshot resume: 1" in snapshot.stdout
     assert "profile/lane: live47 / dflash" in snapshot.stdout
     assert "public-60298-fixed-slot-corrected-root-v2 / main /" in snapshot.stdout
+
+    partial_override = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--snapshot-resume",
+            "--snapshot-session-id",
+            "pi-explicit",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert partial_override.returncode == 2
+    assert "override snapshot selection with all three" in partial_override.stderr
 
     # A malformed snapshot must be rejected before the wrapper contacts SSH or
     # starts a model.  This keeps a typo from consuming the GPU for a full
@@ -135,6 +157,10 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
             "--snapshot-resume",
             "--snapshot-session-id",
             "../wrong",
+            "--snapshot-branch",
+            "main",
+            "--snapshot-manifest-sha256",
+            "a" * 64,
         ],
         check=False,
         capture_output=True,
@@ -142,6 +168,15 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     )
     assert traversal.returncode == 2
     assert "safe identifier characters" in traversal.stderr
+
+
+def test_snapshot_preflight_rejects_the_next_immutable_selection_collision() -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+
+    assert 'printf -v next_generation \'%020d\' "$((generation + 1))"' in launcher
+    assert "generation-$next_generation.json" in launcher
+    assert "next immutable snapshot selection already exists" in launcher
+    assert "refusing a launch that would crash EngineCore" in launcher
 
 
 def test_snapshot_resume_extension_injects_only_the_authenticated_contract() -> None:
@@ -219,6 +254,58 @@ if (rejected.messages?.[0]?.content !== "." || aborts !== 1 || shutdowns !== 1) 
     assert enabled_result.returncode == 0, enabled_result.stderr
 
 
+def test_snapshot_resume_checkpoint_tracks_the_complete_outgoing_prompt() -> None:
+    extension_url = EXTENSION.as_uri()
+    harness = f"""
+globalThis.fetch = async (url) => {{
+  if (!url.endsWith("/tokenize")) throw new Error("unexpected URL");
+  return {{ ok: true, status: 200, async text() {{
+    return JSON.stringify({{ tokens: Array.from({{ length: 69929 }}, (_, index) => index) }});
+  }} }};
+}};
+const extension = (await import({json.dumps(extension_url)})).default;
+const handlers = new Map();
+extension({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+const payload = {{ model: "qwen3.8-27b-frozenlock", stream: true, messages: [] }};
+const ctx = {{
+  abort() {{ process.exit(40); }},
+  shutdown() {{ process.exit(41); }},
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+}};
+const result = await handlers.get("before_provider_request")({{ payload }}, ctx);
+const cache = result?.kv_transfer_params?.qwen_250k_cache;
+if (cache?.mode !== "resume_checkpoint") process.exit(42);
+if (cache?.manifest_sha256 !== null) process.exit(43);
+if (cache?.checkpoint_tokens !== 69929) process.exit(44);
+if (cache?.session_id !== "pi-session-test" || cache?.branch !== "main") process.exit(45);
+const same = await handlers.get("before_provider_request")({{
+  payload: {{ ...payload, kv_transfer_params: result.kv_transfer_params }}
+}}, ctx);
+if (same?.kv_transfer_params?.qwen_250k_cache?.checkpoint_tokens !== 69929) process.exit(46);
+"""
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "QWEN_PI_FIXED_SLOT_RESUME": "1",
+            "QWEN_PI_FIXED_SLOT_MODE": "resume_checkpoint",
+            "QWEN_PI_FIXED_SLOT_SESSION_ID": "pi-session-test",
+            "QWEN_PI_FIXED_SLOT_BRANCH": "main",
+            "QWEN_PI_FIXED_SLOT_SNAPSHOT_TOKENS": "60298",
+            "QWEN_PI_FIXED_SLOT_PREFIX_SHA256": _token_digest(range(60_298)),
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": "http://127.0.0.1:8001",
+        }
+    )
+    environment.pop("QWEN_PI_FIXED_SLOT_MANIFEST_SHA256", None)
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_snapshot_resume_prefix_mismatch_aborts_before_provider_request() -> None:
     extension_url = EXTENSION.as_uri()
     harness = f"""
@@ -271,7 +358,9 @@ if (payload.kv_transfer_params !== undefined) process.exit(35);
         env=environment,
     )
     assert result.returncode == 0, result.stderr
-    assert "prefix digest differs; refusing a cold fallback" in result.stderr
+    assert "prefix digest differs: observed=" in result.stderr
+    assert "expected=" in result.stderr
+    assert "prompt_tokens=60310; refusing a cold fallback" in result.stderr
 
 
 def test_snapshot_bootstrap_captures_exact_prefix_without_sending_chat(tmp_path: Path) -> None:
