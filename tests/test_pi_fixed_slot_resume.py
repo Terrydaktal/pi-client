@@ -36,22 +36,29 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "live47 session detected; enabling authenticated snapshot resume" in source
     assert "QWEN_DFLASH_D7_C1_DRAFT_GRAPH_REQUIRED=1" in source
     assert "QWEN_PI_FIXED_SLOT_RESUME=1" in source
-    assert 'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"' in source
+    assert (
+        'fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"'
+        in source
+    )
     assert "expected at least 60298" in source
     assert "snapshot mismatch cold-fill; restart it" in source
     assert "QWEN_PI_FIXED_SLOT_PREFIX_SHA256" in source
     assert "snapshot manifest self-authentication failed" in source
     assert 'snapshot_session_id="pi-$session_uuid"' in source
     assert "snapshot branch head keys are invalid" in source
-    assert "selected_manifest = ref.get(\"manifest_sha256\")" in source
+    assert 'selected_manifest = ref.get("manifest_sha256")' in source
     assert "snapshot_manifest_sha256 snapshot_prefix_sha256" in source
+    assert "--qualification-no-checkpoint-publish" not in source
+    assert "reused live47 backend has the wrong rolling-checkpoint publication mode" in source
+    assert "--qualification-snapshot-auth-root" in source
+    assert '"$snapshot_auth_root" "$snapshot_session_id" "$snapshot_branch"' in source
 
     # Snapshot mode uses the same pre-UNIQUE Quest96/D7 configuration as ordinary
     # live47; only the authenticated fixed-slot request contract is added.
     backend_source = BACKEND_LAUNCHER.read_text(encoding="utf-8")
-    dflash_block = backend_source[backend_source.index("elif [[ $lane == 'dflash' ]]"):]
+    dflash_block = backend_source[backend_source.index("elif [[ $lane == 'dflash' ]]") :]
     assert "QWEN_FIXED_SLOT_SNAPSHOT_EXPORT" in dflash_block
-    assert '--speculative-config' in dflash_block
+    assert "--speculative-config" in dflash_block
 
     normal = subprocess.run(
         [str(LAUNCHER), "--dry-run", "--no-install", "--profile", "live47", "--reuse-existing"],
@@ -65,6 +72,25 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "fast path:    1" in normal.stdout
     assert "turbo holdback: disabled" in normal.stdout
 
+    dense = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47-dense",
+            "--reuse-existing",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert dense.returncode == 0, dense.stderr
+    assert "profile/lane: live47-dense / dflash" in dense.stdout
+    assert "snapshot resume: 0" in dense.stdout
+    assert "authenticated live47 dense-CK prefill + pre-UNIQUE Quest96/D7" in dense.stdout
+    assert "live47-dense default greedy (0/1/1)" in dense.stdout
+
     # A live47 Pi session is a resume request even when the caller omits the
     # long-form wrapper flag. This prevents the common command-line mistake
     # from silently launching a full 60K cold prefill.
@@ -72,7 +98,6 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
         [
             str(LAUNCHER),
             "--dry-run",
-            "--no-install",
             "--profile",
             "live47",
             "--reuse-existing",
@@ -86,6 +111,25 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert implied.returncode == 0, implied.stderr
     assert "snapshot resume: 1" in implied.stdout
     assert "decoder:       live47 pre-UNIQUE Quest96/D7 snapshot prefix" in implied.stdout
+
+    dense_implied = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--profile",
+            "live47-dense",
+            "--reuse-existing",
+            "--session",
+            "/tmp/pi-session-placeholder.jsonl",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert dense_implied.returncode == 0, dense_implied.stderr
+    assert "snapshot resume: 1" in dense_implied.stdout
+    assert "profile/lane: live47-dense / dflash" in dense_implied.stdout
+    assert "authenticated live47 dense-CK prefill + pre-UNIQUE Quest96/D7" in dense_implied.stdout
 
     snapshot = subprocess.run(
         [
@@ -106,6 +150,47 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     assert "profile/lane: live47 / dflash" in snapshot.stdout
     assert "public-60298-fixed-slot-corrected-root-v2 / main /" in snapshot.stdout
 
+    qualified_auth_root = (
+        "/home/example/projects/qwen-r9700/artifacts/qualifications/"
+        "dense-ck-private-snapshot-auth-create-only"
+    )
+    isolated = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--snapshot-resume",
+            "--reuse-existing",
+            "--qualification-snapshot-auth-root",
+            qualified_auth_root,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert isolated.returncode == 0, isolated.stderr
+    assert f"snapshot auth root: {qualified_auth_root}" in isolated.stdout
+
+    unsafe_auth_root = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--snapshot-resume",
+            "--qualification-snapshot-auth-root",
+            "/tmp/not-a-qualified-snapshot-root",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert unsafe_auth_root.returncode == 2
+    assert "must be below the remote project qualification root" in unsafe_auth_root.stderr
+
     partial_override = subprocess.run(
         [
             str(LAUNCHER),
@@ -123,6 +208,47 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
     )
     assert partial_override.returncode == 2
     assert "override snapshot selection with all three" in partial_override.stderr
+
+    bootstrap = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--snapshot-bootstrap",
+            "--snapshot-session-id",
+            "pi-new-compacted-session",
+            "--session",
+            "/tmp/pi-compacted-session-placeholder.jsonl",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert bootstrap.returncode == 0, bootstrap.stderr
+    assert "snapshot resume: 1" in bootstrap.stdout
+    assert "pi-new-compacted-session / main /" in bootstrap.stdout
+
+    bootstrap_with_manifest = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--dry-run",
+            "--no-install",
+            "--profile",
+            "live47",
+            "--snapshot-bootstrap",
+            "--snapshot-session-id",
+            "pi-new-compacted-session",
+            "--snapshot-manifest-sha256",
+            "a" * 64,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert bootstrap_with_manifest.returncode == 2
+    assert "accepts only --snapshot-session-id" in bootstrap_with_manifest.stderr
 
     # A malformed snapshot must be rejected before the wrapper contacts SSH or
     # starts a model.  This keeps a typo from consuming the GPU for a full
@@ -173,7 +299,7 @@ def test_snapshot_resume_is_explicit_or_implied_by_a_live47_session() -> None:
 def test_snapshot_preflight_rejects_the_next_immutable_selection_collision() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
 
-    assert 'printf -v next_generation \'%020d\' "$((generation + 1))"' in launcher
+    assert "printf -v next_generation '%020d' \"$((generation + 1))\"" in launcher
     assert "generation-$next_generation.json" in launcher
     assert "next immutable snapshot selection already exists" in launcher
     assert "refusing a launch that would crash EngineCore" in launcher
@@ -196,7 +322,11 @@ if (first !== undefined) process.exit(11);
         check=False,
         capture_output=True,
         text=True,
-        env={key: value for key, value in os.environ.items() if not key.startswith("QWEN_PI_FIXED_SLOT_")},
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("QWEN_PI_FIXED_SLOT_")
+        },
     )
     assert disabled.returncode == 0, disabled.stderr
 
@@ -222,14 +352,21 @@ const result = await handlers.get("before_provider_request")({{ payload }}, ctx)
 const cache = result?.kv_transfer_params?.qwen_250k_cache;
 if (cache?.branch !== "main" || cache?.mode !== "resume") process.exit(20);
 if (cache?.session_id !== "public-60298-fixed-slot-corrected-root-v2") process.exit(21);
-if (cache?.manifest_sha256 !== "653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9") process.exit(22);
+if (cache?.manifest_sha256 !==
+    "653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9") {{
+  process.exit(22);
+}}
 if (payload.kv_transfer_params !== undefined || aborts !== 0 || shutdowns !== 0) process.exit(23);
 const same = await handlers.get("before_provider_request")({{
   payload: {{ ...payload, kv_transfer_params: result.kv_transfer_params }}
 }}, ctx);
-if (same?.kv_transfer_params?.qwen_250k_cache?.manifest_sha256 !== cache.manifest_sha256) process.exit(24);
+if (same?.kv_transfer_params?.qwen_250k_cache?.manifest_sha256 !==
+    cache.manifest_sha256) process.exit(24);
 const rejected = await handlers.get("before_provider_request")({{
-  payload: {{ ...payload, kv_transfer_params: {{ qwen_250k_cache: {{ ...cache, branch: "wrong" }} }} }}
+  payload: {{
+    ...payload,
+    kv_transfer_params: {{ qwen_250k_cache: {{ ...cache, branch: "wrong" }} }},
+  }}
 }}, ctx);
 if (rejected.messages?.[0]?.content !== "." || aborts !== 1 || shutdowns !== 1) process.exit(25);
 """
@@ -239,7 +376,10 @@ if (rejected.messages?.[0]?.content !== "." || aborts !== 1 || shutdowns !== 1) 
             "QWEN_PI_FIXED_SLOT_RESUME": "1",
             "QWEN_PI_FIXED_SLOT_SESSION_ID": "public-60298-fixed-slot-corrected-root-v2",
             "QWEN_PI_FIXED_SLOT_BRANCH": "main",
-            "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256": "653c1d9c0d5cee198ded211d25bb1f834c097ab93de581eab30f6ded654450e9",
+            "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256": (
+                "653c1d9c0d5cee198ded211d25bb1f834"
+                "c097ab93de581eab30f6ded654450e9"
+            ),
             "QWEN_PI_FIXED_SLOT_PREFIX_SHA256": _token_digest(range(60_298)),
             "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": "http://127.0.0.1:8001",
         }
@@ -408,7 +548,8 @@ if (capture.prompt[0] !== 0 || capture.prompt[60297] !== 60297) process.exit(33)
 const contract = capture.kv_transfer_params.qwen_250k_cache;
 if (contract.mode !== "capture" || contract.manifest_sha256 !== null) process.exit(34);
 if (payload.kv_transfer_params !== undefined) process.exit(35);
-if (JSON.stringify(stopped).includes("private chat") || stopped.messages?.[0]?.content !== ".") process.exit(36);
+if (JSON.stringify(stopped).includes("private chat") ||
+    stopped.messages?.[0]?.content !== ".") process.exit(36);
 """
     environment = os.environ.copy()
     environment.update(
