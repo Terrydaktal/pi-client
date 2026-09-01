@@ -519,11 +519,70 @@ def tool_is_provably_read_only(tool_name: Any, arguments: Any) -> bool:
     )
 
 
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def authenticate_or_recover_publication(path: Path, data: bytes, mode: int) -> bool:
+    if not path.exists() and not path.is_symlink():
+        return False
+    before = owned_regular(path)
+    if stat.S_IMODE(before.st_mode) != mode or path.read_bytes() != data:
+        raise CompactionError(f"existing immutable publication differs: {path}")
+    after_read = owned_regular(path)
+    if (
+        before.st_dev != after_read.st_dev
+        or before.st_ino != after_read.st_ino
+        or before.st_size != after_read.st_size
+    ):
+        raise CompactionError(f"immutable publication changed while it was read: {path}")
+    if after_read.st_nlink == 1:
+        return True
+    if after_read.st_nlink != 2:
+        raise CompactionError(f"immutable publication has an unsafe link count: {path}")
+
+    temporary_pattern = re.compile(
+        rf"^\.{re.escape(path.name)}\.tmp-"
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-"
+        r"[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    )
+    candidates: list[Path] = []
+    for candidate in path.parent.iterdir():
+        if temporary_pattern.fullmatch(candidate.name) is None:
+            continue
+        metadata = candidate.lstat()
+        if (
+            stat.S_ISREG(metadata.st_mode)
+            and not candidate.is_symlink()
+            and metadata.st_uid == os.getuid()
+            and metadata.st_dev == after_read.st_dev
+            and metadata.st_ino == after_read.st_ino
+        ):
+            candidates.append(candidate)
+    if not candidates:
+        # A concurrent identical publisher may have completed its unlink while
+        # this process scanned the directory.
+        if owned_regular(path).st_nlink == 1:
+            return True
+        raise CompactionError(
+            f"interrupted immutable publication has no owned temporary link: {path}"
+        )
+    if len(candidates) != 1:
+        raise CompactionError(f"interrupted immutable publication has ambiguous links: {path}")
+    candidates[0].unlink(missing_ok=True)
+    fsync_directory(path.parent)
+    final = owned_regular(path)
+    if final.st_nlink != 1 or stat.S_IMODE(final.st_mode) != mode or path.read_bytes() != data:
+        raise CompactionError(f"recovered immutable publication differs: {path}")
+    return True
+
+
 def publish_create_only(path: Path, data: bytes, mode: int) -> None:
-    if path.exists() or path.is_symlink():
-        metadata = owned_regular(path)
-        if stat.S_IMODE(metadata.st_mode) != mode or path.read_bytes() != data:
-            raise CompactionError(f"existing immutable publication differs: {path}")
+    if authenticate_or_recover_publication(path, data, mode):
         return
     temporary = path.parent / f".{path.name}.tmp-{uuid.uuid4()}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -543,15 +602,19 @@ def publish_create_only(path: Path, data: bytes, mode: int) -> None:
         os.close(descriptor)
     try:
         os.link(temporary, path, follow_symlinks=False)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        fsync_directory(path.parent)
+    except FileExistsError:
+        temporary.unlink(missing_ok=True)
+        if authenticate_or_recover_publication(path, data, mode):
+            return
+        raise
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
     temporary.unlink()
+    fsync_directory(path.parent)
+    if not authenticate_or_recover_publication(path, data, mode):
+        raise CompactionError(f"immutable publication disappeared after commit: {path}")
 
 
 def ensure_owned_directory(path: Path) -> None:

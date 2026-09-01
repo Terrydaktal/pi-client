@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +78,80 @@ def test_snapshot_bootstrap_dry_run_exposes_bounded_stage_geometry() -> None:
 
     assert result.returncode == 0, result.stderr
     assert "snapshot staging: 8258-token root + 8240-token increments" in result.stdout
+
+
+def test_running_launcher_uses_a_sealed_source_after_project_file_changes(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    shutil.copytree(ROOT / "scripts", project / "scripts")
+    shutil.copytree(ROOT / "integrations", project / "integrations")
+    launcher = project / "scripts/pi-remote-qwen"
+    home = tmp_path / "home"
+    transcript = home / (
+        "sessions/2026-09-01T00-00-00-000Z_01234567-89ab-cdef-0123-456789abcdef.jsonl"
+    )
+    _snapshot_transcript(transcript)
+
+    fake_bin = home / "fake-bin"
+    fake_bin.mkdir(parents=True)
+    marker = tmp_path / "ssh-entered"
+    release = tmp_path / "release-ssh"
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        "#!/bin/sh\n"
+        ': > "$SEAL_TEST_MARKER"\n'
+        'while [ ! -e "$SEAL_TEST_RELEASE" ]; do sleep 0.01; done\n'
+        "exit 17\n",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+    fake_pi = home / "fake-pi"
+    fake_pi.write_text(
+        '#!/bin/sh\nif [ "${1-}" = --version ]; then printf "%s\\n" 0.84.2; fi\n',
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+    pi_link = home / ".local/bin/pi"
+    pi_link.parent.mkdir(parents=True)
+    pi_link.symlink_to(fake_pi)
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{environment['PATH']}",
+            "SEAL_TEST_MARKER": str(marker),
+            "SEAL_TEST_RELEASE": str(release),
+        }
+    )
+
+    process = subprocess.Popen(
+        [
+            str(launcher),
+            "--no-install",
+            "--live62",
+            "--snapshot-bootstrap",
+            "--snapshot-session-id",
+            "pi-sealed-source-test",
+            "--session",
+            str(transcript),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+    )
+    deadline = time.monotonic() + 10
+    while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists(), process.communicate(timeout=1)
+
+    launcher.write_text("this is deliberately invalid shell syntax (\n", encoding="utf-8")
+    release.touch()
+    stdout, stderr = process.communicate(timeout=10)
+
+    assert process.returncode == 17, (stdout, stderr)
+    assert "syntax error" not in stderr
 
 
 def test_short_root_receipts_and_authenticated_head_use_the_transaction_contract() -> None:
@@ -476,7 +551,99 @@ def test_modern_explicit_snapshot_uses_pinned_replay_only_contract() -> None:
         "snapshot_contract_auto == 1 || 10#$snapshot_replay_prefix_tokens < "
         "10#$snapshot_tokens" in launcher
     )
-    assert "snapshot_contract_auto == 1 && snapshot_active_pointer == 0" in launcher
+    assert "elif ((snapshot_contract_auto == 1 && snapshot_active_pointer == 0)); then" in launcher
+    assert "Interactive active-pointer chats deliberately remain ordinary" in launcher
+    assert "flush_latest_snapshot_head commits one" in launcher
+    assert "fixed-slot snapshot %s enabled" in launcher
+    assert "reject_active_pointer_branch_alias" in launcher
+    assert "explicit snapshot branch aliases an active production chat" in launcher
+    assert launcher.index("select_snapshot_contract_for_session\n") < launcher.index(
+        "reject_active_pointer_branch_alias\n"
+    )
     assert '"QWEN_PI_FIXED_SLOT_MANIFEST_SHA256=$snapshot_manifest_sha256"' in launcher
     assert '"QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS=$snapshot_resume_prefix_tokens"' in launcher
     assert "Legacy heads" in launcher
+
+
+def test_snapshot_mode_truth_table_keeps_active_pointer_turns_resident() -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+    start = launcher.index("\tsnapshot_pi_mode=resume\n")
+    end = launcher.index("\tpi_environment+=(\n", start)
+    mode_fragment = launcher[start:end]
+    cases = (
+        (0, 1, 1, "resume"),
+        (0, 1, 0, "resume_checkpoint"),
+        (0, 0, 0, "resume"),
+        (1, 1, 1, "capture_checkpoint"),
+    )
+
+    for capture, automatic, active_pointer, expected in cases:
+        program = (
+            "set -euo pipefail\n"
+            f"snapshot_capture={capture}\n"
+            f"snapshot_contract_auto={automatic}\n"
+            f"snapshot_active_pointer={active_pointer}\n"
+            f"{mode_fragment}"
+            'printf "%s\\n" "$snapshot_pi_mode"\n'
+        )
+        result = subprocess.run(
+            ["bash", "-c", program],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
+def test_explicit_snapshot_cannot_alias_an_active_pointer_branch(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    transcript = tmp_path / ("2026-09-01T00-00-00-000Z_11111111-2222-3333-4444-555555555555.jsonl")
+    transcript.write_text(
+        "".join(
+            json.dumps(record, separators=(",", ":")) + "\n"
+            for record in (
+                {
+                    "type": "session",
+                    "id": "11111111-2222-3333-4444-555555555555",
+                },
+                {"type": "message", "message": {"usage": {"input": 186_294}}},
+            )
+        ),
+        encoding="utf-8",
+    )
+    pointer_root = home / ".local/state/qwen-r9700/pi-remote/active-chats"
+    pointer_root.mkdir(parents=True, mode=0o700)
+    pointer_root.chmod(0o700)
+    pointer = pointer_root / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json"
+    pointer.write_text(
+        json.dumps(
+            {
+                "schema": "urn:qwen-r9700:active-chat-pointer:v1",
+                "snapshot": {"session_id": "production-owner", "branch": "main"},
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    pointer.chmod(0o600)
+
+    result = _launcher(
+        home,
+        "--live62",
+        "--snapshot-session-id",
+        "production-owner",
+        "--snapshot-branch",
+        "main",
+        "--snapshot-manifest-sha256",
+        "a" * 64,
+        "--snapshot-prompt-abi",
+        "searchtool-v1",
+        "--session",
+        str(transcript),
+    )
+
+    assert result.returncode == 2
+    assert "explicit snapshot branch aliases an active production chat" in result.stderr
+    assert "checking pi-user@backend.example.invalid" not in result.stderr

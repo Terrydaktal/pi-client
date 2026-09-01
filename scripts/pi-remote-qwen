@@ -1,5 +1,68 @@
 #!/usr/bin/env bash
 
+# Bash parses a script incrementally. Updating this launcher while an older
+# invocation is still supervising Pi can otherwise make that process consume a
+# mixture of the old and new file at shutdown. Read a stable copy once into a
+# sealed anonymous memfd and execute from that before doing any work. This
+# leaves stdin attached to the user's terminal and creates no launcher copies
+# that need garbage collection.
+launcher_original_script=${QWEN_PI_REMOTE_ORIGINAL_SCRIPT:-}
+if [[ ${QWEN_PI_REMOTE_SOURCE_SEALED:-0} != 1 ]]; then
+	launcher_source=$(readlink -e -- "${BASH_SOURCE[0]}") || {
+		printf 'pi-remote-qwen: cannot resolve its launcher source\n' >&2
+		exit 2
+	}
+	exec /usr/bin/python3 -c '
+import fcntl
+import os
+import sys
+
+source_path = sys.argv[1]
+source_fd = os.open(source_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+before = os.fstat(source_fd)
+chunks = []
+while True:
+    chunk = os.read(source_fd, 1024 * 1024)
+    if not chunk:
+        break
+    chunks.append(chunk)
+after = os.fstat(source_fd)
+os.close(source_fd)
+identity = lambda value: (
+    value.st_dev,
+    value.st_ino,
+    value.st_size,
+    value.st_mtime_ns,
+    value.st_ctime_ns,
+)
+source = b"".join(chunks)
+if identity(before) != identity(after) or len(source) != before.st_size:
+    raise SystemExit(
+        "pi-remote-qwen: launcher changed while it was being sealed; rerun the command"
+    )
+sealed_fd = os.memfd_create("pi-remote-qwen", os.MFD_ALLOW_SEALING)
+offset = 0
+while offset < len(source):
+    offset += os.write(sealed_fd, source[offset:])
+os.lseek(sealed_fd, 0, os.SEEK_SET)
+fcntl.fcntl(
+    sealed_fd,
+    fcntl.F_ADD_SEALS,
+    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE,
+)
+os.set_inheritable(sealed_fd, True)
+environment = os.environ.copy()
+environment["QWEN_PI_REMOTE_SOURCE_SEALED"] = "1"
+environment["QWEN_PI_REMOTE_ORIGINAL_SCRIPT"] = source_path
+os.execve(
+    "/usr/bin/bash",
+    ["/usr/bin/bash", f"/proc/self/fd/{sealed_fd}", *sys.argv[2:]],
+    environment,
+)
+' "$launcher_source" "$@"
+fi
+unset QWEN_PI_REMOTE_SOURCE_SEALED QWEN_PI_REMOTE_ORIGINAL_SCRIPT
+
 set -euo pipefail
 
 readonly PI_VERSION='0.84.2'
@@ -26,7 +89,7 @@ readonly SNAPSHOT_STAGE_INCREMENT_TOKENS='8240'
 # must use a new transaction namespace or an explicit audited migration; changing
 # these constants in place would strand or silently reinterpret durable journals.
 readonly SNAPSHOT_STAGE_CONTROLLER_SHA256='c08c601843a9222e94c341c8779fbcef3dfe409d8dd3f2cfc1f7b086c73a23e0'
-readonly SNAPSHOT_HEAD_ADVANCE_SHA256='645d08da1ca37b2b5ccaa079b7c24bcce897e0a78df34dfd366508bcb92a7024'
+readonly SNAPSHOT_HEAD_ADVANCE_SHA256='ac9c39822977401de8a22863ecb7bb2df97a856eeb0d5c8a4e9cb1e00ce023e6'
 readonly SNAPSHOT_VERIFY_SHA256='7cfb601b77b4a185ac0000457a0a60c628397281d37dea707fb427aafc45d3dc'
 # LIVE62_V14_* remains the transaction-ABI field name for backward-compatible
 # launcher plumbing. Its value is the currently promoted live62 lane, which
@@ -389,7 +452,7 @@ profile_context() {
 	esac
 }
 
-script_path=${BASH_SOURCE[0]}
+script_path=${launcher_original_script:-${BASH_SOURCE[0]:-$0}}
 while [[ -L $script_path ]]; do
 	script_dir=$(cd -- "$(dirname -- "$script_path")" && pwd -P)
 	script_path=$(readlink -- "$script_path")
@@ -2106,7 +2169,7 @@ resolve_active_chat_pointer() {
 	snapshot_branch=$pointer_branch
 	snapshot_manifest_sha256=$pointer_manifest
 	snapshot_active_pointer=1
-	printf 'selected atomic active-chat pointer: %s -> %s/%s/%s (%s)\n' \
+	printf 'selected atomic active-chat pointer: %s -> %s/%s anchor=%s (%s)\n' \
 		"$active_path" "$snapshot_session_id" "$snapshot_branch" \
 		"$snapshot_manifest_sha256" "$snapshot_prompt_abi" >&2
 }
@@ -2135,6 +2198,76 @@ select_snapshot_contract_for_session() {
 	snapshot_manifest_sha256=''
 	printf 'selecting chat-specific snapshot branch %s/%s (prompt ABI %s)\n' \
 		"$snapshot_session_id" "$snapshot_branch" "$snapshot_prompt_abi" >&2
+}
+
+reject_active_pointer_branch_alias() {
+	((snapshot_resume == 1 && snapshot_active_pointer == 0)) || return 0
+	local pointer_root="$state_root/active-chats" collision_status
+	[[ -e $pointer_root || -L $pointer_root ]] || return 0
+	set +e
+	PYTHONDONTWRITEBYTECODE=1 python3 - "$pointer_root" "$snapshot_session_id" \
+		"$snapshot_branch" <<'PY'
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+root = Path(sys.argv[1])
+session_id, branch = sys.argv[2:]
+metadata = os.lstat(root)
+if (
+    not stat.S_ISDIR(metadata.st_mode)
+    or metadata.st_uid != os.getuid()
+    or stat.S_IMODE(metadata.st_mode) != 0o700
+):
+    raise SystemExit(2)
+for entry in os.scandir(root):
+    path = Path(entry.path)
+    if entry.name == ".switch.lock":
+        continue
+    if not entry.name.endswith(".json") or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+        raise SystemExit(2)
+    before = os.lstat(path)
+    if (
+        before.st_uid != os.getuid()
+        or before.st_nlink != 1
+        or stat.S_IMODE(before.st_mode) != 0o600
+        or not 1 <= before.st_size <= 4 * 1024 * 1024
+    ):
+        raise SystemExit(2)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise SystemExit(2)
+    after = os.lstat(path)
+    if (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ):
+        raise SystemExit(2)
+    snapshot = value.get("snapshot") if isinstance(value, dict) else None
+    if not isinstance(snapshot, dict):
+        raise SystemExit(2)
+    if snapshot.get("session_id") == session_id and snapshot.get("branch") == branch:
+        raise SystemExit(1)
+PY
+	collision_status=$?
+	set -e
+	((collision_status == 0)) ||
+		die 'explicit snapshot branch aliases an active production chat; use its active-chat pointer or an isolated qualification branch'
 }
 
 configure_tool_turn_rehydration() {
@@ -2291,6 +2424,7 @@ resolve_session_reference
 resolve_active_chat_pointer
 validate_snapshot_session_reference
 select_snapshot_contract_for_session
+reject_active_pointer_branch_alias
 configure_tool_turn_rehydration
 prepare_snapshot_bootstrap_clone
 prepare_snapshot_exit_flush
@@ -3051,11 +3185,21 @@ fi
 if ((snapshot_resume == 1 && snapshot_capture == 0)); then
 	snapshot_manifest_record=''
 	snapshot_manifest_request=$snapshot_manifest_sha256
-	[[ -n $snapshot_manifest_request ]] || snapshot_manifest_request='AUTO'
+	snapshot_manifest_match=exact
+	if [[ -z $snapshot_manifest_request ]]; then
+		snapshot_manifest_request='AUTO'
+		snapshot_manifest_match=auto
+	elif ((snapshot_active_pointer == 1)); then
+		# The immutable pointer binds the compacted transcript to its first
+		# deeply authenticated snapshot. Normal turns subsequently grow the
+		# same branch, so the pointer manifest is an ancestry anchor rather than
+		# a permanently frozen branch head.
+		snapshot_manifest_match=descendant
+	fi
 	if ! snapshot_manifest_record=$(
 		ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
 			"$snapshot_auth_root" "$snapshot_session_id" "$snapshot_branch" \
-			"$snapshot_manifest_request" <<'REMOTE_SNAPSHOT_MANIFEST'
+			"$snapshot_manifest_request" "$snapshot_manifest_match" <<'REMOTE_SNAPSHOT_MANIFEST'
 set -euo pipefail
 python3 - "$@" <<'PY'
 from __future__ import annotations
@@ -3102,10 +3246,14 @@ def owned_file(path: Path, mode: int, maximum_size: int) -> dict[str, object]:
     return value
 
 
-if len(sys.argv) != 5:
+if len(sys.argv) != 6:
     fail("internal snapshot manifest verifier argument mismatch")
 root = Path(sys.argv[1])
-session_id, branch, requested_manifest = sys.argv[2:]
+session_id, branch, requested_manifest, manifest_match = sys.argv[2:]
+if manifest_match not in {"auto", "descendant", "exact"}:
+    fail("snapshot manifest match mode is invalid")
+if (requested_manifest == "AUTO") != (manifest_match == "auto"):
+    fail("snapshot manifest request and match mode disagree")
 if requested_manifest != "AUTO" and (
     len(requested_manifest) != 64
     or any(character not in "0123456789abcdef" for character in requested_manifest)
@@ -3146,7 +3294,7 @@ if not isinstance(selected_manifest, str) or len(selected_manifest) != 64:
     fail("snapshot branch head manifest digest is invalid")
 if any(character not in "0123456789abcdef" for character in selected_manifest):
     fail("snapshot branch head manifest digest is invalid")
-if requested_manifest != "AUTO" and selected_manifest != requested_manifest:
+if manifest_match == "exact" and selected_manifest != requested_manifest:
     fail("snapshot branch head does not select the requested manifest")
 
 manifest_path = manifests / f"{selected_manifest}.json"
@@ -3163,6 +3311,50 @@ if manifest.get("schema") != "urn:qwen-r9700:cache-generation:p8:v1":
     fail("snapshot manifest schema is invalid")
 if manifest.get("session") != {"branch": branch, "session_id": session_id}:
     fail("snapshot manifest session or branch differs")
+if manifest_match == "descendant":
+    cursor_digest = selected_manifest
+    cursor = manifest
+    seen: set[str] = set()
+    while cursor_digest != requested_manifest:
+        if cursor_digest in seen:
+            fail("snapshot manifest ancestry contains a cycle")
+        seen.add(cursor_digest)
+        parent_digest = cursor.get("parent_manifest_sha256")
+        if (
+            not isinstance(parent_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", parent_digest) is None
+        ):
+            fail("snapshot branch head is not a descendant of the active-pointer anchor")
+        parent = owned_file(manifests / f"{parent_digest}.json", 0o400, 2 * 1024 * 1024)
+        parent_claimed = parent.get("manifest_sha256")
+        parent_unsigned = dict(parent)
+        parent_unsigned.pop("manifest_sha256", None)
+        parent_actual = hashlib.sha256(
+            json.dumps(
+                parent_unsigned,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        if parent_claimed != parent_digest or parent_actual != parent_digest:
+            fail("snapshot ancestor manifest self-authentication failed")
+        if parent.get("schema") != "urn:qwen-r9700:cache-generation:p8:v1":
+            fail("snapshot ancestor manifest schema is invalid")
+        if parent.get("session") != {"branch": branch, "session_id": session_id}:
+            fail("snapshot ancestor manifest session or branch differs")
+        cursor_generation = cursor.get("generation")
+        parent_generation = parent.get("generation")
+        if (
+            not isinstance(cursor_generation, int)
+            or isinstance(cursor_generation, bool)
+            or not isinstance(parent_generation, int)
+            or isinstance(parent_generation, bool)
+            or parent_generation != cursor_generation - 1
+        ):
+            fail("snapshot manifest ancestry generation is not contiguous")
+        cursor_digest = parent_digest
+        cursor = parent
 request = manifest.get("request")
 if not isinstance(request, dict):
     fail("snapshot manifest request is invalid")
@@ -3706,6 +3898,13 @@ if ((snapshot_resume == 1)); then
 	if ((snapshot_capture == 1)); then
 		snapshot_pi_mode=capture_checkpoint
 	elif ((snapshot_contract_auto == 1 && snapshot_active_pointer == 0)); then
+		# Explicit auto-selected snapshot transactions advance their branch on this
+		# request.  Interactive active-pointer chats deliberately remain ordinary
+		# authenticated resumes: the same-process all-69 continuation can then carry
+		# the just-generated assistant state into the next tool turn without waiting
+		# for a disk generation to publish.  flush_latest_snapshot_head commits one
+		# final resume_checkpoint transaction on clean exit/Ctrl-C; an interrupted
+		# flush leaves the old head current and the next launch fills only its suffix.
 		snapshot_pi_mode=resume_checkpoint
 	fi
 	pi_environment+=(
@@ -3747,8 +3946,9 @@ if ((snapshot_resume == 1)); then
 				"QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS=$snapshot_resume_prefix_tokens"
 			)
 		fi
-		printf 'fixed-slot snapshot resume enabled for %s/%s/%s\n' \
-			"$snapshot_session_id" "$snapshot_branch" "$snapshot_manifest_sha256" >&2
+		printf 'fixed-slot snapshot %s enabled for %s/%s/%s\n' \
+			"$snapshot_pi_mode" "$snapshot_session_id" "$snapshot_branch" \
+			"$snapshot_manifest_sha256" >&2
 	fi
 fi
 

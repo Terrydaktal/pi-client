@@ -459,6 +459,9 @@ def test_live_content_addressed_tool_result_is_exactly_rehydratable(tmp_path: Pa
     archive_path = archive_directory / f"{digest}.txt"
     archive_path.write_text(payload, encoding="utf-8")
     archive_path.chmod(0o400)
+    interrupted = archive_directory / (f".{digest}.8123.123e4567-e89b-42d3-a456-426614174000.tmp")
+    os.link(archive_path, interrupted)
+    assert archive_path.stat().st_nlink == 2
 
     harness = f"""
 import extension from {json.dumps(REHYDRATE.as_uri())};
@@ -490,6 +493,29 @@ if (result.details.archiveSchema !== "qwen-pi-live-tool-result-v1") process.exit
     )
 
     assert result.returncode == 0, result.stderr
+    assert not interrupted.exists()
+    assert archive_path.stat().st_nlink == 1
+
+
+def test_compactor_recovers_an_interrupted_create_only_publication(tmp_path: Path) -> None:
+    namespace = runpy.run_path(str(COMPACTOR))
+    publish = namespace["publish_create_only"]
+    directory = tmp_path / "publication"
+    directory.mkdir(mode=0o700)
+    target = directory / f"{'a' * 64}.json"
+    temporary = directory / (f".{target.name}.tmp-123e4567-e89b-42d3-a456-426614174000")
+    payload = b'{"status":"durable"}\n'
+    temporary.write_bytes(payload)
+    temporary.chmod(0o400)
+    os.link(temporary, target)
+    assert target.stat().st_nlink == 2
+
+    publish(target, payload, 0o400)
+
+    assert not temporary.exists()
+    assert target.read_bytes() == payload
+    assert target.stat().st_nlink == 1
+    assert stat.S_IMODE(target.stat().st_mode) == 0o400
 
 
 def test_compacted_session_clone_is_exact_isolated_and_rehydratable(tmp_path: Path) -> None:
@@ -553,6 +579,11 @@ def test_compacted_session_clone_is_exact_isolated_and_rehydratable(tmp_path: Pa
     assert stat.S_IMODE(clone_archive.stat().st_mode) == 0o400
 
     digest = clone_manifest["archives"][0]["archive_sha256"]
+    interrupted_archive = clone_archive.parent / (
+        f".{digest}.json.tmp-123e4567-e89b-42d3-a456-426614174000"
+    )
+    os.link(clone_archive, interrupted_archive)
+    assert clone_archive.stat().st_nlink == 2
     harness = f"""
 import extension from {json.dumps(REHYDRATE.as_uri())};
 let definition;
@@ -575,6 +606,8 @@ if (!result.content[0].text.includes("pytest: 45 passed")) process.exit(30);
         env=environment,
     )
     assert rehydrated.returncode == 0, rehydrated.stderr
+    assert not interrupted_archive.exists()
+    assert clone_archive.stat().st_nlink == 1
 
     collision = run_compactor(
         "--session",

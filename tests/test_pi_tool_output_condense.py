@@ -36,7 +36,7 @@ def test_tool_result_condensation_lifecycle(tmp_path: Path) -> None:
     extension_url = EXTENSION.as_uri()
     harness = f"""
 import {{ createHash }} from "node:crypto";
-import {{ chmodSync, existsSync, readFileSync, statSync, writeFileSync }} from "node:fs";
+import {{ chmodSync, existsSync, linkSync, readFileSync, statSync, writeFileSync }} from "node:fs";
 import condense, {{ DEFAULT_MAX_CONTEXT_BYTES }} from {json.dumps(extension_url)};
 
 let now = 1000;
@@ -124,6 +124,12 @@ if (!summary.includes(`qwen_rehydrate_tool_turn({{"sha256":"${{retainedSha}}"}})
   process.exit(31);
 }}
 
+const interruptedLink = retained.replace(
+  `${{retainedSha}}.txt`,
+  `.${{retainedSha}}.999.123e4567-e89b-42d3-a456-426614174000.tmp`,
+);
+linkSync(retained, interruptedLink);
+if (statSync(retained).nlink !== 2) process.exit(35);
 await handlers.get("tool_execution_start")({{ toolCallId: "large-again" }});
 const duplicateLarge = await handlers.get("tool_result")({{
   toolName: "bash",
@@ -134,6 +140,7 @@ const duplicateLarge = await handlers.get("tool_result")({{
   isError: false,
 }});
 if (duplicateLarge.details.fullOutputPath !== retained) process.exit(32);
+if (existsSync(interruptedLink) || statSync(retained).nlink !== 1) process.exit(36);
 
 const piRetained = {json.dumps(str(tmp_path / "pi-retained.log"))};
 const original = Array.from({{ length: 2500 }}, (_, index) =>
@@ -171,6 +178,14 @@ if (await handlers.get("tool_result")(image) !== undefined) process.exit(26);
 
 await handlers.get("agent_settled")();
 await handlers.get("session_shutdown")();
+if (!existsSync(retained) || readFileSync(retained, "utf8") !== fullText) process.exit(37);
+if (statSync(retained).nlink !== 1 || (statSync(retained).mode & 0o777) !== 0o400) {{
+  process.exit(38);
+}}
+if (!existsSync(piArchive) || readFileSync(piArchive, "utf8") !== original) process.exit(39);
+if (statSync(piArchive).nlink !== 1 || (statSync(piArchive).mode & 0o777) !== 0o400) {{
+  process.exit(40);
+}}
 """
     environment = dict(os.environ)
     environment["QWEN_PI_TOOL_RESULT_DIR"] = str(tmp_path / "retained")

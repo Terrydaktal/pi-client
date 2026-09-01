@@ -1,5 +1,15 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	fsyncSync,
+	lstatSync,
+	openSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -22,6 +32,15 @@ function sha256(data) {
 	return createHash("sha256").update(data).digest("hex");
 }
 
+function fsyncDirectory(path) {
+	const descriptor = openSync(path, "r");
+	try {
+		fsyncSync(descriptor);
+	} finally {
+		closeSync(descriptor);
+	}
+}
+
 function requireOwnedPath(path, kind, mode) {
 	const metadata = lstatSync(path);
 	const owned = typeof process.getuid !== "function" || metadata.uid === process.getuid();
@@ -39,6 +58,57 @@ function requireOwnedPath(path, kind, mode) {
 		throw new Error(`archived tool-turn ${kind} path is not canonical: ${path}`);
 	}
 	return metadata;
+}
+
+function recoverInterruptedArchive(path, prefixDirectory, digest, kind) {
+	const before = lstatSync(path);
+	const owned = typeof process.getuid !== "function" || before.uid === process.getuid();
+	if (
+		!owned ||
+		!before.isFile() ||
+		before.isSymbolicLink() ||
+		(before.mode & 0o777) !== 0o400 ||
+		before.nlink !== 2
+	) {
+		return;
+	}
+	const data = readFileSync(path);
+	const afterRead = lstatSync(path);
+	if (afterRead.nlink === 1) return;
+	if (
+		before.dev !== afterRead.dev ||
+		before.ino !== afterRead.ino ||
+		before.size !== afterRead.size ||
+		afterRead.nlink !== 2 ||
+		sha256(data) !== digest
+	) {
+		throw new Error(`interrupted archived tool-turn changed while it was authenticated: ${path}`);
+	}
+	const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+	const temporaryPattern =
+		kind === "live"
+			? new RegExp(`^\\.${digest}\\.[1-9][0-9]*\\.${uuid}\\.tmp$`)
+			: new RegExp(`^\\.${digest}\\.json\\.tmp-${uuid}$`);
+	const candidates = [];
+	for (const entry of readdirSync(prefixDirectory, { withFileTypes: true })) {
+		if (!entry.isFile() || !temporaryPattern.test(entry.name)) continue;
+		const candidate = join(prefixDirectory, entry.name);
+		const metadata = lstatSync(candidate);
+		if (metadata.dev === before.dev && metadata.ino === before.ino) candidates.push(candidate);
+	}
+	if (candidates.length === 0) {
+		// A concurrent publisher may have completed the unlink after our read.
+		return;
+	}
+	if (candidates.length !== 1) {
+		throw new Error(`interrupted archived tool-turn has ambiguous temporary links: ${path}`);
+	}
+	try {
+		unlinkSync(candidates[0]);
+	} catch (error) {
+		if (error?.code !== "ENOENT") throw error;
+	}
+	fsyncDirectory(prefixDirectory);
 }
 
 function configuredRoot(environmentName, fallback) {
@@ -70,6 +140,7 @@ function archiveRecord(digest) {
 		if (!existsSync(path)) continue;
 		requireOwnedPath(algorithmDirectory, "directory", 0o700);
 		requireOwnedPath(prefixDirectory, "directory", 0o700);
+		recoverInterruptedArchive(path, prefixDirectory, digest, kind);
 		requireOwnedPath(path, "file", 0o400);
 		return { kind, path };
 	}

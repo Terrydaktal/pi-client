@@ -8,6 +8,7 @@ import {
     mkdirSync,
     openSync,
     readFileSync,
+    readdirSync,
     unlinkSync,
     writeFileSync,
 } from "node:fs";
@@ -105,6 +106,62 @@ function authenticateArchive(path, digest, bytes) {
     if (observed !== digest) throw new Error(`tool-result archive SHA-256 mismatch: ${path}`);
 }
 
+function recoverInterruptedArchive(path, digest, bytes, prefixDirectory) {
+    const before = lstatSync(path);
+    if (
+        !before.isFile() ||
+        before.isSymbolicLink() ||
+        before.nlink !== 2 ||
+        (typeof process.getuid === "function" && before.uid !== process.getuid()) ||
+        (before.mode & 0o777) !== 0o400 ||
+        before.size !== bytes
+    ) {
+        throw new Error(`tool-result archive protected identity differs: ${path}`);
+    }
+    const data = readFileSync(path);
+    const afterRead = lstatSync(path);
+    if (afterRead.nlink === 1) {
+        authenticateArchive(path, digest, bytes);
+        return;
+    }
+    if (
+        before.dev !== afterRead.dev ||
+        before.ino !== afterRead.ino ||
+        before.size !== afterRead.size ||
+        afterRead.nlink !== 2 ||
+        sha256(data) !== digest
+    ) {
+        throw new Error(`interrupted tool-result archive changed while it was authenticated: ${path}`);
+    }
+
+    const temporaryPattern = new RegExp(
+        `^\\.${digest}\\.[1-9][0-9]*\\.[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.tmp$`,
+    );
+    const candidates = [];
+    for (const entry of readdirSync(prefixDirectory, { withFileTypes: true })) {
+        if (!entry.isFile() || !temporaryPattern.test(entry.name)) continue;
+        const candidate = join(prefixDirectory, entry.name);
+        const metadata = lstatSync(candidate);
+        if (metadata.dev === before.dev && metadata.ino === before.ino) candidates.push(candidate);
+    }
+    if (candidates.length === 0) {
+        // The original publisher may have removed its temporary link between
+        // our directory scan and this check.
+        authenticateArchive(path, digest, bytes);
+        return;
+    }
+    if (candidates.length !== 1) {
+        throw new Error(`interrupted tool-result archive has ambiguous temporary links: ${path}`);
+    }
+    try {
+        unlinkSync(candidates[0]);
+    } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+    }
+    fsyncDirectory(prefixDirectory);
+    authenticateArchive(path, digest, bytes);
+}
+
 function retainText(text) {
     const data = Buffer.from(text, "utf8");
     const digest = sha256(data);
@@ -119,7 +176,10 @@ function retainText(text) {
         authenticateArchive(path, digest, data.length);
         return { bytes: data.length, path, sha256: digest };
     } catch (error) {
-        if (error?.code !== "ENOENT") throw error;
+        if (error?.code !== "ENOENT") {
+            recoverInterruptedArchive(path, digest, data.length, prefixDirectory);
+            return { bytes: data.length, path, sha256: digest };
+        }
     }
 
     const temporary = join(prefixDirectory, `.${digest}.${process.pid}.${randomUUID()}.tmp`);
