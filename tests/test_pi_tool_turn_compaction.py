@@ -8,6 +8,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPACTOR = ROOT / "scripts" / "pi-compact-tool-turns"
 REHYDRATE = ROOT / "integrations" / "pi" / "qwen-tool-turn-rehydrate.mjs"
@@ -215,6 +217,7 @@ def test_compactor_is_transactional_reversible_and_conservative(tmp_path: Path) 
     ]
 
     assert source.read_bytes() == original_bytes
+
     assert compacted_entries[0]["id"] == new_session_id
     assert len(compacted_entries) == len(original_entries)
     assert compacted_entries[11] == original_entries[11]
@@ -293,8 +296,72 @@ def test_compactor_is_transactional_reversible_and_conservative(tmp_path: Path) 
         "0",
     )
     assert collision.returncode != 0
-    assert "already exists" in collision.stderr
+    assert "existing immutable publication differs" in collision.stderr
     assert source.read_bytes() == original_bytes
+
+
+def test_interrupted_publication_resumes_from_immutable_intent_and_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path.chmod(0o700)
+    source = tmp_path / f"source_{uuid.uuid4()}.jsonl"
+    fixture_transcript(source)
+    output_root = tmp_path / "interrupted-create-only"
+    session_id = str(uuid.uuid4())
+    namespace = runpy.run_path(str(COMPACTOR))
+    arguments = namespace["parser"]().parse_args(
+        [
+            "--session",
+            str(source),
+            "--output-root",
+            str(output_root),
+            "--session-id",
+            session_id,
+            "--preserve-recent-user-turns",
+            "1",
+            "--preserve-recent-entries",
+            "0",
+        ]
+    )
+    original_publish = namespace["publish_create_only"]
+
+    def interrupt_before_transcript(path: Path, data: bytes, mode: int) -> None:
+        if path.parent.name == "session" and path.suffix == ".jsonl":
+            raise KeyboardInterrupt("injected Ctrl-C before transcript publication")
+        original_publish(path, data, mode)
+
+    monkeypatch.setitem(
+        namespace["execute"].__globals__, "publish_create_only", interrupt_before_transcript
+    )
+    with pytest.raises(KeyboardInterrupt, match="injected Ctrl-C"):
+        namespace["execute"](arguments)
+
+    intent = output_root / "transaction-intent.json"
+    manifest = output_root / "manifest.json"
+    assert intent.is_file() and stat.S_IMODE(intent.stat().st_mode) == 0o400
+    assert manifest.is_file() and stat.S_IMODE(manifest.stat().st_mode) == 0o600
+    assert list((output_root / "session").glob("*.jsonl")) == []
+
+    recovered = run_compactor(
+        "--session",
+        str(source),
+        "--output-root",
+        str(output_root),
+        "--session-id",
+        session_id,
+        "--preserve-recent-user-turns",
+        "1",
+        "--preserve-recent-entries",
+        "0",
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    recovered_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+    transcript = Path(recovered_manifest["compacted_session"]["path"])
+    assert transcript.is_file()
+    assert (
+        hashlib.sha256(transcript.read_bytes()).hexdigest()
+        == recovered_manifest["compacted_session"]["sha256"]
+    )
 
 
 def test_rehydration_is_digest_bound_bounded_and_labels_untrusted_data(tmp_path: Path) -> None:
@@ -517,7 +584,7 @@ if (!result.content[0].text.includes("pytest: 45 passed")) process.exit(30);
         "--clone-session",
     )
     assert collision.returncode != 0
-    assert "already exists" in collision.stderr
+    assert "existing immutable publication differs" in collision.stderr
 
     wrong_root = tmp_path / "wrong-id-create-only"
     wrong_id = run_compactor(
@@ -545,6 +612,8 @@ def test_launcher_authenticates_compacted_archive_before_loading_rehydration() -
     assert "configure_tool_turn_rehydration" in launcher
     assert "QWEN_PI_TOOL_TURN_ARCHIVE_ROOT=$tool_turn_archive_root" in launcher
     assert '--extension "$tool_turn_rehydrate_extension"' in launcher
+    assert '"QWEN_PI_TOOL_RESULT_DIR=$live_tool_result_root"' in launcher
+    assert 'snapshot_prompt_abi == "$TOOL_ARCHIVE_PROMPT_ABI"' in launcher
     assert '"qwen-pi-tool-turn-compaction-v1"' in launcher
     assert "original_transcript_unchanged == true" in launcher
     assert "immutable_prefix_allow_append_only_jsonl_tail" in launcher
@@ -560,6 +629,7 @@ def test_launcher_authenticates_compacted_archive_before_loading_rehydration() -
     assert "observed !== digest" in extension
     assert "UNTRUSTED ${archive.label.toUpperCase()} TOOL DATA" in extension
     assert "QWEN_PI_TOOL_RESULT_DIR" in extension
+    assert "DEFAULT_LIVE_ARCHIVE_ROOT" in extension
 
 
 def test_compactor_help_has_required_manual_sections() -> None:
@@ -620,6 +690,7 @@ def test_historical_extraction_keeps_tracebacks_whole_and_is_tool_aware() -> Non
             '  File "build.py", line 7, in <module>',
             "    compile_kernel()",
             "RuntimeError: kernel failed",
+            f"    exact-detail-{'z' * 320}",
             "",
             "pytest: 81 passed, 2 skipped in 1.42s",
             "median latency 83.4 ms throughput 60.2 tok/s",
@@ -637,6 +708,7 @@ def test_historical_extraction_keeps_tracebacks_whole_and_is_tool_aware() -> Non
         '  File "build.py", line 7, in <module>',
         "    compile_kernel()",
         "RuntimeError: kernel failed",
+        f"    exact-detail-{'z' * 320}",
     ]
     signals = extract_signals(output)
     assert any("81 passed" in line["text"] for line in signals["tests"])

@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 const ARCHIVE_ROOT_ENV = "QWEN_PI_TOOL_TURN_ARCHIVE_ROOT";
 const LIVE_ARCHIVE_ROOT_ENV = "QWEN_PI_TOOL_RESULT_DIR";
 const ARCHIVE_SCHEMA = "qwen-pi-archived-tool-turn-v1";
 const LIVE_ARCHIVE_SCHEMA = "qwen-pi-live-tool-result-v1";
+const DEFAULT_LIVE_ARCHIVE_ROOT = join(
+	process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
+	"qwen-r9700",
+	"pi-tool-results",
+);
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 const DEFAULT_MAX_LINES = 80;
 const MAX_LINES = 200;
@@ -35,8 +41,8 @@ function requireOwnedPath(path, kind, mode) {
 	return metadata;
 }
 
-function configuredRoot(environmentName) {
-	const configured = process.env[environmentName];
+function configuredRoot(environmentName, fallback) {
+	const configured = process.env[environmentName] ?? fallback;
 	if (configured === undefined) return undefined;
 	if (typeof configured !== "string" || !isAbsolute(configured) || resolve(configured) !== configured) {
 		throw new Error(`${environmentName} must name a canonical absolute archive root`);
@@ -53,7 +59,7 @@ function archiveRecord(digest) {
 		throw new Error("sha256 must be exactly 64 lowercase hexadecimal characters");
 	}
 	const roots = [
-		[configuredRoot(LIVE_ARCHIVE_ROOT_ENV), "live", "txt"],
+		[configuredRoot(LIVE_ARCHIVE_ROOT_ENV, DEFAULT_LIVE_ARCHIVE_ROOT), "live", "txt"],
 		[configuredRoot(ARCHIVE_ROOT_ENV), "historical", "json"],
 	];
 	for (const [root, kind, suffix] of roots) {

@@ -322,8 +322,22 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     assert 'target=$(readlink -e -- "/proc/$api_pid/fd/2"' in launcher
     assert "no owned backend stderr was captured by this attachment" in launcher
     assert "backend_watch_pid" in launcher
-    assert 'set +e\nwait "$pi_pid"\npi_status=$?\nset -e' in launcher
+    assert 'set +e\nwait "$pi_pid"\npi_status=$?' in launcher
+    assert "pi_status=$shutdown_signal_status\nfi\nset -e" in launcher
     assert 'wait "$pi_pid"' in launcher
+    assert "trap cleanup EXIT\ntrap 'request_shutdown INT' INT" in launcher
+    assert "trap 'request_shutdown TERM' TERM" in launcher
+    assert 'kill -TERM "$pi_pid"' in launcher
+    assert (
+        "if ((shutdown_signal_status != 0)); then\n\tpi_status=$shutdown_signal_status"
+        not in launcher
+    )
+    assert 'while owned_pi_process; do\n\t\twait "$pi_pid"' in launcher
+    assert "pi_start=$(awk '{print $22}' \"/proc/$pi_pid/stat\"" in launcher
+    assert launcher.index("while owned_pi_process") < launcher.index(
+        "flush_latest_snapshot_head\nfi"
+    )
+    assert launcher.index("flush_latest_snapshot_head\nfi") > launcher.index('wait "$pi_pid"')
     assert "pi-remote-startup-warmup" in launcher
     assert '"max_tokens":9' in launcher
     assert "backend warmup complete; launching Pi" in launcher

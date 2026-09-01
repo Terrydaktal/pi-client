@@ -298,7 +298,7 @@ def test_active_chat_pointer_is_resolved_before_snapshot_and_tool_archive_contra
     )
     assert (
         "readonly ACTIVE_CHAT_POINTER_SHA256="
-        "'2b5b292bd430a1b033d1145f449cc1498e1a2d7e9d444ea960479b6d266bb8a8'" in source
+        "'e604aafe81c79e9b4639a4d85185c9dc5e4f4095bd716658c9727ef053e7ae86'" in source
     )
     assert '== "$ACTIVE_CHAT_POINTER_SHA256"' in source
     assert 'local pointer_root="$state_root/active-chats"' in source
@@ -627,6 +627,68 @@ if (cache?.session_id !== "pi-session-test" || cache?.branch !== "main") process
         env=environment,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_snapshot_resume_durably_records_latest_outgoing_token_vector(tmp_path: Path) -> None:
+    latest_root = tmp_path / "latest"
+    vectors = latest_root / "vectors"
+    latest_root.mkdir(mode=0o700)
+    vectors.mkdir(mode=0o700)
+    extension_url = EXTENSION.as_uri()
+    harness = f"""
+globalThis.fetch = async (url) => {{
+  if (!url.endsWith("/tokenize")) throw new Error("unexpected URL");
+  return {{ ok: true, status: 200, async text() {{
+    return JSON.stringify({{ tokens: Array.from({{ length: 69929 }}, (_, index) => index) }});
+  }} }};
+}};
+const extension = (await import({json.dumps(extension_url)})).default;
+const handlers = new Map();
+extension({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+const payload = {{ model: "qwen3.8-27b-frozenlock", stream: true, messages: [] }};
+const result = await handlers.get("before_provider_request")({{ payload }}, {{
+  abort() {{ process.exit(40); }},
+  shutdown() {{ process.exit(41); }},
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+}});
+if (result?.kv_transfer_params?.qwen_250k_cache?.mode !== "resume") process.exit(42);
+"""
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "QWEN_PI_FIXED_SLOT_RESUME": "1",
+            "QWEN_PI_FIXED_SLOT_MODE": "resume",
+            "QWEN_PI_FIXED_SLOT_SESSION_ID": "pi-session-test",
+            "QWEN_PI_FIXED_SLOT_BRANCH": "main",
+            "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256": "a" * 64,
+            "QWEN_PI_FIXED_SLOT_SNAPSHOT_TOKENS": "60298",
+            "QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS": "60288",
+            "QWEN_PI_FIXED_SLOT_PREFIX_SHA256": _token_digest(range(60_288)),
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": "http://127.0.0.1:8001",
+            "QWEN_PI_FIXED_SLOT_LATEST_TOKEN_ROOT": str(latest_root),
+        }
+    )
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+
+    receipt = json.loads((latest_root / "latest.json").read_text(encoding="utf-8"))
+    assert receipt["schema"] == "urn:qwen-r9700:pi-fixed-slot-latest-token-vector:v1"
+    assert receipt["prompt_tokens"] == 69_929
+    assert receipt["prefix_token_ids_sha256"] == _token_digest(range(69_929))
+    token_file = Path(receipt["token_file"])
+    assert token_file.parent == vectors
+    assert token_file.stat().st_mode & 0o777 == 0o600
+    encoded = token_file.read_bytes()
+    assert hashlib.sha256(encoded).hexdigest() == receipt["token_file_sha256"]
+    assert encoded[:8] == b"QWENSTG1"
+    assert struct.unpack(">Q", encoded[8:16])[0] == 69_929
+    assert hashlib.sha256(encoded[:-32]).digest() == encoded[-32:]
 
 
 def test_snapshot_resume_checkpoint_allows_replayed_tail_to_change() -> None:

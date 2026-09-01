@@ -27,7 +27,7 @@ const DEFAULT_OUTPUT_DIR = join(
 const ERROR_PATTERN =
     /\b(error|errors|warning|warnings|warn|failed|failure|fatal|exception|traceback|panic|segmentation fault|denied|timeout|timed out)\b/i;
 const MULTILINE_ERROR_START_PATTERN =
-    /\b(traceback \(most recent call last\)|exception in thread|fatal python error|panic:|stack trace:)\b/i;
+    /\b(?:traceback \(most recent call last\):?|exception in thread\b|fatal python error\b|panic:|stack trace:)/i;
 const TEST_PATTERN =
     /\b(pytest|unittest|passed|failed|failure|skipped|xfailed|xpassed|ruff|shellcheck|shfmt|cargo test|ctest)\b/i;
 const COMPILER_PATTERN =
@@ -149,10 +149,14 @@ function retainText(text) {
 }
 
 function clampLine(line) {
-    const clean = String(line).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+    const clean = cleanLine(line);
     return clean.length <= MAX_LINE_CHARACTERS
         ? clean
         : `${clean.slice(0, MAX_LINE_CHARACTERS - 14)}... [trimmed]`;
+}
+
+function cleanLine(line) {
+    return String(line).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
 }
 
 function textLines(text) {
@@ -202,7 +206,10 @@ function errorBlocks(lines) {
         end: end + 1,
         lines: lines.slice(start, end + 1).map((line, offset) => ({
             line: start + offset + 1,
-            text: clampLine(line),
+            // Error blocks are atomic evidence.  Keep every line byte-for-byte
+            // apart from unsafe controls; fitErrorBlocks either includes the
+            // complete block or emits only its authenticated archive locator.
+            text: cleanLine(line),
         })),
         start: start + 1,
     }));

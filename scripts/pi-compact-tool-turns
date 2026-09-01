@@ -21,6 +21,7 @@ from typing import Any
 SCHEMA = "qwen-pi-tool-turn-compaction-v1"
 ARCHIVE_SCHEMA = "qwen-pi-archived-tool-turn-v1"
 RECORD_SCHEMA = "qwen-pi-compacted-tool-turn-v1"
+INTENT_SCHEMA = "qwen-pi-tool-turn-compaction-intent-v1"
 READ_ONLY_TOOLS = frozenset({"find", "grep", "ls", "read"})
 READ_ONLY_SHELL_PROGRAMS = frozenset(
     {
@@ -100,8 +101,8 @@ DIFF_RE = re.compile(r"^(?:diff --git|index [0-9a-f]+\.\.[0-9a-f]+|@@ |--- |\+\+
 JSON_RE = re.compile(r'^\s*(?:[{}\[\]]|"[^"\n]+"\s*:)', re.MULTILINE)
 TABLE_RE = re.compile(r"(?:^\s*\|.*\|\s*$)|(?:\S+\s{2,}\S+\s{2,}\S+)")
 MULTILINE_ERROR_START_RE = re.compile(
-    r"\b(?:traceback \(most recent call last\)|exception in thread|fatal python error|"
-    r"panic:|stack trace:)\b",
+    r"\b(?:traceback \(most recent call last\):?|exception in thread\b|fatal python error\b|"
+    r"panic:|stack trace:)",
     re.IGNORECASE,
 )
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -393,7 +394,7 @@ def complete_error_blocks(text: str, maximum: int = 8) -> list[dict[str, Any]]:
             "lines": [
                 {
                     "line": line_number + 1,
-                    "text": CONTROL_RE.sub("", lines[line_number])[:240],
+                    "text": CONTROL_RE.sub("", lines[line_number]),
                 }
                 for line_number in range(start, end + 1)
             ],
@@ -519,6 +520,11 @@ def tool_is_provably_read_only(tool_name: Any, arguments: Any) -> bool:
 
 
 def publish_create_only(path: Path, data: bytes, mode: int) -> None:
+    if path.exists() or path.is_symlink():
+        metadata = owned_regular(path)
+        if stat.S_IMODE(metadata.st_mode) != mode or path.read_bytes() != data:
+            raise CompactionError(f"existing immutable publication differs: {path}")
+        return
     temporary = path.parent / f".{path.name}.tmp-{uuid.uuid4()}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -546,6 +552,46 @@ def publish_create_only(path: Path, data: bytes, mode: int) -> None:
         temporary.unlink(missing_ok=True)
         raise
     temporary.unlink()
+
+
+def ensure_owned_directory(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        path.mkdir(mode=0o700)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    metadata = path.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or path.is_symlink()
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+        or path.resolve() != path
+    ):
+        raise CompactionError(f"compaction directory has an unsafe identity: {path}")
+
+
+def intent_document(
+    *,
+    args: argparse.Namespace,
+    source: Path,
+    source_data: bytes,
+) -> dict[str, Any]:
+    return {
+        "clone_session": bool(args.clone_session),
+        "minimum_result_bytes": args.min_result_bytes,
+        "preserve_recent_entries": args.preserve_recent_entries,
+        "preserve_recent_user_turns": args.preserve_recent_user_turns,
+        "requested_session_id": args.session_id,
+        "schema": INTENT_SCHEMA,
+        "source": {
+            "bytes": len(source_data),
+            "path": str(source),
+            "sha256": sha256_bytes(source_data),
+        },
+    }
 
 
 def archive_path(root: Path, digest: str) -> Path:
@@ -939,6 +985,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.analyze and args.clone_session:
         raise CompactionError("--analyze and --clone-session are mutually exclusive")
+    recovery_manifest: dict[str, Any] | None = None
     if args.analyze:
         output_root = None
     else:
@@ -947,11 +994,35 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         output_root = Path(args.output_root)
         if not output_root.is_absolute():
             raise CompactionError(f"output root is not absolute: {output_root}")
-        if output_root.exists() or output_root.is_symlink():
-            raise CompactionError(f"output root already exists: {output_root}")
         parent = output_root.parent
-        if not parent.is_dir() or parent.is_symlink() or parent.stat().st_uid != os.getuid():
+        if (
+            not parent.is_dir()
+            or parent.is_symlink()
+            or parent.stat().st_uid != os.getuid()
+            or stat.S_IMODE(parent.stat().st_mode) != 0o700
+        ):
             raise CompactionError(f"output parent is not an owned regular directory: {parent}")
+        if output_root.exists() or output_root.is_symlink():
+            ensure_owned_directory(output_root)
+            manifest_path = output_root / "manifest.json"
+            intent_path = output_root / "transaction-intent.json"
+            if manifest_path.exists() or manifest_path.is_symlink():
+                metadata = owned_regular(manifest_path)
+                if stat.S_IMODE(metadata.st_mode) != 0o600:
+                    raise CompactionError(f"recovery manifest has an unsafe mode: {manifest_path}")
+                try:
+                    recovery_manifest = json.loads(manifest_path.read_bytes())
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise CompactionError(
+                        f"recovery manifest is invalid: {manifest_path}"
+                    ) from error
+                if not isinstance(recovery_manifest, dict):
+                    raise CompactionError(f"recovery manifest is not an object: {manifest_path}")
+            elif not intent_path.exists() and not intent_path.is_symlink():
+                raise CompactionError(
+                    "existing output root has neither an authenticated intent nor manifest: "
+                    f"{output_root}"
+                )
 
     inherited_inventory: list[dict[str, Any]] = []
     source_manifest_path: Path | None = None
@@ -993,7 +1064,12 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         raise CompactionError(f"--session-id is not a UUID: {session_id}") from error
     if args.clone_session and session_id != source_session_id:
         raise CompactionError("--clone-session must preserve the source session UUID")
-    timestamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    if recovery_manifest is None:
+        timestamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    else:
+        timestamp = recovery_manifest.get("created_at")
+        if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
+            raise CompactionError("recovery manifest has an invalid creation timestamp")
     if not args.clone_session:
         transformed[0]["id"] = session_id
         transformed[0]["timestamp"] = timestamp
@@ -1006,14 +1082,20 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
     if sha256_bytes(source.read_bytes()) != source_digest:
         raise CompactionError("source transcript changed while the compaction plan was built")
 
-    output_root.mkdir(mode=0o700)
-    (output_root / "archives").mkdir(mode=0o700)
-    (output_root / "archives" / "sha256").mkdir(mode=0o700)
-    (output_root / "session").mkdir(mode=0o700)
+    ensure_owned_directory(output_root)
+    intent_path = output_root / "transaction-intent.json"
+    publish_create_only(
+        intent_path,
+        json_bytes(intent_document(args=args, source=source, source_data=source_data), pretty=True),
+        0o400,
+    )
+    ensure_owned_directory(output_root / "archives")
+    ensure_owned_directory(output_root / "archives" / "sha256")
+    ensure_owned_directory(output_root / "session")
     publication_inventory = [*inherited_inventory, *inventory]
     for item in publication_inventory:
         archive = Path(item["archive_path"])
-        archive.parent.mkdir(mode=0o700, exist_ok=True)
+        ensure_owned_directory(archive.parent)
         publish_create_only(archive, item["archive_data"], 0o400)
         metadata = owned_regular(archive)
         if (
@@ -1022,8 +1104,18 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         ):
             raise CompactionError(f"published archive failed identity validation: {archive}")
 
-    safe_timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
-    transcript_path = output_root / "session" / f"{safe_timestamp}_{session_id}.jsonl"
+    if recovery_manifest is None:
+        safe_timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+        transcript_path = output_root / "session" / f"{safe_timestamp}_{session_id}.jsonl"
+    else:
+        recovery_compacted = recovery_manifest.get("compacted_session")
+        if not isinstance(recovery_compacted, dict) or not isinstance(
+            recovery_compacted.get("path"), str
+        ):
+            raise CompactionError("recovery manifest has no compacted-session path")
+        transcript_path = Path(recovery_compacted["path"])
+        if transcript_path.parent != output_root / "session":
+            raise CompactionError("recovery transcript path escapes the output root")
     manifest_path = output_root / "manifest.json"
     public_inventory = [
         {key: value for key, value in item.items() if key != "archive_data"}

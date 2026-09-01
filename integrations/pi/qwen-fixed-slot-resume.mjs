@@ -10,6 +10,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -29,6 +30,7 @@ const BOOTSTRAP_TOKEN_FILE_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_TOKEN_FILE";
 const BOOTSTRAP_AUTOSTART_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_AUTOSTART";
 const PREFIX_SHA256_ENV = "QWEN_PI_FIXED_SLOT_PREFIX_SHA256";
 const RESUME_PREFIX_TOKENS_ENV = "QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS";
+const LATEST_TOKEN_ROOT_ENV = "QWEN_PI_FIXED_SLOT_LATEST_TOKEN_ROOT";
 const TOKEN_DIGEST_DOMAIN = Buffer.from("qwen-r9700-token-ids-u32be-v1\0", "utf8");
 const STAGED_TOKEN_MAGIC = Buffer.from("QWENSTG1", "ascii");
 
@@ -54,6 +56,7 @@ function loadContract() {
 	const snapshotTokens = Number(process.env[SNAPSHOT_TOKENS_ENV] ?? "60298");
 	const resumePrefixTokensValue = process.env[RESUME_PREFIX_TOKENS_ENV];
 	const bootstrapAutostartValue = process.env[BOOTSTRAP_AUTOSTART_ENV];
+	const latestTokenRoot = process.env[LATEST_TOKEN_ROOT_ENV];
 	if (!isIdentifier(sessionId)) throw new Error(`${SESSION_ENV} is missing or invalid`);
 	if (!isIdentifier(branch)) throw new Error(`${BRANCH_ENV} is missing or invalid`);
 	if (
@@ -85,6 +88,12 @@ function loadContract() {
 	}
 	if (bootstrapAutostart && mode !== "capture_checkpoint") {
 		throw new Error(`${BOOTSTRAP_AUTOSTART_ENV} is valid only in capture_checkpoint mode`);
+	}
+	if (
+		latestTokenRoot !== undefined &&
+		(latestTokenRoot === "" || !latestTokenRoot.startsWith("/") || latestTokenRoot.includes("\0"))
+	) {
+		throw new Error(`${LATEST_TOKEN_ROOT_ENV} is invalid`);
 	}
 	if (mode === "resume" && !isSha256(manifest)) {
 		throw new Error(`${MANIFEST_ENV} is missing or invalid`);
@@ -124,6 +133,7 @@ function loadContract() {
 	}
 	return Object.freeze({
 		bootstrapAutostart,
+		latestTokenRoot,
 		mode,
 		prefixSha256,
 		resumePrefixTokens,
@@ -321,6 +331,81 @@ function writeDurableCreateOnlyBuffer(path, payload) {
 
 function writeDurableCreateOnlyJson(path, value) {
 	writeDurableCreateOnlyBuffer(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));
+}
+
+function writeDurableReplaceBuffer(path, payload) {
+	const directory = protectedParentDirectory(path);
+	try {
+		const existing = lstatSync(path);
+		if (
+			!existing.isFile() ||
+			existing.isSymbolicLink() ||
+			existing.uid !== process.getuid() ||
+			existing.nlink !== 1 ||
+			(existing.mode & 0o777) !== 0o600
+		) {
+			throw new Error(`replaceable snapshot artifact has unsafe identity or mode: ${path}`);
+		}
+	} catch (error) {
+		if (error?.code !== "ENOENT") throw error;
+	}
+	const temporary = `${path}.replace-${process.pid}-${randomBytes(16).toString("hex")}.tmp`;
+	let descriptor;
+	try {
+		descriptor = openSync(
+			temporary,
+			constants.O_WRONLY |
+				constants.O_CREAT |
+				constants.O_EXCL |
+				constants.O_CLOEXEC |
+				constants.O_NOFOLLOW,
+			0o600,
+		);
+		writeFileSync(descriptor, payload);
+		fsyncSync(descriptor);
+		closeSync(descriptor);
+		descriptor = undefined;
+		renameSync(temporary, path);
+		fsyncDirectory(directory);
+	} finally {
+		if (descriptor !== undefined) closeSync(descriptor);
+		try {
+			unlinkSync(temporary);
+		} catch (error) {
+			if (error?.code !== "ENOENT") throw error;
+		}
+	}
+}
+
+function recordLatestTokenVector(tokens, contract) {
+	if (contract.latestTokenRoot === undefined) return;
+	const root = contract.latestTokenRoot;
+	protectedParentDirectory(join(root, "latest.json"));
+	const vectors = join(root, "vectors");
+	protectedParentDirectory(join(vectors, "placeholder"));
+	const encoded = stagedTokenFile(tokens);
+	const tokenFileSha256 = createHash("sha256").update(encoded).digest("hex");
+	const tokenFile = join(vectors, `${tokenFileSha256}.qwenstg1`);
+	writeDurableCreateOnlyBuffer(tokenFile, encoded);
+	writeDurableReplaceBuffer(
+		join(root, "latest.json"),
+		Buffer.from(
+			`${JSON.stringify(
+				{
+					branch: contract.qwen_250k_cache.branch,
+					prefix_token_ids_sha256: tokenDigest(tokens),
+					prompt_tokens: tokens.length,
+					schema: "urn:qwen-r9700:pi-fixed-slot-latest-token-vector:v1",
+					session_id: contract.qwen_250k_cache.session_id,
+					token_file: tokenFile,
+					token_file_sha256: tokenFileSha256,
+				},
+				null,
+				2,
+			)}\n`,
+			"utf8",
+		),
+	);
 }
 
 function stagedTokenFile(tokens) {
@@ -563,6 +648,7 @@ export default function qwenFixedSlotResume(pi) {
 			// Revalidate every outgoing request. A branch edit can change tokens
 			// before the fixed boundary after an earlier request has succeeded.
 			tokenIds = await validateResumePrefix(payload, contract);
+			recordLatestTokenVector(tokenIds, contract);
 		} catch (error) {
 			return stopProviderRequest(ctx, payload, error);
 		}
