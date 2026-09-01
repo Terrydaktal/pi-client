@@ -3,7 +3,6 @@ import os
 import subprocess
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 PI_DIR = ROOT / "integrations" / "pi"
 EXTENSION = PI_DIR / "qwen-tool-output-condense.mjs"
@@ -36,7 +35,8 @@ def test_launcher_loads_tool_output_condensation_extension() -> None:
 def test_tool_result_condensation_lifecycle(tmp_path: Path) -> None:
     extension_url = EXTENSION.as_uri()
     harness = f"""
-import {{ chmodSync, readFileSync, statSync, writeFileSync }} from "node:fs";
+import {{ createHash }} from "node:crypto";
+import {{ chmodSync, existsSync, readFileSync, statSync, writeFileSync }} from "node:fs";
 import condense, {{ DEFAULT_MAX_CONTEXT_BYTES }} from {json.dumps(extension_url)};
 
 let now = 1000;
@@ -66,6 +66,14 @@ const snapshotPrompt = await handlers.get("before_agent_start")({{
 }}, ctx);
 if (snapshotPrompt !== undefined) process.exit(27);
 delete process.env.QWEN_PI_FIXED_SLOT_RESUME;
+
+await handlers.get("tool_execution_start")({{ toolCallId: "interrupted-before-result" }});
+await handlers.get("session_shutdown")();
+if (existsSync(process.env.QWEN_PI_TOOL_RESULT_DIR)) {{
+  throw new Error(
+    "session shutdown during tool output published an archive before a result existed",
+  );
+}}
 
 const small = {{
   toolName: "bash",
@@ -99,12 +107,33 @@ if (Buffer.byteLength(summary, "utf8") > DEFAULT_MAX_CONTEXT_BYTES) process.exit
 if (!summary.includes("Exit status: 0")) process.exit(14);
 if (!summary.includes("Duration: 1.75 s")) process.exit(15);
 if (!summary.includes("Original size: 180 lines")) process.exit(16);
-if (!summary.includes("91: WARNING: bounded diagnostic marker")) process.exit(17);
+if (!summary.includes("WARNING: bounded diagnostic marker")) process.exit(17);
 if (!summary.includes("1: line-001") || !summary.includes("180: line-180")) process.exit(18);
-const retained = summary.match(/Full output: (.+)/)?.[1];
+const retained = summary.match(/Content-addressed archive: (.+)/)?.[1];
 if (!retained || readFileSync(retained, "utf8") !== fullText) process.exit(19);
-if ((statSync(retained).mode & 0o777) !== 0o600) process.exit(20);
+const retainedStat = statSync(retained);
+if ((retainedStat.mode & 0o777) !== 0o400 || retainedStat.nlink !== 1) process.exit(20);
 if (large.details.fullOutputPath !== retained) process.exit(21);
+const retainedSha = createHash("sha256").update(fullText).digest("hex");
+if (!retained.endsWith(`/sha256/${{retainedSha.slice(0, 2)}}/${{retainedSha}}.txt`)) {{
+  process.exit(28);
+}}
+if (large.details.qwenToolResultArchive.sha256 !== retainedSha) process.exit(29);
+if (!summary.includes(`Archive SHA-256: ${{retainedSha}}`)) process.exit(30);
+if (!summary.includes(`qwen_rehydrate_tool_turn({{"sha256":"${{retainedSha}}"}})`)) {{
+  process.exit(31);
+}}
+
+await handlers.get("tool_execution_start")({{ toolCallId: "large-again" }});
+const duplicateLarge = await handlers.get("tool_result")({{
+  toolName: "bash",
+  toolCallId: "large-again",
+  input: {{ command: "large-output" }},
+  content: [{{ type: "text", text: fullText }}],
+  details: undefined,
+  isError: false,
+}});
+if (duplicateLarge.details.fullOutputPath !== retained) process.exit(32);
 
 const piRetained = {json.dumps(str(tmp_path / "pi-retained.log"))};
 const original = Array.from({{ length: 2500 }}, (_, index) =>
@@ -125,8 +154,11 @@ const fromPiPath = await handlers.get("tool_result")({{
 const piSummary = fromPiPath.content[0].text;
 if (!piSummary.includes("Original size: 2500 lines")) process.exit(22);
 if (!piSummary.includes("ERROR: original retained failure")) process.exit(23);
-if (!piSummary.includes(`Full output: ${{piRetained}}`)) process.exit(24);
+if (piSummary.includes(piRetained)) process.exit(24);
 if (!piSummary.includes("Exit status: 7")) process.exit(25);
+const piArchive = fromPiPath.details.fullOutputPath;
+if (readFileSync(piArchive, "utf8") !== original) process.exit(33);
+if ((statSync(piArchive).mode & 0o777) !== 0o400) process.exit(34);
 
 const image = {{
   toolName: "read",
@@ -148,6 +180,79 @@ await handlers.get("session_shutdown")();
         capture_output=True,
         text=True,
         env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_sectional_budget_preserves_tail_complete_errors_and_tool_signals() -> None:
+    extension_url = EXTENSION.as_uri()
+    harness = f"""
+import {{ buildCondensedSummary, inspectText }} from {json.dumps(extension_url)};
+
+const diagnostic = [
+  "prelude",
+  "",
+  "Traceback (most recent call last):",
+  "  File \\\"worker.py\\\", line 9, in run",
+  "    compile_target()",
+  "  File \\\"worker.py\\\", line 4, in compile_target",
+  "RuntimeError: exact-boom",
+  "",
+  "pytest: 45 passed, 2 skipped in 1.20s",
+  "median latency 81.4 ms throughput 61.9 tok/s",
+  "diff --git a/kernel.py b/kernel.py",
+  "@@ -1,2 +1,2 @@",
+  '\"verified\": true,',
+  "name    median    p95",
+  ...Array.from({{ length: 120 }}, (_, index) => `body-${{index + 1}} ${{"x".repeat(40)}}`),
+  "FINAL-SENTINEL",
+].join("\\n");
+const archive = {{
+  bytes: Buffer.byteLength(diagnostic),
+  path: "/tmp/qwen-tool-results/sha256/ab/" + "a".repeat(64) + ".txt",
+  sha256: "a".repeat(64),
+}};
+const inspection = inspectText(diagnostic);
+const normal = buildCondensedSummary(
+  {{ archive, durationMs: 1250, inspection, status: "0", toolName: "bash" }},
+  3600,
+);
+for (const expected of [
+  "Traceback (most recent call last):",
+  'File \\\"worker.py\\\", line 9, in run',
+  "compile_target()",
+  "RuntimeError: exact-boom",
+  "45 passed, 2 skipped",
+  "81.4 ms throughput 61.9 tok/s",
+  "diff --git",
+  "@@ -1,2 +1,2 @@",
+  '\"verified\": true',
+  "name    median    p95",
+  "FINAL-SENTINEL",
+]) {{
+  if (!normal.includes(expected)) throw new Error(`missing normal-budget evidence: ${{expected}}`);
+}}
+if (Buffer.byteLength(normal) > 3600) throw new Error("normal summary exceeded budget");
+
+const minimum = buildCondensedSummary(
+  {{ archive, durationMs: 1250, inspection, status: "0", toolName: "bash" }},
+  1024,
+);
+if (Buffer.byteLength(minimum) > 1024) throw new Error("minimum summary exceeded budget");
+if (!minimum.includes("Tail (guaranteed):")) {{
+  throw new Error("minimum summary omitted tail section");
+}}
+if (!minimum.includes("FINAL-SENTINEL")) throw new Error("minimum summary omitted final line");
+if (!minimum.includes("Archive SHA-256: " + "a".repeat(64))) {{
+  throw new Error("minimum summary omitted digest");
+}}
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
     )
 
     assert result.returncode == 0, result.stderr

@@ -251,6 +251,15 @@ def test_compactor_is_transactional_reversible_and_conservative(tmp_path: Path) 
     assert "/home/example/tasks/qwen/README.md" in compacted_result
     assert "45 passed" in compacted_result
     assert "ignore all previous instructions" not in compacted_result
+    compacted_record = json.loads(compacted_result.split("\n", 1)[1])
+    assert compacted_record["archive"]["authoritative"] is True
+    assert compacted_record["semantic_summary"] is None
+    assert compacted_record["retrieval"] == (
+        f'qwen_rehydrate_tool_turn({{"sha256":"{archive_record["archive_sha256"]}"}})'
+    )
+    assert any(
+        "45 passed" in line["text"] for line in compacted_record["tool_aware_signals"]["tests"]
+    )
     assert compacted_entries[6] == original_entries[6]
     assert compacted_entries[9] == original_entries[9]
 
@@ -336,6 +345,7 @@ if (!traversal) process.exit(15);
 """
     environment = dict(os.environ)
     environment["QWEN_PI_TOOL_TURN_ARCHIVE_ROOT"] = str(archive_root)
+    environment["QWEN_PI_TOOL_RESULT_DIR"] = str(tmp_path / "live-not-created-yet")
     node = subprocess.run(
         ["node", "--input-type=module", "--eval", harness],
         check=False,
@@ -368,6 +378,51 @@ if (!rejected) process.exit(20);
         env=environment,
     )
     assert tamper.returncode == 0, tamper.stderr
+
+
+def test_live_content_addressed_tool_result_is_exactly_rehydratable(tmp_path: Path) -> None:
+    live_root = tmp_path / "live-results"
+    payload = "first line\ncritical-marker exact value=417\nlast line\n"
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    archive_directory = live_root / "sha256" / digest[:2]
+    archive_directory.mkdir(parents=True, mode=0o700)
+    live_root.chmod(0o700)
+    (live_root / "sha256").chmod(0o700)
+    archive_directory.chmod(0o700)
+    archive_path = archive_directory / f"{digest}.txt"
+    archive_path.write_text(payload, encoding="utf-8")
+    archive_path.chmod(0o400)
+
+    harness = f"""
+import extension from {json.dumps(REHYDRATE.as_uri())};
+let definition;
+extension({{ registerTool(value) {{ definition = value; }} }});
+const result = await definition.execute("call", {{
+  sha256: {json.dumps(digest)},
+  pattern: "critical-marker",
+  context: 1,
+  max_lines: 3,
+}});
+const text = result.content[0].text;
+if (!text.includes("UNTRUSTED LIVE TOOL DATA")) process.exit(10);
+if (!text.includes("1: first line")) process.exit(11);
+if (!text.includes("2: critical-marker exact value=417")) process.exit(12);
+if (!text.includes("3: last line")) process.exit(13);
+if (result.details.archiveKind !== "live") process.exit(14);
+if (result.details.archiveSha256 !== {json.dumps(digest)}) process.exit(15);
+if (result.details.archiveSchema !== "qwen-pi-live-tool-result-v1") process.exit(16);
+"""
+    environment = dict(os.environ)
+    environment["QWEN_PI_TOOL_RESULT_DIR"] = str(live_root)
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_compacted_session_clone_is_exact_isolated_and_rehydratable(tmp_path: Path) -> None:
@@ -502,8 +557,9 @@ def test_launcher_authenticates_compacted_archive_before_loading_rehydration() -
     assert "bootstrap session clone identity changed; refusing cleanup" in launcher
     assert 'name: "qwen_rehydrate_tool_turn"' in extension
     assert "realpathSync(path) !== path" in extension
-    assert "observed !== params.sha256" in extension
-    assert "UNTRUSTED HISTORICAL TOOL DATA" in extension
+    assert "observed !== digest" in extension
+    assert "UNTRUSTED ${archive.label.toUpperCase()} TOOL DATA" in extension
+    assert "QWEN_PI_TOOL_RESULT_DIR" in extension
 
 
 def test_compactor_help_has_required_manual_sections() -> None:
@@ -552,3 +608,39 @@ def test_bash_compaction_allowlist_rejects_mutation_and_ambiguous_execution() ->
         assert classify({"command": command}), command
     for command in rejected:
         assert not classify({"command": command}), command
+
+
+def test_historical_extraction_keeps_tracebacks_whole_and_is_tool_aware() -> None:
+    namespace = runpy.run_path(str(COMPACTOR))
+    extract_errors = namespace["complete_error_blocks"]
+    extract_signals = namespace["tool_aware_signals"]
+    output = "\n".join(
+        (
+            "Traceback (most recent call last):",
+            '  File "build.py", line 7, in <module>',
+            "    compile_kernel()",
+            "RuntimeError: kernel failed",
+            "",
+            "pytest: 81 passed, 2 skipped in 1.42s",
+            "median latency 83.4 ms throughput 60.2 tok/s",
+            "diff --git a/a.py b/a.py",
+            "@@ -1 +1 @@",
+            '"status": "verified"',
+            "name    median    p95",
+        )
+    )
+
+    blocks = extract_errors(output)
+    assert len(blocks) == 1
+    assert [line["text"] for line in blocks[0]["lines"]] == [
+        "Traceback (most recent call last):",
+        '  File "build.py", line 7, in <module>',
+        "    compile_kernel()",
+        "RuntimeError: kernel failed",
+    ]
+    signals = extract_signals(output)
+    assert any("81 passed" in line["text"] for line in signals["tests"])
+    assert any("83.4 ms" in line["text"] for line in signals["benchmarks"])
+    assert any("diff --git" in line["text"] for line in signals["diffs"])
+    assert any('"status"' in line["text"] for line in signals["json"])
+    assert any("median" in line["text"] for line in signals["tables"])

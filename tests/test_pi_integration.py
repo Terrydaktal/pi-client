@@ -155,15 +155,12 @@ def test_agent262_greedy_sampling_is_defaulted_and_scoped() -> None:
     assert "--qualification-greedy-sampling" in launcher
     assert "QWEN_PI_QUALIFICATION_GREEDY" in launcher
     assert "agent262 default greedy (0/1/1)" in launcher
-    assert '$profile default greedy (0/1/1)' in launcher
+    assert "$public_profile default greedy (0/1/1)" in launcher
     assert "QWEN_LIVE47_GREEDY_STREAM=1" in launcher
     assert "QWEN_CODING_TURBO_HOLDBACK_TOKENS=0" in launcher
     assert "live47-quest96-d7-frozenlock" in launcher
     assert "tracked stochastic (1.0/0.95/20)" in launcher
-    assert (
-        "requires the experimental agent262/live47/live47-dense DFlash lane"
-        in launcher
-    )
+    assert "requires the experimental agent262/live47/live47-dense DFlash lane" in launcher
     assert 'expected_sampling=\'{"temperature":0,"top_p":1,"top_k":1}\'' in launcher
     assert '"${sampling_deploy_args[@]}"' in launcher
 
@@ -310,10 +307,7 @@ def test_qualification_greedy_sampling_environment_is_fail_closed() -> None:
         text=True,
     )
     assert wrong_lane.returncode == 2
-    assert (
-        "requires the experimental agent262/live47/live47-dense DFlash lane"
-        in wrong_lane.stderr
-    )
+    assert "requires the experimental agent262/live47/live47-dense DFlash lane" in wrong_lane.stderr
 
 
 def test_pi_client_stops_when_reused_backend_dies() -> None:
@@ -625,14 +619,16 @@ if (printMessages.length !== 0) process.exit(22);
     assert result.returncode == 0, result.stderr
 
 
-def test_remote_backend_cleanup_terminates_engine_children() -> None:
+def test_remote_backend_cleanup_signals_only_authenticated_api_parent() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
-    assert "kill_tree()" in launcher
-    assert 'pgrep -P "$root"' in launcher
+    assert "kill_tree()" not in launcher
+    assert "owned_server_child()" in launcher
     assert "trap cleanup_backend EXIT INT TERM" in launcher
     assert '"${args[@]}" &' in launcher
+    assert 'kill -TERM "$server_pid"' in launcher
     assert 'wait "$server_pid"' in launcher
+    assert "Signal only the API/launcher parent" in launcher
 
 
 def test_rolling_snapshot_mode_does_not_pin_the_parent_manifest() -> None:

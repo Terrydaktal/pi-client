@@ -1,5 +1,18 @@
-import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { basename, dirname, join } from "node:path";
+import {
+	closeSync,
+	constants,
+	fsyncSync,
+	linkSync,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 
 const TARGET_PROVIDER = "qwen-r9700";
 const TARGET_API = "openai-completions";
@@ -12,8 +25,12 @@ const MODE_ENV = "QWEN_PI_FIXED_SLOT_MODE";
 const SNAPSHOT_TOKENS_ENV = "QWEN_PI_FIXED_SLOT_SNAPSHOT_TOKENS";
 const BOOTSTRAP_BASE_URL_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL";
 const BOOTSTRAP_OUTPUT_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_OUTPUT";
+const BOOTSTRAP_TOKEN_FILE_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_TOKEN_FILE";
+const BOOTSTRAP_AUTOSTART_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_AUTOSTART";
 const PREFIX_SHA256_ENV = "QWEN_PI_FIXED_SLOT_PREFIX_SHA256";
+const RESUME_PREFIX_TOKENS_ENV = "QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS";
 const TOKEN_DIGEST_DOMAIN = Buffer.from("qwen-r9700-token-ids-u32be-v1\0", "utf8");
+const STAGED_TOKEN_MAGIC = Buffer.from("QWENSTG1", "ascii");
 
 function isRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -35,13 +52,39 @@ function loadContract() {
 	const mode = process.env[MODE_ENV] ?? "resume";
 	const prefixSha256 = process.env[PREFIX_SHA256_ENV];
 	const snapshotTokens = Number(process.env[SNAPSHOT_TOKENS_ENV] ?? "60298");
+	const resumePrefixTokensValue = process.env[RESUME_PREFIX_TOKENS_ENV];
+	const bootstrapAutostartValue = process.env[BOOTSTRAP_AUTOSTART_ENV];
 	if (!isIdentifier(sessionId)) throw new Error(`${SESSION_ENV} is missing or invalid`);
 	if (!isIdentifier(branch)) throw new Error(`${BRANCH_ENV} is missing or invalid`);
-	if (mode !== "resume" && mode !== "capture" && mode !== "resume_checkpoint") {
-		throw new Error(`${MODE_ENV} must be exactly resume, resume_checkpoint, or capture`);
+	if (
+		mode !== "resume" &&
+		mode !== "capture" &&
+		mode !== "capture_checkpoint" &&
+		mode !== "resume_checkpoint"
+	) {
+		throw new Error(
+			`${MODE_ENV} must be exactly resume, resume_checkpoint, capture, or capture_checkpoint`,
+		);
 	}
-	if (!Number.isSafeInteger(snapshotTokens) || snapshotTokens < 60_298 || snapshotTokens > 253_792) {
+	const minimumSnapshotTokens =
+		mode === "capture_checkpoint" || mode === "resume_checkpoint" ? 8_258 : 60_298;
+	if (
+		!Number.isSafeInteger(snapshotTokens) ||
+		snapshotTokens < minimumSnapshotTokens ||
+		snapshotTokens > 253_792
+	) {
 		throw new Error(`${SNAPSHOT_TOKENS_ENV} is missing or invalid`);
+	}
+	const bootstrapAutostart = bootstrapAutostartValue === "1";
+	if (
+		bootstrapAutostartValue !== undefined &&
+		bootstrapAutostartValue !== "" &&
+		bootstrapAutostartValue !== "1"
+	) {
+		throw new Error(`${BOOTSTRAP_AUTOSTART_ENV} must be exactly 1 when present`);
+	}
+	if (bootstrapAutostart && mode !== "capture_checkpoint") {
+		throw new Error(`${BOOTSTRAP_AUTOSTART_ENV} is valid only in capture_checkpoint mode`);
 	}
 	if (mode === "resume" && !isSha256(manifest)) {
 		throw new Error(`${MANIFEST_ENV} is missing or invalid`);
@@ -49,20 +92,46 @@ function loadContract() {
 	if ((mode === "resume" || mode === "resume_checkpoint") && !isSha256(prefixSha256)) {
 		throw new Error(`${PREFIX_SHA256_ENV} is missing or invalid`);
 	}
-	if ((mode === "capture" || mode === "resume_checkpoint") && manifest !== undefined && manifest !== "") {
+	let resumePrefixTokens = snapshotTokens;
+	if (
+		mode === "resume_checkpoint" ||
+		(mode === "resume" && resumePrefixTokensValue !== undefined && resumePrefixTokensValue !== "")
+	) {
+		resumePrefixTokens = Number(resumePrefixTokensValue);
+		if (
+			!Number.isSafeInteger(resumePrefixTokens) ||
+			resumePrefixTokens < 1 ||
+			resumePrefixTokens > snapshotTokens
+		) {
+			throw new Error(`${RESUME_PREFIX_TOKENS_ENV} is missing or invalid`);
+		}
+	} else if (resumePrefixTokensValue !== undefined && resumePrefixTokensValue !== "") {
+		throw new Error(`${RESUME_PREFIX_TOKENS_ENV} is valid only in resume modes`);
+	}
+	if (
+		(mode === "capture" || mode === "capture_checkpoint" || mode === "resume_checkpoint") &&
+		manifest !== undefined &&
+		manifest !== ""
+	) {
 		throw new Error(`${MANIFEST_ENV} must be absent in capture mode`);
 	}
-	if (mode === "capture" && prefixSha256 !== undefined && prefixSha256 !== "") {
+	if (
+		(mode === "capture" || mode === "capture_checkpoint") &&
+		prefixSha256 !== undefined &&
+		prefixSha256 !== ""
+	) {
 		throw new Error(`${PREFIX_SHA256_ENV} must be absent in capture mode`);
 	}
 	return Object.freeze({
+		bootstrapAutostart,
 		mode,
 		prefixSha256,
+		resumePrefixTokens,
 		snapshotTokens,
 		qwen_250k_cache: Object.freeze({
 			branch,
 			checkpoint_tokens: null,
-			manifest_sha256: mode === "capture" || mode === "resume_checkpoint" ? null : manifest,
+			manifest_sha256: mode === "resume" ? manifest : null,
 			mode,
 			session_id: sessionId,
 		}),
@@ -109,6 +178,164 @@ function tokenDigest(tokens) {
 	}
 	hash.update(encoded);
 	return hash.digest("hex");
+}
+
+function protectedParentDirectory(path) {
+	const directory = dirname(path);
+	const metadata = lstatSync(directory);
+	if (
+		!metadata.isDirectory() ||
+		metadata.isSymbolicLink() ||
+		metadata.uid !== process.getuid() ||
+		(metadata.mode & 0o777) !== 0o700 ||
+		realpathSync(directory) !== directory
+	) {
+		throw new Error(`bootstrap artifact parent is not a protected real directory: ${directory}`);
+	}
+	return directory;
+}
+
+function protectedExistingFile(path, expectedPayload) {
+	protectedParentDirectory(path);
+	let metadata = lstatSync(path);
+	if (
+		metadata.isFile() &&
+		!metadata.isSymbolicLink() &&
+		metadata.uid === process.getuid() &&
+		metadata.nlink === 2 &&
+		(metadata.mode & 0o777) === 0o600
+	) {
+		// A hard-link publish can be killed after the final name appears but
+		// before its private temporary is removed. Recover only the one same-inode
+		// temporary in the same protected directory; any other link topology is
+		// ambiguous and remains a hard failure.
+		const directory = dirname(path);
+		const prefix = `${basename(path)}.publish-`;
+		const candidates = [];
+		for (const entry of readdirSync(directory, { withFileTypes: true })) {
+			if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.endsWith(".tmp")) {
+				continue;
+			}
+			const candidate = join(directory, entry.name);
+			try {
+				const candidateMetadata = lstatSync(candidate);
+				if (
+					candidateMetadata.isFile() &&
+					!candidateMetadata.isSymbolicLink() &&
+					candidateMetadata.uid === metadata.uid &&
+					candidateMetadata.dev === metadata.dev &&
+					candidateMetadata.ino === metadata.ino &&
+					candidateMetadata.nlink === 2 &&
+					(candidateMetadata.mode & 0o777) === 0o600
+				) {
+					candidates.push(candidate);
+				}
+			} catch (error) {
+				if (error?.code !== "ENOENT") throw error;
+			}
+		}
+		if (candidates.length === 0) {
+			// The original publisher may have removed its temporary between our
+			// lstat and directory scan. Accept only the now-single-link exact file.
+			metadata = lstatSync(path);
+			if (metadata.nlink === 1 && readFileSync(path).equals(expectedPayload)) {
+				return readFileSync(path);
+			}
+		}
+		if (candidates.length !== 1 || !readFileSync(path).equals(expectedPayload)) {
+			throw new Error(`existing bootstrap artifact has ambiguous interrupted publication: ${path}`);
+		}
+		try {
+			unlinkSync(candidates[0]);
+		} catch (error) {
+			if (error?.code !== "ENOENT") throw error;
+		}
+		fsyncDirectory(directory);
+		metadata = lstatSync(path);
+	}
+	if (
+		!metadata.isFile() ||
+		metadata.isSymbolicLink() ||
+		metadata.uid !== process.getuid() ||
+		metadata.nlink !== 1 ||
+		(metadata.mode & 0o777) !== 0o600
+	) {
+		throw new Error(`existing bootstrap artifact has unsafe identity or mode: ${path}`);
+	}
+	return readFileSync(path);
+}
+
+function fsyncDirectory(path) {
+	const descriptor = openSync(
+		path,
+		constants.O_RDONLY | constants.O_DIRECTORY | constants.O_CLOEXEC | constants.O_NOFOLLOW,
+	);
+	try {
+		fsyncSync(descriptor);
+	} finally {
+		closeSync(descriptor);
+	}
+}
+
+function writeDurableCreateOnlyBuffer(path, payload) {
+	const directory = protectedParentDirectory(path);
+	const temporary = `${path}.publish-${process.pid}-${randomBytes(16).toString("hex")}.tmp`;
+	let fileDescriptor;
+	try {
+		fileDescriptor = openSync(
+			temporary,
+			constants.O_WRONLY |
+				constants.O_CREAT |
+				constants.O_EXCL |
+				constants.O_CLOEXEC |
+				constants.O_NOFOLLOW,
+			0o600,
+		);
+		writeFileSync(fileDescriptor, payload);
+		fsyncSync(fileDescriptor);
+		closeSync(fileDescriptor);
+		fileDescriptor = undefined;
+		try {
+			// link(2) gives this create-only publication an atomic no-replace
+			// operation. A power loss can leave the private temporary, but can
+			// never expose a partial final artifact.
+			linkSync(temporary, path);
+		} catch (error) {
+			if (error?.code !== "EEXIST") throw error;
+			const existing = protectedExistingFile(path, payload);
+			if (!existing.equals(payload)) {
+				throw new Error(`existing bootstrap artifact differs: ${path}`);
+			}
+		}
+		fsyncDirectory(directory);
+	} finally {
+		if (fileDescriptor !== undefined) closeSync(fileDescriptor);
+		try {
+			unlinkSync(temporary);
+			fsyncDirectory(directory);
+		} catch (error) {
+			if (error?.code !== "ENOENT") throw error;
+		}
+	}
+}
+
+function writeDurableCreateOnlyJson(path, value) {
+	writeDurableCreateOnlyBuffer(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));
+}
+
+function stagedTokenFile(tokens) {
+	const body = Buffer.allocUnsafe(STAGED_TOKEN_MAGIC.length + 8 + tokens.length * 4);
+	STAGED_TOKEN_MAGIC.copy(body, 0);
+	body.writeBigUInt64BE(BigInt(tokens.length), STAGED_TOKEN_MAGIC.length);
+	for (let index = 0; index < tokens.length; index += 1) {
+		const token = tokens[index];
+		if (!Number.isInteger(token) || token < 0 || token > 0xffffffff) {
+			throw new Error("tokenizer returned an invalid token ID");
+		}
+		body.writeUInt32BE(token, STAGED_TOKEN_MAGIC.length + 8 + index * 4);
+	}
+	const checksum = createHash("sha256").update(body).digest();
+	return Buffer.concat([body, checksum]);
 }
 
 async function postJson(url, body, headers = {}) {
@@ -172,31 +399,42 @@ async function validateResumePrefix(payload, contract) {
 		throw new Error(`${BOOTSTRAP_BASE_URL_ENV} is missing or invalid`);
 	}
 	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
-	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.snapshotTokens) {
+	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.resumePrefixTokens) {
 		throw new Error(
 			`snapshot resume prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
-				`need at least ${contract.snapshotTokens}`,
+				`need at least ${contract.resumePrefixTokens}`,
 		);
 	}
-	const observed = tokenDigest(tokenized.tokens.slice(0, contract.snapshotTokens));
+	const observed = tokenDigest(tokenized.tokens.slice(0, contract.resumePrefixTokens));
 	if (observed !== contract.prefixSha256) {
 		throw new Error(
 			`snapshot resume prefix digest differs: observed=${observed} ` +
-				`expected=${contract.prefixSha256} prompt_tokens=${tokenized.tokens.length}; ` +
+				`expected=${contract.prefixSha256} prefix_tokens=${contract.resumePrefixTokens} ` +
+				`prompt_tokens=${tokenized.tokens.length}; ` +
 				"refusing a cold fallback",
 		);
 	}
+	// Rolling checkpoints authenticate exactly through their replay boundary.
+	// Only the small tail after that boundary may differ when a tool call acquires
+	// its result suffix; every earlier token is rejected locally before EngineCore.
 	return tokenized.tokens;
 }
 
 async function bootstrapSnapshot(payload, contract) {
 	const baseUrl = process.env[BOOTSTRAP_BASE_URL_ENV];
 	const output = process.env[BOOTSTRAP_OUTPUT_ENV];
+	const tokenFile = process.env[BOOTSTRAP_TOKEN_FILE_ENV];
 	if (typeof baseUrl !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) {
 		throw new Error(`${BOOTSTRAP_BASE_URL_ENV} is missing or invalid`);
 	}
 	if (typeof output !== "string" || !output.startsWith("/")) {
 		throw new Error(`${BOOTSTRAP_OUTPUT_ENV} is missing or invalid`);
+	}
+	if (
+		contract.mode === "capture_checkpoint" &&
+		(typeof tokenFile !== "string" || !tokenFile.startsWith("/"))
+	) {
+		throw new Error(`${BOOTSTRAP_TOKEN_FILE_ENV} is missing or invalid`);
 	}
 	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
 	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.snapshotTokens) {
@@ -205,12 +443,59 @@ async function bootstrapSnapshot(payload, contract) {
 				`need at least ${contract.snapshotTokens}`,
 		);
 	}
-	const prefix = tokenized.tokens.slice(0, contract.snapshotTokens);
+	const fullHead = contract.mode === "capture_checkpoint";
+	if (fullHead && tokenized.tokens.length > 253_792) {
+		throw new Error(
+			`snapshot full-head prompt has ${tokenized.tokens.length} tokens; maximum is 253792`,
+		);
+	}
+	const prefix = fullHead ? tokenized.tokens : tokenized.tokens.slice(0, contract.snapshotTokens);
+	const prefixTokenIdsSha256 = tokenDigest(prefix);
+	if (fullHead) {
+		const encodedTokens = stagedTokenFile(prefix);
+		const tokenFileSha256 = createHash("sha256").update(encodedTokens).digest("hex");
+		writeDurableCreateOnlyJson(`${output}.started`, {
+			branch: contract.qwen_250k_cache.branch,
+			capture_mode: contract.mode,
+			prefix_token_ids_sha256: prefixTokenIdsSha256,
+			prompt_tokens: prefix.length,
+			schema: "urn:qwen-r9700:pi-fixed-slot-token-export-started:v1",
+			session_id: contract.qwen_250k_cache.session_id,
+			token_file: tokenFile,
+			token_file_sha256: tokenFileSha256,
+		});
+		writeDurableCreateOnlyBuffer(tokenFile, encodedTokens);
+		writeDurableCreateOnlyJson(output, {
+			branch: contract.qwen_250k_cache.branch,
+			capture_mode: contract.mode,
+			model: payload.model,
+			prefix_token_ids_sha256: prefixTokenIdsSha256,
+			prompt_tokens: prefix.length,
+			schema: "urn:qwen-r9700:pi-fixed-slot-token-export:v1",
+			session_id: contract.qwen_250k_cache.session_id,
+			token_file: tokenFile,
+			token_file_sha256: tokenFileSha256,
+		});
+		return;
+	}
+	// capture_checkpoint returned after durable token export above. This legacy
+	// request path is reachable only by the bounded fixed-prefix capture mode.
+	const requestContract = contract.qwen_250k_cache;
 	const requestId = `pi-snapshot-${contract.qwen_250k_cache.session_id}`;
+	writeDurableCreateOnlyJson(`${output}.started`, {
+		branch: contract.qwen_250k_cache.branch,
+		capture_mode: contract.mode,
+		prefix_token_ids_sha256: prefixTokenIdsSha256,
+		prompt_tokens: tokenized.tokens.length,
+		request_id: requestId,
+		schema: "urn:qwen-r9700:pi-fixed-slot-bootstrap-started:v1",
+		session_id: contract.qwen_250k_cache.session_id,
+		snapshot_tokens: prefix.length,
+	});
 	const captured = await postJson(
 		`${baseUrl}/v1/completions`,
 		{
-			kv_transfer_params: { qwen_250k_cache: contract.qwen_250k_cache },
+			kv_transfer_params: { qwen_250k_cache: requestContract },
 			max_tokens: 1,
 			model: payload.model,
 			prompt: prefix,
@@ -220,34 +505,51 @@ async function bootstrapSnapshot(payload, contract) {
 		},
 		{ "x-request-id": requestId },
 	);
-	if (captured?.usage?.prompt_tokens !== contract.snapshotTokens) {
+	if (captured?.usage?.prompt_tokens !== prefix.length) {
 		throw new Error("snapshot bootstrap completion did not consume the exact snapshot prefix");
 	}
-	writeFileSync(
-		output,
-		`${JSON.stringify(
-			{
-				branch: contract.qwen_250k_cache.branch,
-				prefix_token_ids_sha256: tokenDigest(prefix),
-				prompt_tokens: tokenized.tokens.length,
-				schema: "urn:qwen-r9700:pi-fixed-slot-bootstrap:v1",
-				session_id: contract.qwen_250k_cache.session_id,
-				snapshot_tokens: contract.snapshotTokens,
-			},
-			null,
-			2,
-		)}\n`,
-		{ encoding: "utf8", flag: "wx", mode: 0o600 },
-	);
+	writeDurableCreateOnlyJson(output, {
+		branch: contract.qwen_250k_cache.branch,
+		capture_mode: contract.mode,
+		prefix_token_ids_sha256: prefixTokenIdsSha256,
+		prompt_tokens: tokenized.tokens.length,
+		schema: "urn:qwen-r9700:pi-fixed-slot-bootstrap:v2",
+		session_id: contract.qwen_250k_cache.session_id,
+		snapshot_tokens: prefix.length,
+	});
 }
 
 export default function qwenFixedSlotResume(pi) {
 	const contract = loadContract();
 	let bootstrapPromise;
+	if (contract?.bootstrapAutostart === true) {
+		const controlType = "qwen-snapshot-bootstrap-control-v1";
+		let triggered = false;
+		pi.on("context", (event) => {
+			const messages = Array.isArray(event?.messages) ? event.messages : [];
+			const matching = messages.filter((message) => message?.customType === controlType);
+			if (triggered && matching.length !== 1) {
+				throw new Error("snapshot bootstrap control-message cardinality differs");
+			}
+			return { messages: messages.filter((message) => message?.customType !== controlType) };
+		});
+		pi.on("session_start", () => {
+			if (triggered) throw new Error("snapshot bootstrap autostart fired more than once");
+			triggered = true;
+			pi.sendMessage(
+				{
+					customType: controlType,
+					content: "snapshot bootstrap transport control",
+					display: false,
+				},
+				{ triggerTurn: true },
+			);
+		});
+	}
 	pi.on("before_provider_request", async (event, ctx) => {
 		const payload = event?.payload;
 		if (contract === undefined || !isTarget(ctx, payload)) return undefined;
-		if (contract.mode === "capture") {
+		if (contract.mode === "capture" || contract.mode === "capture_checkpoint") {
 			bootstrapPromise ??= bootstrapSnapshot(payload, contract);
 			try {
 				await bootstrapPromise;
