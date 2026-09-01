@@ -127,7 +127,7 @@ def test_snapshot_dry_run_after_session_has_no_state_or_remote_side_effects(
 
     assert result.returncode == 0, result.stderr
     assert "snapshot staging: 8258-token root + 8240-token increments" in result.stdout
-    assert "20260901T-live62-snapshot-compatible-v15-create-only/command.sh" in result.stdout
+    assert "20260901T-live62-snapshot-compatible-v21-create-only/command.sh" in result.stdout
     assert not ssh_marker.exists()
     assert not (home / ".local/state/qwen-r9700").exists()
 
@@ -304,14 +304,14 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
 
     assert (
         "LIVE62_V14_COMMAND_SHA256="
-        "'6cc9de576eefc90f641a419c3c781ea8d7dbb6647185145ce0afacbde090a07c'"
+        "'cdaa2a9998192b0863c164d5c771928f86abc53a24c9f7313038f4328899c4f6'"
     ) in source
     assert (
-        "LIVE62_V14_SITE_SHA256='cbebd34204e42afa9c5ae19f055c8c4c4c8407ce8dced1fb244cb9fb82fe33d4'"
+        "LIVE62_V14_SITE_SHA256='6f7cf848ecc136763c323a011a5d22f8e56c6d14309ef2a4c7e7c0a81fe67cdf'"
     ) in source
     assert (
         "LIVE62_V14_MANIFEST_SHA256="
-        "'f2bec430399567bae488a5c70accc291bfe709f80fa2d68c99eb7f6912f1283e'"
+        "'2381ca1772b3b4cb8921b1258b432999bda8678867fa39d07ab61dce79c41975'"
     ) in source
     assert (
         "LIVE62_V10_COMMAND_SHA256="
@@ -348,6 +348,8 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
     assert "QWEN_LIVE62_V14_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V15_REQUEST_SAFE_REPLAY=1" in source
     assert "QWEN_LIVE62_V15_SITE_SHA256=" in source
+    assert "QWEN_LIVE62_V21_RESIDENT_HEAD=1" in source
+    assert "QWEN_LIVE62_V21_SITE_SHA256=" in source
     assert "QWEN_W4_FUSED_GATE_PRECAST=1" in source
     assert "QWEN_W4_FUSED_GATE_PRECAST_PAIR_N=16" in source
     assert "53594481c4871d1b6c5ddd4ac28cad27514765207df5ed501ff5a91c70c447ed" in source
@@ -359,7 +361,9 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
     assert "QWEN_LIVE62_GDN_BINDER_SHA256=" in source
     assert "QWEN_LIVE62_GDN_SOURCE_SHA256=" in source
     pythonpath_gate = (
-        '[[ $pythonpath == "$live62_root:$live62_fused_root:$live62_base_v14_root:'
+        '[[ $pythonpath == "$live62_root:$project/artifacts/qualifications/'
+        "20260901T-live62-snapshot-compatible-v15-create-only:$live62_fused_root:"
+        "$live62_base_v14_root:"
         "$live62_v13_root:$live62_v12_root:$live62_v11_root:"
         '$live62_v10_root:$live62_v7_root:"* ]]'
     )
@@ -378,6 +382,11 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
         "cb2b7677ad86e8e7de4ace09e4e2ef60e319df740d7c1c1108e694937003c1b3",
         "ed7b44318ca74cfed92ee4fd3466d2a2bb1aa6454b93b11bcd05f60488d2b062",
         "c399728cac8154a1033d825374b55f930a4d5ad61b5d3539a8d3c6c2bfb9ec90",
+        "04401da2c8a1017189a4e15447b385b8277009bd7e925d581c526765efd1cf73",
+        "ce19112c77355c54fed54dd55bb9feb5c1b886df0ff65c675e3d38243e7c27fa",
+        "1a5ea9ed18ca85c2d65d6b774d17a51ef3e1322e0d9d3f1d1f449a0da55b0461",
+        "506496e36c5ba80ffdbf5a5d3fb135eff5a65c1c28e1740cca090a3df4350131",
+        "31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab",
     ):
         assert digest in source
 

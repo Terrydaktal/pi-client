@@ -60,16 +60,22 @@ export default function qwenProgress(pi) {
 	let contextTokens;
 	let phase = "preparing request";
 	let exactOutputTokens;
+	let firstDataOutputTokens;
 	let finishedAt = 0;
 	let activeContext;
 
 	function postFirstRate(now, minimumSeconds = MIN_LIVE_RATE_SECONDS) {
-		if (firstDataAt === 0 || exactOutputTokens === undefined || exactOutputTokens <= 1) {
+		if (
+			firstDataAt === 0 ||
+			exactOutputTokens === undefined ||
+			firstDataOutputTokens === undefined ||
+			exactOutputTokens <= firstDataOutputTokens
+		) {
 			return undefined;
 		}
 		const elapsedSeconds = (Math.max(now, firstDataAt) - firstDataAt) / 1000;
 		if (elapsedSeconds <= 0 || elapsedSeconds < minimumSeconds) return undefined;
-		return (exactOutputTokens - 1) / elapsedSeconds;
+		return (exactOutputTokens - firstDataOutputTokens) / elapsedSeconds;
 	}
 
 	function publishFinalRate(ctx) {
@@ -127,6 +133,7 @@ export default function qwenProgress(pi) {
 		startedAt = monotonicNow();
 		firstDataAt = 0;
 		exactOutputTokens = undefined;
+		firstDataOutputTokens = undefined;
 		finishedAt = 0;
 		phase = "preparing request";
 		contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
@@ -147,7 +154,11 @@ export default function qwenProgress(pi) {
 
 	pi.on("before_provider_request", (event, ctx) => {
 		const replacementPayload = enableContinuousUsage(event, ctx);
-		if (startedAt === 0) begin(ctx);
+		// One agent turn may contain several independent model requests separated by
+		// tool execution.  Restart the rate/TTFT clock for every provider request so
+		// tool runtime and the next request's KV restore/prefill are never reported as
+		// decode time for the previous response.
+		begin(ctx);
 		if (startedAt === 0) return replacementPayload;
 		contextTokens = ctx.getContextUsage()?.tokens ?? contextTokens;
 		phase = "KV lookup/prefill";
@@ -183,7 +194,10 @@ export default function qwenProgress(pi) {
 			return;
 		}
 
-		if (firstDataAt === 0) firstDataAt = monotonicNow();
+		if (firstDataAt === 0) {
+			firstDataAt = monotonicNow();
+			firstDataOutputTokens = exactOutputTokens ?? 0;
+		}
 		phase =
 			update.type === "thinking_delta"
 				? "reasoning"

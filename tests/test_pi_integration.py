@@ -566,15 +566,41 @@ await handlers.get("message_update")({{
     partial: {{ usage: {{ output: 79 }} }},
   }},
 }}, ctx);
-if (!messages.at(-1).includes("78.0 tok/s post-first")) process.exit(15);
+if (!messages.at(-1).includes("71.0 tok/s post-first")) process.exit(15);
 if (!messages.at(-1).includes("first data")) process.exit(16);
 
 now = 13_000;
 await handlers.get("message_end")({{
   message: {{ role: "assistant", usage: {{ output: 157 }} }},
 }}, ctx);
-if (!statuses.at(-1)[1].includes("78.0 tok/s post-first")) process.exit(17);
+if (!statuses.at(-1)[1].includes("74.5 tok/s post-first")) process.exit(17);
 if (!statuses.at(-1)[1].includes("157 output tok")) process.exit(18);
+
+// A second provider request in the same tool-using agent turn must have its own
+// clock and output-token baseline.  The 20 seconds spent between requests must
+// not depress the displayed decode rate.
+now = 33_000;
+await handlers.get("before_provider_request")({{
+  payload: {{ stream: true }},
+}}, ctx);
+if (!messages.at(-1).includes("KV lookup/prefill (~59.4K ctx)")) process.exit(23);
+now = 43_000;
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{
+    type: "thinking_delta",
+    delta: "new response",
+    partial: {{ usage: {{ output: 10 }} }},
+  }},
+}}, ctx);
+now = 44_000;
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{
+    type: "thinking_delta",
+    delta: "new response continues",
+    partial: {{ usage: {{ output: 70 }} }},
+  }},
+}}, ctx);
+if (!messages.at(-1).includes("60.0 tok/s post-first")) process.exit(24);
 
 await handlers.get("agent_settled")({{}}, ctx);
 if (messages.at(-1) !== undefined) process.exit(19);
