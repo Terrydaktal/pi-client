@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = "qwen-pi-tool-turn-compaction-v1"
+SEMANTIC_COMPACTION_SCHEMA = "qwen-pi-transactional-chat-compaction-v1"
 ARCHIVE_SCHEMA = "qwen-pi-archived-tool-turn-v1"
 RECORD_SCHEMA = "qwen-pi-compacted-tool-turn-v1"
 INTENT_SCHEMA = "qwen-pi-tool-turn-compaction-intent-v1"
@@ -661,6 +662,40 @@ def archive_path(root: Path, digest: str) -> Path:
     return root / "archives" / "sha256" / digest[:2] / f"{digest}.json"
 
 
+def authenticate_compacted_prefix(
+    manifest: dict[str, Any],
+    source: Path,
+    source_data: bytes,
+    source_id: object,
+    *,
+    label: str,
+) -> None:
+    compacted = manifest.get("compacted_session")
+    if not isinstance(compacted, dict):
+        raise CompactionError(f"{label} has no compacted-session contract")
+    if compacted.get("path") != str(source):
+        raise CompactionError(f"{label} does not bind the requested transcript")
+    if compacted.get("authentication") != "immutable_prefix_allow_append_only_jsonl_tail":
+        raise CompactionError(f"{label} has an unsupported authentication contract")
+    if compacted.get("id") != source_id:
+        raise CompactionError(f"{label} session identity mismatch")
+    prefix_bytes = compacted.get("bytes")
+    prefix_digest = compacted.get("sha256")
+    if (
+        not isinstance(prefix_bytes, int)
+        or isinstance(prefix_bytes, bool)
+        or prefix_bytes <= 0
+        or prefix_bytes > len(source_data)
+        or not isinstance(prefix_digest, str)
+        or SHA256_RE.fullmatch(prefix_digest) is None
+    ):
+        raise CompactionError(f"{label} immutable-prefix identity is invalid")
+    if sha256_bytes(source_data[:prefix_bytes]) != prefix_digest:
+        raise CompactionError(f"{label} immutable prefix SHA-256 mismatch")
+    if source_data[prefix_bytes - 1 : prefix_bytes] != b"\n":
+        raise CompactionError(f"{label} immutable prefix is not a JSONL boundary")
+
+
 def load_clone_archives(
     source: Path,
     source_data: bytes,
@@ -679,37 +714,76 @@ def load_clone_archives(
         raise CompactionError(
             f"source compaction manifest is invalid JSON: {manifest_path}"
         ) from error
-    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
-        raise CompactionError(f"source compaction manifest has an invalid schema: {manifest_path}")
-    compacted = manifest.get("compacted_session")
-    if not isinstance(compacted, dict):
-        raise CompactionError("source compaction manifest has no compacted-session contract")
-    if compacted.get("path") != str(source):
-        raise CompactionError("source compaction manifest does not bind the requested transcript")
-    if compacted.get("authentication") != "immutable_prefix_allow_append_only_jsonl_tail":
-        raise CompactionError(
-            "source compaction manifest has an unsupported authentication contract"
-        )
     source_id = source_entries[0].get("id")
-    if compacted.get("id") != source_id:
-        raise CompactionError("source compaction manifest session identity mismatch")
-    prefix_bytes = compacted.get("bytes")
-    prefix_digest = compacted.get("sha256")
-    if (
-        not isinstance(prefix_bytes, int)
-        or isinstance(prefix_bytes, bool)
-        or prefix_bytes <= 0
-        or prefix_bytes > len(source_data)
-        or not isinstance(prefix_digest, str)
-        or SHA256_RE.fullmatch(prefix_digest) is None
-    ):
-        raise CompactionError("source compaction manifest immutable-prefix identity is invalid")
-    if sha256_bytes(source_data[:prefix_bytes]) != prefix_digest:
-        raise CompactionError("source compacted-session immutable prefix SHA-256 mismatch")
-    if source_data[prefix_bytes - 1 : prefix_bytes] != b"\n":
-        raise CompactionError("source compacted-session immutable prefix is not a JSONL boundary")
+    if not isinstance(manifest, dict) or manifest.get("schema") not in {
+        SCHEMA,
+        SEMANTIC_COMPACTION_SCHEMA,
+    }:
+        raise CompactionError(f"source compaction manifest has an invalid schema: {manifest_path}")
+    authenticate_compacted_prefix(
+        manifest,
+        source,
+        source_data,
+        source_id,
+        label="source compaction manifest",
+    )
 
-    archives = manifest.get("archives")
+    archive_manifest = manifest
+    archive_source_root = source_root
+    if manifest.get("schema") == SEMANTIC_COMPACTION_SCHEMA:
+        tool_record = manifest.get("tool_compaction_manifest")
+        if not isinstance(tool_record, dict) or not isinstance(tool_record.get("path"), str):
+            raise CompactionError(
+                "source semantic compaction has no tool-compaction manifest contract"
+            )
+        tool_manifest_path = Path(tool_record["path"])
+        if not tool_manifest_path.is_absolute():
+            raise CompactionError("source tool-compaction manifest path is not absolute")
+        tool_metadata = owned_regular(tool_manifest_path)
+        if stat.S_IMODE(tool_metadata.st_mode) != 0o600:
+            raise CompactionError(
+                f"source tool-compaction manifest has unsafe mode: {tool_manifest_path}"
+            )
+        tool_manifest_data = tool_manifest_path.read_bytes()
+        if tool_record.get("bytes") != len(tool_manifest_data) or tool_record.get(
+            "sha256"
+        ) != sha256_bytes(tool_manifest_data):
+            raise CompactionError(
+                "source semantic compaction does not authenticate its tool-compaction manifest"
+            )
+        try:
+            archive_manifest = json.loads(tool_manifest_data)
+        except json.JSONDecodeError as error:
+            raise CompactionError("source tool-compaction manifest is invalid JSON") from error
+        if not isinstance(archive_manifest, dict) or archive_manifest.get("schema") != SCHEMA:
+            raise CompactionError("source tool-compaction manifest has an invalid schema")
+        tool_session = archive_manifest.get("compacted_session")
+        if not isinstance(tool_session, dict) or not isinstance(tool_session.get("path"), str):
+            raise CompactionError("source tool-compaction manifest has no session path")
+        tool_session_path = Path(tool_session["path"])
+        if not tool_session_path.is_absolute():
+            raise CompactionError("source tool-compaction session path is not absolute")
+        tool_session_metadata = owned_regular(tool_session_path)
+        if stat.S_IMODE(tool_session_metadata.st_mode) != 0o600:
+            raise CompactionError(
+                f"source tool-compaction session has unsafe mode: {tool_session_path}"
+            )
+        tool_session_data = tool_session_path.read_bytes()
+        authenticate_compacted_prefix(
+            archive_manifest,
+            tool_session_path,
+            tool_session_data,
+            source_id,
+            label="source tool-compaction manifest",
+        )
+        if not source_data.startswith(tool_session_data):
+            raise CompactionError(
+                "source semantic transcript does not preserve the authenticated "
+                "tool-compacted prefix"
+            )
+        archive_source_root = tool_manifest_path.parent
+
+    archives = archive_manifest.get("archives")
     if not isinstance(archives, list) or not archives:
         raise CompactionError("source compaction manifest has no archived tool turns")
     copied: list[dict[str, Any]] = []
@@ -723,7 +797,7 @@ def load_clone_archives(
         if digest in seen:
             raise CompactionError(f"source compaction manifest repeats archive SHA-256: {digest}")
         seen.add(digest)
-        expected_source_path = archive_path(source_root, digest)
+        expected_source_path = archive_path(archive_source_root, digest)
         if record.get("archive_path") != str(expected_source_path):
             raise CompactionError(f"source archive path is not content-addressed: {digest}")
         archive_metadata = owned_regular(expected_source_path)

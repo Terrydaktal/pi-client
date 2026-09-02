@@ -446,7 +446,7 @@ def load_resume_head(path: Path) -> tuple[dict[str, Any], bytes]:
         or head["generation"] < 1
         or not isinstance(head.get("prompt_tokens"), int)
         or isinstance(head.get("prompt_tokens"), bool)
-        or not 60_298 <= head["prompt_tokens"] <= 253_792
+        or not 8_258 <= head["prompt_tokens"] <= 253_792
         or not isinstance(head.get("replay_boundary_tokens"), int)
         or isinstance(head.get("replay_boundary_tokens"), bool)
         or not 1 <= head["replay_boundary_tokens"] <= head["prompt_tokens"]

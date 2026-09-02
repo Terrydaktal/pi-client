@@ -634,6 +634,112 @@ if (!result.content[0].text.includes("pytest: 45 passed")) process.exit(30);
     assert not wrong_root.exists()
 
 
+def test_semantically_compacted_session_clone_authenticates_nested_tool_archives(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / f"source_{uuid.uuid4()}.jsonl"
+    fixture_transcript(source)
+    tool_root = tmp_path / "tool-compacted-create-only"
+    session_id = str(uuid.uuid4())
+    compacted = run_compactor(
+        "--session",
+        str(source),
+        "--output-root",
+        str(tool_root),
+        "--preserve-recent-user-turns",
+        "1",
+        "--preserve-recent-entries",
+        "0",
+        "--session-id",
+        session_id,
+    )
+    assert compacted.returncode == 0, compacted.stderr
+    tool_manifest_path = tool_root / "manifest.json"
+    tool_manifest_payload = tool_manifest_path.read_bytes()
+    tool_manifest = json.loads(tool_manifest_payload)
+    tool_session = Path(tool_manifest["compacted_session"]["path"])
+    tool_session_payload = tool_session.read_bytes()
+
+    semantic_root = tmp_path / "semantic-compaction"
+    semantic_session_root = semantic_root / "session"
+    semantic_session_root.mkdir(parents=True, mode=0o700)
+    semantic_session = semantic_session_root / f"semantic_{session_id}.jsonl"
+    semantic_entry = {
+        "type": "compaction",
+        "id": "semantic-entry",
+        "parentId": "final",
+        "timestamp": "2026-09-02T00:00:00.000Z",
+        "summary": "Current authoritative state is preserved.",
+        "firstKeptEntryId": "u1",
+        "tokensBefore": 12000,
+        "fromHook": True,
+    }
+    semantic_payload = tool_session_payload + (
+        json.dumps(semantic_entry, separators=(",", ":")).encode() + b"\n"
+    )
+    semantic_session.write_bytes(semantic_payload)
+    semantic_session.chmod(0o600)
+    semantic_manifest = {
+        "schema": "qwen-pi-transactional-chat-compaction-v1",
+        "compacted_session": {
+            "authentication": "immutable_prefix_allow_append_only_jsonl_tail",
+            "bytes": len(semantic_payload),
+            "id": session_id,
+            "path": str(semantic_session),
+            "sha256": hashlib.sha256(semantic_payload).hexdigest(),
+        },
+        "tool_compaction_manifest": {
+            "bytes": len(tool_manifest_payload),
+            "path": str(tool_manifest_path),
+            "sha256": hashlib.sha256(tool_manifest_payload).hexdigest(),
+        },
+    }
+    semantic_manifest_path = semantic_root / "manifest.json"
+    semantic_manifest_path.write_text(
+        json.dumps(semantic_manifest, separators=(",", ":")) + "\n", encoding="utf-8"
+    )
+    semantic_manifest_path.chmod(0o600)
+
+    clone_root = tmp_path / "semantic-clone-create-only"
+    clone = run_compactor(
+        "--session",
+        str(semantic_session),
+        "--output-root",
+        str(clone_root),
+        "--clone-session",
+        "--session-id",
+        session_id,
+    )
+    assert clone.returncode == 0, clone.stderr
+    clone_manifest = json.loads((clone_root / "manifest.json").read_text(encoding="utf-8"))
+    clone_session = Path(clone_manifest["compacted_session"]["path"])
+    assert clone_session.read_bytes() == semantic_payload
+    assert clone_manifest["clone_of"]["manifest_path"] == str(semantic_manifest_path)
+    assert len(clone_manifest["archives"]) == len(tool_manifest["archives"]) == 1
+    cloned_archive = Path(clone_manifest["archives"][0]["archive_path"])
+    assert cloned_archive.is_relative_to(clone_root)
+    assert (
+        hashlib.sha256(cloned_archive.read_bytes()).hexdigest()
+        == clone_manifest["archives"][0]["archive_sha256"]
+    )
+
+    semantic_manifest["tool_compaction_manifest"]["sha256"] = "0" * 64
+    semantic_manifest_path.write_text(
+        json.dumps(semantic_manifest, separators=(",", ":")) + "\n", encoding="utf-8"
+    )
+    rejected = run_compactor(
+        "--session",
+        str(semantic_session),
+        "--output-root",
+        str(tmp_path / "semantic-rejected-create-only"),
+        "--clone-session",
+        "--session-id",
+        session_id,
+    )
+    assert rejected.returncode != 0
+    assert "does not authenticate its tool-compaction manifest" in rejected.stderr
+
+
 def test_incremental_compaction_inherits_every_existing_content_addressed_archive(
     tmp_path: Path,
 ) -> None:
