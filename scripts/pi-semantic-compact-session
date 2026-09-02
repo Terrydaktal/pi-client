@@ -1,0 +1,1832 @@
+#!/usr/bin/env python3
+"""Run Pi semantic compaction on an isolated transcript and seal its result."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import re
+import selectors
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+PROJECT = Path(__file__).resolve().parents[1]
+DEFAULT_PI = Path.home() / ".local/bin/pi"
+DEFAULT_MODELS = PROJECT / "integrations/pi/models.json"
+FIXED_SLOT_EXTENSION = PROJECT / "integrations/pi/qwen-fixed-slot-resume.mjs"
+PROGRESS_EXTENSION = PROJECT / "integrations/pi/qwen-progress.mjs"
+REPETITION_EXTENSION = PROJECT / "integrations/pi/qwen-repetition-guard.mjs"
+REHYDRATE_EXTENSION = PROJECT / "integrations/pi/qwen-tool-turn-rehydrate.mjs"
+NO_TOOLS_EXTENSION = PROJECT / "integrations/pi/qwen-semantic-summary-no-tools.mjs"
+COMPACTION_EXTENSION = PROJECT / "integrations/pi/qwen-transactional-compaction.mjs"
+COMPACTION_PROMPT = PROJECT / "integrations/pi/qwen-loss-sensitive-compact-prompt.md"
+COMPACTION_PROMPT_BASIS = (
+    "Pi cumulative checkpoint structure plus the user-specified loss-sensitive "
+    "engineering-state contract"
+)
+SEARCHTOOL_EXTENSION = PROJECT / "integrations/pi/qwen-searchtool-toolarchive-v1-compat.mjs"
+MODEL_ID = "qwen3.8-27b-frozenlock"
+PROVIDER_ID = "qwen-r9700"
+SCHEMA = "qwen-pi-transactional-chat-compaction-v1"
+PLAN_SCHEMA = "urn:qwen-r9700:pi-semantic-compaction-plan:v5"
+RECEIPT_SCHEMA = "urn:qwen-r9700:pi-semantic-compaction-rpc:v1"
+DIGEST_LENGTH = 64
+DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$")
+DEFAULT_SUMMARY_TARGET_TOKENS = 3000
+DEFAULT_SUMMARY_MAX_TOKENS = 8000
+MIN_SUMMARY_TOKENS = 500
+MAX_SUMMARY_TOKENS = 8000
+DEFAULT_PROMPT_THINKING = "xhigh"
+THINKING_TOKEN_BUDGETS = {
+    "off": 0,
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "xhigh": 32768,
+    "max": 32768,
+}
+TOOLARCHIVE_V1_TOOL_NAMES = [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "qwen_rehydrate_tool_turn",
+    "search",
+]
+DEFAULT_SUMMARY_TIMEOUT_SECONDS = 60
+SUMMARY_COMPLETE_MARKER = "COMPACTION_SUMMARY_COMPLETE"
+INTERRUPTED_TURN_BRIDGE_TEXT = (
+    "[The preceding turn was interrupted before an assistant response. "
+    "No result beyond the recorded conversation and tool output was produced.]"
+)
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+SUMMARY_TRANSPORT_CONSTRAINTS = """
+
+Output constraints for this transaction: do not call tools; return only the handoff
+summary. Aim for about {target_tokens} tokens, ordinarily {target_low}-{target_high};
+prefer completeness and exact evidence over hitting the target exactly, but never exceed
+{max_tokens} tokens. Be dense rather than padding. End the fully completed summary with a
+final line containing exactly COMPACTION_SUMMARY_COMPLETE. The marker is a transaction
+commit record, not part of the summary. Do not emit it unless the handoff is complete.
+"""
+
+
+class SemanticCompactionError(RuntimeError):
+    """Fail-closed semantic-compaction contract violation."""
+
+
+def sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def canonical_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+
+
+def drain_rpc_lines(stream: Any, pending: bytearray) -> tuple[list[str], bool]:
+    """Drain every complete JSONL record without TextIO read-ahead stalls."""
+    eof = False
+    while True:
+        try:
+            chunk = os.read(stream.fileno(), 64 * 1024)
+        except BlockingIOError:
+            break
+        if not chunk:
+            eof = True
+            break
+        pending.extend(chunk)
+    lines: list[str] = []
+    while True:
+        newline = pending.find(b"\n")
+        if newline < 0:
+            break
+        record = bytes(pending[: newline + 1])
+        del pending[: newline + 1]
+        try:
+            lines.append(record.decode("utf-8"))
+        except UnicodeDecodeError as error:
+            raise SemanticCompactionError("Pi RPC emitted invalid UTF-8") from error
+    if eof and pending:
+        raise SemanticCompactionError("Pi RPC ended with a truncated JSONL record")
+    return lines, eof
+
+
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def protected_directory(path: Path, *, create: bool = False) -> None:
+    if create and not path.exists() and not path.is_symlink():
+        parent = path.parent
+        protected_directory(parent)
+        path.mkdir(mode=0o700)
+        fsync_directory(parent)
+    metadata = path.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or path.is_symlink()
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+        or path.resolve() != path
+    ):
+        raise SemanticCompactionError(f"directory has an unsafe protected identity: {path}")
+
+
+def stable_regular(path: Path, mode: int, maximum: int | None = None) -> bytes:
+    if not path.is_absolute():
+        raise SemanticCompactionError(f"path is not absolute: {path}")
+    try:
+        before = path.lstat()
+    except FileNotFoundError as error:
+        raise SemanticCompactionError(f"required file does not exist: {path}") from error
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or path.is_symlink()
+        or before.st_uid != os.getuid()
+        or stat.S_IMODE(before.st_mode) != mode
+        or before.st_nlink != 1
+        or path.resolve() != path
+        or (maximum is not None and before.st_size > maximum)
+    ):
+        raise SemanticCompactionError(f"file has an unsafe protected identity: {path}")
+    payload = path.read_bytes()
+    after = path.lstat()
+    if (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ):
+        raise SemanticCompactionError(f"file changed while it was authenticated: {path}")
+    return payload
+
+
+def durable_regular(path: Path, mode: int, maximum: int | None = None) -> bytes:
+    """Force one authenticated regular file and its directory entry to stable storage."""
+
+    before = path.lstat()
+    payload = stable_regular(path, mode, maximum)
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise SemanticCompactionError(f"file changed before durability barrier: {path}")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    fsync_directory(path.parent)
+    if stable_regular(path, mode, maximum) != payload:
+        raise SemanticCompactionError(f"file changed across durability barrier: {path}")
+    return payload
+
+
+def publish_create_only(path: Path, payload: bytes, mode: int) -> None:
+    if path.exists() or path.is_symlink():
+        if stable_regular(path, mode, len(payload) + 1) != payload:
+            raise SemanticCompactionError(f"existing immutable evidence differs: {path}")
+        return
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, mode)
+        view = memoryview(payload)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise SemanticCompactionError(f"short write while publishing {path}")
+            view = view[written:]
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = -1
+        with contextlib.suppress(FileExistsError):
+            os.link(temporary, path)
+        fsync_directory(path.parent)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+    if stable_regular(path, mode, len(payload) + 1) != payload:
+        raise SemanticCompactionError(f"published immutable evidence differs: {path}")
+
+
+def publish_mutable_work(path: Path, payload: bytes) -> None:
+    if path.exists() or path.is_symlink():
+        return
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with contextlib.suppress(FileExistsError):
+            os.link(temporary, path)
+        fsync_directory(path.parent)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+
+
+def rename_noreplace(source: Path, target: Path) -> None:
+    """Atomically rename one complete journal without replacing prior evidence."""
+
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise SemanticCompactionError("atomic stream-journal sealing requires Linux renameat2")
+    renameat2.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        AT_FDCWD,
+        os.fsencode(source),
+        AT_FDCWD,
+        os.fsencode(target),
+        RENAME_NOREPLACE,
+    )
+    if result == 0:
+        fsync_directory(target.parent)
+        return
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        raise SemanticCompactionError(f"stream journal already exists: {target}")
+    raise SemanticCompactionError(
+        f"cannot atomically seal stream journal {target}: {os.strerror(error)}"
+    )
+
+
+def open_stream_journal(path: Path) -> int:
+    """Create a durable append-only-by-descriptor stream journal."""
+
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        0o400,
+    )
+    try:
+        os.fchmod(descriptor, 0o400)
+        os.fsync(descriptor)
+        fsync_directory(path.parent)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def append_stream_record(descriptor: int, payload: bytes) -> None:
+    """Write and fsync one complete JSONL record before accepting another."""
+
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise SemanticCompactionError("short write while journaling Pi RPC output")
+        view = view[written:]
+    os.fsync(descriptor)
+
+
+def jsonl_records(payload: bytes, label: str) -> list[dict[str, Any]]:
+    if not payload or not payload.endswith(b"\n"):
+        raise SemanticCompactionError(f"{label} is empty or lacks a final newline")
+    try:
+        records = [json.loads(line) for line in payload.splitlines()]
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SemanticCompactionError(f"{label} is not valid JSONL") from error
+    if not records or any(not isinstance(record, dict) for record in records):
+        raise SemanticCompactionError(f"{label} contains a non-object record")
+    return records
+
+
+def session_id(records: list[dict[str, Any]]) -> str:
+    headers = [record for record in records if record.get("type") == "session"]
+    if len(headers) != 1 or not isinstance(headers[0].get("id"), str):
+        raise SemanticCompactionError("transcript must contain exactly one session header")
+    return headers[0]["id"]
+
+
+def session_cwd(records: list[dict[str, Any]]) -> Path:
+    headers = [record for record in records if record.get("type") == "session"]
+    value = headers[0].get("cwd") if len(headers) == 1 else None
+    if not isinstance(value, str) or not value.startswith("/") or "\0" in value:
+        raise SemanticCompactionError("session header has no absolute working directory")
+    path = Path(value)
+    metadata = path.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or path.is_symlink()
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) & 0o022
+        or path.resolve() != path
+    ):
+        raise SemanticCompactionError("session working directory has an unsafe identity")
+    return path
+
+
+def load_resume_head(path: Path) -> tuple[dict[str, Any], bytes]:
+    payload = stable_regular(path, 0o400, 4 * 1024 * 1024)
+    try:
+        head = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SemanticCompactionError("resume head is invalid JSON") from error
+    deep = head.get("deep_evidence") if isinstance(head, dict) else None
+    required_digests = (
+        "manifest_sha256",
+        "prefix_token_ids_sha256",
+        "replay_prefix_token_ids_sha256",
+    )
+    if (
+        not isinstance(head, dict)
+        or head.get("schema") != "urn:qwen-r9700:authenticated-snapshot-head:v1"
+        or head.get("branch") != "main"
+        or not isinstance(head.get("session_id"), str)
+        or SAFE_SNAPSHOT_NAME_RE.fullmatch(head["session_id"]) is None
+        or not all(DIGEST_RE.fullmatch(str(head.get(field, ""))) for field in required_digests)
+        or not isinstance(head.get("generation"), int)
+        or isinstance(head.get("generation"), bool)
+        or head["generation"] < 1
+        or not isinstance(head.get("prompt_tokens"), int)
+        or isinstance(head.get("prompt_tokens"), bool)
+        or not 60_298 <= head["prompt_tokens"] <= 253_792
+        or not isinstance(head.get("replay_boundary_tokens"), int)
+        or isinstance(head.get("replay_boundary_tokens"), bool)
+        or not 1 <= head["replay_boundary_tokens"] <= head["prompt_tokens"]
+        or head.get("store_drained") is not True
+        or not isinstance(deep, dict)
+        or deep.get("all_groups_verified") is not True
+        or deep.get("mamba_gdn_groups") != 48
+        or deep.get("full_attention_groups") != 16
+        or deep.get("sliding_window_attention_groups") != 5
+        or deep.get("total_groups") != 69
+    ):
+        raise SemanticCompactionError("resume head is not a drained all-69 snapshot")
+    aligned = (head["prompt_tokens"] // 8) * 8
+    replay = aligned - (16 if aligned % 1648 in {0, 8} else 8)
+    if head["replay_boundary_tokens"] != replay:
+        raise SemanticCompactionError("resume head has noncanonical replay geometry")
+    return head, payload
+
+
+def authenticate_semantic_tail(
+    source_payload: bytes, candidate_payload: bytes
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    source_records = jsonl_records(source_payload, "semantic-compaction source")
+    candidate_records = jsonl_records(candidate_payload, "semantic-compaction candidate")
+    if not candidate_payload.startswith(source_payload):
+        raise SemanticCompactionError("semantic-compaction candidate changed its source prefix")
+    appended = candidate_records[len(source_records) :]
+    if len(appended) not in {1, 2}:
+        raise SemanticCompactionError("semantic-compaction candidate appended unexpected records")
+    source_ids = {
+        record.get("id") for record in source_records if isinstance(record.get("id"), str)
+    }
+    kept_ids = source_ids.copy()
+    expected_parent = source_records[-1].get("id")
+    if len(appended) == 2:
+        state = appended[0]
+        state_id = state.get("id")
+        if (
+            state.get("type") != "thinking_level_change"
+            or not isinstance(state_id, str)
+            or state_id in source_ids
+            or state.get("parentId") != expected_parent
+            or state.get("thinkingLevel")
+            not in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+        ):
+            raise SemanticCompactionError("Pi appended invalid pre-compaction state metadata")
+        source_ids.add(state_id)
+        expected_parent = state_id
+    entry = appended[-1]
+    if (
+        entry.get("type") != "compaction"
+        or not isinstance(entry.get("id"), str)
+        or entry["id"] in source_ids
+        or entry.get("parentId") != expected_parent
+        or not isinstance(entry.get("summary"), str)
+        or not entry["summary"].strip()
+        or entry.get("firstKeptEntryId") not in kept_ids
+        or not isinstance(entry.get("tokensBefore"), int)
+        or isinstance(entry.get("tokensBefore"), bool)
+        or entry["tokensBefore"] <= 0
+        or entry.get("fromHook") is not True
+    ):
+        raise SemanticCompactionError("appended Pi compaction entry has an invalid contract")
+    details = entry.get("details")
+    expected_read_files, expected_modified_files = deterministic_file_operation_state(
+        source_records
+    )
+    if (
+        not isinstance(details, dict)
+        or details.get("schema") != "urn:qwen-r9700:prefix-compatible-semantic-summary:v1"
+        or details.get("strategy") != "snapshot-prefix-continuation"
+        or not isinstance(details.get("summary_sha256"), str)
+        or details["summary_sha256"] != sha256(entry["summary"].encode())
+        or details.get("readFiles") != expected_read_files
+        or details.get("modifiedFiles") != expected_modified_files
+    ):
+        raise SemanticCompactionError("appended Pi compaction provenance is invalid")
+    if session_id(source_records) != session_id(candidate_records):
+        raise SemanticCompactionError("semantic compaction changed the session ID")
+    return entry, source_records
+
+
+def render_models(source: Path, base_url: str, *, max_tokens: int) -> bytes:
+    payload = stable_regular(source, 0o644, 4 * 1024 * 1024)
+    try:
+        document = json.loads(payload)
+        provider = document["providers"][PROVIDER_ID]
+        models = provider["models"]
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as error:
+        raise SemanticCompactionError("tracked Pi models file has an invalid schema") from error
+    matches = [model for model in models if isinstance(model, dict) and model.get("id") == MODEL_ID]
+    if len(matches) != 1:
+        raise SemanticCompactionError("tracked Pi models file does not contain exactly one target")
+    provider["baseUrl"] = base_url
+    matches[0]["samplingParams"] = {"temperature": 0, "top_k": 1, "top_p": 1}
+    matches[0]["maxTokens"] = max_tokens
+    return json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True).encode() + b"\n"
+
+
+def program_record(path: Path, mode: int) -> dict[str, object]:
+    payload = stable_regular(path, mode, 4 * 1024 * 1024)
+    return {"bytes": len(payload), "path": str(path), "sha256": sha256(payload)}
+
+
+def message_text(record: dict[str, Any], role: str) -> str:
+    message = record.get("message")
+    if not isinstance(message, dict) or message.get("role") != role:
+        raise SemanticCompactionError(f"semantic summary did not append one {role} message")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise SemanticCompactionError(f"semantic summary {role} content is invalid")
+    allowed = {"text"} if role == "user" else {"text", "thinking"}
+    if any(not isinstance(item, dict) or item.get("type") not in allowed for item in content):
+        raise SemanticCompactionError(f"semantic summary {role} content contains a forbidden part")
+    texts = [item["text"] for item in content if item.get("type") == "text" and "text" in item]
+    if any(not isinstance(text, str) for text in texts):
+        raise SemanticCompactionError(f"semantic summary {role} text is invalid")
+    return "".join(texts)
+
+
+def completed_summary(text: str) -> bytes | None:
+    normalized = text.rstrip()
+    marker_suffix = f"\n{SUMMARY_COMPLETE_MARKER}"
+    if not normalized.endswith(marker_suffix):
+        return None
+    summary = normalized[: -len(marker_suffix)].rstrip()
+    if not summary or SUMMARY_COMPLETE_MARKER in summary:
+        raise SemanticCompactionError("semantic summary has an invalid completion marker")
+    return summary.encode()
+
+
+def active_branch_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the exact active ancestry used for deterministic file tracking."""
+
+    entries = {
+        record["id"]: record
+        for record in records[1:]
+        if isinstance(record.get("id"), str) and record["id"]
+    }
+    if not entries:
+        return []
+    cursor = records[-1].get("id")
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while isinstance(cursor, str):
+        if cursor in seen or cursor not in entries:
+            raise SemanticCompactionError("semantic source active branch is cyclic or incomplete")
+        seen.add(cursor)
+        record = entries[cursor]
+        result.append(record)
+        cursor = record.get("parentId")
+    result.reverse()
+    return result
+
+
+def source_prompt_thinking(records: list[dict[str, Any]]) -> tuple[str, str]:
+    """Recover the tokenized reasoning prompt ABI from the active Pi branch."""
+
+    for record in reversed(active_branch_records(records)):
+        if record.get("type") != "thinking_level_change":
+            continue
+        level = record.get("thinkingLevel")
+        if level not in THINKING_TOKEN_BUDGETS:
+            raise SemanticCompactionError("source has an invalid thinking-level change")
+        return str(level), "active-branch-thinking-level-change"
+    return DEFAULT_PROMPT_THINKING, "live62-default"
+
+
+def summary_thinking_budget(effort: str, provider_max_tokens: int) -> int:
+    """Cap hidden compaction reasoning independently of the tokenized prompt ABI."""
+
+    requested = THINKING_TOKEN_BUDGETS[effort]
+    return min(requested, max(0, provider_max_tokens - 1024))
+
+
+def summary_attempt_prefix(source_payload: bytes) -> bytes:
+    """Close a pending user/tool turn without changing its cached prompt prefix."""
+
+    records = jsonl_records(source_payload, "semantic-summary source")
+    branch = active_branch_records(records)
+    if not branch or not isinstance(branch[-1].get("id"), str):
+        raise SemanticCompactionError("semantic-summary source has no active leaf")
+    context_entry: dict[str, Any] | None = None
+    for record in reversed(branch):
+        if record.get("type") in {
+            "message",
+            "compaction",
+            "branch_summary",
+            "custom_message",
+        }:
+            context_entry = record
+            break
+    if context_entry is None:
+        raise SemanticCompactionError("semantic-summary source has no model-visible context")
+    message = context_entry.get("message")
+    if (
+        context_entry.get("type") == "message"
+        and isinstance(message, dict)
+        and message.get("role") == "assistant"
+    ):
+        return source_payload
+    bridge_id = sha256(
+        b"qwen-r9700-semantic-compaction-interrupted-turn-bridge-v1\0" + source_payload
+    )[:16]
+    if any(record.get("id") == bridge_id for record in records):
+        raise SemanticCompactionError("semantic-summary bridge ID collides with the source")
+    timestamp = context_entry.get("timestamp")
+    if not isinstance(timestamp, str) or not timestamp:
+        timestamp = "1970-01-01T00:00:00.000Z"
+    bridge = {
+        "id": bridge_id,
+        "message": {
+            "api": "openai-completions",
+            "content": [{"text": INTERRUPTED_TURN_BRIDGE_TEXT, "type": "text"}],
+            "model": MODEL_ID,
+            "provider": PROVIDER_ID,
+            "role": "assistant",
+            "stopReason": "stop",
+            "timestamp": 0,
+            "usage": {
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "cost": {
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "input": 0,
+                    "output": 0,
+                    "total": 0,
+                },
+                "input": 0,
+                "output": 0,
+                "totalTokens": 0,
+            },
+        },
+        "parentId": branch[-1]["id"],
+        "timestamp": timestamp,
+        "type": "message",
+    }
+    return source_payload + canonical_json(bridge) + b"\n"
+
+
+def deterministic_file_operation_state(
+    records: list[dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Mirror Pi's read/edit/write path accounting without trusting the LLM."""
+
+    read: set[str] = set()
+    modified: set[str] = set()
+    for record in active_branch_records(records):
+        details = record.get("details")
+        if record.get("type") == "compaction" and isinstance(details, dict):
+            for value in details.get("readFiles", []):
+                if isinstance(value, str) and value:
+                    read.add(value)
+            for value in details.get("modifiedFiles", []):
+                if isinstance(value, str) and value:
+                    modified.add(value)
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            arguments = block.get("arguments")
+            path = arguments.get("path") if isinstance(arguments, dict) else None
+            if not isinstance(path, str) or not path:
+                continue
+            if block.get("name") == "read":
+                read.add(path)
+            elif block.get("name") in {"edit", "write"}:
+                modified.add(path)
+    read.difference_update(modified)
+    return sorted(read), sorted(modified)
+
+
+def format_file_operations(read: list[str], modified: list[str]) -> bytes:
+    sections: list[str] = []
+    if read:
+        sections.append("<read-files>\n" + "\n".join(read) + "\n</read-files>")
+    if modified:
+        sections.append("<modified-files>\n" + "\n".join(modified) + "\n</modified-files>")
+    return ("\n\n" + "\n\n".join(sections)).encode() if sections else b""
+
+
+def recover_summary_attempt(
+    source_payload: bytes, attempt_payload: bytes, summary_prompt: str, summary_max_tokens: int
+) -> bytes | None:
+    attempt_prefix = summary_attempt_prefix(source_payload)
+    if not attempt_payload.startswith(attempt_prefix):
+        if attempt_prefix != source_payload and attempt_payload.startswith(source_payload):
+            try:
+                legacy_records = jsonl_records(
+                    attempt_payload, "legacy bridge-free semantic-summary attempt"
+                )
+            except SemanticCompactionError:
+                if len(attempt_payload) > len(source_payload) and not attempt_payload.endswith(
+                    b"\n"
+                ):
+                    return None
+                raise
+            source_records = jsonl_records(source_payload, "semantic-summary source")
+            legacy_appended = legacy_records[len(source_records) :]
+            if not legacy_appended:
+                return None
+            if len(legacy_appended) == 3:
+                legacy_bridge_message = legacy_appended[0].get("message")
+                if (
+                    legacy_appended[0].get("parentId") == source_records[-1].get("id")
+                    and isinstance(legacy_bridge_message, dict)
+                    and legacy_bridge_message.get("role") == "assistant"
+                    and legacy_bridge_message.get("stopReason") == "aborted"
+                    and message_text(legacy_appended[0], "assistant")
+                    == INTERRUPTED_TURN_BRIDGE_TEXT
+                ):
+                    legacy_appended = legacy_appended[1:]
+            if (
+                len(legacy_appended) in {1, 2}
+                and message_text(legacy_appended[0], "user") == summary_prompt
+            ):
+                if len(legacy_appended) == 1:
+                    return None
+                legacy_message = legacy_appended[1].get("message")
+                if (
+                    isinstance(legacy_message, dict)
+                    and legacy_message.get("role") == "assistant"
+                    and legacy_message.get("stopReason") in {"aborted", "error"}
+                ):
+                    return None
+            raise SemanticCompactionError(
+                "legacy bridge-free semantic summary produced unexpected data"
+            )
+        raise SemanticCompactionError("semantic summary attempt changed its source prefix")
+    prefix_records = jsonl_records(attempt_prefix, "semantic-summary attempt prefix")
+    try:
+        attempt_records = jsonl_records(attempt_payload, "semantic-summary attempt")
+    except SemanticCompactionError:
+        if len(attempt_payload) > len(attempt_prefix) and not attempt_payload.endswith(b"\n"):
+            return None
+        raise
+    appended = attempt_records[len(prefix_records) :]
+    if not appended:
+        return None
+    if len(appended) == 1:
+        if message_text(appended[0], "user") != summary_prompt:
+            raise SemanticCompactionError("partial semantic summary has a different prompt")
+        return None
+    if len(appended) != 2:
+        raise SemanticCompactionError("semantic summary attempt appended unexpected records")
+    prefix_ids = {
+        record.get("id") for record in prefix_records if isinstance(record.get("id"), str)
+    }
+    user_id = appended[0].get("id")
+    assistant_id = appended[1].get("id")
+    if (
+        not isinstance(user_id, str)
+        or not isinstance(assistant_id, str)
+        or user_id in prefix_ids
+        or assistant_id in prefix_ids
+        or assistant_id == user_id
+        or appended[0].get("parentId") != prefix_records[-1].get("id")
+        or appended[1].get("parentId") != user_id
+    ):
+        raise SemanticCompactionError("semantic summary message ancestry is invalid")
+    if message_text(appended[0], "user") != summary_prompt:
+        raise SemanticCompactionError(
+            "semantic summary prompt entry differs from its sealed prompt"
+        )
+    summary = message_text(appended[1], "assistant")
+    message = appended[1].get("message")
+    if not summary.strip() or not isinstance(message, dict) or message.get("stopReason") != "stop":
+        return None
+    usage = message.get("usage")
+    output_tokens = usage.get("output") if isinstance(usage, dict) else None
+    if (
+        not isinstance(output_tokens, int)
+        or isinstance(output_tokens, bool)
+        or output_tokens <= 0
+        or output_tokens > summary_max_tokens
+    ):
+        raise SemanticCompactionError(
+            "semantic summary provider usage exceeds or omits its sealed token ceiling"
+        )
+    return completed_summary(summary)
+
+
+def journal_attempts(root: Path, label: str) -> list[int]:
+    pattern = re.compile(
+        r"^attempt-([0-9]{4})\."
+        r"(jsonl|stderr\.log|rpc\.jsonl|rpc\.partial\.jsonl)$"
+    )
+    records: dict[int, set[str]] = {}
+    for path in root.iterdir():
+        match = pattern.fullmatch(path.name)
+        if match is None:
+            if path.name.startswith(".attempt-"):
+                stable_regular(path, stat.S_IMODE(path.lstat().st_mode), 32 * 1024 * 1024)
+                continue
+            raise SemanticCompactionError(f"{label} journal contains an unknown artifact")
+        ordinal = int(match.group(1))
+        records.setdefault(ordinal, set()).add(match.group(2))
+    if not records:
+        return []
+    ordinals = sorted(records)
+    if ordinals != list(range(ordinals[-1] + 1)):
+        raise SemanticCompactionError(f"{label} attempt journal is discontinuous")
+    for ordinal in ordinals:
+        kinds = records[ordinal]
+        if "jsonl" not in kinds:
+            raise SemanticCompactionError(f"{label} attempt lacks its transcript")
+        stem = root / f"attempt-{ordinal:04d}"
+        stable_regular(Path(f"{stem}.jsonl"), 0o600, 256 * 1024 * 1024)
+        if "stderr.log" in kinds:
+            stable_regular(Path(f"{stem}.stderr.log"), 0o600, 32 * 1024 * 1024)
+        if "rpc.jsonl" in kinds:
+            stable_regular(Path(f"{stem}.rpc.jsonl"), 0o400, 32 * 1024 * 1024)
+        if "rpc.partial.jsonl" in kinds:
+            if "rpc.jsonl" in kinds:
+                raise SemanticCompactionError(
+                    f"{label} attempt has both partial and sealed RPC journals"
+                )
+            stable_regular(Path(f"{stem}.rpc.partial.jsonl"), 0o400, 32 * 1024 * 1024)
+    return ordinals
+
+
+def run_pi_summary(
+    pi: Path,
+    agent_dir: Path,
+    attempt: Path,
+    source_payload: bytes,
+    source_cwd: Path,
+    prompt_thinking: str,
+    thinking_budget: int,
+    timeout_seconds: int,
+    rpc_log: Path,
+    stderr_log: Path,
+    resume_head: dict[str, Any],
+    base_url: str,
+    archive_root: Path,
+    live_result_root: Path,
+    summary_prompt: str,
+    summary_max_tokens: int,
+) -> bytes:
+    partial_rpc_log = rpc_log.with_name(rpc_log.name.removesuffix(".jsonl") + ".partial.jsonl")
+    rpc_descriptor = open_stream_journal(partial_rpc_log)
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_OFFLINE": "1",
+            "PI_TELEMETRY": "0",
+            "QWEN_PI_FIXED_SLOT_RESUME": "1",
+            "QWEN_PI_FIXED_SLOT_SESSION_ID": str(resume_head["session_id"]),
+            "QWEN_PI_FIXED_SLOT_BRANCH": str(resume_head["branch"]),
+            "QWEN_PI_FIXED_SLOT_MODE": "resume",
+            "QWEN_PI_FIXED_SLOT_SNAPSHOT_TOKENS": str(resume_head["prompt_tokens"]),
+            "QWEN_PI_FIXED_SLOT_BOOTSTRAP_BASE_URL": base_url.removesuffix("/v1"),
+            "QWEN_PI_FIXED_SLOT_PREFIX_SHA256": str(resume_head["replay_prefix_token_ids_sha256"]),
+            "QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS": str(resume_head["replay_boundary_tokens"]),
+            "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256": str(resume_head["manifest_sha256"]),
+            "QWEN_PI_SEMANTIC_SUMMARY_MAX_TOKENS": str(summary_max_tokens),
+            "QWEN_PI_SEMANTIC_SUMMARY_PROMPT_THINKING": prompt_thinking,
+            "QWEN_PI_SEMANTIC_SUMMARY_THINKING_TOKEN_BUDGET": str(thinking_budget),
+            "QWEN_PI_SEMANTIC_SUMMARY_TOOL_NAMES": canonical_json(
+                TOOLARCHIVE_V1_TOOL_NAMES
+            ).decode(),
+            "QWEN_PI_TOOL_RESULT_DIR": str(live_result_root),
+            "QWEN_PI_TOOL_TURN_ARCHIVE_ROOT": str(archive_root),
+        }
+    )
+    extensions = [
+        NO_TOOLS_EXTENSION,
+        FIXED_SLOT_EXTENSION,
+        PROGRESS_EXTENSION,
+        REPETITION_EXTENSION,
+        REHYDRATE_EXTENSION,
+        SEARCHTOOL_EXTENSION,
+    ]
+    arguments = [
+        str(pi),
+        "--model",
+        f"{PROVIDER_ID}/{MODEL_ID}",
+        "--thinking",
+        prompt_thinking,
+        "--no-extensions",
+    ]
+    for extension in extensions:
+        arguments.extend(["--extension", str(extension)])
+    arguments.extend(["--mode", "rpc", "--session", str(attempt)])
+    try:
+        stderr_descriptor = os.open(
+            stderr_log,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            process = subprocess.Popen(
+                arguments,
+                cwd=source_cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_descriptor,
+                text=True,
+                encoding="utf-8",
+                env=environment,
+            )
+        finally:
+            os.close(stderr_descriptor)
+    except BaseException:
+        os.close(rpc_descriptor)
+        raise
+    if process.stdin is None or process.stdout is None:
+        os.close(rpc_descriptor)
+        process.terminate()
+        raise SemanticCompactionError("Pi summary RPC pipes were not created")
+    process.stdin.write(
+        '{"enabled":false,"id":"semantic-summary-disable-auto-compaction",'
+        '"type":"set_auto_compaction"}\n'
+    )
+    process.stdin.flush()
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    os.set_blocking(process.stdout.fileno(), False)
+    pending = bytearray()
+    lines: list[str] = []
+    output_bytes = 0
+    maximum_reported_output_tokens = 0
+    last_progress_tokens = 0
+    last_progress_at = time.monotonic()
+    started_at = last_progress_at
+    auto_compaction_disabled = False
+    prompt_submitted = False
+    prompt_accepted = False
+    result_requested = False
+    summary: str | None = None
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while time.monotonic() < deadline:
+            events = selector.select(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
+            if not events and process.poll() is not None:
+                break
+            for key, _mask in events:
+                available, eof = drain_rpc_lines(key.fileobj, pending)
+                if eof:
+                    selector.unregister(key.fileobj)
+                for line in available:
+                    encoded_line = line.encode()
+                    output_bytes += len(encoded_line)
+                    if output_bytes > 32 * 1024 * 1024:
+                        raise SemanticCompactionError("Pi summary RPC output exceeded 32 MiB")
+                    append_stream_record(rpc_descriptor, encoded_line)
+                    lines.append(line)
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError as error:
+                        raise SemanticCompactionError(
+                            "Pi summary RPC emitted non-JSON output"
+                        ) from error
+                    if event.get("type") == "compaction_start":
+                        raise SemanticCompactionError(
+                            "Pi native auto-compaction started before the semantic prompt"
+                        )
+                    usage = event.get("usage")
+                    reported_output = usage.get("output") if isinstance(usage, dict) else None
+                    if (
+                        isinstance(reported_output, int)
+                        and not isinstance(reported_output, bool)
+                        and reported_output >= 0
+                    ):
+                        maximum_reported_output_tokens = max(
+                            maximum_reported_output_tokens, reported_output
+                        )
+                        now = time.monotonic()
+                        if (
+                            maximum_reported_output_tokens >= last_progress_tokens + 128
+                            or now >= last_progress_at + 10
+                        ):
+                            elapsed = max(0.001, now - started_at)
+                            print(
+                                "semantic compaction: durably journaled "
+                                f"{maximum_reported_output_tokens} output tokens "
+                                f"after {elapsed:.1f}s",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            last_progress_tokens = maximum_reported_output_tokens
+                            last_progress_at = now
+                    if (
+                        event.get("type") == "response"
+                        and event.get("id") == "semantic-summary-disable-auto-compaction"
+                    ):
+                        if (
+                            event.get("success") is not True
+                            or event.get("command") != "set_auto_compaction"
+                            or auto_compaction_disabled
+                            or prompt_submitted
+                        ):
+                            raise SemanticCompactionError(
+                                "Pi did not acknowledge disabling native auto-compaction"
+                            )
+                        auto_compaction_disabled = True
+                        process.stdin.write(
+                            json.dumps(
+                                {
+                                    "id": "semantic-summary-prompt",
+                                    "type": "prompt",
+                                    "message": summary_prompt,
+                                },
+                                separators=(",", ":"),
+                            )
+                            + "\n"
+                        )
+                        process.stdin.flush()
+                        prompt_submitted = True
+                    elif (
+                        event.get("type") == "response"
+                        and event.get("id") == "semantic-summary-prompt"
+                    ):
+                        if (
+                            not auto_compaction_disabled
+                            or not prompt_submitted
+                            or event.get("success") is not True
+                            or event.get("command") != "prompt"
+                        ):
+                            failure = event.get("error", "unknown failure")
+                            raise SemanticCompactionError(
+                                f"Pi semantic summary prompt failed: {failure}"
+                            )
+                        prompt_accepted = True
+                    elif (
+                        event.get("type") == "agent_settled"
+                        and prompt_accepted
+                        and not result_requested
+                    ):
+                        process.stdin.write(
+                            '{"id":"semantic-summary-result","type":"get_last_assistant_text"}\n'
+                        )
+                        process.stdin.flush()
+                        result_requested = True
+                    elif (
+                        event.get("type") == "response"
+                        and event.get("id") == "semantic-summary-result"
+                    ):
+                        data = event.get("data")
+                        if (
+                            event.get("success") is not True
+                            or event.get("command") != "get_last_assistant_text"
+                            or not isinstance(data, dict)
+                            or not isinstance(data.get("text"), str)
+                            or not data["text"].strip()
+                        ):
+                            raise SemanticCompactionError("Pi semantic summary result is invalid")
+                        summary = data["text"]
+                        break
+            if summary is not None:
+                break
+        if summary is None:
+            raise SemanticCompactionError("Pi semantic summary exceeded its wall-clock deadline")
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired as error:
+                raise SemanticCompactionError(
+                    "Pi summary RPC did not stop within five seconds after TERM"
+                ) from error
+        os.close(rpc_descriptor)
+        rpc_descriptor = -1
+        raise
+    finally:
+        selector.close()
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.close()
+    try:
+        return_code = process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            return_code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired as error:
+            os.close(rpc_descriptor)
+            rpc_descriptor = -1
+            raise SemanticCompactionError("Pi summary RPC did not stop after TERM") from error
+    if return_code != 0:
+        os.close(rpc_descriptor)
+        rpc_descriptor = -1
+        raise SemanticCompactionError(f"Pi summary RPC exited with status {return_code}")
+    try:
+        os.fsync(rpc_descriptor)
+    finally:
+        os.close(rpc_descriptor)
+    rpc_descriptor = -1
+    candidate_payload = durable_regular(attempt, 0o600, 256 * 1024 * 1024)
+    recovered = recover_summary_attempt(
+        source_payload, candidate_payload, summary_prompt, summary_max_tokens
+    )
+    rpc_summary = completed_summary(summary)
+    if recovered is None or rpc_summary is None or recovered != rpc_summary:
+        raise SemanticCompactionError("semantic summary transcript differs or was truncated")
+    rename_noreplace(partial_rpc_log, rpc_log)
+    return recovered
+
+
+def run_pi_compaction(
+    pi: Path,
+    agent_dir: Path,
+    work: Path,
+    custom_instructions: str | None,
+    timeout_seconds: int,
+    rpc_log: Path,
+    stderr_log: Path,
+    summary_path: Path,
+    summary_payload: bytes,
+    file_operations_path: Path,
+    file_operations_payload: bytes,
+) -> dict[str, Any]:
+    partial_rpc_log = rpc_log.with_name(rpc_log.name.removesuffix(".jsonl") + ".partial.jsonl")
+    rpc_descriptor = open_stream_journal(partial_rpc_log)
+    command: dict[str, object] = {"id": "semantic-compact", "type": "compact"}
+    if custom_instructions:
+        command["customInstructions"] = custom_instructions
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_OFFLINE": "1",
+            "PI_TELEMETRY": "0",
+            "QWEN_PI_TRANSACTIONAL_COMPACTION_SUMMARY": str(summary_path),
+            "QWEN_PI_TRANSACTIONAL_COMPACTION_SUMMARY_SHA256": sha256(summary_payload),
+            "QWEN_PI_TRANSACTIONAL_COMPACTION_SUMMARY_BYTES": str(len(summary_payload)),
+            "QWEN_PI_TRANSACTIONAL_COMPACTION_FILE_OPERATIONS": str(file_operations_path),
+            "QWEN_PI_TRANSACTIONAL_COMPACTION_FILE_OPERATIONS_SHA256": sha256(
+                file_operations_payload
+            ),
+            "QWEN_PI_TRANSACTIONAL_COMPACTION_FILE_OPERATIONS_BYTES": str(
+                len(file_operations_payload)
+            ),
+        }
+    )
+    arguments = [
+        str(pi),
+        "--model",
+        f"{PROVIDER_ID}/{MODEL_ID}",
+        "--no-extensions",
+        "--extension",
+        str(COMPACTION_EXTENSION),
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--mode",
+        "rpc",
+        "--session",
+        str(work),
+    ]
+    process: subprocess.Popen[str] | None = None
+    selector: selectors.BaseSelector | None = None
+    try:
+        stderr_descriptor = os.open(
+            stderr_log,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            process = subprocess.Popen(
+                arguments,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_descriptor,
+                text=True,
+                encoding="utf-8",
+                env=environment,
+            )
+        finally:
+            os.close(stderr_descriptor)
+        if process.stdin is None or process.stdout is None:
+            raise SemanticCompactionError("Pi RPC pipes were not created")
+        process.stdin.write(json.dumps(command, separators=(",", ":")) + "\n")
+        process.stdin.flush()
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        os.set_blocking(process.stdout.fileno(), False)
+        pending = bytearray()
+        output_bytes = 0
+        response: dict[str, Any] | None = None
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if process.poll() is not None and not selector.get_map():
+                break
+            events = selector.select(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
+            if not events and process.poll() is not None:
+                break
+            for key, _mask in events:
+                available, eof = drain_rpc_lines(key.fileobj, pending)
+                if eof:
+                    selector.unregister(key.fileobj)
+                for line in available:
+                    encoded_line = line.encode()
+                    output_bytes += len(encoded_line)
+                    if output_bytes > 32 * 1024 * 1024:
+                        raise SemanticCompactionError("Pi compact RPC output exceeded 32 MiB")
+                    append_stream_record(rpc_descriptor, encoded_line)
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError as error:
+                        raise SemanticCompactionError("Pi RPC emitted non-JSON output") from error
+                    if (
+                        isinstance(event, dict)
+                        and event.get("type") == "response"
+                        and event.get("id") == "semantic-compact"
+                    ):
+                        response = event
+                        break
+            if response is not None:
+                break
+        if response is None:
+            raise SemanticCompactionError(
+                "Pi semantic compaction did not return a bounded RPC response"
+            )
+        if response.get("success") is not True or response.get("command") != "compact":
+            raise SemanticCompactionError(
+                f"Pi semantic compaction failed: {response.get('error', 'unknown RPC failure')}"
+            )
+        process.stdin.close()
+        try:
+            return_code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                return_code = process.wait(timeout=30)
+            except subprocess.TimeoutExpired as error:
+                raise SemanticCompactionError(
+                    "Pi RPC did not stop after authenticated TERM"
+                ) from error
+        if return_code != 0:
+            raise SemanticCompactionError(f"Pi RPC exited with status {return_code}")
+        durable_regular(work, 0o600, 256 * 1024 * 1024)
+        if response is None or not isinstance(response.get("data"), dict):
+            raise SemanticCompactionError("Pi compact response has no result object")
+        try:
+            os.fsync(rpc_descriptor)
+        finally:
+            os.close(rpc_descriptor)
+        rpc_descriptor = -1
+        rename_noreplace(partial_rpc_log, rpc_log)
+        return response
+    except BaseException:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired as error:
+                raise SemanticCompactionError(
+                    "Pi RPC did not stop after authenticated TERM"
+                ) from error
+        raise
+    finally:
+        if selector is not None:
+            selector.close()
+        if process is not None and process.stdin is not None:
+            with contextlib.suppress(BrokenPipeError):
+                process.stdin.close()
+        if rpc_descriptor >= 0:
+            with contextlib.suppress(OSError):
+                os.fsync(rpc_descriptor)
+            os.close(rpc_descriptor)
+
+
+def load_manifest(path: Path) -> dict[str, Any]:
+    payload = stable_regular(path, 0o600, 4 * 1024 * 1024)
+    try:
+        value = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SemanticCompactionError("semantic compaction manifest is invalid JSON") from error
+    if not isinstance(value, dict) or value.get("schema") != SCHEMA:
+        raise SemanticCompactionError("semantic compaction manifest schema is invalid")
+    return value
+
+
+def authenticate_tool_manifest(path: Path, source: Path, source_payload: bytes) -> bytes:
+    payload = stable_regular(path, 0o600, 4 * 1024 * 1024)
+    try:
+        value = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SemanticCompactionError("tool compaction manifest is invalid JSON") from error
+    compacted = value.get("compacted_session") if isinstance(value, dict) else None
+    if (
+        not isinstance(value, dict)
+        or value.get("schema") != "qwen-pi-tool-turn-compaction-v1"
+        or value.get("original_transcript_unchanged") is not True
+        or not isinstance(compacted, dict)
+        or compacted.get("path") != str(source)
+        or compacted.get("bytes") != len(source_payload)
+        or compacted.get("sha256") != sha256(source_payload)
+    ):
+        raise SemanticCompactionError("tool compaction manifest does not bind the source")
+    return payload
+
+
+def authenticate_committed_manifest(
+    manifest_path: Path,
+    source: Path,
+    source_payload: bytes,
+    final_path: Path,
+    summary_path: Path,
+    plan_path: Path,
+    file_operations_path: Path,
+    tool_manifest_path: Path,
+    tool_manifest_payload: bytes,
+) -> None:
+    manifest = load_manifest(manifest_path)
+    source_record = manifest.get("source")
+    compacted_record = manifest.get("compacted_session")
+    summary_record = manifest.get("summary_generation")
+    plan_record = manifest.get("plan")
+    tool_record = manifest.get("tool_compaction_manifest")
+    entry_record = manifest.get("compaction_entry")
+    file_operations_record = manifest.get("file_operations")
+    expected_records = (
+        (source_record, source, source_payload, 0o600),
+        (tool_record, tool_manifest_path, tool_manifest_payload, 0o600),
+    )
+    if manifest.get("original_transcript_unchanged") is not True:
+        raise SemanticCompactionError("committed semantic manifest changed its source")
+    for record, path, payload, _mode in expected_records:
+        if (
+            not isinstance(record, dict)
+            or record.get("path") != str(path)
+            or record.get("bytes") != len(payload)
+            or record.get("sha256") != sha256(payload)
+        ):
+            raise SemanticCompactionError("committed semantic manifest has a mismatched input")
+    if (
+        not isinstance(compacted_record, dict)
+        or compacted_record.get("path") != str(final_path)
+        or not isinstance(summary_record, dict)
+        or summary_record.get("path") != str(summary_path)
+        or summary_record.get("strategy") != "snapshot-prefix-continuation"
+        or not isinstance(plan_record, dict)
+        or plan_record.get("path") != str(plan_path)
+        or not isinstance(file_operations_record, dict)
+        or file_operations_record.get("path") != str(file_operations_path)
+    ):
+        raise SemanticCompactionError("committed semantic manifest selects unexpected evidence")
+    final_payload = stable_regular(final_path, 0o600, 256 * 1024 * 1024)
+    summary_payload = stable_regular(summary_path, 0o400, 4 * 1024 * 1024)
+    plan_payload = stable_regular(plan_path, 0o400, 4 * 1024 * 1024)
+    file_operations_payload = stable_regular(file_operations_path, 0o400, 4 * 1024 * 1024)
+    for record, payload in (
+        (compacted_record, final_payload),
+        (summary_record, summary_payload),
+        (plan_record, plan_payload),
+        (file_operations_record, file_operations_payload),
+    ):
+        if record.get("bytes") != len(payload) or record.get("sha256") != sha256(payload):
+            raise SemanticCompactionError("committed semantic evidence differs from its manifest")
+    try:
+        plan = json.loads(plan_payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SemanticCompactionError("committed semantic plan is invalid JSON") from error
+    if (
+        not isinstance(plan, dict)
+        or plan.get("schema") != PLAN_SCHEMA
+        or plan.get("strategy") != "snapshot-prefix-continuation"
+        or plan.get("source") != source_record
+        or plan.get("tool_compaction_manifest") != tool_record
+        or plan.get("file_operations") != file_operations_record
+    ):
+        raise SemanticCompactionError("committed semantic plan differs from its manifest")
+    entry, _records = authenticate_semantic_tail(source_payload, final_payload)
+    if entry["summary"].encode() != summary_payload:
+        raise SemanticCompactionError("committed compaction differs from its sealed summary")
+    expected_entry = {
+        "first_kept_entry_id": entry["firstKeptEntryId"],
+        "id": entry["id"],
+        "parent_id": entry["parentId"],
+        "summary_bytes": len(summary_payload),
+        "summary_sha256": sha256(summary_payload),
+        "tokens_before": entry["tokensBefore"],
+    }
+    if entry_record != expected_entry:
+        raise SemanticCompactionError("committed compaction entry record is invalid")
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--session", required=True, type=Path)
+    result.add_argument("--output-root", required=True, type=Path)
+    result.add_argument("--tool-compaction-manifest", required=True, type=Path)
+    result.add_argument("--resume-head", required=True, type=Path)
+    result.add_argument("--base-url", required=True)
+    result.add_argument("--pi-command", type=Path, default=DEFAULT_PI)
+    result.add_argument("--models-source", type=Path, default=DEFAULT_MODELS)
+    result.add_argument("--thinking", default="low")
+    result.add_argument(
+        "--summary-target-tokens",
+        type=int,
+        help=(
+            "Desired semantic-summary size within 500..8000 tokens; defaults to 3000 "
+            "or the hard ceiling when that ceiling is smaller."
+        ),
+    )
+    result.add_argument(
+        "--summary-max-tokens",
+        type=int,
+        default=DEFAULT_SUMMARY_MAX_TOKENS,
+        help=(
+            "Hard final checkpoint ceiling within 500..8000 tokens, including "
+            "deterministic file metadata (default: 8000)."
+        ),
+    )
+    result.add_argument(
+        "--summary-timeout-seconds",
+        type=int,
+        help=(
+            "Wall-clock deadline for semantic summary generation; by default it allows "
+            "the target at 10 tokens/s plus 120 seconds of prefill/settlement headroom."
+        ),
+    )
+    result.add_argument("--custom-instructions")
+    result.add_argument("--timeout-seconds", type=int, default=3600)
+    return result
+
+
+def main() -> int:
+    arguments = parser().parse_args()
+    source = arguments.session
+    output_root = arguments.output_root
+    if not source.is_absolute() or not output_root.is_absolute():
+        raise SemanticCompactionError("session and output root must be absolute")
+    if not arguments.base_url.startswith("http://127.0.0.1:") or not arguments.base_url.endswith(
+        "/v1"
+    ):
+        raise SemanticCompactionError("base URL must be a loopback OpenAI /v1 endpoint")
+    if arguments.thinking not in THINKING_TOKEN_BUDGETS:
+        raise SemanticCompactionError("thinking level is invalid")
+    if not MIN_SUMMARY_TOKENS <= arguments.summary_max_tokens <= MAX_SUMMARY_TOKENS:
+        raise SemanticCompactionError("summary max tokens must be within 500..8000")
+    summary_target_tokens = arguments.summary_target_tokens
+    if summary_target_tokens is None:
+        summary_target_tokens = min(DEFAULT_SUMMARY_TARGET_TOKENS, arguments.summary_max_tokens)
+    if not MIN_SUMMARY_TOKENS <= summary_target_tokens <= arguments.summary_max_tokens:
+        raise SemanticCompactionError(
+            "summary target tokens must be within 500..summary-max-tokens"
+        )
+    summary_timeout_seconds = arguments.summary_timeout_seconds
+    if summary_timeout_seconds is None:
+        summary_timeout_seconds = max(
+            DEFAULT_SUMMARY_TIMEOUT_SECONDS,
+            min(600, (summary_target_tokens + 9) // 10 + 120),
+        )
+    elif not 10 <= summary_timeout_seconds <= 600:
+        raise SemanticCompactionError("summary timeout must be within 10..600 seconds")
+    if not 60 <= arguments.timeout_seconds <= 7200:
+        raise SemanticCompactionError("timeout must be within 60..7200 seconds")
+
+    source_payload = stable_regular(source, 0o600, 256 * 1024 * 1024)
+    source_records = jsonl_records(source_payload, "semantic-compaction source")
+    source_id = session_id(source_records)
+    source_cwd = session_cwd(source_records)
+    prompt_thinking, prompt_thinking_source = source_prompt_thinking(source_records)
+    read_files, modified_files = deterministic_file_operation_state(source_records)
+    file_operations_suffix = format_file_operations(read_files, modified_files)
+    # Qwen's byte-fallback tokenizer cannot emit more tokens than the number of
+    # UTF-8 bytes represented here. Reserve that strict upper bound so the model
+    # output plus deterministic metadata remains within the user's final ceiling.
+    metadata_token_reserve = len(file_operations_suffix)
+    provider_max_tokens = arguments.summary_max_tokens - metadata_token_reserve
+    if provider_max_tokens < MIN_SUMMARY_TOKENS:
+        raise SemanticCompactionError(
+            "deterministic file metadata leaves fewer than 500 semantic-summary tokens"
+        )
+    if summary_target_tokens > provider_max_tokens:
+        raise SemanticCompactionError(
+            "summary target plus deterministic file metadata exceeds the final token ceiling"
+        )
+    thinking_budget = summary_thinking_budget(arguments.thinking, provider_max_tokens)
+    file_operations_payload = (
+        canonical_json(
+            {
+                "modifiedFiles": modified_files,
+                "readFiles": read_files,
+                "schema": "urn:qwen-r9700:deterministic-file-operations:v1",
+            }
+        )
+        + b"\n"
+    )
+    resume_head, resume_head_payload = load_resume_head(arguments.resume_head)
+    tool_manifest_payload = authenticate_tool_manifest(
+        arguments.tool_compaction_manifest, source, source_payload
+    )
+    protected_directory(output_root)
+    semantic_root = output_root / "semantic-compaction"
+    protected_directory(semantic_root, create=True)
+    session_root = semantic_root / "session"
+    protected_directory(session_root, create=True)
+    agent_dir = semantic_root / "agent"
+    protected_directory(agent_dir, create=True)
+    manifest_path = semantic_root / "manifest.json"
+    final_path = session_root / f"semantic_{source_id}.jsonl"
+    summary_path = semantic_root / "summary.txt"
+    file_operations_path = semantic_root / "file-operations.json"
+    plan_path = semantic_root / "plan-v5.json"
+    if manifest_path.exists() or manifest_path.is_symlink():
+        authenticate_committed_manifest(
+            manifest_path,
+            source,
+            source_payload,
+            final_path,
+            summary_path,
+            plan_path,
+            file_operations_path,
+            arguments.tool_compaction_manifest,
+            tool_manifest_payload,
+        )
+        print(
+            json.dumps({"manifest": str(manifest_path), "session": str(final_path)}, sort_keys=True)
+        )
+        return 0
+
+    try:
+        pi_command = arguments.pi_command.resolve(strict=True)
+    except FileNotFoundError as error:
+        raise SemanticCompactionError(
+            f"Pi command does not exist: {arguments.pi_command}"
+        ) from error
+    pi_record = program_record(pi_command, 0o755)
+    models_payload = render_models(
+        arguments.models_source,
+        arguments.base_url,
+        max_tokens=provider_max_tokens,
+    )
+    models_path = agent_dir / "models.json"
+    publish_create_only(models_path, models_payload, 0o600)
+    publish_create_only(
+        agent_dir / "settings.json",
+        b'{\n  "httpIdleTimeoutMs": 0,\n  "compaction": {\n    "enabled": false\n  }\n}',
+        0o600,
+    )
+    publish_create_only(file_operations_path, file_operations_payload, 0o400)
+    extensions = {
+        "compaction": program_record(COMPACTION_EXTENSION, 0o644),
+        "fixed_slot": program_record(FIXED_SLOT_EXTENSION, 0o644),
+        "no_tools": program_record(NO_TOOLS_EXTENSION, 0o644),
+        "progress": program_record(PROGRESS_EXTENSION, 0o644),
+        "rehydrate": program_record(REHYDRATE_EXTENSION, 0o644),
+        "repetition": program_record(REPETITION_EXTENSION, 0o644),
+        "searchtool": program_record(SEARCHTOOL_EXTENSION, 0o644),
+    }
+    compaction_prompt_payload = stable_regular(COMPACTION_PROMPT, 0o644, 64 * 1024)
+    try:
+        compaction_prompt = compaction_prompt_payload.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise SemanticCompactionError(
+            "loss-sensitive compaction prompt is not valid UTF-8"
+        ) from error
+    target_low = max(MIN_SUMMARY_TOKENS, summary_target_tokens * 5 // 6)
+    target_high = min(provider_max_tokens, (summary_target_tokens * 7 + 5) // 6)
+    summary_prompt = compaction_prompt.rstrip() + SUMMARY_TRANSPORT_CONSTRAINTS.format(
+        max_tokens=provider_max_tokens,
+        target_high=target_high,
+        target_low=target_low,
+        target_tokens=summary_target_tokens,
+    )
+    if arguments.custom_instructions:
+        summary_prompt += (
+            f"\nAdditional user compaction requirements:\n{arguments.custom_instructions}\n"
+        )
+    plan = {
+        "base_url": arguments.base_url,
+        "compaction_prompt": {
+            "basis": COMPACTION_PROMPT_BASIS,
+            "bytes": len(compaction_prompt_payload),
+            "path": str(COMPACTION_PROMPT),
+            "sha256": sha256(compaction_prompt_payload),
+        },
+        "custom_instructions_sha256": (
+            sha256(arguments.custom_instructions.encode())
+            if arguments.custom_instructions
+            else None
+        ),
+        "extensions": extensions,
+        "file_operations": {
+            "bytes": len(file_operations_payload),
+            "modified_files": len(modified_files),
+            "path": str(file_operations_path),
+            "read_files": len(read_files),
+            "sha256": sha256(file_operations_payload),
+        },
+        "models": {
+            "bytes": len(models_payload),
+            "path": str(models_path),
+            "sha256": sha256(models_payload),
+        },
+        "pi": pi_record,
+        "resume_head": {
+            "bytes": len(resume_head_payload),
+            "path": str(arguments.resume_head),
+            "sha256": sha256(resume_head_payload),
+            "session_id": resume_head["session_id"],
+            "branch": resume_head["branch"],
+            "generation": resume_head["generation"],
+            "manifest_sha256": resume_head["manifest_sha256"],
+            "prompt_tokens": resume_head["prompt_tokens"],
+            "replay_boundary_tokens": resume_head["replay_boundary_tokens"],
+            "replay_prefix_token_ids_sha256": resume_head["replay_prefix_token_ids_sha256"],
+        },
+        "schema": PLAN_SCHEMA,
+        "source": {
+            "bytes": len(source_payload),
+            "id": source_id,
+            "path": str(source),
+            "sha256": sha256(source_payload),
+        },
+        "strategy": "snapshot-prefix-continuation",
+        "summary_max_tokens": arguments.summary_max_tokens,
+        "summary_provider_max_tokens": provider_max_tokens,
+        "summary_metadata_token_reserve": metadata_token_reserve,
+        "summary_target_range": [target_low, target_high],
+        "summary_target_tokens": summary_target_tokens,
+        "summary_timeout_seconds": summary_timeout_seconds,
+        "summary_prompt_sha256": sha256(summary_prompt.encode()),
+        "reasoning": {
+            "compaction_effort": arguments.thinking,
+            "prompt_thinking": prompt_thinking,
+            "prompt_thinking_source": prompt_thinking_source,
+            "thinking_token_budget": thinking_budget,
+        },
+        "tool_compaction_manifest": {
+            "bytes": len(tool_manifest_payload),
+            "path": str(arguments.tool_compaction_manifest),
+            "sha256": sha256(tool_manifest_payload),
+        },
+    }
+    plan_payload = canonical_json(plan) + b"\n"
+    publish_create_only(plan_path, plan_payload, 0o400)
+
+    summary_payload: bytes | None = None
+    summary_attempts = semantic_root / "summary-attempts"
+    protected_directory(summary_attempts, create=True)
+    ordinals = journal_attempts(summary_attempts, "semantic summary")
+    if summary_path.exists() or summary_path.is_symlink():
+        summary_payload = stable_regular(summary_path, 0o400, 4 * 1024 * 1024)
+        if not summary_payload.strip():
+            raise SemanticCompactionError("sealed semantic summary is empty")
+        recovered_summary: bytes | None = None
+        for ordinal in ordinals:
+            attempt_path = summary_attempts / f"attempt-{ordinal:04d}.jsonl"
+            attempt_payload = stable_regular(attempt_path, 0o600, 256 * 1024 * 1024)
+            recovered = recover_summary_attempt(
+                source_payload,
+                attempt_payload,
+                summary_prompt,
+                provider_max_tokens,
+            )
+            if recovered is not None:
+                if ordinal != ordinals[-1] or recovered_summary is not None:
+                    raise SemanticCompactionError(
+                        "sealed semantic summary has ambiguous provider evidence"
+                    )
+                recovered_summary = recovered
+        if recovered_summary is None:
+            raise SemanticCompactionError(
+                "sealed semantic summary has no completed provider transcript"
+            )
+        if summary_payload != recovered_summary + file_operations_suffix:
+            raise SemanticCompactionError(
+                "sealed semantic summary differs from its provider and file-operation evidence"
+            )
+    else:
+        attempt = len(ordinals)
+        for ordinal in ordinals:
+            attempt = ordinal
+            attempt_path = summary_attempts / f"attempt-{attempt:04d}.jsonl"
+            stderr_path = summary_attempts / f"attempt-{attempt:04d}.stderr.log"
+            rpc_path = summary_attempts / f"attempt-{attempt:04d}.rpc.jsonl"
+            attempt_payload = stable_regular(attempt_path, 0o600, 256 * 1024 * 1024)
+            recovered = recover_summary_attempt(
+                source_payload,
+                attempt_payload,
+                summary_prompt,
+                provider_max_tokens,
+            )
+            if recovered is not None:
+                if ordinal != ordinals[-1]:
+                    raise SemanticCompactionError(
+                        "a recovered semantic summary has later retry attempts"
+                    )
+                summary_payload = recovered
+                break
+            if rpc_path.exists() or rpc_path.is_symlink():
+                # A provider result that ended by length or without the authenticated
+                # marker is preserved as evidence, but it is never activated. A later
+                # invocation may safely make a new attempt in the same transaction.
+                continue
+        if summary_payload is None:
+            attempt = len(ordinals)
+            attempt_path = summary_attempts / f"attempt-{attempt:04d}.jsonl"
+            stderr_path = summary_attempts / f"attempt-{attempt:04d}.stderr.log"
+            rpc_path = summary_attempts / f"attempt-{attempt:04d}.rpc.jsonl"
+            publish_mutable_work(attempt_path, summary_attempt_prefix(source_payload))
+            live_result_root = semantic_root / "live-results"
+            protected_directory(live_result_root, create=True)
+            summary_payload = run_pi_summary(
+                pi_command,
+                agent_dir,
+                attempt_path,
+                source_payload,
+                source_cwd,
+                prompt_thinking,
+                thinking_budget,
+                summary_timeout_seconds,
+                rpc_path,
+                stderr_path,
+                resume_head,
+                arguments.base_url,
+                output_root / "archives",
+                live_result_root,
+                summary_prompt,
+                provider_max_tokens,
+            )
+        summary_payload += file_operations_suffix
+        publish_create_only(summary_path, summary_payload, 0o400)
+    if summary_payload is None:
+        raise SemanticCompactionError("semantic summary was not sealed")
+
+    work_payload: bytes | None = None
+    response: dict[str, Any] | None = None
+    attempts_root = semantic_root / "compaction-attempts"
+    protected_directory(attempts_root, create=True)
+    ordinals = journal_attempts(attempts_root, "semantic compaction")
+    for ordinal in ordinals:
+        attempt_path = attempts_root / f"attempt-{ordinal:04d}.jsonl"
+        candidate = stable_regular(attempt_path, 0o600, 256 * 1024 * 1024)
+        if not candidate.startswith(source_payload):
+            raise SemanticCompactionError("semantic compaction retry changed its source prefix")
+        if candidate == source_payload or not candidate.endswith(b"\n"):
+            if (attempts_root / f"attempt-{ordinal:04d}.rpc.jsonl").exists():
+                raise SemanticCompactionError(
+                    "completed semantic compaction RPC has an incomplete transcript"
+                )
+            continue
+        authenticate_semantic_tail(source_payload, candidate)
+        if ordinal != ordinals[-1]:
+            raise SemanticCompactionError("a recovered semantic compaction has later retries")
+        work_payload = candidate
+        break
+    if work_payload is None:
+        attempt = len(ordinals)
+        work = attempts_root / f"attempt-{attempt:04d}.jsonl"
+        publish_mutable_work(work, source_payload)
+        rpc_log = attempts_root / f"attempt-{attempt:04d}.rpc.jsonl"
+        stderr_log = attempts_root / f"attempt-{attempt:04d}.stderr.log"
+        response = run_pi_compaction(
+            pi_command,
+            agent_dir,
+            work,
+            arguments.custom_instructions,
+            arguments.timeout_seconds,
+            rpc_log,
+            stderr_log,
+            summary_path,
+            summary_payload,
+            file_operations_path,
+            file_operations_payload,
+        )
+        work_payload = stable_regular(work, 0o600, 256 * 1024 * 1024)
+    if work_payload is None:
+        raise SemanticCompactionError(
+            "semantic compaction did not produce a recoverable transcript"
+        )
+    entry, _records = authenticate_semantic_tail(source_payload, work_payload)
+    if entry["summary"].encode() != summary_payload:
+        raise SemanticCompactionError("Pi compaction entry differs from its sealed summary")
+    if response is not None:
+        result = response["data"]
+        if (
+            result.get("summary") != entry.get("summary")
+            or result.get("firstKeptEntryId") != entry.get("firstKeptEntryId")
+            or result.get("tokensBefore") != entry.get("tokensBefore")
+        ):
+            raise SemanticCompactionError(
+                "Pi RPC response differs from its appended compaction entry"
+            )
+
+    publish_create_only(final_path, work_payload, 0o600)
+    final_payload = stable_regular(final_path, 0o600, 256 * 1024 * 1024)
+    manifest = {
+        "compacted_session": {
+            "authentication": "immutable_prefix_allow_append_only_jsonl_tail",
+            "bytes": len(final_payload),
+            "id": source_id,
+            "path": str(final_path),
+            "sha256": sha256(final_payload),
+        },
+        "compaction_entry": {
+            "first_kept_entry_id": entry["firstKeptEntryId"],
+            "id": entry["id"],
+            "parent_id": entry["parentId"],
+            "summary_bytes": len(entry["summary"].encode()),
+            "summary_sha256": sha256(entry["summary"].encode()),
+            "tokens_before": entry["tokensBefore"],
+        },
+        "file_operations": {
+            "bytes": len(file_operations_payload),
+            "modified_files": len(modified_files),
+            "path": str(file_operations_path),
+            "read_files": len(read_files),
+            "sha256": sha256(file_operations_payload),
+        },
+        "original_transcript_unchanged": True,
+        "plan": {
+            "bytes": len(plan_payload),
+            "path": str(plan_path),
+            "sha256": sha256(plan_payload),
+        },
+        "schema": SCHEMA,
+        "summary_generation": {
+            "bytes": len(summary_payload),
+            "path": str(summary_path),
+            "sha256": sha256(summary_payload),
+            "strategy": "snapshot-prefix-continuation",
+        },
+        "source": {
+            "bytes": len(source_payload),
+            "id": source_id,
+            "path": str(source),
+            "sha256": sha256(source_payload),
+        },
+        "tool_compaction_manifest": {
+            "bytes": len(tool_manifest_payload),
+            "path": str(arguments.tool_compaction_manifest),
+            "sha256": sha256(tool_manifest_payload),
+        },
+    }
+    manifest_payload = canonical_json(manifest) + b"\n"
+    publish_create_only(manifest_path, manifest_payload, 0o600)
+    print(json.dumps({"manifest": str(manifest_path), "session": str(final_path)}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, SemanticCompactionError, subprocess.SubprocessError) as error:
+        print(f"pi-semantic-compact-session: {error}", file=sys.stderr)
+        raise SystemExit(1) from error

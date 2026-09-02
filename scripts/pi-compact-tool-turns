@@ -1090,6 +1090,11 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
     inherited_inventory: list[dict[str, Any]] = []
     source_manifest_path: Path | None = None
     source_manifest_digest: str | None = None
+    source_has_archive_manifest = (
+        source.parent.name == "session"
+        and source.parent.parent != source.parent
+        and (source.parent.parent / "manifest.json").exists()
+    )
     if args.clone_session:
         assert output_root is not None
         transformed = copy.deepcopy(source_entries)
@@ -1099,6 +1104,10 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             source, source_data, source_entries, output_root
         )
     else:
+        if output_root is not None and source_has_archive_manifest:
+            inherited_inventory, source_manifest_path, source_manifest_digest = load_clone_archives(
+                source, source_data, source_entries, output_root
+            )
         transformed, inventory, excluded = build_plan(
             source_entries,
             minimum_bytes=args.min_result_bytes,
@@ -1197,6 +1206,17 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             "sha256": sha256_bytes(transcript_data),
         },
         "created_at": timestamp,
+        "archive_parent": (
+            {
+                "manifest_path": str(source_manifest_path),
+                "manifest_sha256": source_manifest_digest,
+                "session_bytes": len(source_data),
+                "session_path": str(source),
+                "session_sha256": source_digest,
+            }
+            if source_manifest_path is not None
+            else None
+        ),
         "clone_of": (
             {
                 "manifest_path": str(source_manifest_path),

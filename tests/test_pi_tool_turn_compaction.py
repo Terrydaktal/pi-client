@@ -634,6 +634,81 @@ if (!result.content[0].text.includes("pytest: 45 passed")) process.exit(30);
     assert not wrong_root.exists()
 
 
+def test_incremental_compaction_inherits_every_existing_content_addressed_archive(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / f"source_{uuid.uuid4()}.jsonl"
+    fixture_transcript(source)
+    first_root = tmp_path / "first-create-only"
+    session_id = str(uuid.uuid4())
+    first = run_compactor(
+        "--session",
+        str(source),
+        "--output-root",
+        str(first_root),
+        "--preserve-recent-user-turns",
+        "0",
+        "--preserve-recent-entries",
+        "0",
+        "--session-id",
+        session_id,
+    )
+    assert first.returncode == 0, first.stderr
+    first_manifest_path = first_root / "manifest.json"
+    first_manifest = json.loads(first_manifest_path.read_text(encoding="utf-8"))
+    first_session = Path(first_manifest["compacted_session"]["path"])
+    new_output = "\n".join(
+        [
+            "pytest: 91 passed in 2.40 seconds",
+            *[f"new-evidence-{i:04d} {'z' * 48}" for i in range(100)],
+        ]
+    )
+    appended = [
+        tool_call("a4", "final", "call-new-read", "read", {"path": "/tmp/new-evidence"}),
+        tool_result("r4", "a4", "call-new-read", "read", new_output),
+        message(
+            "c4",
+            "r4",
+            "assistant",
+            [{"type": "thinking", "thinking": "The new read proves all 91 tests passed."}],
+            provider="qwen-r9700",
+            model="qwen3.8-27b-frozenlock",
+            usage={"input": 6000, "output": 20},
+            stopReason="stop",
+        ),
+    ]
+    with first_session.open("ab") as stream:
+        for entry in appended:
+            stream.write(json.dumps(entry, separators=(",", ":")).encode() + b"\n")
+
+    second_root = tmp_path / "second-create-only"
+    second = run_compactor(
+        "--session",
+        str(first_session),
+        "--output-root",
+        str(second_root),
+        "--preserve-recent-user-turns",
+        "0",
+        "--preserve-recent-entries",
+        "0",
+        "--session-id",
+        session_id,
+    )
+    assert second.returncode == 0, second.stderr
+    second_manifest = json.loads((second_root / "manifest.json").read_text(encoding="utf-8"))
+    assert second_manifest["compacted_session"]["id"] == session_id
+    assert second_manifest["archive_parent"]["manifest_path"] == str(first_manifest_path)
+    assert len(second_manifest["archives"]) == 2
+    assert {record["archive_sha256"] for record in first_manifest["archives"]} < {
+        record["archive_sha256"] for record in second_manifest["archives"]
+    }
+    for record in second_manifest["archives"]:
+        archive = Path(record["archive_path"])
+        assert archive.is_file()
+        assert stat.S_IMODE(archive.stat().st_mode) == 0o400
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == record["archive_sha256"]
+
+
 def test_launcher_authenticates_compacted_archive_before_loading_rehydration() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
     extension = REHYDRATE.read_text(encoding="utf-8")

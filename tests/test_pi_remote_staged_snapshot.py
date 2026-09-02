@@ -156,6 +156,8 @@ def test_running_launcher_uses_a_sealed_source_after_project_file_changes(
 
 def test_short_root_receipts_and_authenticated_head_use_the_transaction_contract() -> None:
     source = LAUNCHER.read_text(encoding="utf-8")
+    assert "snapshot_tokens=$SNAPSHOT_STAGE_MINIMUM_TOKENS" in source
+    assert "snapshot_resume_prefix_tokens=$SNAPSHOT_STAGE_MINIMUM_TOKENS" in source
     assert source.count('--argjson minimum "$SNAPSHOT_STAGE_MINIMUM_TOKENS"') >= 3
     assert source.count('.prompt_tokens | type == "number" and . >= $minimum') == 2
     assert "and .prompt_tokens == $tokens" in source
@@ -202,7 +204,7 @@ def test_snapshot_dry_run_after_session_has_no_state_or_remote_side_effects(
 
     assert result.returncode == 0, result.stderr
     assert "snapshot staging: 8258-token root + 8240-token increments" in result.stdout
-    assert "20260901T-live62-snapshot-compatible-v42-create-only/command.sh" in result.stdout
+    assert "20260902T-live62-snapshot-compatible-v44-create-only/command.sh" in result.stdout
     assert not ssh_marker.exists()
     assert not (home / ".local/state/qwen-r9700").exists()
 
@@ -379,14 +381,14 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
 
     assert (
         "LIVE62_V14_COMMAND_SHA256="
-        "'94d4d4ee2756c1348bafb83b6408f0f9e3904a9eff9c4512fa4f7324ec906dfb'"
+        "'b54eaca294e30c51ba6b2407048646f51833ff9682025a7fca499cd088fea2c4'"
     ) in source
     assert (
-        "LIVE62_V14_SITE_SHA256='8eb7d4bf1f15073efa2e0501f46b241e60f042578f987e7459285b9231a571be'"
+        "LIVE62_V14_SITE_SHA256='a092055251e518bdcef1c0cdea4d6db450295fa96250544c26045c9b2cf62583'"
     ) in source
     assert (
         "LIVE62_V14_MANIFEST_SHA256="
-        "'50c1c50c9d6abb5ca85d1e5e1e40bf088492275746676ccf153445356122c681'"
+        "'e1620d72da058f90889a306ea047a5044a4d923683466edaf7df3a75b8f49be5'"
     ) in source
     assert (
         "LIVE62_V10_COMMAND_SHA256="
@@ -423,8 +425,8 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
     assert "QWEN_LIVE62_V14_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V15_REQUEST_SAFE_REPLAY=1" in source
     assert "QWEN_LIVE62_V15_SITE_SHA256=" in source
-    assert "QWEN_LIVE62_V42_DURABLE_CHECKPOINT_BOUNDARY=1" in source
-    assert "QWEN_LIVE62_V42_SITE_SHA256=" in source
+    assert "QWEN_LIVE62_V44_RENDERED_PROMPT_SUCCESSOR=1" in source
+    assert "QWEN_LIVE62_V44_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V38_QUEST_SUFFIX_REPLAY=1" not in source
     assert "QWEN_QUEST_SUFFIX_REPLAY=1" not in source
     assert "QWEN_W4_FUSED_GATE_PRECAST=1" in source
@@ -461,11 +463,11 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
         "c399728cac8154a1033d825374b55f930a4d5ad61b5d3539a8d3c6c2bfb9ec90",
         "ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c",
         "31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab",
-        "cc607faa089389b310a91b340ba9e5ee9a69cab7245ae8336e8fbcefa70e6470",
-        "18504c782ae7290a77787f7d490f1b9b167a6a6d34a694157438321b5fd86a7d",
-        "3bc6062b3647454134246d84d764c1209b4c7cb06f10a2295ffaac9967dca612",
-        "ea5d55ebd34fe8f4434818cde77901cfb79405a009750c476b59cb7a4424cd14",
-        "349ed88b93f3ad068c3a2faca152152c199d53144b7082c698fd266844e9bd65",
+        "6d37aa5ed098e7fd62311c0acd9e5fc04d750a6bc4b4c9ab6cacc6bdfb4b9ff5",
+        "3a4e4448bcf577398c9aa01f50df16de253c9ead4157f740e64522ca9cafc7e4",
+        "a6cbf1f8298332e95e9f78e617175d0a879e422fd4de31867b1280e0e74f60e1",
+        "815044e6288787e5bc30d833147e7b0a29b028cc8d554711373a69fd36a8f5ae",
+        "2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8",
     ):
         assert digest in source
 
