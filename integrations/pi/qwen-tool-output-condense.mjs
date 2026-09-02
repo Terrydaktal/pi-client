@@ -45,7 +45,7 @@ const GUIDANCE_MARKER = "Qwen bounded tool-output discipline:";
 // page on the production lane.  The exact result is still published to its
 // authenticated content-addressed archive before this bounded view is returned
 // to the model, so reducing the inline budget does not discard evidence.
-export const DEFAULT_MAX_CONTEXT_BYTES = 2048;
+export const DEFAULT_MAX_CONTEXT_BYTES = 1536;
 export const TOOL_OUTPUT_GUIDANCE = `${GUIDANCE_MARKER}
 - Keep command output small at its source. Prefer rg with a narrow pattern and path, jq projections or selected keys, sed -n with a focused line range, and focused tests.
 - Do not dump whole files, recursive trees, unbounded searches, complete logs, or full test suites when a targeted query answers the question.
@@ -376,9 +376,8 @@ export function buildCondensedSummary(
         `Original size: ${inspection.lines} lines / ${inspection.bytes} bytes (${formatBytes(inspection.bytes)})`,
         `Archive SHA-256: ${archive.sha256}`,
         `Content-addressed archive: ${archive.path}`,
-        `Exact retrieval: targeted read of ${archive.path}; or qwen_rehydrate_tool_turn({"sha256":"${archive.sha256}"}) when available`,
-        "Semantic summary: absent (exact archive remains authoritative)",
-        "Do not infer omitted content; retrieve it before depending on it.",
+        "Semantic summary: absent; the exact archive is authoritative.",
+        "Do not infer omitted content. Before depending on it, call qwen_rehydrate_tool_turn with the SHA-256 above, or read the archive path.",
     ].join("\n");
     const durationLine = `Duration: ${duration}`;
     const metadata =

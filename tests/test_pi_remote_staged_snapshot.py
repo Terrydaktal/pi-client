@@ -204,7 +204,7 @@ def test_snapshot_dry_run_after_session_has_no_state_or_remote_side_effects(
 
     assert result.returncode == 0, result.stderr
     assert "snapshot staging: 8258-token root + 8240-token increments" in result.stdout
-    assert "20260902T-live62-snapshot-compatible-v44-create-only/command.sh" in result.stdout
+    assert "20260902T-live62-snapshot-compatible-v45-create-only/command.sh" in result.stdout
     assert not ssh_marker.exists()
     assert not (home / ".local/state/qwen-r9700").exists()
 
@@ -381,14 +381,14 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
 
     assert (
         "LIVE62_V14_COMMAND_SHA256="
-        "'b54eaca294e30c51ba6b2407048646f51833ff9682025a7fca499cd088fea2c4'"
+        "'44b9c3d2ca842a82f376239b979b04fbf2f4e4c7428e7263129e5f501091ebba'"
     ) in source
     assert (
-        "LIVE62_V14_SITE_SHA256='a092055251e518bdcef1c0cdea4d6db450295fa96250544c26045c9b2cf62583'"
+        "LIVE62_V14_SITE_SHA256='e4aa0365a5befcf156d090a196de19829b7fd28f084c4cea4f26cd86c1168e9c'"
     ) in source
     assert (
         "LIVE62_V14_MANIFEST_SHA256="
-        "'e1620d72da058f90889a306ea047a5044a4d923683466edaf7df3a75b8f49be5'"
+        "'7c36b4dab270c27cb6c450bb26813a09eb0311b536e8c66635aad7bc83f7a519'"
     ) in source
     assert (
         "LIVE62_V10_COMMAND_SHA256="
@@ -425,8 +425,8 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
     assert "QWEN_LIVE62_V14_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V15_REQUEST_SAFE_REPLAY=1" in source
     assert "QWEN_LIVE62_V15_SITE_SHA256=" in source
-    assert "QWEN_LIVE62_V44_RENDERED_PROMPT_SUCCESSOR=1" in source
-    assert "QWEN_LIVE62_V44_SITE_SHA256=" in source
+    assert "QWEN_LIVE62_V45_CAPTURE_CACHE_BYPASS=1" in source
+    assert "QWEN_LIVE62_V45_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V38_QUEST_SUFFIX_REPLAY=1" not in source
     assert "QWEN_QUEST_SUFFIX_REPLAY=1" not in source
     assert "QWEN_W4_FUSED_GATE_PRECAST=1" in source
@@ -463,13 +463,27 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
         "c399728cac8154a1033d825374b55f930a4d5ad61b5d3539a8d3c6c2bfb9ec90",
         "ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c",
         "31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab",
-        "6d37aa5ed098e7fd62311c0acd9e5fc04d750a6bc4b4c9ab6cacc6bdfb4b9ff5",
-        "3a4e4448bcf577398c9aa01f50df16de253c9ead4157f740e64522ca9cafc7e4",
-        "a6cbf1f8298332e95e9f78e617175d0a879e422fd4de31867b1280e0e74f60e1",
-        "815044e6288787e5bc30d833147e7b0a29b028cc8d554711373a69fd36a8f5ae",
+        "885e86efe7ea36857e304ba6c810fa49d054181f81c6bf266a7fd90e3e728cf2",
+        "f7f47ad6993c8a0afc75230a1d0559b7bb0badb08578407e70d9e224a53930d5",
+        "cb15b7c43a2b338f255e62c2aefb8f67f846c6536e8d817c64b5fbf6027c8b26",
+        "34e62b63ef5b13a0a12841a87f73e74ffc9248b0d7bf83328482b17bb9bf1113",
         "2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8",
     ):
         assert digest in source
+
+
+def test_semantic_history_recovery_uses_existing_bash_tool_without_abi_change() -> None:
+    source = LAUNCHER.read_text(encoding="utf-8")
+
+    assert 'compacted_history_query="$project_root/scripts/qwen-compacted-history-query"' in source
+    assert "semantic_history_manifest_sha256=$(sha256sum" in source
+    assert "QWEN_PI_SEMANTIC_HISTORY_MANIFEST=$semantic_history_manifest" in source
+    assert "QWEN_PI_SEMANTIC_HISTORY_MANIFEST_SHA256=$semantic_history_manifest_sha256" in source
+    assert ".history_recovery.query_program.sha256" in source
+    assert ".history_recovery.sources[0] == (.source | {bytes, path, sha256})" in source
+    assert '"$compaction_root/qwen-compacted-history-query"' in source
+    assert "semantic compaction history-query program authentication failed" in source
+    assert '--extension "$compacted_history_query"' not in source
 
 
 def test_foundation_qualifier_imports_with_the_remote_preflight_pythonpath() -> None:

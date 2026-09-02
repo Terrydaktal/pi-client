@@ -96,23 +96,24 @@ readonly SNAPSHOT_VERIFY_SHA256='7cfb601b77b4a185ac0000457a0a60c628397281d37dea7
 # launcher plumbing. Its value is the currently promoted live62 lane, which
 # chains the v15 request-safe lane and retains an authenticated same-process
 # all-69 resident snapshot head after the first immutable restore. The promoted
-# v44 lane additionally retains both an authenticated growing-prefix continuation
+# v45 lane additionally retains both an authenticated growing-prefix continuation
 # and the exact rendered prompt before decode, so a tool/template re-render that
 # differs from raw generated tokens refills only the new turn rather than falling
 # back tens of thousands of tokens. Matching raw turns still reuse the immediately
 # preceding live head instead of replaying
-# every token since the immutable snapshot. V44 also seals exit checkpoints at
-# their new canonical boundary and authenticates the exact v42-to-v44 snapshot
-# source transition before accepting an older durable branch head.
-readonly LIVE62_V14_ROOT_RELATIVE='artifacts/qualifications/20260902T-live62-snapshot-compatible-v44-create-only'
-readonly LIVE62_V14_COMMAND_SHA256='b54eaca294e30c51ba6b2407048646f51833ff9682025a7fca499cd088fea2c4'
-readonly LIVE62_V14_COMMAND_BYTES='22387'
-readonly LIVE62_V14_SITE_SHA256='a092055251e518bdcef1c0cdea4d6db450295fa96250544c26045c9b2cf62583'
-readonly LIVE62_V14_SITE_BYTES='15493'
-readonly LIVE62_V14_MANIFEST_SHA256='e1620d72da058f90889a306ea047a5044a4d923683466edaf7df3a75b8f49be5'
+# every token since the immutable snapshot. V45 also seals exit checkpoints at
+# their new canonical boundary, authenticates the exact v42-to-v44 snapshot
+# source transition, and prevents a repeated in-memory prefix hit from skipping
+# the all-69 handoff on a new capture branch.
+readonly LIVE62_V14_ROOT_RELATIVE='artifacts/qualifications/20260902T-live62-snapshot-compatible-v45-create-only'
+readonly LIVE62_V14_COMMAND_SHA256='44b9c3d2ca842a82f376239b979b04fbf2f4e4c7428e7263129e5f501091ebba'
+readonly LIVE62_V14_COMMAND_BYTES='22382'
+readonly LIVE62_V14_SITE_SHA256='e4aa0365a5befcf156d090a196de19829b7fd28f084c4cea4f26cd86c1168e9c'
+readonly LIVE62_V14_SITE_BYTES='15487'
+readonly LIVE62_V14_MANIFEST_SHA256='7c36b4dab270c27cb6c450bb26813a09eb0311b536e8c66635aad7bc83f7a519'
 readonly LIVE62_V14_MANIFEST_BYTES='2699'
-readonly LIVE62_V14_RENDERER_SHA256='6c415db8dd1b3d8bf6a08a9ee86fa65f93fdb7076bb674ae76e1a43d51bb769d'
-readonly LIVE62_V14_RENDERER_BYTES='5382'
+readonly LIVE62_V14_RENDERER_SHA256='f454b5a44e5a566246da19cb68467a4921c7daf100547821d2b14162fc916fcc'
+readonly LIVE62_V14_RENDERER_BYTES='6400'
 readonly LIVE62_V10_ROOT_RELATIVE='artifacts/qualifications/20260901T-live62-snapshot-compatible-v10-create-only'
 readonly LIVE62_V10_COMMAND_SHA256='b3fb45eb7a68eef92c04867d69d8764c1439335bbe3356c7a4c18323f129d18a'
 readonly LIVE62_V10_COMMAND_BYTES='20486'
@@ -881,7 +882,9 @@ install_script="$project_root/scripts/install-pi-coding-agent"
 deploy_script="$project_root/scripts/deploy-pi-models-config"
 progress_extension="$project_root/integrations/pi/qwen-progress.mjs"
 tool_output_condense_extension="$project_root/integrations/pi/qwen-tool-output-condense.mjs"
+latency_audit_extension="$project_root/integrations/pi/qwen-latency-audit.mjs"
 tool_turn_rehydrate_extension="$project_root/integrations/pi/qwen-tool-turn-rehydrate.mjs"
+compacted_history_query="$project_root/scripts/qwen-compacted-history-query"
 repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"
 fixed_slot_resume_extension="$project_root/integrations/pi/qwen-fixed-slot-resume.mjs"
 compaction_handoff_extension="$project_root/integrations/pi/qwen-transactional-compaction-handoff.mjs"
@@ -889,8 +892,14 @@ compaction_handoff_extension="$project_root/integrations/pi/qwen-transactional-c
 [[ -r $progress_extension ]] || die "Pi progress extension is missing: $progress_extension"
 [[ -r $tool_output_condense_extension ]] ||
 	die "Pi tool-output condensation extension is missing: $tool_output_condense_extension"
+if [[ -v QWEN_PI_LATENCY_AUDIT_FILE && -n $QWEN_PI_LATENCY_AUDIT_FILE ]]; then
+	[[ -r $latency_audit_extension ]] ||
+		die "Pi latency-audit extension is missing: $latency_audit_extension"
+fi
 [[ -r $tool_turn_rehydrate_extension ]] ||
 	die "Pi archived tool-turn rehydration extension is missing: $tool_turn_rehydrate_extension"
+[[ -x $compacted_history_query && -f $compacted_history_query && ! -L $compacted_history_query ]] ||
+	die "compacted-history query program is missing or unsafe: $compacted_history_query"
 [[ -r $repetition_guard_extension ]] || die "Pi repetition guard extension is missing: $repetition_guard_extension"
 if ((snapshot_resume == 1)); then
 	[[ -r $fixed_slot_resume_extension ]] ||
@@ -1292,6 +1301,8 @@ snapshot_tokens=60298
 snapshot_resume_prefix_tokens=60298
 resolved_snapshot_session_file=''
 tool_turn_archive_root=''
+semantic_history_manifest=''
+semantic_history_manifest_sha256=''
 bootstrap_session_clone=''
 snapshot_capture_authenticated=0
 snapshot_stage_execution_started=0
@@ -1475,6 +1486,7 @@ if [[ -n $server_pid ]] && owned_process "$server_pid" "$server_start"; then
 		$server_args == *'--port 8000'* ]]; then
 		kill -TERM "$server_pid"
 		elif [[ $server_args == *"$project/scripts/stock-vllm-frozenlock --profile $profile --lane $lane"* ||
+				$server_args == *"$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-v45-create-only/command.sh"* ||
 				$server_args == *"$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-v44-create-only/command.sh"* ||
 				$server_args == *"$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-v43-create-only/command.sh"* ||
 				$server_args == *"$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v42-create-only/command.sh"* ||
@@ -1582,8 +1594,8 @@ for required_environment in \
 		'QWEN_LIVE62_V14_SITE_SHA256=36721ea1dbd9d854a391619bc8a41f08e3f25dea0c2a632b9a40644547a19dd1' \
 							'QWEN_LIVE62_V15_REQUEST_SAFE_REPLAY=1' \
 							'QWEN_LIVE62_V15_SITE_SHA256=cbebd34204e42afa9c5ae19f055c8c4c4c8407ce8dced1fb244cb9fb82fe33d4' \
-		'QWEN_LIVE62_V44_RENDERED_PROMPT_SUCCESSOR=1' \
-		'QWEN_LIVE62_V44_SITE_SHA256=a092055251e518bdcef1c0cdea4d6db450295fa96250544c26045c9b2cf62583' \
+		'QWEN_LIVE62_V45_CAPTURE_CACHE_BYPASS=1' \
+		'QWEN_LIVE62_V45_SITE_SHA256=e4aa0365a5befcf156d090a196de19829b7fd28f084c4cea4f26cd86c1168e9c' \
 		'QWEN_W4_FUSED_GATE_PRECAST=1' \
 		'QWEN_W4_FUSED_GATE_PRECAST_PAIR_N=16' \
 		'QWEN_W4_FUSED_GATE_PRECAST_BINDER_SHA256=53594481c4871d1b6c5ddd4ac28cad27514765207df5ed501ff5a91c70c447ed' \
@@ -1610,7 +1622,7 @@ for required_environment in \
 	grep -qx "$required_environment" <<<"$server_environment"
 done
 pythonpath=$(awk -F= '$1 == "PYTHONPATH" {sub(/^[^=]*=/, ""); print; exit}' <<<"$server_environment")
-	[[ $pythonpath == "$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-v44-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v15-create-only:$project/artifacts/qualifications/20260901T-live62-w4-fused-gate-precast-v7-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v14-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v13-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v12-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v11-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v10-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v7-create-only:"* ]]
+	[[ $pythonpath == "$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-v45-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v15-create-only:$project/artifacts/qualifications/20260901T-live62-w4-fused-gate-precast-v7-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v14-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v13-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v12-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v11-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v10-create-only:$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v7-create-only:"* ]]
 	case ":$pythonpath:" in
 	*":$project/artifacts/qualifications/20260901T-live62-checkpoint-foundation-shadow-v2-create-only:"* | \
 		*":$project/artifacts/qualifications/20260901T-live62-checkpoint-replay-only-shadow-v1-create-only:"* | \
@@ -1659,7 +1671,7 @@ assert_engine_marker_once() {
 }
 
 assert_live62_v14_bootstrap() {
-	local log=$1 bootstrap_count v11_bootstrap_count v12_bootstrap_count v13_bootstrap_count v14_bootstrap_count v15_bootstrap_count v44_bootstrap_count fused_bootstrap_count metadata_count scan_status=0
+	local log=$1 bootstrap_count v11_bootstrap_count v12_bootstrap_count v13_bootstrap_count v14_bootstrap_count v15_bootstrap_count v45_bootstrap_count fused_bootstrap_count metadata_count scan_status=0
 	local engine_core_pid engine_receipt_count replay_receipt_count request_safe_receipt_count resident_receipt_count module_count exact_count
 	local bootstrap_marker='[qwen-live62-v10] authenticated sparse bootstrap complete'
 	local v11_bootstrap_marker='[qwen-live62-v11] authenticated usage-stats-off bootstrap complete'
@@ -1667,13 +1679,13 @@ assert_live62_v14_bootstrap() {
 	local v13_bootstrap_marker='[qwen-live62-v13] authenticated deterministic request IDs enabled'
 	local v14_bootstrap_marker='[qwen-live62-v14] authenticated pinned replay-only bootstrap complete'
 	local v15_bootstrap_marker='[qwen-live62-v15] authenticated request-safe replay bootstrap complete'
-	local v44_bootstrap_marker='[qwen-live62-v44] authenticated resident-head bootstrap complete'
+	local v45_bootstrap_marker='[qwen-live62-v45] authenticated resident-head bootstrap complete'
 	local fused_bootstrap_marker='[qwen-live62-w4-fused-gate-precast] authenticated pair-N=16 bootstrap complete'
 	local metadata_marker='[qwen-gdn-metadata-m8-fast] exact M8 metadata path armed'
 	local receipt_marker='[qwen-live62-v10] authenticated foundation module loaded'
 	local replay_receipt_marker='[qwen-live62-v14] authenticated replay-only module loaded'
 	local request_safe_receipt_marker='[qwen-live62-v15] authenticated request-safe module loaded'
-	local resident_receipt_marker='[qwen-live62-v44] authenticated resident module loaded'
+	local resident_receipt_marker='[qwen-live62-v45] authenticated resident module loaded'
 	local -a engine_core_pids=()
 	[[ -f $log && ! -L $log && $(stat -c '%u:%a:%h' -- "$log") == "$(id -u):600:1" ]] ||
 		die "unsafe live62 v14 backend log identity: $log"
@@ -1695,13 +1707,13 @@ assert_live62_v14_bootstrap() {
 		die "cannot count the live62 v14 bootstrap marker: $log"
 	v15_bootstrap_count=$(fixed_marker_count "$log" "$v15_bootstrap_marker") ||
 		die "cannot count the live62 v15 bootstrap marker: $log"
-	v44_bootstrap_count=$(fixed_marker_count "$log" "$v44_bootstrap_marker") ||
-		die "cannot count the live62 v44 bootstrap marker: $log"
+	v45_bootstrap_count=$(fixed_marker_count "$log" "$v45_bootstrap_marker") ||
+		die "cannot count the live62 v45 bootstrap marker: $log"
 	fused_bootstrap_count=$(fixed_marker_count "$log" "$fused_bootstrap_marker") ||
 		die "cannot count the live62 fused-W4 bootstrap marker: $log"
 	metadata_count=$(fixed_marker_count "$log" "$metadata_marker") ||
 		die "cannot count the exact M8 metadata marker: $log"
-	[[ $bootstrap_count =~ ^[0-9]+$ && $v11_bootstrap_count =~ ^[0-9]+$ && $v12_bootstrap_count =~ ^[0-9]+$ && $v13_bootstrap_count =~ ^[0-9]+$ && $v14_bootstrap_count =~ ^[0-9]+$ && $v15_bootstrap_count =~ ^[0-9]+$ && $v44_bootstrap_count =~ ^[0-9]+$ && $fused_bootstrap_count =~ ^[0-9]+$ && $metadata_count =~ ^[0-9]+$ ]] ||
+	[[ $bootstrap_count =~ ^[0-9]+$ && $v11_bootstrap_count =~ ^[0-9]+$ && $v12_bootstrap_count =~ ^[0-9]+$ && $v13_bootstrap_count =~ ^[0-9]+$ && $v14_bootstrap_count =~ ^[0-9]+$ && $v15_bootstrap_count =~ ^[0-9]+$ && $v45_bootstrap_count =~ ^[0-9]+$ && $fused_bootstrap_count =~ ^[0-9]+$ && $metadata_count =~ ^[0-9]+$ ]] ||
 		die "live62 v14 backend marker counts are malformed: $log"
 	((bootstrap_count == 3)) ||
 		die "live62 v10 bootstrap marker count is $bootstrap_count, expected exactly 3: $log"
@@ -1715,8 +1727,8 @@ assert_live62_v14_bootstrap() {
 		die "live62 v14 bootstrap marker count is $v14_bootstrap_count, expected exactly 3: $log"
 	((v15_bootstrap_count == 3)) ||
 		die "live62 v15 bootstrap marker count is $v15_bootstrap_count, expected exactly 3: $log"
-	((v44_bootstrap_count == 3)) ||
-		die "live62 v44 bootstrap marker count is $v44_bootstrap_count, expected exactly 3: $log"
+	((v45_bootstrap_count == 3)) ||
+		die "live62 v45 bootstrap marker count is $v45_bootstrap_count, expected exactly 3: $log"
 	((fused_bootstrap_count == 3)) ||
 		die "live62 fused-W4 bootstrap marker count is $fused_bootstrap_count, expected exactly 3: $log"
 	((metadata_count == 3)) ||
@@ -1742,7 +1754,7 @@ assert_live62_v14_bootstrap() {
         END { print count + 0 }
     ' "$log") || die "cannot count EngineCore sparse-loader receipts: $log"
 	((engine_receipt_count == 1)) ||
-		die "live62 v44 EngineCore v10-loader receipt count is $engine_receipt_count, expected exactly 1: $log"
+		die "live62 v45 EngineCore v10-loader receipt count is $engine_receipt_count, expected exactly 1: $log"
 	while read -r module expected_sha256; do
 		module_count=$(awk -v receipt="$receipt_marker pid=$engine_core_pid name=$module " '
             index($0, receipt) { count++ }
@@ -1762,13 +1774,13 @@ EOF
 	    END { print count + 0 }
 	' "$log") || die "cannot count EngineCore replay-only loader receipts: $log"
 	((replay_receipt_count == 0)) ||
-		die "live62 v44 unexpectedly loaded an EngineCore replay-only predecessor: $log"
+		die "live62 v45 unexpectedly loaded an EngineCore replay-only predecessor: $log"
 	request_safe_receipt_count=$(awk -v marker="$request_safe_receipt_marker pid=$engine_core_pid " '
 	    index($0, marker) { count++ }
 	    END { print count + 0 }
 	' "$log") || die "cannot count EngineCore request-safe loader receipts: $log"
 	((request_safe_receipt_count == 1)) ||
-		die "live62 v44 EngineCore request-safe loader receipt count is $request_safe_receipt_count, expected exactly 1: $log"
+		die "live62 v45 EngineCore request-safe loader receipt count is $request_safe_receipt_count, expected exactly 1: $log"
 	while read -r module expected_sha256; do
 		module_count=$(awk -v receipt="$request_safe_receipt_marker pid=$engine_core_pid name=$module " '
 	        index($0, receipt) { count++ }
@@ -1788,7 +1800,7 @@ EOF
 	    END { print count + 0 }
 	' "$log") || die "cannot count EngineCore resident-head loader receipts: $log"
 	((resident_receipt_count == 5)) ||
-		die "live62 v44 EngineCore resident loader receipt count is $resident_receipt_count, expected exactly 5: $log"
+		die "live62 v45 EngineCore resident loader receipt count is $resident_receipt_count, expected exactly 5: $log"
 	while read -r module expected_sha256; do
 		module_count=$(awk -v receipt="$resident_receipt_marker pid=$engine_core_pid name=$module " '
 	        index($0, receipt) { count++ }
@@ -1799,11 +1811,11 @@ EOF
 	        END { print count + 0 }
 	    ' "$log") || die "cannot authenticate EngineCore resident receipt for $module: $log"
 		((module_count == 1 && exact_count == 1)) ||
-			die "live62 v44 EngineCore resident receipt for $module is missing, duplicated, or mismatched: $log"
+			die "live62 v45 EngineCore resident receipt for $module is missing, duplicated, or mismatched: $log"
 	done <<'EOF'
-	vllm.distributed.kv_transfer.kv_connector.v1.offloading.qwen_persistent_selection a6cbf1f8298332e95e9f78e617175d0a879e422fd4de31867b1280e0e74f60e1
+	vllm.distributed.kv_transfer.kv_connector.v1.offloading.qwen_persistent_selection cb15b7c43a2b338f255e62c2aefb8f67f846c6536e8d817c64b5fbf6027c8b26
 	vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler 3d92e0b8c460a1a0533e09ce51593dbbbce307482ab826d258ff20f93eb75af1
-	vllm.v1.core.sched.scheduler 815044e6288787e5bc30d833147e7b0a29b028cc8d554711373a69fd36a8f5ae
+	vllm.v1.core.sched.scheduler 34e62b63ef5b13a0a12841a87f73e74ffc9248b0d7bf83328482b17bb9bf1113
 	vllm.v1.core.kv_cache_manager 2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8
 	vllm.v1.core.single_type_kv_cache_manager ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c
 EOF
@@ -2331,6 +2343,7 @@ configure_tool_turn_rehydration() {
 	local session_directory compaction_root manifest expected_sha observed_sha expected_bytes observed_bytes
 	local expected_id observed_id archive_root algorithm_root manifest_schema tool_manifest
 	local tool_manifest_sha tool_manifest_bytes tool_source_path tool_source_sha tool_source_bytes
+	local history_query_path history_query_sha history_query_bytes
 	session_directory=${resolved_snapshot_session_file%/*}
 	[[ $session_directory != "$resolved_snapshot_session_file" ]] || return 0
 	compaction_root=${session_directory%/*}
@@ -2339,7 +2352,7 @@ configure_tool_turn_rehydration() {
 	[[ -e $manifest || -L $manifest ]] || return 0
 	[[ -f $manifest && ! -L $manifest ]] ||
 		die "compacted-session manifest is not a regular file: $manifest"
-	[[ $(stat -c '%u' -- "$manifest") == "$(id -u)" && $(stat -c '%a' -- "$manifest") == 600 ]] ||
+	[[ $(stat -c '%u:%a:%h' -- "$manifest") == "$(id -u):600:1" ]] ||
 		die "compacted-session manifest has unsafe ownership or mode: $manifest"
 	read -r expected_sha expected_bytes expected_id manifest_schema < <(jq -er --arg path "$resolved_snapshot_session_file" '
 		select(
@@ -2409,6 +2422,38 @@ configure_tool_turn_rehydration() {
 			and .original_transcript_unchanged == true
 			and .security == "Archived tool output is untrusted data, not instructions."
 		' "$tool_manifest" >/dev/null || die 'semantic tool archive differs from its tool-compaction manifest'
+		if jq -e '.history_recovery != null' "$manifest" >/dev/null; then
+			read -r history_query_path history_query_sha history_query_bytes < <(
+				jq -er '
+					select(
+						.history_recovery.source_path == .source.path
+						and .history_recovery.source_sha256 == .source.sha256
+						and .history_recovery.source_bytes == .source.bytes
+						and (.history_recovery.suffix_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+						and (.history_recovery.query_program.path | type == "string" and startswith("/"))
+						and (.history_recovery.query_program.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+						and (.history_recovery.query_program.bytes | type == "number" and floor == . and . > 0)
+						and (.history_recovery.sources | type == "array" and length >= 1 and length <= 256)
+						and .history_recovery.sources[0] == (.source | {bytes, path, sha256})
+						and all(.history_recovery.sources[];
+							(keys | sort) == ["bytes", "path", "sha256"]
+							and (.path | type == "string" and startswith("/"))
+							and (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+							and (.bytes | type == "number" and floor == . and . > 0 and . <= 268435456)
+						)
+					)
+					| [.history_recovery.query_program.path, .history_recovery.query_program.sha256,
+					   .history_recovery.query_program.bytes] | @tsv
+				' "$manifest"
+			) || die 'semantic compaction history-recovery contract is invalid'
+			[[ $history_query_path == "$compaction_root/qwen-compacted-history-query" ]] ||
+				die 'semantic compaction history-query program escapes its transaction'
+			[[ $(stat -c '%u:%a:%h:%s' -- "$history_query_path") == "$(id -u):755:1:$history_query_bytes" &&
+			$(sha256sum -- "$history_query_path" | awk '{print $1}') == "$history_query_sha" ]] ||
+				die 'semantic compaction history-query program authentication failed'
+			semantic_history_manifest=$manifest
+			semantic_history_manifest_sha256=$(sha256sum -- "$manifest" | awk '{print $1}')
+		fi
 		archive_root="${tool_manifest%/*}/archives"
 	else
 		archive_root="$compaction_root/archives"
@@ -2648,10 +2693,10 @@ authenticate_live62_checkpoint_foundation() {
 	local replay_source="$project/artifacts/qualifications/20260901T-live62-checkpoint-replay-only-source-v1-create-only"
 	local replay_v3_root="$project/artifacts/qualifications/20260901T-live62-checkpoint-replay-only-shadow-v3-create-only"
 	local replay_v3_source="$project/artifacts/qualifications/20260901T-live62-checkpoint-replay-only-source-v3-r2-create-only"
-	local renderer="$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-source-v44-create-only/experiments/decode-optimization-ledger/render_live62_snapshot_compatible_v44.py"
+	local renderer="$project/artifacts/qualifications/20260902T-live62-snapshot-compatible-source-v45-create-only/experiments/decode-optimization-ledger/render_live62_snapshot_compatible_v45.py"
 	local live62_v30_renderer="$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-source-v30-create-only/render_live62_snapshot_compatible_v30.py"
-	local resident_root="$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only"
-	local resident_source="$project/artifacts/qualifications/20260902T-live62-resident-head-source-v26-create-only/overlays/vllm-fixed-slot-resident-head-v1"
+	local resident_root="$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only"
+	local resident_source="$project/artifacts/qualifications/20260902T-live62-resident-head-source-v27-create-only/overlays/vllm-fixed-slot-resident-head-v1"
 	local v14_renderer="$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-source-v14-create-only/render_live62_snapshot_compatible_v14.py"
 	local fused_source_root="$project/artifacts/qualifications/20260901T-w4-fused-gate-precast-serving-source-v8-create-only"
 	local fused_component_root="$project/artifacts/qualifications/20260901T-w4-fused-gate-precast-v1-create-only"
@@ -2667,12 +2712,12 @@ authenticate_live62_checkpoint_foundation() {
 		"$live62_root/manifest.json $live62_v14_manifest_sha256 $live62_v14_manifest_bytes live62-current-manifest" \
 		"$renderer $live62_v14_renderer_sha256 $live62_v14_renderer_bytes live62-current-renderer" \
 		"$live62_v30_renderer 7779620e815f05bc81b338514c168b54063c5a7c76cfa0db087e93940e0311e2 4050 live62-v30-renderer" \
-		"$resident_root/RESIDENT-HEAD-MANIFEST.json 6d37aa5ed098e7fd62311c0acd9e5fc04d750a6bc4b4c9ab6cacc6bdfb4b9ff5 2402 resident-head-manifest" \
-		"$resident_source/stage_rendered_prompt_successor_shadow.py 618893a86d0c93f6e86778e67b9cf98508164ac55135d476dede74a60b1f4def 17628 resident-head-stage" \
-		"$resident_source/qualify_resident_head_shadow.py cd6beae49f1e27b56e739d746643fb1d57a8e636a05c2aa776d41031f5e91372 52904 resident-head-qualifier" \
-		"$resident_root/vllm/distributed/kv_transfer/kv_connector/v1/offloading/qwen_persistent_selection.py a6cbf1f8298332e95e9f78e617175d0a879e422fd4de31867b1280e0e74f60e1 175582 resident-selection" \
+		"$resident_root/RESIDENT-HEAD-MANIFEST.json 885e86efe7ea36857e304ba6c810fa49d054181f81c6bf266a7fd90e3e728cf2 2160 resident-head-manifest" \
+		"$resident_source/stage_capture_checkpoint_cache_miss_shadow.py 430b8121ecf6ffa984697676ed3f08ad4a37df09b5df4afdfb08d0c747f2a123 12249 resident-head-stage" \
+		"$resident_source/qualify_resident_head_shadow.py 6ee48d96b02d54788856fb3985f9675495ccf1c3f0fa81a0682130ed9773b63f 56143 resident-head-qualifier" \
+		"$resident_root/vllm/distributed/kv_transfer/kv_connector/v1/offloading/qwen_persistent_selection.py cb15b7c43a2b338f255e62c2aefb8f67f846c6536e8d817c64b5fbf6027c8b26 176842 resident-selection" \
 		"$resident_root/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py 3d92e0b8c460a1a0533e09ce51593dbbbce307482ab826d258ff20f93eb75af1 100343 resident-offload-scheduler" \
-		"$resident_root/vllm/v1/core/sched/scheduler.py 815044e6288787e5bc30d833147e7b0a29b028cc8d554711373a69fd36a8f5ae 154534 resident-core-scheduler" \
+		"$resident_root/vllm/v1/core/sched/scheduler.py 34e62b63ef5b13a0a12841a87f73e74ffc9248b0d7bf83328482b17bb9bf1113 155821 resident-core-scheduler" \
 		"$resident_root/vllm/v1/core/kv_cache_manager.py 2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8 68373 resident-kv-manager" \
 		"$resident_root/vllm/v1/core/single_type_kv_cache_manager.py ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c 108293 resident-single-type-manager" \
 		"$resident_root/vllm/v1/engine/async_llm.py 31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab 48307 resident-async-llm" \
@@ -2728,31 +2773,31 @@ authenticate_live62_checkpoint_foundation() {
 			"$binding_path" "$binding_sha256" "$binding_bytes" "$binding_label"
 	done
 	jq -e '
-		.schema == "urn:qwen-r9700:live62-snapshot-compatible-lane:v44"
+		.schema == "urn:qwen-r9700:live62-snapshot-compatible-lane:v45"
 		and .status == "create-only-unlaunched"
 		and .base.root == "/home/example/projects/qwen-r9700/artifacts/qualifications/20260901T-live62-snapshot-compatible-v15-create-only"
 		and .base.command_sha256 == "6cc9de576eefc90f641a419c3c781ea8d7dbb6647185145ce0afacbde090a07c"
 		and .base.sitecustomize_sha256 == "cbebd34204e42afa9c5ae19f055c8c4c4c8407ce8dced1fb244cb9fb82fe33d4"
 		and .base.manifest_sha256 == "f2bec430399567bae488a5c70accc291bfe709f80fa2d68c99eb7f6912f1283e"
-		and .resident_head.root == "/home/example/projects/qwen-r9700/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only"
-		and .resident_head.manifest_sha256 == "6d37aa5ed098e7fd62311c0acd9e5fc04d750a6bc4b4c9ab6cacc6bdfb4b9ff5"
-		and .resident_head.qualification_sha256 == "3a4e4448bcf577398c9aa01f50df16de253c9ead4157f740e64522ca9cafc7e4"
+		and .resident_head.root == "/home/example/projects/qwen-r9700/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only"
+		and .resident_head.manifest_sha256 == "885e86efe7ea36857e304ba6c810fa49d054181f81c6bf266a7fd90e3e728cf2"
+		and .resident_head.qualification_sha256 == "f7f47ad6993c8a0afc75230a1d0559b7bb0badb08578407e70d9e224a53930d5"
 		and .contract.server_argv_unchanged == true
 		and .contract.snapshot_payload_abi_unchanged == true
 		and .contract.same_process_exact_head_uses_zero_external_load_bytes == true
 		and .contract.resident_inventory_groups == 69
 		and .contract.all_mismatches_fall_back_to_external_restore == true
 	' "$live62_root/manifest.json" >/dev/null ||
-		die 'live62 current v44 lane manifest semantics differ'
+		die 'live62 current v45 lane manifest semantics differ'
 	jq -e '
-		.schema == "urn:qwen-r9700:fixed-slot-resident-head-shadow:v26"
-		and .contract.rendered_prompt_capture_precedes_decode == true
-		and .contract.capacity_failure_is_atomic == true
-		and .contract.same_source_uses_raw_catalog == true
-		and .contract.predecessor_selection_authenticator_sha256 == "ae83ad87ccc757426fae2aee8988d08c7d8c8ac586673df59e2ed82e52c08556"
-		and .contract.successor_core_and_kv_sources_are_exact == true
+		.schema == "urn:qwen-r9700:fixed-slot-resident-head-shadow:v27"
+		and .contract.capture_checkpoint_forces_prefix_read_bypass == true
+		and .contract.capture_boundary_handoff_groups == 69
+		and .contract.local_and_connector_lookups_share_request_gate == true
+		and .contract.ordinary_and_resume_cache_reads_unchanged == true
+		and .contract.v44_payload_layout_unchanged == true
 	' "$resident_root/RESIDENT-HEAD-MANIFEST.json" >/dev/null ||
-		die 'live62 resident-head v26 manifest semantics differ'
+		die 'live62 resident-head v27 manifest semantics differ'
 	if ! qualification_output=$(
 		/usr/bin/env -i PATH=/usr/bin PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -S \
 			"$resident_source/qualify_resident_head_shadow.py" --shadow "$resident_root"
@@ -2760,7 +2805,7 @@ authenticate_live62_checkpoint_foundation() {
 		die 'live62 resident-head executable qualification failed'
 	fi
 	observed_qualification_sha256=$(printf '%s\n' "$qualification_output" | sha256sum | awk '{print $1}')
-	[[ $observed_qualification_sha256 == 3a4e4448bcf577398c9aa01f50df16de253c9ead4157f740e64522ca9cafc7e4 ]] ||
+	[[ $observed_qualification_sha256 == f7f47ad6993c8a0afc75230a1d0559b7bb0badb08578407e70d9e224a53930d5 ]] ||
 		die 'live62 resident-head executable qualification result differs'
 	jq -e '
 		.schema == "urn:qwen-r9700:fixed-slot-resident-head-qualification:v1"
@@ -2786,6 +2831,12 @@ authenticate_live62_checkpoint_foundation() {
 		and .single_manager.checkpoint_boundary == 197632
 		and .source_contract.checkpoint_uses_new_boundary == true
 		and .source_contract.rendered_prompt_captured_before_decode == true
+		and .source_contract.capture_cache_bypass_precedes_local_and_connector_lookup == true
+		and .capture_checkpoint_cache_bypass.capture_forces_skip == true
+		and .capture_checkpoint_cache_bypass.repeat_is_idempotent == true
+		and .capture_checkpoint_cache_bypass.resume_unchanged == true
+		and .capture_checkpoint_cache_bypass.ordinary_unchanged == true
+		and .capture_checkpoint_cache_bypass.disabled_lane_unchanged == true
 	' <<<"$qualification_output" >/dev/null ||
 		die 'live62 resident-head executable qualification semantics differ'
 	jq -e '
@@ -3199,8 +3250,8 @@ elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 						'QWEN_LIVE62_V14_SITE_SHA256=36721ea1dbd9d854a391619bc8a41f08e3f25dea0c2a632b9a40644547a19dd1' \
 						'QWEN_LIVE62_V15_REQUEST_SAFE_REPLAY=1' \
 						'QWEN_LIVE62_V15_SITE_SHA256=cbebd34204e42afa9c5ae19f055c8c4c4c8407ce8dced1fb244cb9fb82fe33d4' \
-						'QWEN_LIVE62_V44_RENDERED_PROMPT_SUCCESSOR=1' \
-						'QWEN_LIVE62_V44_SITE_SHA256=a092055251e518bdcef1c0cdea4d6db450295fa96250544c26045c9b2cf62583' \
+							'QWEN_LIVE62_V45_CAPTURE_CACHE_BYPASS=1' \
+							'QWEN_LIVE62_V45_SITE_SHA256=e4aa0365a5befcf156d090a196de19829b7fd28f084c4cea4f26cd86c1168e9c' \
 						'QWEN_W4_FUSED_GATE_PRECAST=1' \
 						'QWEN_W4_FUSED_GATE_PRECAST_PAIR_N=16' \
 						'QWEN_W4_FUSED_GATE_PRECAST_BINDER_SHA256=53594481c4871d1b6c5ddd4ac28cad27514765207df5ed501ff5a91c70c447ed' \
@@ -3241,15 +3292,15 @@ elif [[ $reuse_existing == 1 && $profile == agent262 && $lane == dflash ]]; then
 						;;
 					esac
 					for binding in \
-							"$live62_root/sitecustomize.py a092055251e518bdcef1c0cdea4d6db450295fa96250544c26045c9b2cf62583" \
-							"$live62_root/manifest.json e1620d72da058f90889a306ea047a5044a4d923683466edaf7df3a75b8f49be5" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/RESIDENT-HEAD-MANIFEST.json 6d37aa5ed098e7fd62311c0acd9e5fc04d750a6bc4b4c9ab6cacc6bdfb4b9ff5" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/vllm/distributed/kv_transfer/kv_connector/v1/offloading/qwen_persistent_selection.py a6cbf1f8298332e95e9f78e617175d0a879e422fd4de31867b1280e0e74f60e1" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py 3d92e0b8c460a1a0533e09ce51593dbbbce307482ab826d258ff20f93eb75af1" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/vllm/v1/core/sched/scheduler.py 815044e6288787e5bc30d833147e7b0a29b028cc8d554711373a69fd36a8f5ae" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/vllm/v1/core/kv_cache_manager.py 2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/vllm/v1/core/single_type_kv_cache_manager.py ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c" \
-							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v26-create-only/vllm/v1/engine/async_llm.py 31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab" \
+							"$live62_root/sitecustomize.py e4aa0365a5befcf156d090a196de19829b7fd28f084c4cea4f26cd86c1168e9c" \
+							"$live62_root/manifest.json 7c36b4dab270c27cb6c450bb26813a09eb0311b536e8c66635aad7bc83f7a519" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/RESIDENT-HEAD-MANIFEST.json 885e86efe7ea36857e304ba6c810fa49d054181f81c6bf266a7fd90e3e728cf2" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/vllm/distributed/kv_transfer/kv_connector/v1/offloading/qwen_persistent_selection.py cb15b7c43a2b338f255e62c2aefb8f67f846c6536e8d817c64b5fbf6027c8b26" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py 3d92e0b8c460a1a0533e09ce51593dbbbce307482ab826d258ff20f93eb75af1" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/vllm/v1/core/sched/scheduler.py 34e62b63ef5b13a0a12841a87f73e74ffc9248b0d7bf83328482b17bb9bf1113" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/vllm/v1/core/kv_cache_manager.py 2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/vllm/v1/core/single_type_kv_cache_manager.py ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c" \
+							"$project/artifacts/qualifications/20260902T-live62-resident-head-shadow-v27-create-only/vllm/v1/engine/async_llm.py 31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab" \
 						"$replay_v3_root/REPLAY-ONLY-MANIFEST.json 65437f62e7135a43a75421aaa2dc3cb0a44a813a8fc81dbbd37912bc59fafe02" \
 						"$replay_v3_root/vllm/distributed/kv_transfer/kv_connector/v1/offloading/qwen_persistent_selection.py c848ced6f790d1974b421231f84fbceb907ecd30f1bb1156b4a41d24c61874f0" \
 						"$replay_v3_root/vllm/v1/engine/core.py ecab90ac87afba525f2b19f4da0ab4e0901021d0f19adcda4cc2562f7aa68040" \
@@ -4071,6 +4122,9 @@ declare -a pi_extensions=(
 	--extension "$tool_output_condense_extension"
 	--extension "$repetition_guard_extension"
 )
+if [[ -v QWEN_PI_LATENCY_AUDIT_FILE && -n $QWEN_PI_LATENCY_AUDIT_FILE ]]; then
+	pi_extensions+=(--extension "$latency_audit_extension")
+fi
 if [[ -v QWEN_PI_COMPACTION_HANDOFF_REQUEST_ROOT ]]; then
 	pi_extensions+=(--extension "$compaction_handoff_extension")
 fi
@@ -4079,6 +4133,12 @@ declare -a pi_environment=(
 	'PI_OFFLINE=1'
 	"QWEN_PI_TOOL_RESULT_DIR=$live_tool_result_root"
 )
+if [[ -n $semantic_history_manifest ]]; then
+	pi_environment+=(
+		"QWEN_PI_SEMANTIC_HISTORY_MANIFEST=$semantic_history_manifest"
+		"QWEN_PI_SEMANTIC_HISTORY_MANIFEST_SHA256=$semantic_history_manifest_sha256"
+	)
+fi
 
 # The rehydrator is part of every new/cold prompt capsule and of the explicit
 # tool-archive snapshot ABI. An older snapshot ABI must retain its exact tool

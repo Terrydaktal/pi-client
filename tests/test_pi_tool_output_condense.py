@@ -30,7 +30,7 @@ def test_launcher_loads_tool_output_condensation_extension() -> None:
     assert "rg with a narrow pattern" in extension
     assert "jq projections" in extension
     assert "sed -n" in extension
-    assert "export const DEFAULT_MAX_CONTEXT_BYTES = 2048;" in extension
+    assert "export const DEFAULT_MAX_CONTEXT_BYTES = 1536;" in extension
 
 
 def test_tool_result_condensation_lifecycle(tmp_path: Path) -> None:
@@ -121,9 +121,7 @@ if (!retained.endsWith(`/sha256/${{retainedSha.slice(0, 2)}}/${{retainedSha}}.tx
 }}
 if (large.details.qwenToolResultArchive.sha256 !== retainedSha) process.exit(29);
 if (!summary.includes(`Archive SHA-256: ${{retainedSha}}`)) process.exit(30);
-if (!summary.includes(`qwen_rehydrate_tool_turn({{"sha256":"${{retainedSha}}"}})`)) {{
-  process.exit(31);
-}}
+if (!summary.includes("call qwen_rehydrate_tool_turn with the SHA-256 above")) process.exit(31);
 if (!summary.includes("Do not infer omitted content")) process.exit(40);
 
 const interruptedLink = retained.replace(

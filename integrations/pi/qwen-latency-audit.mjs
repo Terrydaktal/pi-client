@@ -9,7 +9,21 @@ function monotonicNow() {
 
 function openAuditFile(path) {
 	if (!isAbsolute(path)) throw new Error(`${AUDIT_FILE_ENV} must be an absolute path`);
-	const descriptor = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+	let descriptor;
+	try {
+		descriptor = openSync(
+			path,
+			constants.O_WRONLY |
+				constants.O_APPEND |
+				constants.O_NOFOLLOW |
+				constants.O_CREAT |
+				constants.O_EXCL,
+			0o600,
+		);
+	} catch (error) {
+		if (error?.code !== "EEXIST") throw error;
+		descriptor = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+	}
 	try {
 		const info = fstatSync(descriptor);
 		if (
@@ -24,6 +38,26 @@ function openAuditFile(path) {
 	} catch (error) {
 		closeSync(descriptor);
 		throw error;
+	}
+}
+
+function contentBytes(content) {
+	if (!Array.isArray(content)) return undefined;
+	let total = 0;
+	for (const block of content) {
+		if (block?.type !== "text" || typeof block.text !== "string") return undefined;
+		total += Buffer.byteLength(block.text, "utf8");
+	}
+	return total;
+}
+
+function appendRecord(descriptor, payload) {
+	const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
+	let offset = 0;
+	while (offset < encoded.length) {
+		const written = writeSync(descriptor, encoded, offset, encoded.length - offset);
+		if (written <= 0) throw new Error("latency audit append made no progress");
+		offset += written;
 	}
 }
 
@@ -49,7 +83,7 @@ export default function qwenLatencyAudit(pi) {
 			wall_time: new Date().toISOString(),
 			...fields,
 		};
-		writeSync(descriptor, `${JSON.stringify(payload)}\n`);
+		appendRecord(descriptor, payload);
 	}
 
 	function contextTokens(ctx) {
@@ -99,6 +133,7 @@ export default function qwenLatencyAudit(pi) {
 	pi.on("tool_result", (event) =>
 		record("tool_result", {
 			is_error: event?.isError === true,
+			model_visible_bytes: contentBytes(event?.content),
 			tool_call_id: typeof event?.toolCallId === "string" ? event.toolCallId : undefined,
 			tool_name: typeof event?.toolName === "string" ? event.toolName : undefined,
 		}),

@@ -16,6 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = ROOT / "scripts/pi-semantic-compact-session"
 
 
+def history_recovery_suffix(output: Path | None = None) -> bytes:
+    namespace = runpy.run_path(str(PROGRAM), run_name="semantic_compaction_suffix")
+    query_program = (
+        output / "semantic-compaction/qwen-compacted-history-query"
+        if output is not None
+        else ROOT / "scripts/qwen-compacted-history-query"
+    )
+    return namespace["format_history_recovery"](query_program)
+
+
 def session_payload() -> bytes:
     records = [
         {
@@ -52,8 +62,10 @@ def session_payload() -> bytes:
     )
 
 
-def compaction_entry() -> dict[str, object]:
-    summary = "## Goal\nPreserve the authenticated evidence."
+def compaction_entry(output: Path | None = None) -> dict[str, object]:
+    summary = (
+        "## Goal\nPreserve the authenticated evidence." + history_recovery_suffix(output).decode()
+    )
     return {
         "details": {
             "modifiedFiles": [],
@@ -74,6 +86,35 @@ def compaction_entry() -> dict[str, object]:
     }
 
 
+def test_summary_process_loads_the_complete_snapshot_prompt_capsule() -> None:
+    source = PROGRAM.read_text(encoding="utf-8")
+    start = source.index("def run_pi_summary(")
+    end = source.index("\ndef run_pi_compaction(", start)
+    summary_runtime = source[start:end]
+    expected_order = [
+        "FIXED_SLOT_EXTENSION",
+        "PROGRESS_EXTENSION",
+        "TOOL_OUTPUT_CONDENSE_EXTENSION",
+        "REPETITION_EXTENSION",
+        "REHYDRATE_EXTENSION",
+        "SEARCHTOOL_EXTENSION",
+    ]
+    positions = [summary_runtime.index(name) for name in expected_order]
+    assert positions == sorted(positions)
+    assert summary_runtime.count("TOOL_OUTPUT_CONDENSE_EXTENSION") == 1
+    namespace = runpy.run_path(str(PROGRAM), run_name="semantic_compaction_contract")
+    assert namespace["TOOLARCHIVE_V1_TOOL_NAMES"] == [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "qwen_rehydrate_tool_turn",
+        "search",
+        "fetch",
+        "extract",
+    ]
+
+
 def write_fake_pi(
     path: Path,
     counter: Path,
@@ -89,8 +130,10 @@ def write_fake_pi(
     hang_compaction_after_append: bool = False,
     hang_compaction_gate: Path | None = None,
     provider_output_tokens: int = 600,
+    summary_prefix: str = "",
+    rpc_trims_summary: bool = False,
 ) -> None:
-    summary_text = "## Goal\nPreserve the authenticated evidence."
+    summary_text = summary_prefix + "## Goal\nPreserve the authenticated evidence."
     path.write_text(
         f"""#!/usr/bin/env python3
 import hashlib
@@ -225,7 +268,8 @@ if command['type'] == 'prompt':
     query = json.loads(sys.stdin.readline())
     response = {{
         'command': 'get_last_assistant_text',
-        'data': {{'text': provider_summary}}, 'id': query['id'],
+        'data': {{'text': provider_summary.strip() if {rpc_trims_summary!r} else provider_summary}},
+        'id': query['id'],
         'success': True, 'type': 'response',
     }}
     print(json.dumps(response, separators=(',', ':'), sort_keys=True), flush=True)
@@ -435,15 +479,83 @@ def test_node_payload_publish_window_is_reconciled_without_losing_final(
     assert not temporary.exists()
 
 
+def test_summary_settlement_binds_provider_bytes_and_complete_journal(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    token_path = tmp_path / "attempt-0000.tokens.jsonl"
+    token_payload = b'{"type":"complete"}\n'
+    token_path.write_bytes(token_payload)
+    token_path.chmod(0o400)
+    namespace = runpy.run_path(str(PROGRAM))
+    summary = b"## Goal\nPreserve the exact state."
+    evidence = {
+        "bytes": len(token_payload),
+        "output_tokens": 600,
+        "path": str(token_path),
+        "sha256": hashlib.sha256(token_payload).hexdigest(),
+    }
+
+    record = namespace["publish_summary_settlement"](evidence, summary)
+    path = Path(record["path"])
+    assert path == tmp_path / "attempt-0000.settled.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o400
+    settled = json.loads(path.read_text())
+    assert settled["provider_request_settled"] is True
+    assert settled["summary"]["sha256"] == hashlib.sha256(summary).hexdigest()
+    assert settled["token_journal"]["sha256"] == hashlib.sha256(token_payload).hexdigest()
+
+    with pytest.raises(namespace["SemanticCompactionError"], match="cannot produce"):
+        namespace["publish_summary_settlement"](evidence, b" changed")
+
+
+def test_successor_template_recovers_compaction_prefix_after_payload_export_rpc() -> None:
+    source = session_payload()
+    compaction = (
+        json.dumps(compaction_entry(), separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    )
+    export_records = [
+        {
+            "type": "custom_message",
+            "id": "payload-export-control",
+            "parentId": "compact1",
+            "customType": "qwen-successor-payload-export",
+            "data": {},
+        },
+        {
+            "type": "message",
+            "id": "payload-export-result",
+            "parentId": "payload-export-control",
+            "message": {"role": "assistant", "content": []},
+        },
+    ]
+    mutated = (
+        source
+        + compaction
+        + b"".join(
+            json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+            for record in export_records
+        )
+    )
+    namespace = runpy.run_path(str(PROGRAM))
+    recovered = namespace["authenticated_semantic_tail_prefix"](source, mutated)
+    assert recovered == source + compaction
+    entry, _ = namespace["authenticate_semantic_tail"](source, recovered)
+    assert entry == compaction_entry()
+
+
 def write_sealed_summary_evidence(source: Path, semantic: Path, summary: bytes) -> None:
     namespace = runpy.run_path(str(PROGRAM))
+    suffix = namespace["format_history_recovery"](semantic / "qwen-compacted-history-query")
+    assert summary.endswith(suffix)
+    provider_summary_bytes = summary[: -len(suffix)]
+    metadata_reserve = len(suffix)
+    provider_target = 3000 - metadata_reserve
     prompt = (ROOT / "integrations/pi/qwen-loss-sensitive-compact-prompt.md").read_text(
         encoding="utf-8"
     ).rstrip() + namespace["SUMMARY_TRANSPORT_CONSTRAINTS"].format(
-        max_tokens=8000,
-        target_high=3500,
-        target_low=2500,
-        target_tokens=3000,
+        max_tokens=8000 - metadata_reserve,
+        target_high=(provider_target * 7 + 5) // 6,
+        target_low=provider_target * 5 // 6,
+        target_tokens=provider_target,
     )
     source_records = [json.loads(line) for line in source.read_bytes().splitlines()]
     user = {
@@ -463,7 +575,7 @@ def write_sealed_summary_evidence(source: Path, semantic: Path, summary: bytes) 
             "content": [
                 {
                     "type": "text",
-                    "text": summary.decode() + "\nCOMPACTION_SUMMARY_COMPLETE",
+                    "text": provider_summary_bytes.decode() + "\nCOMPACTION_SUMMARY_COMPLETE",
                 }
             ],
             "responseId": "chatcmpl-sealed-summary",
@@ -482,7 +594,7 @@ def write_sealed_summary_evidence(source: Path, semantic: Path, summary: bytes) 
         + b"\n"
     )
     attempt.chmod(0o600)
-    provider_summary = summary.decode() + "\nCOMPACTION_SUMMARY_COMPLETE"
+    provider_summary = provider_summary_bytes.decode() + "\nCOMPACTION_SUMMARY_COMPLETE"
     token_ids = list(range(600))
     token_digest = hashlib.sha256(b"qwen-r9700-token-ids-u32be-v1\0")
     for token_id in token_ids:
@@ -538,7 +650,7 @@ def test_semantic_compaction_seals_one_pi_entry_and_is_idempotent(tmp_path: Path
     source, output = prepare(tmp_path)
     pi = tmp_path / "fake-pi"
     counter = tmp_path / "counter"
-    write_fake_pi(pi, counter)
+    write_fake_pi(pi, counter, summary_prefix="\n\n", rpc_trims_summary=True)
 
     first = invoke(source, output, pi)
     assert first.returncode == 0, first.stderr
@@ -549,17 +661,54 @@ def test_semantic_compaction_seals_one_pi_entry_and_is_idempotent(tmp_path: Path
     final_before = final.read_bytes()
     assert final_before.startswith(source.read_bytes())
     records = [json.loads(line) for line in final_before.splitlines()]
-    assert records[-1] == compaction_entry()
+    assert records[-1] == compaction_entry(output)
     assert counter.read_text() == "2"
     manifest = json.loads(manifest_before)
     assert manifest["schema"] == "qwen-pi-transactional-chat-compaction-v1"
     assert manifest["compaction_entry"]["summary_sha256"]
     assert manifest["summary_generation"]["strategy"] == "snapshot-prefix-continuation"
+    assert manifest["history_recovery"]["source_path"] == str(source)
+    assert (
+        manifest["history_recovery"]["source_sha256"]
+        == hashlib.sha256(source.read_bytes()).hexdigest()
+    )
+    assert (
+        manifest["history_recovery"]["suffix_sha256"]
+        == hashlib.sha256(history_recovery_suffix(output)).hexdigest()
+    )
+    history_program = output / "semantic-compaction/qwen-compacted-history-query"
+    source_history_program = ROOT / "scripts/qwen-compacted-history-query"
+    assert manifest["history_recovery"]["query_program"] == {
+        "bytes": history_program.stat().st_size,
+        "path": str(history_program),
+        "sha256": hashlib.sha256(history_program.read_bytes()).hexdigest(),
+    }
+    assert history_program.read_bytes() == source_history_program.read_bytes()
+    assert manifest["history_recovery"]["sources"] == [
+        {
+            "bytes": source.stat().st_size,
+            "path": str(source),
+            "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        }
+    ]
+    history_result = subprocess.run(
+        [str(history_program), "--query", "Inspect it."],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "QWEN_PI_SEMANTIC_HISTORY_MANIFEST": str(manifest_path),
+            "QWEN_PI_SEMANTIC_HISTORY_MANIFEST_SHA256": hashlib.sha256(manifest_before).hexdigest(),
+        },
+    )
+    assert history_result.returncode == 0, history_result.stderr
+    assert json.loads(history_result.stdout)["matches"][0]["source_index"] == 0
     assert (
         b"COMPACTION_SUMMARY_COMPLETE"
         not in (output / "semantic-compaction/summary.txt").read_bytes()
     )
-    plan = json.loads((output / "semantic-compaction/plan-v5.json").read_text())
+    plan = json.loads((output / "semantic-compaction/plan-v7.json").read_text())
     models = json.loads((output / "semantic-compaction/agent/models.json").read_text())
     target = models["providers"]["qwen-r9700"]["models"][0]
     compaction_prompt = ROOT / "integrations/pi/qwen-loss-sensitive-compact-prompt.md"
@@ -573,7 +722,12 @@ def test_semantic_compaction_seals_one_pi_entry_and_is_idempotent(tmp_path: Path
         "path": str(compaction_prompt),
         "sha256": hashlib.sha256(compaction_prompt_payload).hexdigest(),
     }
-    assert plan["schema"] == "urn:qwen-r9700:pi-semantic-compaction-plan:v5"
+    assert plan["schema"] == "urn:qwen-r9700:pi-semantic-compaction-plan:v7"
+    assert plan["history_recovery"] == {
+        "query_program": manifest["history_recovery"]["query_program"],
+        "sources": manifest["history_recovery"]["sources"],
+        "suffix_sha256": manifest["history_recovery"]["suffix_sha256"],
+    }
     assert plan["reasoning"] == {
         "compaction_effort": "low",
         "prompt_thinking": "xhigh",
@@ -581,16 +735,22 @@ def test_semantic_compaction_seals_one_pi_entry_and_is_idempotent(tmp_path: Path
         "thinking_token_budget": 2048,
     }
     assert plan["summary_max_tokens"] == 8000
-    assert plan["summary_metadata_token_reserve"] == 0
-    assert plan["summary_provider_max_tokens"] == 8000
+    recovery_bytes = len(history_recovery_suffix(output))
+    provider_target = 3000 - recovery_bytes
+    assert plan["summary_metadata_token_reserve"] == recovery_bytes
+    assert plan["summary_provider_max_tokens"] == 8000 - recovery_bytes
+    assert plan["summary_provider_target_tokens"] == provider_target
     assert (
         plan["summary_provider_max_tokens"] + plan["summary_metadata_token_reserve"]
         == plan["summary_max_tokens"]
     )
-    assert plan["summary_target_range"] == [2500, 3500]
+    assert plan["summary_target_range"] == [
+        provider_target * 5 // 6,
+        (provider_target * 7 + 5) // 6,
+    ]
     assert plan["summary_target_tokens"] == 3000
     assert plan["summary_timeout_seconds"] == 420
-    assert target["maxTokens"] == 8000
+    assert target["maxTokens"] == plan["summary_provider_max_tokens"]
     assert target["samplingParams"] == {"temperature": 0, "top_k": 1, "top_p": 1}
     assert stat.S_IMODE(final.stat().st_mode) == 0o600
     assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
@@ -600,6 +760,70 @@ def test_semantic_compaction_seals_one_pi_entry_and_is_idempotent(tmp_path: Path
     assert counter.read_text() == "2"
     assert manifest_path.read_bytes() == manifest_before
     assert final.read_bytes() == final_before
+
+
+def test_repeated_compaction_inherits_every_authenticated_history_source(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    namespace = runpy.run_path(str(PROGRAM))
+    current_payload = session_payload()
+    current = tmp_path / "current-clone.jsonl"
+    current.write_bytes(current_payload)
+    current.chmod(0o600)
+    previous_active = tmp_path / "previous-active.jsonl"
+    previous_active.write_bytes(current_payload)
+    previous_active.chmod(0o600)
+    oldest_payload = b'{"type":"message","id":"old-negative-result"}\n'
+    oldest = tmp_path / "oldest.jsonl"
+    oldest.write_bytes(oldest_payload)
+    oldest.chmod(0o600)
+    oldest_record = {
+        "bytes": len(oldest_payload),
+        "path": str(oldest),
+        "sha256": hashlib.sha256(oldest_payload).hexdigest(),
+    }
+    previous_manifest = {
+        "compacted_session": {
+            "bytes": len(current_payload),
+            "path": str(previous_active),
+            "sha256": hashlib.sha256(current_payload).hexdigest(),
+        },
+        "history_recovery": {
+            "source_bytes": oldest_record["bytes"],
+            "source_path": oldest_record["path"],
+            "source_sha256": oldest_record["sha256"],
+            "sources": [oldest_record],
+        },
+        "schema": "qwen-pi-transactional-chat-compaction-v1",
+        "source": {**oldest_record, "id": "01940001-0000-7000-8000-000000000001"},
+    }
+    previous_payload = (
+        json.dumps(previous_manifest, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    )
+    previous_manifest_path = tmp_path / "previous-manifest.json"
+    previous_manifest_path.write_bytes(previous_payload)
+    previous_manifest_path.chmod(0o600)
+    tool_manifest = {
+        "clone_of": {
+            "manifest_path": str(previous_manifest_path),
+            "manifest_sha256": hashlib.sha256(previous_payload).hexdigest(),
+            "session_bytes": len(current_payload),
+            "session_path": str(previous_active),
+            "session_sha256": hashlib.sha256(current_payload).hexdigest(),
+        }
+    }
+
+    sources = namespace["inherited_history_sources"](tool_manifest, current, current_payload)
+
+    assert sources == [
+        {
+            "bytes": len(current_payload),
+            "path": str(current),
+            "sha256": hashlib.sha256(current_payload).hexdigest(),
+        },
+        oldest_record,
+    ]
 
 
 def test_interrupted_tool_turn_gets_deterministic_summary_only_bridge(tmp_path: Path) -> None:
@@ -803,13 +1027,14 @@ def test_final_token_ceiling_reserves_deterministic_file_metadata(tmp_path: Path
 
     result = invoke(source, output, pi)
     assert result.returncode == 0, result.stderr
-    plan = json.loads((output / "semantic-compaction/plan-v5.json").read_text())
+    plan = json.loads((output / "semantic-compaction/plan-v7.json").read_text())
     suffix = (
         "\n\n<read-files>\n/repo/decision-evidence.txt\n</read-files>"
         "\n\n<modified-files>\n/repo/current-baseline.json\n</modified-files>"
     )
-    assert plan["summary_metadata_token_reserve"] == len(suffix.encode())
-    assert plan["summary_provider_max_tokens"] == 8000 - len(suffix.encode())
+    deterministic_bytes = len(history_recovery_suffix(output)) + len(suffix.encode())
+    assert plan["summary_metadata_token_reserve"] == deterministic_bytes
+    assert plan["summary_provider_max_tokens"] == 8000 - deterministic_bytes
     assert (
         plan["summary_provider_max_tokens"] + plan["summary_metadata_token_reserve"]
         == plan["summary_max_tokens"]
@@ -869,14 +1094,14 @@ def test_restart_after_pi_append_seals_without_repeating_model_work(tmp_path: Pa
     source, output = prepare(tmp_path)
     semantic = output / "semantic-compaction"
     semantic.mkdir(mode=0o700)
-    summary = str(compaction_entry()["summary"]).encode()
+    summary = str(compaction_entry(output)["summary"]).encode()
     write_sealed_summary_evidence(source, semantic, summary)
     attempts = semantic / "compaction-attempts"
     attempts.mkdir(mode=0o700)
     work = attempts / "attempt-0000.jsonl"
     work.write_bytes(
         source.read_bytes()
-        + json.dumps(compaction_entry(), separators=(",", ":"), sort_keys=True).encode()
+        + json.dumps(compaction_entry(output), separators=(",", ":"), sort_keys=True).encode()
         + b"\n"
     )
     work.chmod(0o600)
@@ -895,7 +1120,7 @@ def test_uncommitted_sealed_summary_requires_exact_provider_evidence(tmp_path: P
     source, output = prepare(tmp_path)
     semantic = output / "semantic-compaction"
     semantic.mkdir(mode=0o700)
-    summary = str(compaction_entry()["summary"]).encode()
+    summary = str(compaction_entry(output)["summary"]).encode()
     write_sealed_summary_evidence(source, semantic, summary)
     summary_path = semantic / "summary.txt"
     summary_path.chmod(0o600)
@@ -943,12 +1168,12 @@ def test_invalid_or_multiple_semantic_tail_fails_closed(tmp_path: Path) -> None:
     source, output = prepare(tmp_path)
     semantic = output / "semantic-compaction"
     semantic.mkdir(mode=0o700)
-    summary = str(compaction_entry()["summary"]).encode()
+    summary = str(compaction_entry(output)["summary"]).encode()
     write_sealed_summary_evidence(source, semantic, summary)
     attempts = semantic / "compaction-attempts"
     attempts.mkdir(mode=0o700)
     work = attempts / "attempt-0000.jsonl"
-    entry = compaction_entry()
+    entry = compaction_entry(output)
     entry["parentId"] = "wrong-parent"
     work.write_bytes(
         source.read_bytes()
@@ -1008,7 +1233,7 @@ def test_torn_local_compaction_is_preserved_and_retried(tmp_path: Path) -> None:
     source, output = prepare(tmp_path)
     semantic = output / "semantic-compaction"
     semantic.mkdir(mode=0o700)
-    summary = str(compaction_entry()["summary"]).encode()
+    summary = str(compaction_entry(output)["summary"]).encode()
     write_sealed_summary_evidence(source, semantic, summary)
     attempts = semantic / "compaction-attempts"
     attempts.mkdir(mode=0o700)
@@ -1082,7 +1307,8 @@ def test_target_can_use_the_full_supported_500_token_floor(tmp_path: Path) -> No
     source, output = prepare(tmp_path)
     pi = tmp_path / "fake-pi"
     counter = tmp_path / "counter"
-    write_fake_pi(pi, counter, provider_output_tokens=500)
+    provider_ceiling = 500 - len(history_recovery_suffix(output))
+    write_fake_pi(pi, counter, provider_output_tokens=provider_ceiling)
 
     result = invoke(
         source,
@@ -1094,9 +1320,14 @@ def test_target_can_use_the_full_supported_500_token_floor(tmp_path: Path) -> No
         "500",
     )
     assert result.returncode == 0, result.stderr
-    plan = json.loads((output / "semantic-compaction/plan-v5.json").read_text())
+    plan = json.loads((output / "semantic-compaction/plan-v7.json").read_text())
     assert plan["summary_target_tokens"] == 500
-    assert plan["summary_target_range"] == [500, 500]
+    provider_target = 500 - len(history_recovery_suffix(output))
+    assert plan["summary_provider_target_tokens"] == provider_target
+    assert plan["summary_target_range"] == [
+        provider_target * 5 // 6,
+        min(500 - len(history_recovery_suffix(output)), (provider_target * 7 + 5) // 6),
+    ]
     assert plan["summary_max_tokens"] == 500
 
 
@@ -1104,7 +1335,8 @@ def test_provider_usage_above_the_hard_ceiling_is_rejected(tmp_path: Path) -> No
     source, output = prepare(tmp_path)
     pi = tmp_path / "fake-pi"
     counter = tmp_path / "counter"
-    write_fake_pi(pi, counter, provider_output_tokens=501)
+    provider_ceiling = 500 - len(history_recovery_suffix(output))
+    write_fake_pi(pi, counter, provider_output_tokens=provider_ceiling + 1)
 
     result = invoke(
         source,
@@ -1303,7 +1535,7 @@ def test_installed_pi_applies_sealed_summary_without_provider_request(tmp_path: 
     source, output = prepare(tmp_path, large_payload)
     semantic = output / "semantic-compaction"
     semantic.mkdir(mode=0o700)
-    summary = str(compaction_entry()["summary"]).encode()
+    summary = str(compaction_entry(output)["summary"]).encode()
     write_sealed_summary_evidence(source, semantic, summary)
 
     result = invoke(source, output, pi)
@@ -1314,3 +1546,91 @@ def test_installed_pi_applies_sealed_summary_without_provider_request(tmp_path: 
     assert records[-1]["type"] == "compaction"
     assert records[-1]["summary"].encode() == summary
     assert records[-1]["fromHook"] is True
+
+
+def test_installed_pi_recompacts_previous_checkpoint_after_new_exact_tail(
+    tmp_path: Path,
+) -> None:
+    pi = Path("/home/example/.local/bin/pi")
+    if not pi.is_file():
+        pytest.skip("installed Pi is unavailable")
+    records = [json.loads(line) for line in session_payload().splitlines()]
+    previous = compaction_entry()
+    previous["id"] = "compact0"
+    previous["summary"] = "## Goal\nPreserve the previous authoritative checkpoint."
+    previous["details"]["summary_sha256"] = hashlib.sha256(previous["summary"].encode()).hexdigest()
+    records.append(previous)
+    records.extend(
+        [
+            {
+                "type": "message",
+                "id": "u2",
+                "parentId": "compact0",
+                "timestamp": "2026-09-02T00:00:03.000Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "new-exact-tail " * 30_000}],
+                },
+            },
+            {
+                "type": "message",
+                "id": "a2",
+                "parentId": "u2",
+                "timestamp": "2026-09-02T00:00:04.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "The new tail was processed."}],
+                    "provider": "qwen-r9700",
+                    "model": "qwen3.8-27b-frozenlock",
+                    "usage": {"input": 60_000, "output": 20},
+                    "stopReason": "stop",
+                },
+            },
+            {
+                "type": "message",
+                "id": "u3",
+                "parentId": "a2",
+                "timestamp": "2026-09-02T00:00:05.000Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Keep this request verbatim."}],
+                },
+            },
+            {
+                "type": "message",
+                "id": "a3",
+                "parentId": "u3",
+                "timestamp": "2026-09-02T00:00:06.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "This response remains exact."}],
+                    "provider": "qwen-r9700",
+                    "model": "qwen3.8-27b-frozenlock",
+                    "usage": {"input": 90_000, "output": 20},
+                    "stopReason": "stop",
+                },
+            },
+        ]
+    )
+    payload = b"".join(
+        json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        for record in records
+    )
+    source, output = prepare(tmp_path, payload)
+    semantic = output / "semantic-compaction"
+    semantic.mkdir(mode=0o700)
+    summary = str(compaction_entry(output)["summary"]).encode()
+    write_sealed_summary_evidence(source, semantic, summary)
+
+    result = invoke(source, output, pi)
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((semantic / "manifest.json").read_text(encoding="utf-8"))
+    final = Path(manifest["compacted_session"]["path"])
+    final_records = [json.loads(line) for line in final.read_text(encoding="utf-8").splitlines()]
+    assert final_records[-1]["type"] == "compaction"
+    assert final_records[-1]["id"] != "compact0"
+    assert final_records[-2]["type"] == "thinking_level_change"
+    assert final_records[-2]["parentId"] == "a3"
+    assert final_records[-1]["parentId"] == final_records[-2]["id"]
+    assert final_records[-1]["summary"].encode() == summary
+    assert final_records[-1]["fromHook"] is True
