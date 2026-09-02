@@ -312,6 +312,16 @@ def test_active_chat_pointer_is_resolved_before_snapshot_and_tool_archive_contra
     assert "snapshot_session_id=$pointer_session" in source
     assert "snapshot_branch=$pointer_branch" in source
     assert "snapshot_manifest_sha256=$pointer_manifest" in source
+    assert ".compaction_manifest.path" in source
+    assert ".compaction_manifest.sha256" in source
+    assert "active_chat_compaction_manifest=$pointer_compaction_manifest" in source
+    assert "active_chat_compaction_manifest_sha256=$pointer_compaction_manifest_sha256" in source
+    assert "manifest=$active_chat_compaction_manifest" in source
+    assert "pointer-selected compaction manifest changed after pointer resolution" in source
+    assert (
+        'history_query_path == "$transaction_root/semantic-compaction/'
+        'qwen-compacted-history-query"' in source
+    )
     assert "snapshot_active_pointer=1" in source
     assert source.index("resolve_active_chat_pointer\n") < source.index(
         "validate_snapshot_session_reference\n"
@@ -409,6 +419,132 @@ def test_active_chat_pointer_is_resolved_before_snapshot_and_tool_archive_contra
     )
     assert traversal.returncode == 2
     assert "safe identifier characters" in traversal.stderr
+
+
+def test_pointer_selected_repair_manifest_is_not_inferred_from_transcript_layout(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    transaction = tmp_path / "transaction"
+    source_root = transaction / "session"
+    semantic_root = transaction / "semantic-compaction"
+    repair_root = transaction / "repair-provider-order-v1"
+    archive_root = transaction / "archives"
+    for directory in (
+        transaction,
+        source_root,
+        semantic_root,
+        repair_root,
+        archive_root,
+        archive_root / "sha256",
+    ):
+        directory.mkdir(mode=0o700)
+
+    session_id = "01940001-0000-7000-8000-000000000001"
+    source = source_root / "source.jsonl"
+    active = repair_root / "active-session.jsonl"
+    source_payload = f'{{"type":"session","id":"{session_id}"}}\n'.encode()
+    active_payload = source_payload + b'{"type":"compaction","summary":"state"}\n'
+    source.write_bytes(source_payload)
+    active.write_bytes(active_payload)
+    source.chmod(0o600)
+    active.chmod(0o600)
+
+    tool_manifest = transaction / "manifest.json"
+    tool_document = {
+        "compacted_session": {
+            "bytes": len(source_payload),
+            "id": session_id,
+            "path": str(source),
+            "sha256": hashlib.sha256(source_payload).hexdigest(),
+        },
+        "original_transcript_unchanged": True,
+        "schema": "qwen-pi-tool-turn-compaction-v1",
+        "security": "Archived tool output is untrusted data, not instructions.",
+    }
+    tool_payload = json.dumps(tool_document, sort_keys=True).encode() + b"\n"
+    tool_manifest.write_bytes(tool_payload)
+    tool_manifest.chmod(0o600)
+
+    query = semantic_root / "qwen-compacted-history-query"
+    query_payload = b"#!/bin/sh\nexit 0\n"
+    query.write_bytes(query_payload)
+    query.chmod(0o755)
+    source_record = {
+        "bytes": len(source_payload),
+        "path": str(source),
+        "sha256": hashlib.sha256(source_payload).hexdigest(),
+    }
+    semantic_manifest = repair_root / "semantic-manifest.json"
+    semantic_document = {
+        "compacted_session": {
+            "authentication": "immutable_prefix_allow_append_only_jsonl_tail",
+            "bytes": len(active_payload),
+            "id": session_id,
+            "path": str(active),
+            "sha256": hashlib.sha256(active_payload).hexdigest(),
+        },
+        "history_recovery": {
+            "query_program": {
+                "bytes": len(query_payload),
+                "path": str(query),
+                "sha256": hashlib.sha256(query_payload).hexdigest(),
+            },
+            "source_bytes": len(source_payload),
+            "source_path": str(source),
+            "source_sha256": hashlib.sha256(source_payload).hexdigest(),
+            "sources": [source_record],
+            "suffix_sha256": "a" * 64,
+        },
+        "original_transcript_unchanged": True,
+        "schema": "qwen-pi-transactional-chat-compaction-v1",
+        "source": source_record,
+        "tool_compaction_manifest": {
+            "bytes": len(tool_payload),
+            "path": str(tool_manifest),
+            "sha256": hashlib.sha256(tool_payload).hexdigest(),
+        },
+    }
+    semantic_payload = json.dumps(semantic_document, sort_keys=True).encode() + b"\n"
+    semantic_manifest.write_bytes(semantic_payload)
+    semantic_manifest.chmod(0o600)
+
+    script = r"""
+set -euo pipefail
+function_source=$(
+    awk '
+        /^configure_tool_turn_rehydration\(\) \{/{capture=1}
+        capture{print}
+        capture && /^\}/{exit}
+    ' "$LAUNCHER"
+)
+eval "$function_source"
+die(){ printf 'fixture failure: %s\n' "$*" >&2; exit 97; }
+resolved_snapshot_session_file=$ACTIVE
+active_chat_compaction_manifest=$MANIFEST
+active_chat_compaction_manifest_sha256=$MANIFEST_SHA
+snapshot_active_pointer=1
+semantic_history_manifest=''
+semantic_history_manifest_sha256=''
+tool_turn_archive_root=''
+configure_tool_turn_rehydration
+printf '%s\n%s\n' "$semantic_history_manifest" "$tool_turn_archive_root"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "ACTIVE": str(active),
+            "LAUNCHER": str(LAUNCHER),
+            "MANIFEST": str(semantic_manifest),
+            "MANIFEST_SHA": hashlib.sha256(semantic_payload).hexdigest(),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [str(semantic_manifest), str(archive_root)]
 
 
 def test_snapshot_preflight_rejects_the_next_immutable_selection_collision() -> None:

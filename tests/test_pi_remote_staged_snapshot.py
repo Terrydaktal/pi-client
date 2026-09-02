@@ -481,7 +481,7 @@ def test_semantic_history_recovery_uses_existing_bash_tool_without_abi_change() 
     assert "QWEN_PI_SEMANTIC_HISTORY_MANIFEST_SHA256=$semantic_history_manifest_sha256" in source
     assert ".history_recovery.query_program.sha256" in source
     assert ".history_recovery.sources[0] == (.source | {bytes, path, sha256})" in source
-    assert '"$compaction_root/qwen-compacted-history-query"' in source
+    assert '"$transaction_root/semantic-compaction/qwen-compacted-history-query"' in source
     assert "semantic compaction history-query program authentication failed" in source
     assert '--extension "$compacted_history_query"' not in source
 

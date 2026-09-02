@@ -1317,6 +1317,8 @@ snapshot_prefix_sha256=''
 snapshot_tokens=60298
 snapshot_resume_prefix_tokens=60298
 resolved_snapshot_session_file=''
+active_chat_compaction_manifest=''
+active_chat_compaction_manifest_sha256=''
 tool_turn_archive_root=''
 semantic_history_manifest=''
 semantic_history_manifest_sha256=''
@@ -2189,7 +2191,8 @@ resolve_active_chat_pointer() {
 		die "active-chat pointer resolver bytes differ: $ACTIVE_CHAT_POINTER_PROGRAM"
 
 	local i arg requested pointer_json pointer_status active_path pointer_prompt_abi
-	local pointer_session pointer_branch pointer_manifest
+	local pointer_session pointer_branch pointer_manifest pointer_compaction_manifest
+	local pointer_compaction_manifest_sha256
 	local session_count=0
 	for ((i = 0; i < ${#pi_extra_args[@]}; i++)); do
 		arg=${pi_extra_args[i]}
@@ -2220,8 +2223,9 @@ resolve_active_chat_pointer() {
 	3) return 0 ;;
 	*) die "active-chat pointer authentication failed for $requested" ;;
 	esac
-	read -r active_path pointer_prompt_abi pointer_session pointer_branch pointer_manifest < <(
-		jq -er '
+	read -r active_path pointer_prompt_abi pointer_session pointer_branch pointer_manifest \
+		pointer_compaction_manifest pointer_compaction_manifest_sha256 < <(
+			jq -er '
 			select(
 			(.schema == "urn:qwen-r9700:active-chat-pointer:v1"
 			 or .schema == "urn:qwen-r9700:active-chat-pointer:v2"
@@ -2231,11 +2235,14 @@ resolve_active_chat_pointer() {
 				and (.snapshot.session_id | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"))
 				and (.snapshot.branch | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"))
 				and (.snapshot.manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+				and (.compaction_manifest.path | type == "string" and startswith("/"))
+				and (.compaction_manifest.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
 			)
 			| [.active_transcript.path, .prompt_abi, .snapshot.session_id,
-			   .snapshot.branch, .snapshot.manifest_sha256] | @tsv
+			   .snapshot.branch, .snapshot.manifest_sha256, .compaction_manifest.path,
+			   .compaction_manifest.sha256] | @tsv
 		' <<<"$pointer_json"
-	) || die 'active-chat pointer resolver returned an invalid contract'
+		) || die 'active-chat pointer resolver returned an invalid contract'
 	[[ $pointer_prompt_abi == "$TOOL_ARCHIVE_PROMPT_ABI" ]] ||
 		die "active-chat pointer uses unsupported transactional prompt ABI: $pointer_prompt_abi"
 
@@ -2254,6 +2261,8 @@ resolve_active_chat_pointer() {
 	snapshot_session_id=$pointer_session
 	snapshot_branch=$pointer_branch
 	snapshot_manifest_sha256=$pointer_manifest
+	active_chat_compaction_manifest=$pointer_compaction_manifest
+	active_chat_compaction_manifest_sha256=$pointer_compaction_manifest_sha256
 	snapshot_active_pointer=1
 	printf 'selected atomic active-chat pointer: %s -> %s/%s anchor=%s (%s)\n' \
 		"$active_path" "$snapshot_session_id" "$snapshot_branch" \
@@ -2375,19 +2384,34 @@ PY
 configure_tool_turn_rehydration() {
 	[[ -n $resolved_snapshot_session_file ]] || return 0
 	local session_directory compaction_root manifest expected_sha observed_sha expected_bytes observed_bytes
+	local observed_manifest_sha256
 	local expected_id observed_id archive_root algorithm_root manifest_schema tool_manifest
+	local transaction_root
 	local tool_manifest_sha tool_manifest_bytes tool_source_path tool_source_sha tool_source_bytes
 	local history_query_path history_query_sha history_query_bytes
 	session_directory=${resolved_snapshot_session_file%/*}
 	[[ $session_directory != "$resolved_snapshot_session_file" ]] || return 0
 	compaction_root=${session_directory%/*}
 	[[ $compaction_root != "$session_directory" ]] || return 0
-	manifest="$compaction_root/manifest.json"
+	if ((snapshot_active_pointer == 1)); then
+		[[ -n $active_chat_compaction_manifest &&
+			$active_chat_compaction_manifest_sha256 =~ ^[0-9a-f]{64}$ ]] ||
+			die 'active-chat pointer did not retain its authenticated compaction manifest'
+		manifest=$active_chat_compaction_manifest
+	else
+		manifest="$compaction_root/manifest.json"
+	fi
 	[[ -e $manifest || -L $manifest ]] || return 0
 	[[ -f $manifest && ! -L $manifest ]] ||
 		die "compacted-session manifest is not a regular file: $manifest"
 	[[ $(stat -c '%u:%a:%h' -- "$manifest") == "$(id -u):600:1" ]] ||
 		die "compacted-session manifest has unsafe ownership or mode: $manifest"
+	if ((snapshot_active_pointer == 1)); then
+		observed_manifest_sha256=$(sha256sum -- "$manifest" | awk '{print $1}') ||
+			die 'cannot hash the pointer-selected compaction manifest'
+		[[ $observed_manifest_sha256 == "$active_chat_compaction_manifest_sha256" ]] ||
+			die 'pointer-selected compaction manifest changed after pointer resolution'
+	fi
 	read -r expected_sha expected_bytes expected_id manifest_schema < <(jq -er --arg path "$resolved_snapshot_session_file" '
 		select(
 			(.schema == "qwen-pi-tool-turn-compaction-v1" or .schema == "qwen-pi-transactional-chat-compaction-v1")
@@ -2448,6 +2472,9 @@ configure_tool_turn_rehydration() {
 			die "semantic tool-compaction manifest has an unsafe identity: $tool_manifest"
 		[[ $(sha256sum -- "$tool_manifest" | awk '{print $1}') == "$tool_manifest_sha" ]] ||
 			die 'semantic tool-compaction manifest SHA-256 mismatch'
+		transaction_root=${tool_manifest%/*}
+		[[ $transaction_root != "$tool_manifest" ]] ||
+			die 'semantic tool-compaction manifest has no transaction root'
 		jq -e --arg path "$tool_source_path" --arg sha "$tool_source_sha" --argjson bytes "$tool_source_bytes" '
 			.schema == "qwen-pi-tool-turn-compaction-v1"
 			and .compacted_session.path == $path
@@ -2480,7 +2507,7 @@ configure_tool_turn_rehydration() {
 					   .history_recovery.query_program.bytes] | @tsv
 				' "$manifest"
 			) || die 'semantic compaction history-recovery contract is invalid'
-			[[ $history_query_path == "$compaction_root/qwen-compacted-history-query" ]] ||
+			[[ $history_query_path == "$transaction_root/semantic-compaction/qwen-compacted-history-query" ]] ||
 				die 'semantic compaction history-query program escapes its transaction'
 			[[ $(stat -c '%u:%a:%h:%s' -- "$history_query_path") == "$(id -u):755:1:$history_query_bytes" &&
 			$(sha256sum -- "$history_query_path" | awk '{print $1}') == "$history_query_sha" ]] ||
@@ -2493,7 +2520,8 @@ configure_tool_turn_rehydration() {
 		archive_root="$compaction_root/archives"
 	fi
 	algorithm_root="$archive_root/sha256"
-	for directory in "$compaction_root" "$session_directory" "$archive_root" "$algorithm_root"; do
+	for directory in "$compaction_root" "$session_directory" ${transaction_root:+"$transaction_root"} \
+		"$archive_root" "$algorithm_root"; do
 		[[ -d $directory && ! -L $directory ]] ||
 			die "compacted-session directory is missing or unsafe: $directory"
 		[[ $(stat -c '%u' -- "$directory") == "$(id -u)" && $(stat -c '%a' -- "$directory") == 700 ]] ||
