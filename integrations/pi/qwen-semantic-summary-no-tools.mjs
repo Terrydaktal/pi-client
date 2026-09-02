@@ -90,9 +90,17 @@ export default function qwenSemanticSummaryNoTools(pi) {
 		if (payload.stop !== undefined) {
 			throw new Error("semantic-summary request already has an unexpected stop sequence");
 		}
+		if (payload.return_token_ids !== undefined && payload.return_token_ids !== true) {
+			throw new Error("semantic-summary request disables its exact token-ID stream");
+		}
+		if (payload.include_reasoning !== undefined && payload.include_reasoning !== true) {
+			throw new Error("semantic-summary request hides reasoning token IDs");
+		}
 		return {
 			...payload,
+			include_reasoning: true,
 			max_tokens: maxTokens,
+			return_token_ids: true,
 			thinking_token_budget: budget,
 			tool_choice: "none",
 		};

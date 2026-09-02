@@ -69,8 +69,15 @@ function loadContract() {
 			`${MODE_ENV} must be exactly resume, resume_checkpoint, capture, or capture_checkpoint`,
 		);
 	}
+	const authenticatedRollingResume =
+		mode === "resume" &&
+		isSha256(manifest) &&
+		resumePrefixTokensValue !== undefined &&
+		resumePrefixTokensValue !== "";
 	const minimumSnapshotTokens =
-		mode === "capture_checkpoint" || mode === "resume_checkpoint" ? 8_258 : 60_298;
+		mode === "capture_checkpoint" || mode === "resume_checkpoint" || authenticatedRollingResume
+			? 8_258
+			: 60_298;
 	if (
 		!Number.isSafeInteger(snapshotTokens) ||
 		snapshotTokens < minimumSnapshotTokens ||

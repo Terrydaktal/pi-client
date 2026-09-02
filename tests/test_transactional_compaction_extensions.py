@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PI = ROOT / "integrations/pi"
 NO_TOOLS = PI / "qwen-semantic-summary-no-tools.mjs"
+TOKEN_JOURNAL = PI / "qwen-semantic-summary-token-journal.mjs"
+SUCCESSOR_EXPORT = PI / "qwen-compaction-successor-payload-export.mjs"
 TRANSACTIONAL = PI / "qwen-transactional-compaction.mjs"
 HANDOFF = PI / "qwen-transactional-compaction-handoff.mjs"
 
@@ -49,6 +51,7 @@ const result = await handlers.get("before_provider_request")({{ payload }}, ctx)
 if (result.tool_choice !== "none") process.exit(2);
 if (result.max_tokens !== 1024) process.exit(7);
 if (result.thinking_token_budget !== 768) process.exit(10);
+if (result.return_token_ids !== true || result.include_reasoning !== true) process.exit(11);
 if (result.stop !== undefined) process.exit(8);
 if (result.messages !== messages || result.tools !== tools) process.exit(3);
 if (payload.tool_choice !== undefined) process.exit(4);
@@ -144,6 +147,150 @@ if (rejected !== 1) process.exit(2);
     )
     assert invalid_budget.returncode != 0
     assert "outside 0..max_tokens-1" in invalid_budget.stderr
+
+
+def test_semantic_summary_token_journal_seals_exact_server_tokens(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    journal = tmp_path / "attempt-0000.tokens.jsonl"
+    sse = "".join(
+        (
+            'data: {"id":"chatcmpl-test","choices":[{"index":0,"delta":'
+            '{"reasoning_content":"think"},"finish_reason":null,"token_ids":[10,11]}]}\n\n',
+            'data: {"id":"chatcmpl-test","choices":[{"index":0,"delta":'
+            '{"content":"## Goal\\nKeep it.\\nCOMPACTION_SUMMARY_COMPLETE"},'
+            '"finish_reason":"stop","token_ids":[12,13]}]}\n\n',
+            'data: {"id":"chatcmpl-test","choices":[],"usage":{"completion_tokens":4}}\n\n',
+            "data: [DONE]\n\n",
+        )
+    )
+    harness = f"""
+const source = {json.dumps(sse)};
+globalThis.fetch = async () => new Response(new ReadableStream({{
+  start(controller) {{
+    const bytes = new TextEncoder().encode(source);
+    controller.enqueue(bytes.slice(0, 37));
+    controller.enqueue(bytes.slice(37, 101));
+    controller.enqueue(bytes.slice(101));
+    controller.close();
+  }},
+}}), {{ status: 200, headers: {{ "content-type": "text/event-stream" }} }});
+const journalExtension = (await import({json.dumps(TOKEN_JOURNAL.as_uri())})).default;
+journalExtension();
+const body = JSON.stringify({{
+  model: "qwen3.8-27b-frozenlock", stream: true, return_token_ids: true,
+}});
+const request = new Request("http://127.0.0.1:8000/v1/chat/completions", {{
+  method: "POST", body,
+}});
+const response = await fetch(request);
+if (await response.text() !== source) process.exit(2);
+"""
+    environment = os.environ.copy()
+    environment["QWEN_PI_SEMANTIC_SUMMARY_TOKEN_JOURNAL"] = str(journal)
+    result = run_node(harness, environment)
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(journal.stat().st_mode) == 0o400
+    assert journal.stat().st_nlink == 1
+    assert not journal.with_name(journal.name + ".partial").exists()
+    records = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [record["type"] for record in records] == ["header", "batch", "complete"]
+    assert records[1]["events"][0]["token_ids"] == [10, 11]
+    assert records[1]["events"][1]["token_ids"] == [12, 13]
+    terminal = records[-1]
+    encoded = b"qwen-r9700-token-ids-u32be-v1\0" + b"".join(
+        token.to_bytes(4, "big") for token in (10, 11, 12, 13)
+    )
+    assert terminal["token_ids_sha256"] == hashlib.sha256(encoded).hexdigest()
+    assert (
+        terminal["content_sha256"]
+        == hashlib.sha256(b"## Goal\nKeep it.\nCOMPACTION_SUMMARY_COMPLETE").hexdigest()
+    )
+    assert terminal["reasoning_sha256"] == hashlib.sha256(b"think").hexdigest()
+    assert terminal["response_id"] == "chatcmpl-test"
+    assert terminal["output_tokens"] == 4
+
+
+def test_semantic_summary_token_journal_preserves_interrupted_partial(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    journal = tmp_path / "attempt-0000.tokens.jsonl"
+    harness = f"""
+const source = 'data: {{"id":"chatcmpl-interrupted","choices":[{{"index":0,' +
+  '"delta":{{"content":"partial"}},"finish_reason":null,"token_ids":[7]}}]}}\\n\\n';
+globalThis.fetch = async () => new Response(source, {{
+  status: 200, headers: {{ "content-type": "text/event-stream" }},
+}});
+const journalExtension = (await import({json.dumps(TOKEN_JOURNAL.as_uri())})).default;
+journalExtension();
+const body = JSON.stringify({{
+  model: "qwen3.8-27b-frozenlock", stream: true, return_token_ids: true,
+}});
+const response = await fetch("http://127.0.0.1:8000/v1/chat/completions", {{
+  method: "POST", body,
+}});
+let rejected = false;
+try {{ await response.text(); }} catch {{ rejected = true; }}
+if (!rejected) process.exit(2);
+"""
+    environment = os.environ.copy()
+    environment["QWEN_PI_SEMANTIC_SUMMARY_TOKEN_JOURNAL"] = str(journal)
+    result = run_node(harness, environment)
+    assert result.returncode == 0, result.stderr
+    assert not journal.exists()
+    partial = journal.with_name(journal.name + ".partial")
+    assert stat.S_IMODE(partial.stat().st_mode) == 0o400
+    assert [json.loads(line)["type"] for line in partial.read_text().splitlines()] == ["header"]
+
+
+def test_successor_payload_export_uses_the_real_prompt_and_hides_control(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    output = tmp_path / "successor-payload.json"
+    placeholder = "QWEN-COMPACTION-SUCCESSOR-PLACEHOLDER-" + "a" * 64
+    harness = f"""
+import successorExport from {json.dumps(SUCCESSOR_EXPORT.as_uri())};
+const handlers = new Map();
+let sent;
+successorExport({{
+  on(name, handler) {{ handlers.set(name, handler); }},
+  sendMessage(message, options) {{ sent = {{ message, options }}; }},
+}});
+handlers.get("session_start")();
+if (sent.message.display !== false || sent.options.triggerTurn !== true) process.exit(2);
+const filtered = handlers.get("context")({{
+  messages: [sent.message, {{ role: "user", content: "retained" }}],
+}});
+if (filtered.messages.length !== 1 || filtered.messages[0].content !== "retained") process.exit(3);
+let aborts = 0;
+let shutdowns = 0;
+const payload = {{
+  model: "qwen3.8-27b-frozenlock",
+  messages: [
+    {{ role: "system", content: "system" }},
+    {{ role: "system", content: {json.dumps(placeholder)} }},
+    {{ role: "user", content: "recent exact tail" }},
+  ],
+  tools: [{{ type: "function", function: {{ name: "read" }} }}],
+  temperature: 0,
+}};
+const replacement = handlers.get("before_provider_request")({{ payload }}, {{
+  abort() {{ aborts += 1; }}, shutdown() {{ shutdowns += 1; }},
+}});
+if (aborts !== 1 || shutdowns !== 1 || replacement.messages[0].content !== ".") process.exit(4);
+"""
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "QWEN_PI_COMPACTION_SUCCESSOR_PAYLOAD_EXPORT": str(output),
+            "QWEN_PI_COMPACTION_SUCCESSOR_PLACEHOLDER": placeholder,
+        }
+    )
+    result = run_node(harness, environment)
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(output.stat().st_mode) == 0o400
+    document = json.loads(output.read_text())
+    assert document["schema"] == "urn:qwen-r9700:compaction-successor-payload-template:v1"
+    assert document["payload"]["messages"][1]["content"] == placeholder
+    assert document["payload"]["messages"][2]["content"] == "recent exact tail"
+    assert "temperature" not in document["payload"]
 
 
 def summary_environment(

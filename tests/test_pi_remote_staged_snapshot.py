@@ -598,6 +598,23 @@ def test_snapshot_mode_truth_table_keeps_active_pointer_turns_resident() -> None
         assert result.stdout.strip() == expected
 
 
+def test_live62_default_resolves_reuse_or_start_after_local_safety_gates() -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+    policy = "Resolve the public live62 command's reuse-or-start policy"
+
+    assert "reuse_existing_explicit=0" in launcher
+    assert "live62_auto_backend=0" in launcher
+    assert "live62 backend detected; attaching after full authentication" in launcher
+    assert "live62 backend absent; starting the exact sealed backend" in launcher
+    assert "An explicit --reuse-existing remains attach-only" in launcher
+    assert "authenticated new owned live62 backend; a clean Pi exit may leave it" in launcher
+    assert "snapshot_capture == 0 || snapshot_capture_authenticated == 1" in launcher
+    assert "compaction_handoff_prepared == 0 && pi_status == 0" in launcher
+    assert launcher.index("reject_active_pointer_branch_alias\n") < launcher.index(policy)
+    assert launcher.index("prepare_snapshot_exit_flush\n") < launcher.index(policy)
+    assert launcher.index(policy) < launcher.index("printf 'checking %s...")
+
+
 def test_explicit_snapshot_cannot_alias_an_active_pointer_branch(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)

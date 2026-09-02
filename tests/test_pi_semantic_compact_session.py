@@ -163,6 +163,7 @@ if command['type'] == 'prompt':
             'role': 'assistant',
             'content': [{{'type': 'text', 'text': provider_summary}}],
             'stopReason': {assistant_stop_reason!r},
+            'responseId': 'chatcmpl-fake-summary',
             'usage': {{'input': 1000, 'output': {provider_output_tokens}, 'reasoning': 0}},
         }},
     }}
@@ -175,6 +176,45 @@ if command['type'] == 'prompt':
         stream.write(json.dumps(user, separators=(',', ':'), sort_keys=True) + '\\n')
         stream.write(json.dumps(assistant, separators=(',', ':'), sort_keys=True) + '\\n')
         stream.flush()
+    token_path = pathlib.Path(os.environ['QWEN_PI_SEMANTIC_SUMMARY_TOKEN_JOURNAL'])
+    partial_token_path = pathlib.Path(str(token_path) + '.partial')
+    token_ids = list(range({provider_output_tokens}))
+    token_digest = hashlib.sha256(b'qwen-r9700-token-ids-u32be-v1\\0')
+    for token_id in token_ids:
+        token_digest.update(token_id.to_bytes(4, 'big'))
+    token_records = [
+        {{
+            'model': 'qwen3.8-27b-frozenlock', 'request_body_sha256': '0' * 64,
+            'schema': 'urn:qwen-r9700:semantic-summary-token-journal:v1',
+            'type': 'header',
+        }},
+        {{
+            'events': [{{
+                'content_delta': provider_summary, 'finish_reason': 'stop',
+                'reasoning_delta': '', 'response_id': 'chatcmpl-fake-summary',
+                'token_ids': token_ids,
+            }}],
+            'ordinal': 0,
+            'schema': 'urn:qwen-r9700:semantic-summary-token-journal:v1',
+            'type': 'batch',
+        }},
+        {{
+            'batches': 1, 'content_bytes': len(provider_summary.encode()),
+            'content_sha256': hashlib.sha256(provider_summary.encode()).hexdigest(),
+            'finish_reason': 'stop', 'output_tokens': len(token_ids),
+            'reasoning_bytes': 0, 'reasoning_sha256': hashlib.sha256(b'').hexdigest(),
+            'response_id': 'chatcmpl-fake-summary',
+            'schema': 'urn:qwen-r9700:semantic-summary-token-journal:v1',
+            'token_ids_sha256': token_digest.hexdigest(), 'type': 'complete',
+        }},
+    ]
+    descriptor = os.open(partial_token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+        for record in token_records:
+            stream.write(json.dumps(record, separators=(',', ':'), sort_keys=True) + '\\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.rename(partial_token_path, token_path)
     response = {{
         'command': 'prompt', 'id': command['id'],
         'success': True, 'type': 'response',
@@ -339,6 +379,62 @@ def wait_for_nonempty(path: Path, process: subprocess.Popen[str], timeout: float
     raise AssertionError(f"timed out waiting for durable journal progress: {path}")
 
 
+def test_token_journal_publish_window_is_reconciled_without_losing_final(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    attempt = tmp_path / "attempt-0000.jsonl"
+    attempt.write_bytes(session_payload())
+    attempt.chmod(0o600)
+    partial = tmp_path / "attempt-0000.tokens.jsonl.partial"
+    final = tmp_path / "attempt-0000.tokens.jsonl"
+    records = [
+        {
+            "model": "qwen3.8-27b-frozenlock",
+            "request_body_sha256": "0" * 64,
+            "schema": "urn:qwen-r9700:semantic-summary-token-journal:v1",
+            "type": "header",
+        },
+        {
+            "schema": "urn:qwen-r9700:semantic-summary-token-journal:v1",
+            "type": "complete",
+        },
+    ]
+    partial.write_bytes(
+        b"".join(
+            json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+            for record in records
+        )
+    )
+    partial.chmod(0o400)
+    os.link(partial, final)
+    assert final.stat().st_nlink == 2
+
+    namespace = runpy.run_path(str(PROGRAM))
+    assert namespace["journal_attempts"](tmp_path, "semantic summary") == [0]
+    assert not partial.exists()
+    assert final.stat().st_nlink == 1
+
+
+def test_node_payload_publish_window_is_reconciled_without_losing_final(
+    tmp_path: Path,
+) -> None:
+    tmp_path.chmod(0o700)
+    final = tmp_path / "payload-template.json"
+    temporary = tmp_path / "payload-template.json.publish-crash.tmp"
+    payload = b'{"schema":"test"}\n'
+    temporary.write_bytes(payload)
+    temporary.chmod(0o400)
+    os.link(temporary, final)
+    assert final.stat().st_nlink == 2
+
+    namespace = runpy.run_path(str(PROGRAM))
+    namespace["reconcile_linked_publication"](final)
+    assert final.read_bytes() == payload
+    assert final.stat().st_nlink == 1
+    assert not temporary.exists()
+
+
 def write_sealed_summary_evidence(source: Path, semantic: Path, summary: bytes) -> None:
     namespace = runpy.run_path(str(PROGRAM))
     prompt = (ROOT / "integrations/pi/qwen-loss-sensitive-compact-prompt.md").read_text(
@@ -370,6 +466,7 @@ def write_sealed_summary_evidence(source: Path, semantic: Path, summary: bytes) 
                     "text": summary.decode() + "\nCOMPACTION_SUMMARY_COMPLETE",
                 }
             ],
+            "responseId": "chatcmpl-sealed-summary",
             "stopReason": "stop",
             "usage": {"input": 1000, "output": 600, "reasoning": 0},
         },
@@ -385,6 +482,54 @@ def write_sealed_summary_evidence(source: Path, semantic: Path, summary: bytes) 
         + b"\n"
     )
     attempt.chmod(0o600)
+    provider_summary = summary.decode() + "\nCOMPACTION_SUMMARY_COMPLETE"
+    token_ids = list(range(600))
+    token_digest = hashlib.sha256(b"qwen-r9700-token-ids-u32be-v1\0")
+    for token_id in token_ids:
+        token_digest.update(token_id.to_bytes(4, "big"))
+    token_records = [
+        {
+            "model": "qwen3.8-27b-frozenlock",
+            "request_body_sha256": "0" * 64,
+            "schema": "urn:qwen-r9700:semantic-summary-token-journal:v1",
+            "type": "header",
+        },
+        {
+            "events": [
+                {
+                    "content_delta": provider_summary,
+                    "finish_reason": "stop",
+                    "reasoning_delta": "",
+                    "response_id": "chatcmpl-sealed-summary",
+                    "token_ids": token_ids,
+                }
+            ],
+            "ordinal": 0,
+            "schema": "urn:qwen-r9700:semantic-summary-token-journal:v1",
+            "type": "batch",
+        },
+        {
+            "batches": 1,
+            "content_bytes": len(provider_summary.encode()),
+            "content_sha256": hashlib.sha256(provider_summary.encode()).hexdigest(),
+            "finish_reason": "stop",
+            "output_tokens": len(token_ids),
+            "reasoning_bytes": 0,
+            "reasoning_sha256": hashlib.sha256(b"").hexdigest(),
+            "response_id": "chatcmpl-sealed-summary",
+            "schema": "urn:qwen-r9700:semantic-summary-token-journal:v1",
+            "token_ids_sha256": token_digest.hexdigest(),
+            "type": "complete",
+        },
+    ]
+    token_path = summary_attempts / "attempt-0000.tokens.jsonl"
+    token_path.write_bytes(
+        b"".join(
+            json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+            for record in token_records
+        )
+    )
+    token_path.chmod(0o400)
     (semantic / "summary.txt").write_bytes(summary)
     (semantic / "summary.txt").chmod(0o400)
 

@@ -165,11 +165,13 @@ DESCRIPTION
 	retains the same pre-UNIQUE Quest96/D7 decoder and fixed-slot checkpoint ABI,
 	but enables only the promoted dynamic dense-CK suffix-prefill implementation
 	and its post-capture warmup. It never changes the ordinary live47 profile.
-	--live62 is the public attachment mode for the current optimized exact lane.
-	It implies the authenticated dense-CK resume contract and --reuse-existing,
-	then additionally requires the sealed live62 command, compatibility site,
-	dynamic dense-CK shadow, and validator identities. It never starts a generic
-	live47 backend under the live62 name.
+	--live62 is the public mode for the current optimized exact lane. By default it
+	reuses an already-running authenticated live62 backend, or starts the exact
+	sealed backend when port 8000 is absent. Supplying --reuse-existing makes that
+	an attach-only requirement. It implies the authenticated dense-CK resume
+	contract and additionally requires the sealed live62 command, compatibility
+	site, dynamic dense-CK shadow, and validator identities. It never starts a
+	generic live47 backend under the live62 name.
 	    The client authenticates the selected branch-head manifest and validates
 	    its exact P-token outgoing prefix before submitting a provider request. A
 	    match restores the head's replay-safe R-token prefix and computes only its
@@ -471,7 +473,7 @@ readonly SNAPSHOT_HEAD_ADVANCE="$project_root/scripts/qwen-snapshot-head-advance
 readonly ACTIVE_CHAT_POINTER_PROGRAM="$project_root/scripts/qwen-active-chat-pointer"
 readonly COMPACTION_SUPERVISOR_PROGRAM="$project_root/scripts/qwen-live62-compaction-supervisor"
 readonly COMPACTION_TRANSACTION_PROGRAM="$project_root/scripts/qwen-compaction-snapshot-transaction"
-readonly ACTIVE_CHAT_POINTER_SHA256='f82bf2168bfd5534caf5498dc49d7d6ee3b2b238a07bc219ab1781ce3c7933dd'
+readonly ACTIVE_CHAT_POINTER_SHA256='2b9a2423f9d248cbec27fd5098c9e078ac73d81299dea2ca59d32e7cfa569484'
 : "${HOME:?HOME must be set}"
 
 remote_host=$DEFAULT_REMOTE
@@ -488,6 +490,8 @@ dry_run=0
 require_fast_path=0
 experimental_262k=0
 reuse_existing=0
+reuse_existing_explicit=0
+live62_auto_backend=0
 snapshot_resume=0
 snapshot_capture=0
 session_arg_present=0
@@ -571,6 +575,7 @@ while (($# > 0)); do
 		;;
 	--reuse-existing)
 		reuse_existing=1
+		reuse_existing_explicit=1
 		shift
 		;;
 	--snapshot-resume)
@@ -656,7 +661,10 @@ done
 if ((live62_requested == 1)); then
 	((profile_explicit == 0)) || die '--live62 cannot be combined with --profile'
 	profile=live47-dense
-	((snapshot_capture == 1)) || reuse_existing=1
+	if ((snapshot_capture == 0)); then
+		reuse_existing=1
+		((reuse_existing_explicit == 1)) || live62_auto_backend=1
+	fi
 	if ((snapshot_prompt_abi_explicit == 0)); then
 		snapshot_prompt_abi=$SEARCHTOOL_PROMPT_ABI
 	fi
@@ -1513,7 +1521,7 @@ REMOTE_OWNED_BACKEND_STOP
 }
 
 authenticate_fresh_snapshot_backend() {
-	((snapshot_capture == 1 && reuse_existing == 0)) || return 1
+	((live62_requested == 1 && reuse_existing == 0)) || return 1
 	[[ -n $backend_log && -f $backend_log && ! -L $backend_log ]] || return 1
 	local supervisor_receipt server_receipt
 	local supervisor_pid supervisor_start server_pid server_start
@@ -1833,8 +1841,8 @@ cleanup() {
 		printf 'pi-remote-qwen: transaction: %s\n' "$snapshot_stage_transaction_root" >&2
 		printf 'pi-remote-qwen: rerun the identical command; committed stages will be reused\n' >&2
 	fi
-	if ((snapshot_success_backend_preserve == 1 && snapshot_capture_authenticated == 1 && \
-		snapshot_fresh_backend_authenticated == 1 && live62_requested == 1)) &&
+	if ((snapshot_success_backend_preserve == 1 && snapshot_fresh_backend_authenticated == 1 && \
+		live62_requested == 1 && (snapshot_capture == 0 || snapshot_capture_authenticated == 1))) &&
 			[[ -f $backend_log && ! -L $backend_log &&
 				$(stat -c '%u:%a:%h' -- "$backend_log") == "$(id -u):600:1" ]] &&
 			authenticate_fresh_snapshot_backend; then
@@ -2170,7 +2178,8 @@ resolve_active_chat_pointer() {
 		jq -er '
 			select(
 			(.schema == "urn:qwen-r9700:active-chat-pointer:v1"
-			 or .schema == "urn:qwen-r9700:active-chat-pointer:v2")
+			 or .schema == "urn:qwen-r9700:active-chat-pointer:v2"
+			 or .schema == "urn:qwen-r9700:active-chat-pointer:v3")
 				and (.active_transcript.path | type == "string" and startswith("/"))
 				and (.prompt_abi | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"))
 				and (.snapshot.session_id | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"))
@@ -2517,6 +2526,38 @@ reject_active_pointer_branch_alias
 configure_tool_turn_rehydration
 prepare_snapshot_bootstrap_clone
 prepare_snapshot_exit_flush
+
+if ((live62_auto_backend == 1)); then
+	# Resolve the public live62 command's reuse-or-start policy only after every
+	# local pointer/session/branch invariant has passed, but before any tunnel or
+	# backend mutation. An explicit --reuse-existing remains attach-only. Exit 1
+	# means the exact listening socket is absent; every other probe failure is
+	# ambiguous and therefore fails closed.
+	set +e
+	ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" /usr/bin/bash -s <<'REMOTE_LIVE62_BACKEND_PROBE'
+set -euo pipefail
+command -v ss >/dev/null 2>&1 || exit 2
+if ss -Hln 'sport = :8000' | grep -q .; then
+	exit 0
+fi
+exit 1
+REMOTE_LIVE62_BACKEND_PROBE
+	live62_probe_status=$?
+	set -e
+	case $live62_probe_status in
+	0)
+		reuse_existing=1
+		printf 'live62 backend detected; attaching after full authentication\n' >&2
+		;;
+	1)
+		reuse_existing=0
+		printf 'live62 backend absent; starting the exact sealed backend\n' >&2
+		;;
+	*)
+		die "cannot determine whether the live62 backend exists on $remote_host"
+		;;
+	esac
+fi
 
 printf 'checking %s...\n' "$remote_host" >&2
 ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
@@ -3297,7 +3338,8 @@ if ((snapshot_resume == 1 && snapshot_capture == 0)); then
 	if ! snapshot_manifest_record=$(
 		ssh -T -o ConnectTimeout=10 -o ServerAliveInterval=30 "$remote_host" bash -s -- \
 			"$snapshot_auth_root" "$snapshot_session_id" "$snapshot_branch" \
-			"$snapshot_manifest_request" "$snapshot_manifest_match" <<'REMOTE_SNAPSHOT_MANIFEST'
+			"$snapshot_manifest_request" "$snapshot_manifest_match" \
+			"$SNAPSHOT_STAGE_MINIMUM_TOKENS" <<'REMOTE_SNAPSHOT_MANIFEST'
 set -euo pipefail
 python3 - "$@" <<'PY'
 from __future__ import annotations
@@ -3344,10 +3386,16 @@ def owned_file(path: Path, mode: int, maximum_size: int) -> dict[str, object]:
     return value
 
 
-if len(sys.argv) != 6:
-    fail("internal snapshot manifest verifier argument mismatch")
+if len(sys.argv) != 7:
+	fail("internal snapshot manifest verifier argument mismatch")
 root = Path(sys.argv[1])
-session_id, branch, requested_manifest, manifest_match = sys.argv[2:]
+session_id, branch, requested_manifest, manifest_match = sys.argv[2:6]
+try:
+	minimum_prompt_tokens = int(sys.argv[6])
+except ValueError:
+	fail("snapshot minimum prompt length is invalid")
+if minimum_prompt_tokens != 8258:
+	fail("snapshot minimum prompt length contract changed")
 if manifest_match not in {"auto", "descendant", "exact"}:
     fail("snapshot manifest match mode is invalid")
 if (requested_manifest == "AUTO") != (manifest_match == "auto"):
@@ -3460,7 +3508,7 @@ prompt_tokens = request.get("prompt_tokens")
 if (
 	not isinstance(prompt_tokens, int)
 	or isinstance(prompt_tokens, bool)
-	or not 60298 <= prompt_tokens <= 253792
+	or not minimum_prompt_tokens <= prompt_tokens <= 253792
 ):
 	fail("snapshot manifest prompt length is invalid")
 hash_aligned_tokens = prompt_tokens // 8 * 8
@@ -3537,7 +3585,7 @@ REMOTE_SNAPSHOT_MANIFEST
 	[[ $snapshot_full_prefix_sha256 =~ ^[0-9a-f]{64}$ && $snapshot_replay_prefix_sha256 =~ ^[0-9a-f]{64}$ ]] ||
 		die 'remote snapshot manifest returned an invalid token digest'
 	if [[ ! $snapshot_tokens =~ ^[0-9]+$ ]] ||
-		((10#$snapshot_tokens < 60298 || 10#$snapshot_tokens > 253792)); then
+		((10#$snapshot_tokens < SNAPSHOT_STAGE_MINIMUM_TOKENS || 10#$snapshot_tokens > 253792)); then
 		die 'remote snapshot manifest returned an invalid prompt length'
 	fi
 	if [[ ! $snapshot_replay_prefix_tokens =~ ^[0-9]+$ ]] ||
@@ -3787,12 +3835,16 @@ models_json=$(curl --fail --silent --show-error --max-time 10 \
 	"http://127.0.0.1:$local_port/v1/models") || die 'backend model endpoint is unavailable'
 jq -e --arg model "$SERVED_MODEL" '.data | any(.[]; .id == $model)' \
 	<<<"$models_json" >/dev/null || die "backend did not advertise $SERVED_MODEL"
-if ((snapshot_capture == 1)); then
+if ((live62_requested == 1 && reuse_existing == 0)); then
 	authenticate_fresh_snapshot_backend ||
-		die 'cannot authenticate the new owned snapshot backend PID/start-time/session/listener identity'
+		die 'cannot authenticate the new owned live62 backend PID/start-time/session/listener identity'
 	assert_live62_v14_bootstrap "$backend_log"
 	snapshot_fresh_backend_authenticated=1
-	printf 'authenticated new owned snapshot backend; unresolved-stage repost is eligible only if the journal requires it\n' >&2
+	if ((snapshot_capture == 1)); then
+		printf 'authenticated new owned snapshot backend; unresolved-stage repost is eligible only if the journal requires it\n' >&2
+	else
+		printf 'authenticated new owned live62 backend; a clean Pi exit may leave it available for immediate reuse\n' >&2
+	fi
 fi
 if ((reuse_existing == 1)); then
 	printf 'existing backend ready; launching Pi %s (tunnel log: %s)\n' \
@@ -3924,7 +3976,7 @@ prepare_pending_compaction() {
 	printf 'preparing restart-safe semantic compaction before stopping the current backend\n' >&2
 	"$COMPACTION_TRANSACTION_PROGRAM" "${transaction_arguments[@]}" >/dev/null ||
 		die 'semantic compaction preparation failed; durable request remains retryable'
-	printf 'semantic compaction is sealed; successor snapshot will publish after backend shutdown\n' >&2
+	printf 'semantic compaction and its private successor snapshot are sealed; activation follows backend shutdown\n' >&2
 }
 
 flush_latest_snapshot_head() {
@@ -4169,6 +4221,10 @@ elif ((pending_status != 3)); then
 fi
 if ((snapshot_exit_flush == 1 && compaction_handoff_prepared == 0)); then
 	flush_latest_snapshot_head
+fi
+if ((snapshot_capture == 0 && live62_requested == 1 && reuse_existing == 0 && \
+	snapshot_fresh_backend_authenticated == 1 && compaction_handoff_prepared == 0 && pi_status == 0)); then
+	snapshot_success_backend_preserve=1
 fi
 if ((snapshot_capture == 1)); then
 	# The legacy snapshot_ref_ready boolean treated ref existence as success. The
