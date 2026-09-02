@@ -20,11 +20,13 @@ const RETRYABLE_REPETITION_ERROR =
 const TERMINAL_REPETITION_ERROR =
 	"Qwen repetition guard stopped the response because repetition recurred during stochastic recovery";
 const RETRYABLE_PREMATURE_ACTION_ERROR =
-	"Qwen premature-action guard server error: the response stopped after announcing a tool action without emitting it; retrying once with stock stochastic sampling";
+	"Qwen premature-action guard server error: the response stopped after announcing a tool action without emitting it; retrying once with corrective stochastic steering";
 const TERMINAL_PREMATURE_ACTION_ERROR =
 	"Qwen premature-action guard stopped the response because an announced tool action was omitted again during stochastic recovery";
+const PREMATURE_ACTION_RECOVERY_INSTRUCTION =
+	"The preceding assistant attempt was rejected because it ended after announcing an action without emitting the structured tool call. Continue the original task now. Do not narrate, promise, or announce the next action again. If an external action is required, emit the actual structured tool call in this response before stopping. If no external action is required, provide the completed result directly.";
 const ANNOUNCED_ACTION =
-	/(?:^|[.!?]\s+|\n)\s*(?:(?:now|next)[,:]?\s+)?(?:i(?:'ll| will| am going to)|let me)\s+(?:(?:first|now|also|then)\s+)?(?:create|write|vendor|edit|modify|patch|implement|apply|run|execute|test|check|inspect|read|open|search|look\s+up|find|fix|update|add|remove|replace|try)\b[^\n]{0,600}[.:]\s*$/i;
+	/(?:^|[.!?]\s+|\n)\s*(?:(?:(?:now|next)[,:]?\s+)(?:(?:i(?:['’]ll| will| am going to)|let me|let(?:['’]s| us))\s+(?:(?:first|now|also|then)\s+)?)?|(?:i(?:['’]ll| will| am going to)|let me|let(?:['’]s| us))\s+(?:(?:first|now|also|then)\s+)?)(?:creat(?:e|ing)|writ(?:e|ing)|vendor(?:ing)?|edit(?:ing)?|modif(?:y|ying)|patch(?:ing)?|implement(?:ing)?|appl(?:y|ying)|run(?:ning)?|execut(?:e|ing)|(?:re-?)?test(?:ing)?|check(?:ing)?|inspect(?:ing)?|read(?:ing)?|open(?:ing)?|search(?:ing)?|look(?:ing)?\s+up|find(?:ing)?|fix(?:ing)?|updat(?:e|ing)|add(?:ing)?|remov(?:e|ing)|replac(?:e|ing)|try(?:ing)?)\b[^\n]{0,600}[.:]\s*$/i;
 
 function isRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -65,17 +67,41 @@ function isPrematureActionStop(message) {
 	}
 	if (message.content.some((item) => item?.type === "toolCall")) return false;
 	const text = message.content
-		.filter((item) => item?.type === "text" && typeof item.text === "string")
-		.map((item) => item.text)
+		.flatMap((item) => {
+			if (item?.type === "text" && typeof item.text === "string") return [item.text];
+			if (item?.type === "thinking" && typeof item.thinking === "string") return [item.thinking];
+			return [];
+		})
 		.join("\n")
 		.trim();
 	return text.length > 0 && ANNOUNCED_ACTION.test(text.slice(-800));
 }
 
-function guardedPayload(payload, useFallback) {
+function visibleAssistantText(message) {
+	if (!Array.isArray(message?.content)) return "";
+	return message.content
+		.filter((item) => item?.type === "text" && typeof item.text === "string")
+		.map((item) => item.text)
+		.join("\n")
+		.trim()
+		.slice(-800);
+}
+
+function guardedPayload(payload, useFallback, recoveryKind, recoveryActionText) {
+	const messages =
+		useFallback && recoveryKind === "premature-action" && Array.isArray(payload.messages)
+			? [
+					...payload.messages,
+					...(recoveryActionText.length > 0
+						? [{ role: "assistant", content: recoveryActionText }]
+						: []),
+					{ role: "user", content: PREMATURE_ACTION_RECOVERY_INSTRUCTION },
+				]
+			: payload.messages;
 	return {
 		...payload,
 		...(useFallback ? STOCHASTIC_FALLBACK : {}),
+		...(messages === undefined ? {} : { messages }),
 		repetition_detection: { ...REPETITION_DETECTION },
 	};
 }
@@ -100,6 +126,7 @@ function rejectedMessage(message, retryable, kind) {
 export default function qwenRepetitionGuard(pi) {
 	let recoveryState = "none";
 	let recoveryKind = "none";
+	let recoveryActionText = "";
 	let requestMode = "none";
 
 	pi.on("before_provider_request", (event, ctx) => {
@@ -112,8 +139,8 @@ export default function qwenRepetitionGuard(pi) {
 			if (ctx.mode === "tui") {
 				ctx.ui.setStatus?.(
 					STATUS_KEY,
-					recoveryKind === "premature-action"
-						? "Qwen omitted an announced tool action; stochastic recovery in progress"
+						recoveryKind === "premature-action"
+							? "Qwen omitted an announced tool action; corrective recovery in progress"
 						: "Qwen repetition blocked; stochastic recovery in progress",
 				);
 			}
@@ -125,7 +152,7 @@ export default function qwenRepetitionGuard(pi) {
 			requestMode = "other";
 		}
 
-		return guardedPayload(event.payload, useFallback);
+		return guardedPayload(event.payload, useFallback, recoveryKind, recoveryActionText);
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -145,13 +172,15 @@ export default function qwenRepetitionGuard(pi) {
 				recoveryState === "none";
 			recoveryState = retryable ? "pending" : "none";
 			recoveryKind = retryable ? failureKind : "none";
+			recoveryActionText =
+				retryable && failureKind === "premature-action" ? visibleAssistantText(message) : "";
 			requestMode = "none";
 			if (ctx.mode === "tui") {
 				ctx.ui.setStatus?.(
 					STATUS_KEY,
-					failureKind === "premature-action"
-						? retryable
-							? "Qwen omitted an announced tool action; retrying once with stochastic sampling"
+						failureKind === "premature-action"
+							? retryable
+								? "Qwen omitted an announced tool action; retrying once with corrective steering"
 							: "Qwen omitted an announced tool action again; stopped safely"
 						: retryable
 							? "Qwen repetition blocked; retrying once with stochastic sampling"
@@ -165,6 +194,7 @@ export default function qwenRepetitionGuard(pi) {
 			const completedKind = recoveryKind;
 			recoveryState = "none";
 			recoveryKind = "none";
+			recoveryActionText = "";
 			requestMode = "none";
 			if (ctx.mode === "tui") {
 				ctx.ui.setStatus?.(
@@ -184,6 +214,7 @@ export default function qwenRepetitionGuard(pi) {
 		// next user turn.
 		recoveryState = "none";
 		recoveryKind = "none";
+		recoveryActionText = "";
 		requestMode = "none";
 	});
 }

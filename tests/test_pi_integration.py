@@ -334,10 +334,13 @@ def test_pi_client_stops_when_reused_backend_dies() -> None:
     )
     assert 'while owned_pi_process; do\n\t\twait "$pi_pid"' in launcher
     assert "pi_start=$(awk '{print $22}' \"/proc/$pi_pid/stat\"" in launcher
+    assert 'mkdir -m 0700 -- "$backend_health_lost_marker"' in launcher
+    assert "backend_watch_status != 0 && backend_watch_status != 143" in launcher
+    assert "backend health is lost; latest prompt remains in the transcript" in launcher
     assert launcher.index("while owned_pi_process") < launcher.index(
-        "flush_latest_snapshot_head\nfi"
+        "flush_latest_snapshot_head\nelif"
     )
-    assert launcher.index("flush_latest_snapshot_head\nfi") > launcher.index('wait "$pi_pid"')
+    assert launcher.index("flush_latest_snapshot_head\nelif") > launcher.index('wait "$pi_pid"')
     assert "pi-remote-startup-warmup" in launcher
     assert '"max_tokens":9' in launcher
     assert "backend warmup complete; launching Pi" in launcher
@@ -400,7 +403,10 @@ def test_pi_repetition_guard_is_loaded_after_progress() -> None:
     assert launcher.count(guard) == 1
     assert launcher.index(progress) < launcher.index(guard)
     assert '"${pi_extensions[@]}"' in launcher
-    assert "Server repetition detection and one bounded stochastic recovery attempt" in launcher
+    assert (
+        "Server repetition detection and one bounded corrective stochastic recovery attempt"
+        in launcher
+    )
 
 
 def test_pi_repetition_guard_lifecycle() -> None:
@@ -463,6 +469,7 @@ if (
 if (
   JSON.stringify(fallback.repetition_detection) !== JSON.stringify(REPETITION_DETECTION)
 ) process.exit(17);
+if (fallback.messages !== greedyPayload.messages) process.exit(29);
 
 const recovered = {{
   ...repeated,
@@ -536,7 +543,8 @@ const ctx = {{
 }};
 const payload = {{
   model: "qwen3.8-27b-frozenlock", stream: true,
-  temperature: 0, top_p: 1, top_k: 1, messages: [],
+  temperature: 0, top_p: 1, top_k: 1,
+  messages: [{{ role: "user", content: "resume" }}],
 }};
 const base = {{
   role: "assistant", provider: "qwen-r9700", api: "openai-completions",
@@ -544,6 +552,21 @@ const base = {{
   usage: {{ input: 200000, output: 156 }},
 }};
 
+for (const [index, text] of [
+  "Now re-testing the extension load via jiti (as pi does):",
+  "Now, let's re-test the extension load using jiti:",
+  "Next running the extension smoke test:",
+  "I\\u2019ll inspect the emitted module now:",
+].entries()) {{
+  await handlers.get("agent_settled")({{}}, ctx);
+  await handlers.get("before_provider_request")({{ payload }}, ctx);
+  const caught = await handlers.get("message_end")({{
+    message: {{ ...base, content: [{{ type: "text", text }}] }},
+  }}, ctx);
+  if (caught?.message?.rawStopReason !== "premature_action_stop") process.exit(30 + index);
+}}
+
+await handlers.get("agent_settled")({{}}, ctx);
 await handlers.get("before_provider_request")({{ payload }}, ctx);
 const omitted = await handlers.get("message_end")({{
   message: {{ ...base, content: [{{
@@ -559,6 +582,16 @@ if (!statuses.at(-1)[1].includes("retrying once")) process.exit(13);
 
 const retry = await handlers.get("before_provider_request")({{ payload }}, ctx);
 if (retry.temperature !== 1 || retry.top_p !== 0.95 || retry.top_k !== 20) process.exit(14);
+if (payload.messages.length !== 1 || retry.messages === payload.messages) process.exit(27);
+if (retry.messages.length !== 3) process.exit(28);
+if (
+  retry.messages[1].role !== "assistant" ||
+  !retry.messages[1].content.includes("vendor them into lib/truncate.ts")
+) process.exit(29);
+if (
+  retry.messages[2].role !== "user" ||
+  !retry.messages[2].content.includes("emit the actual structured tool call")
+) process.exit(30);
 const recovered = await handlers.get("message_end")({{
   message: {{
     ...base,
@@ -580,6 +613,32 @@ const ordinary = await handlers.get("message_end")({{
 if (ordinary !== undefined) process.exit(17);
 
 await handlers.get("before_provider_request")({{ payload }}, ctx);
+const thinkingOnly = await handlers.get("message_end")({{
+  message: {{ ...base, content: [{{
+    type: "thinking",
+    thinking: "Let's create the lib/truncate.ts file with the vendored implementation.",
+  }}] }},
+}}, ctx);
+if (thinkingOnly.message.rawStopReason !== "premature_action_stop") process.exit(22);
+if (!thinkingOnly.message.errorMessage.includes("server error")) process.exit(23);
+const thinkingRetry = await handlers.get("before_provider_request")({{ payload }}, ctx);
+if (thinkingRetry.temperature !== 1) process.exit(24);
+if (
+  thinkingRetry.messages.length !== 2 ||
+  thinkingRetry.messages[1].role !== "user" ||
+  !thinkingRetry.messages[1].content.includes("Do not narrate")
+) process.exit(31);
+const thinkingRecovered = await handlers.get("message_end")({{
+  message: {{
+    ...base,
+    stopReason: "toolUse",
+    rawStopReason: "toolUse",
+    content: [{{ type: "toolCall", id: "write-2", name: "edit", arguments: {{}} }}],
+  }},
+}}, ctx);
+if (thinkingRecovered !== undefined) process.exit(25);
+
+await handlers.get("before_provider_request")({{ payload }}, ctx);
 const first = await handlers.get("message_end")({{
   message: {{
     ...base,
@@ -599,7 +658,7 @@ await handlers.get("before_provider_request")({{ payload }}, ctx);
 const period = await handlers.get("message_end")({{
   message: {{ ...base, content: [{{ type: "text", text: "Now I'll create the file." }}] }},
 }}, ctx);
-if (!period.message.errorMessage.includes("server error")) process.exit(21);
+if (!period.message.errorMessage.includes("server error")) process.exit(26);
 """
     result = subprocess.run(
         ["node", "--input-type=module", "--eval", harness],

@@ -303,7 +303,7 @@ def test_active_chat_pointer_is_resolved_before_snapshot_and_tool_archive_contra
     )
     assert (
         "readonly ACTIVE_CHAT_POINTER_SHA256="
-        "'c09342812b96aea225ed5848c0127500784e6dd9f35da95930ae9df1bcbd8dfb'" in source
+        "'fbf276b3e0227a3c95de33890cefe9928c63a6436a78b380a9a56e140b200380'" in source
     )
     assert '== "$ACTIVE_CHAT_POINTER_SHA256"' in source
     assert 'local pointer_root="$state_root/active-chats"' in source

@@ -86,13 +86,13 @@ readonly TOOL_ARCHIVE_PROMPT_ABI='searchtool-toolarchive-v1'
 readonly SEARCHTOOL_EXTENSION='/home/example/projects/recovery-5/index.ts'
 readonly SNAPSHOT_STAGE_MINIMUM_TOKENS='8258'
 readonly SNAPSHOT_STAGE_INCREMENT_TOKENS='8240'
-# These hashes are part of snapshot-bootstrap-v4. A future controller/verifier
+# These hashes are part of snapshot-bootstrap-v5. A future controller/verifier
 # must use a new transaction namespace or an explicit audited migration; changing
 # these constants in place would strand or silently reinterpret durable journals.
-readonly SNAPSHOT_STAGE_CONTROLLER_SHA256='c08c601843a9222e94c341c8779fbcef3dfe409d8dd3f2cfc1f7b086c73a23e0'
-readonly SNAPSHOT_HEAD_ADVANCE_SHA256='ac9c39822977401de8a22863ecb7bb2df97a856eeb0d5c8a4e9cb1e00ce023e6'
+readonly SNAPSHOT_STAGE_CONTROLLER_SHA256='391dacba8468fefb2ea1981066045a3ec52a71664ac65193c18a946a166771c8'
+readonly SNAPSHOT_HEAD_ADVANCE_SHA256='e0db6026a26da2d89279385cbf1bf0a4d44357ecdf3bc952f45f331abb3caa29'
 readonly SNAPSHOT_VERIFY_SHA256='7cfb601b77b4a185ac0000457a0a60c628397281d37dea707fb427aafc45d3dc'
-readonly SNAPSHOT_BACKGROUND_PUBLISHER_SHA256='71b1ea051f25f74ba2c5dd45a65ccc2968bc2463658535e2c1374f80b057af61'
+readonly SNAPSHOT_BACKGROUND_PUBLISHER_SHA256='150de9693e940bfd40b4d856d89784c8ac1bfb60e6b67af15fb88441bb8d3600'
 # LIVE62_V14_* remains the transaction-ABI field name for backward-compatible
 # launcher plumbing. Its value is the currently promoted live62 lane, which
 # chains the v15 request-safe lane and retains an authenticated same-process
@@ -390,7 +390,7 @@ FILES
 		Authenticates a compacted session's content-addressed tool-turn archive
 		and exposes only bounded line or literal-match rehydration by SHA-256.
     integrations/pi/qwen-repetition-guard.mjs
-        Server repetition detection and one bounded stochastic recovery attempt.
+		Server repetition detection and one bounded corrective stochastic recovery attempt.
 	integrations/pi/qwen-fixed-slot-resume.mjs
 	    Explicit fixed-slot resume contract injection; loaded only by
 	    --snapshot-resume and never enabled for ordinary live47 attachment.
@@ -405,7 +405,7 @@ FILES
         Atomic, non-clobbering provider deployment.
 	~/.local/state/qwen-r9700/pi-remote/
 	    Tunnel, backend, and supervisor logs.
-	~/.local/state/qwen-r9700/pi-remote/snapshot-bootstrap-v4/
+	~/.local/state/qwen-r9700/pi-remote/snapshot-bootstrap-v5/
 	    Protected per-ABI/session/branch token exports, immutable plans, exact
 	    controller/verifier program pins, and create-only committed-stage journals.
 
@@ -415,7 +415,7 @@ PATHS
     Local API: http://127.0.0.1:LOCAL_PORT/v1
 	Remote API: http://127.0.0.1:8000/v1 on backend.example.invalid
 	Staged transaction: ~/.local/state/qwen-r9700/pi-remote/
-	    snapshot-bootstrap-v4/PROMPT_ABI/SESSION/BRANCH
+	    snapshot-bootstrap-v5/PROMPT_ABI/SESSION/BRANCH
 
 SECURITY NOTES
 	The backend is never exposed beyond remote loopback. The SSH tunnel binds
@@ -477,7 +477,7 @@ readonly ACTIVE_CHAT_POINTER_PROGRAM="$project_root/scripts/qwen-active-chat-poi
 readonly COMPACTION_SUPERVISOR_PROGRAM="$project_root/scripts/qwen-live62-compaction-supervisor"
 readonly COMPACTION_TRANSACTION_PROGRAM="$project_root/scripts/qwen-compaction-snapshot-transaction"
 readonly SNAPSHOT_BACKGROUND_PUBLISHER="$project_root/scripts/qwen-snapshot-background-publisher"
-readonly ACTIVE_CHAT_POINTER_SHA256='c09342812b96aea225ed5848c0127500784e6dd9f35da95930ae9df1bcbd8dfb'
+readonly ACTIVE_CHAT_POINTER_SHA256='fbf276b3e0227a3c95de33890cefe9928c63a6436a78b380a9a56e140b200380'
 : "${HOME:?HOME must be set}"
 
 remote_host=$DEFAULT_REMOTE
@@ -1206,7 +1206,7 @@ document = {
     "branch": branch,
     "controller_sha256": controller_sha256,
     "prompt_abi": prompt_abi,
-    "schema": "urn:qwen-r9700:staged-snapshot-runtime-pin:v1",
+    "schema": "urn:qwen-r9700:staged-snapshot-runtime-pin:v2",
     "session_id": session_id,
     "stage_increment_tokens": increment_tokens,
     "stage_minimum_tokens": minimum_tokens,
@@ -1272,6 +1272,20 @@ PY
 if ((live62_requested == 1 && snapshot_contract_auto == 1 && snapshot_capture == 0 && \
 	session_arg_present == 1 && dry_run == 0)) &&
 		[[ ${QWEN_PI_COMPACTION_INNER:-0} != 1 ]]; then
+	# The supervisor's ABI includes the complete managed Pi installation. Ensure
+	# that installation exists before the outer process computes the ABI; the
+	# supervised inner launcher reauthenticates the same link and version.
+	if ((no_install)); then
+		[[ -L $pi_link && -x $pi_link ]] ||
+			die "verified Pi link is missing: $pi_link (remove --no-install)"
+	elif ! { [[ -L $pi_link && -x $pi_link ]] &&
+		"$pi_link" --version 2>/dev/null | grep -qx "$PI_VERSION"; }; then
+		"$install_script" >/dev/null
+	fi
+	[[ -L $pi_link && -x $pi_link ]] ||
+		die "Pi command is not an executable symbolic link: $pi_link"
+	[[ $("$pi_link" --version) == "$PI_VERSION" ]] ||
+		die "Pi version must be $PI_VERSION before compaction supervision"
 	[[ -f $COMPACTION_SUPERVISOR_PROGRAM && ! -L $COMPACTION_SUPERVISOR_PROGRAM &&
 		$(stat -c '%u:%a:%h' -- "$COMPACTION_SUPERVISOR_PROGRAM") == "$(id -u):755:1" ]] ||
 		die "live62 compaction supervisor has an unsafe identity: $COMPACTION_SUPERVISOR_PROGRAM"
@@ -1333,7 +1347,7 @@ if ((snapshot_capture == 1)); then
 	snapshot_resume_prefix_tokens=$SNAPSHOT_STAGE_MINIMUM_TOKENS
 	[[ $snapshot_session_id != "$DEFAULT_SNAPSHOT_SESSION_ID" ]] ||
 		die '--snapshot-bootstrap requires a distinct --snapshot-session-id'
-	bootstrap_root="$state_root/snapshot-bootstrap-v4"
+	bootstrap_root="$state_root/snapshot-bootstrap-v5"
 	ensure_protected_directory "$bootstrap_root"
 	ensure_protected_directory "$bootstrap_root/$snapshot_prompt_abi"
 	ensure_protected_directory "$bootstrap_root/$snapshot_prompt_abi/$snapshot_session_id"
@@ -1356,7 +1370,7 @@ if ((snapshot_capture == 1)); then
 	[[ $snapshot_stage_controller_sha256 =~ ^[0-9a-f]{64}$ ]] ||
 		die 'pinned snapshot stage controller returned an invalid digest'
 	[[ $snapshot_stage_controller_sha256 == "$SNAPSHOT_STAGE_CONTROLLER_SHA256" ]] ||
-		die 'pinned snapshot stage controller differs from the transaction-v4 ABI; use an explicit audited migration'
+		die 'pinned snapshot stage controller differs from the transaction-v5 ABI; use an explicit audited migration'
 	snapshot_verifier_source_sha256=$(seal_snapshot_program \
 		"$SNAPSHOT_VERIFY_SCRIPT" "$snapshot_verifier_source" 0755 0400 \
 		'snapshot verifier source') ||
@@ -1364,7 +1378,7 @@ if ((snapshot_capture == 1)); then
 	[[ $snapshot_verifier_source_sha256 =~ ^[0-9a-f]{64}$ ]] ||
 		die 'sealed snapshot verifier returned an invalid digest'
 	[[ $snapshot_verifier_source_sha256 == "$SNAPSHOT_VERIFY_SHA256" ]] ||
-		die 'pinned snapshot verifier differs from the transaction-v4 ABI; use an explicit audited migration'
+		die 'pinned snapshot verifier differs from the transaction-v5 ABI; use an explicit audited migration'
 	publish_or_validate_snapshot_runtime_pin \
 		"$snapshot_stage_controller" "$snapshot_runtime_pin" \
 		"$snapshot_stage_controller_sha256" "$snapshot_verifier_source_sha256" \
@@ -1420,6 +1434,9 @@ backend_pid=''
 pi_pid=''
 pi_start=''
 backend_watch_pid=''
+backend_watch_status=0
+backend_health_lost=0
+backend_health_lost_marker=''
 shutdown_signal_status=0
 
 owned_pi_process() {
@@ -1907,7 +1924,7 @@ cleanup() {
 		rm -f -- "$settings_tmp"
 	fi
 	if [[ -n $bootstrap_session_clone ]]; then
-		if [[ $bootstrap_session_clone == "$state_root/snapshot-bootstrap-v4/"* &&
+		if [[ $bootstrap_session_clone == "$state_root/snapshot-bootstrap-v5/"* &&
 			-f $bootstrap_session_clone && ! -L $bootstrap_session_clone &&
 			$(stat -c '%u:%a:%h' -- "$bootstrap_session_clone") == "$(id -u):600:1" ]]; then
 			rm -f -- "$bootstrap_session_clone"
@@ -2592,6 +2609,10 @@ REMOTE_EXIT_VERIFIER_ADAPTER
 start_snapshot_background_publisher() {
 	((snapshot_exit_flush == 1)) || return 0
 	local ready_file="$snapshot_exit_token_root/publisher-ready.json" attempt
+	local -a repost_arguments=()
+	if ((snapshot_fresh_backend_authenticated == 1)); then
+		repost_arguments+=(--authorize-repost-unresolved)
+	fi
 	"$SNAPSHOT_BACKGROUND_PUBLISHER" \
 		--token-root "$snapshot_exit_token_root" \
 		--plan-root "$snapshot_exit_plan_root" \
@@ -2606,7 +2627,8 @@ start_snapshot_background_publisher() {
 		--model "$SERVED_MODEL" \
 		--run-id "$snapshot_background_run_id" \
 		--pi-pid "$pi_pid" \
-		--pi-start-ticks "$pi_start" &
+		--pi-start-ticks "$pi_start" \
+		"${repost_arguments[@]}" &
 	snapshot_background_pid=$!
 	snapshot_background_start=$(awk '{print $22}' "/proc/$snapshot_background_pid/stat" 2>/dev/null || true)
 	[[ $snapshot_background_start =~ ^[1-9][0-9]*$ ]] ||
@@ -2640,7 +2662,11 @@ wait_snapshot_background_publisher() {
 	snapshot_background_status=$?
 	set -e
 	if ((snapshot_background_status != 0)); then
-		printf 'background snapshot publication did not finish cleanly; retrying the latest exact vector in the final drain\n' >&2
+		if ((backend_health_lost == 1)); then
+			printf 'background snapshot publication stopped after backend health loss; preserving the prior durable head\n' >&2
+		else
+			printf 'background snapshot publication did not finish cleanly; retrying the latest exact vector in the final drain\n' >&2
+		fi
 	fi
 }
 resolve_session_reference
@@ -3743,6 +3769,9 @@ fi
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 tunnel_log="$state_root/tunnel-$timestamp.log"
 backend_log="$state_root/backend-$timestamp.log"
+backend_health_lost_marker="$state_root/backend-$timestamp.health-lost"
+[[ ! -e $backend_health_lost_marker && ! -L $backend_health_lost_marker ]] ||
+	die "backend health-loss marker already exists: $backend_health_lost_marker"
 : >"$tunnel_log"
 : >"$backend_log"
 chmod 0600 -- "$tunnel_log" "$backend_log"
@@ -4044,6 +4073,11 @@ watch_backend() {
 				printf 'pi-remote-qwen: no owned backend stderr was captured by this attachment; diagnostic log: %s\n' \
 					"$backend_log" >&2
 			fi
+			mkdir -m 0700 -- "$backend_health_lost_marker" || {
+				printf 'pi-remote-qwen: cannot publish the backend health-loss marker\n' >&2
+				kill TERM "$pi_pid" 2>/dev/null || true
+				return 2
+			}
 			kill TERM "$pi_pid" 2>/dev/null || true
 			return 1
 		fi
@@ -4051,18 +4085,30 @@ watch_backend() {
 	done
 }
 
+compaction_transaction_key() {
+	local source_sha=$1 abi
+	[[ -v QWEN_PI_COMPACTION_HANDOFF_ABI_SHA256 ]] ||
+		die 'transactional compaction ABI is missing from the supervised environment'
+	abi=$QWEN_PI_COMPACTION_HANDOFF_ABI_SHA256
+	[[ $source_sha =~ ^[0-9a-f]{64}$ && $abi =~ ^[0-9a-f]{64}$ ]] ||
+		die 'transactional compaction identity contains an invalid digest'
+	printf 'qwen-r9700-transactional-compaction-key-v2\0%s%s' "$source_sha" "$abi" |
+		sha256sum | awk '{print $1}'
+}
+
 pending_compaction_request() {
 	[[ -v QWEN_PI_COMPACTION_HANDOFF_REQUEST_ROOT ]] || return 3
-	local source_sha request
+	local source_sha transaction_key request
 	source_sha=$(sha256sum -- "$resolved_snapshot_session_file" | awk '{print $1}') ||
 		die 'cannot hash the active transcript for transactional compaction'
-	request="$QWEN_PI_COMPACTION_HANDOFF_REQUEST_ROOT/$source_sha/request.json"
+	transaction_key=$(compaction_transaction_key "$source_sha") || return
+	request="$QWEN_PI_COMPACTION_HANDOFF_REQUEST_ROOT/$transaction_key/request.json"
 	[[ -e $request || -L $request ]] || return 3
 	printf '%s\n' "$request"
 }
 
 prepare_pending_compaction() {
-	local request=$1 source_sha source_bytes expected_output expected_snapshot custom
+	local request=$1 source_sha source_bytes transaction_key expected_output expected_snapshot custom abi
 	local -a transaction_arguments
 	[[ -f $request && ! -L $request &&
 		$(stat -c '%u:%a:%h' -- "$request") == "$(id -u):600:1" ]] ||
@@ -4071,14 +4117,17 @@ prepare_pending_compaction() {
 		die 'cannot authenticate the compaction source digest'
 	source_bytes=$(stat -c '%s' -- "$resolved_snapshot_session_file") ||
 		die 'cannot authenticate the compaction source size'
-	expected_output="$QWEN_PI_COMPACTION_HANDOFF_TRANSACTION_ROOT/$source_sha"
-	expected_snapshot="pi-$QWEN_PI_COMPACTION_HANDOFF_LOGICAL_SESSION_ID-semantic-${source_sha:0:16}"
+	abi=${QWEN_PI_COMPACTION_HANDOFF_ABI_SHA256-}
+	transaction_key=$(compaction_transaction_key "$source_sha") || return
+	expected_output="$QWEN_PI_COMPACTION_HANDOFF_TRANSACTION_ROOT/$transaction_key"
+	expected_snapshot="pi-$QWEN_PI_COMPACTION_HANDOFF_LOGICAL_SESSION_ID-semantic-${transaction_key:0:16}"
 	jq -e --arg source "$resolved_snapshot_session_file" --arg sha "$source_sha" \
-		--arg output "$expected_output" --arg snapshot "$expected_snapshot" \
+		--arg abi "$abi" --arg output "$expected_output" --arg snapshot "$expected_snapshot" \
 		--argjson bytes "$source_bytes" '
 		type == "object"
-		and keys == ["custom_instructions", "output_root", "preparation", "reason", "schema", "snapshot_session_id", "source", "will_retry"]
-		and .schema == "urn:qwen-r9700:transactional-compaction-handoff:v1"
+		and keys == ["compaction_abi_sha256", "custom_instructions", "output_root", "preparation", "reason", "schema", "snapshot_session_id", "source", "will_retry"]
+		and .schema == "urn:qwen-r9700:transactional-compaction-handoff:v2"
+		and .compaction_abi_sha256 == $abi
 		and (.reason == "manual" or .reason == "threshold" or .reason == "overflow")
 		and (.will_retry | type == "boolean")
 		and (.custom_instructions == null or (.custom_instructions | type == "string" and length <= 65536))
@@ -4097,6 +4146,7 @@ prepare_pending_compaction() {
 		--summary-thinking low
 		--summary-target-tokens 3000
 		--summary-max-tokens 8000
+		--compaction-abi-sha256 "$abi"
 		--prepare-only
 	)
 	if [[ $(jq -r '.custom_instructions == null' "$request") == false ]]; then
@@ -4364,9 +4414,22 @@ if ((shutdown_signal_status != 0)); then
 	pi_status=$shutdown_signal_status
 fi
 set -e
-if [[ -n $backend_watch_pid ]] && kill -0 "$backend_watch_pid" 2>/dev/null; then
-	kill TERM "$backend_watch_pid" 2>/dev/null || true
-	wait "$backend_watch_pid" 2>/dev/null || true
+if [[ -n $backend_watch_pid ]]; then
+	if kill -0 "$backend_watch_pid" 2>/dev/null; then
+		kill TERM "$backend_watch_pid" 2>/dev/null || true
+	fi
+	set +e
+	wait "$backend_watch_pid" 2>/dev/null
+	backend_watch_status=$?
+	set -e
+	if [[ -e $backend_health_lost_marker || -L $backend_health_lost_marker ]]; then
+		[[ -d $backend_health_lost_marker && ! -L $backend_health_lost_marker &&
+			$(stat -c '%u:%a' -- "$backend_health_lost_marker") == "$(id -u):700" ]] ||
+			die 'backend health-loss marker has an unsafe identity'
+		backend_health_lost=1
+	elif ((backend_watch_status != 0 && backend_watch_status != 143)); then
+		backend_health_lost=1
+	fi
 fi
 wait_snapshot_background_publisher
 compaction_handoff_prepared=0
@@ -4381,8 +4444,10 @@ if ((pending_status == 0)); then
 elif ((pending_status != 3)); then
 	die 'cannot inspect transactional compaction handoff state'
 fi
-if ((snapshot_exit_flush == 1 && compaction_handoff_prepared == 0)); then
+if ((snapshot_exit_flush == 1 && compaction_handoff_prepared == 0 && backend_health_lost == 0)); then
 	flush_latest_snapshot_head
+elif ((snapshot_exit_flush == 1 && compaction_handoff_prepared == 0)); then
+	printf 'backend health is lost; latest prompt remains in the transcript and the prior durable head is unchanged\n' >&2
 fi
 if ((snapshot_capture == 0 && live62_requested == 1 && reuse_existing == 0 && \
 	snapshot_fresh_backend_authenticated == 1 && compaction_handoff_prepared == 0 && pi_status == 0)); then

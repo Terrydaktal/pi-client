@@ -231,7 +231,7 @@ def test_snapshot_transaction_verifier_is_stable_and_reused_before_remote_start(
 
     transaction = (
         home
-        / ".local/state/qwen-r9700/pi-remote/snapshot-bootstrap-v4"
+        / ".local/state/qwen-r9700/pi-remote/snapshot-bootstrap-v5"
         / "searchtool-v1/pi-staged-test/main"
     )
     sealed_source = transaction / "qwen-snapshot-verify.py"
@@ -256,7 +256,7 @@ def test_snapshot_transaction_verifier_is_stable_and_reused_before_remote_start(
         "branch": "main",
         "controller_sha256": controller_sha256,
         "prompt_abi": "searchtool-v1",
-        "schema": "urn:qwen-r9700:staged-snapshot-runtime-pin:v1",
+        "schema": "urn:qwen-r9700:staged-snapshot-runtime-pin:v2",
         "session_id": "pi-staged-test",
         "stage_increment_tokens": 8240,
         "stage_minimum_tokens": 8258,
@@ -312,7 +312,7 @@ def test_existing_transaction_survives_launcher_relocation_and_missing_global_pr
     assert first.returncode == 17, first.stderr
     transaction = (
         home
-        / ".local/state/qwen-r9700/pi-remote/snapshot-bootstrap-v4"
+        / ".local/state/qwen-r9700/pi-remote/snapshot-bootstrap-v5"
         / "searchtool-v1/pi-relocated-test/main"
     )
     pinned_controller = transaction / "qwen-snapshot-stage-controller"
@@ -592,6 +592,8 @@ def test_active_pointer_turns_publish_and_adopt_deep_heads_in_the_background() -
         "publisher-ready.json",
         "snapshot-background-publisher-ready:v1",
         "wait_snapshot_background_publisher",
+        "background snapshot publication stopped after backend health loss",
+        "backend_health_lost == 0",
         "latest %s-token prompt was already sealed and deep-verified in the background",
         ".deep_evidence.all_groups_verified == true",
         ".deep_evidence.total_groups == 69",
@@ -601,7 +603,7 @@ def test_active_pointer_turns_publish_and_adopt_deep_heads_in_the_background() -
     wait_call = launcher.rindex("wait_snapshot_background_publisher\n")
     assert launcher.index("pi_start=$(awk") < start_call
     assert start_call < launcher.index('set +e\nwait "$pi_pid"', start_call)
-    assert wait_call < launcher.index("flush_latest_snapshot_head\nfi", wait_call)
+    assert wait_call < launcher.index("flush_latest_snapshot_head\nelif", wait_call)
 
 
 def test_snapshot_mode_truth_table_keeps_active_pointer_turns_resident() -> None:

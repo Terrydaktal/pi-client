@@ -18,13 +18,25 @@ const REQUEST_ROOT_ENV = "QWEN_PI_COMPACTION_HANDOFF_REQUEST_ROOT";
 const SOURCE_ENV = "QWEN_PI_COMPACTION_HANDOFF_SOURCE";
 const TRANSACTION_ROOT_ENV = "QWEN_PI_COMPACTION_HANDOFF_TRANSACTION_ROOT";
 const LOGICAL_SESSION_ENV = "QWEN_PI_COMPACTION_HANDOFF_LOGICAL_SESSION_ID";
+const COMPACTION_ABI_ENV = "QWEN_PI_COMPACTION_HANDOFF_ABI_SHA256";
 const RESUME_REQUEST_ENV = "QWEN_PI_COMPACTION_RESUME_REQUEST";
 const RESUME_REQUEST_SHA_ENV = "QWEN_PI_COMPACTION_RESUME_REQUEST_SHA256";
 const RESUME_SUBMITTED_ENV = "QWEN_PI_COMPACTION_RESUME_SUBMITTED";
 const SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const TRANSACTION_KEY_DOMAIN = "qwen-r9700-transactional-compaction-key-v2\0";
 
 function sha256(payload) {
     return createHash("sha256").update(payload).digest("hex");
+}
+
+function transactionKey(sourceSha256, compactionAbiSha256) {
+    if (!SHA256_RE.test(sourceSha256) || !SHA256_RE.test(compactionAbiSha256)) {
+        throw new Error("transactional compaction identity contains an invalid digest");
+    }
+    return sha256(
+        Buffer.from(`${TRANSACTION_KEY_DOMAIN}${sourceSha256}${compactionAbiSha256}`, "utf8"),
+    );
 }
 
 function protectedDirectory(path) {
@@ -141,6 +153,7 @@ function contract() {
     const source = process.env[SOURCE_ENV];
     const transactionRoot = process.env[TRANSACTION_ROOT_ENV];
     const logicalSessionId = process.env[LOGICAL_SESSION_ENV];
+    const compactionAbiSha256 = process.env[COMPACTION_ABI_ENV];
     for (const [name, value] of [
         [REQUEST_ROOT_ENV, requestRoot],
         [TRANSACTION_ROOT_ENV, transactionRoot],
@@ -151,6 +164,9 @@ function contract() {
     }
     if (!SAFE_NAME_RE.test(logicalSessionId ?? "")) {
         throw new Error(`${LOGICAL_SESSION_ENV} is missing or invalid`);
+    }
+    if (!SHA256_RE.test(compactionAbiSha256 ?? "")) {
+        throw new Error(`${COMPACTION_ABI_ENV} is missing or invalid`);
     }
     protectedDirectory(requestRoot);
     protectedDirectory(transactionRoot);
@@ -186,6 +202,7 @@ function contract() {
         }
     }
     return Object.freeze({
+        compactionAbiSha256,
         logicalSessionId,
         requestRoot,
         resumeRequest,
@@ -273,7 +290,8 @@ export default function qwenTransactionalCompactionHandoff(pi) {
             throw new Error("Pi supplied an invalid active compaction leaf");
         }
         const source = stableSource(configured.source);
-        const requestRoot = `${configured.requestRoot}/${source.sha256}`;
+        const transactionKeyValue = transactionKey(source.sha256, configured.compactionAbiSha256);
+        const requestRoot = `${configured.requestRoot}/${transactionKeyValue}`;
         try {
             mkdirSync(requestRoot, { mode: 0o700 });
             fsyncDirectory(configured.requestRoot);
@@ -282,9 +300,10 @@ export default function qwenTransactionalCompactionHandoff(pi) {
         }
         protectedDirectory(requestRoot);
         const request = `${requestRoot}/request.json`;
-        const outputRoot = `${configured.transactionRoot}/${source.sha256}`;
-        const snapshotSessionId = `pi-${configured.logicalSessionId}-semantic-${source.sha256.slice(0, 16)}`;
+        const outputRoot = `${configured.transactionRoot}/${transactionKeyValue}`;
+        const snapshotSessionId = `pi-${configured.logicalSessionId}-semantic-${transactionKeyValue.slice(0, 16)}`;
         const document = {
+            compaction_abi_sha256: configured.compactionAbiSha256,
             custom_instructions: event.customInstructions ?? null,
             output_root: outputRoot,
             preparation: {
@@ -292,7 +311,7 @@ export default function qwenTransactionalCompactionHandoff(pi) {
                 tokens_before: event.preparation.tokensBefore,
             },
             reason: event.reason,
-            schema: "urn:qwen-r9700:transactional-compaction-handoff:v1",
+            schema: "urn:qwen-r9700:transactional-compaction-handoff:v2",
             snapshot_session_id: snapshotSessionId,
             source: {
                 bytes: source.bytes,

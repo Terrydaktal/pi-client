@@ -16,6 +16,16 @@ TOKEN_JOURNAL = PI / "qwen-semantic-summary-token-journal.mjs"
 SUCCESSOR_EXPORT = PI / "qwen-compaction-successor-payload-export.mjs"
 TRANSACTIONAL = PI / "qwen-transactional-compaction.mjs"
 HANDOFF = PI / "qwen-transactional-compaction-handoff.mjs"
+COMPACTION_ABI_SHA256 = "a" * 64
+TRANSACTION_KEY_DOMAIN = b"qwen-r9700-transactional-compaction-key-v2\0"
+
+
+def compaction_transaction_key(source_sha256: str) -> str:
+    return hashlib.sha256(
+        TRANSACTION_KEY_DOMAIN
+        + source_sha256.encode("ascii")
+        + COMPACTION_ABI_SHA256.encode("ascii")
+    ).hexdigest()
 
 
 def run_node(
@@ -419,6 +429,7 @@ def handoff_environment(
     environment = os.environ.copy()
     environment.update(
         {
+            "QWEN_PI_COMPACTION_HANDOFF_ABI_SHA256": COMPACTION_ABI_SHA256,
             "QWEN_PI_COMPACTION_HANDOFF_LOGICAL_SESSION_ID": logical_id,
             "QWEN_PI_COMPACTION_HANDOFF_REQUEST_ROOT": str(requests),
             "QWEN_PI_COMPACTION_HANDOFF_SOURCE": str(source),
@@ -455,14 +466,35 @@ if (result.cancel !== true || shutdowns !== 1) process.exit(2);
     result = run_node(harness, handoff_environment(source, requests, transactions, "session-one"))
     assert result.returncode == 0, result.stderr
     source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
-    request = requests / source_sha / "request.json"
+    transaction_key = compaction_transaction_key(source_sha)
+    request = requests / transaction_key / "request.json"
     assert stat.S_IMODE(request.stat().st_mode) == 0o600
     document = json.loads(request.read_text())
     assert document["will_retry"] is True
     assert document["reason"] == "overflow"
     assert document["custom_instructions"] == "retain exact evidence"
     assert document["source"]["sha256"] == source_sha
-    assert document["output_root"] == str(transactions / source_sha)
+    assert document["compaction_abi_sha256"] == COMPACTION_ABI_SHA256
+    assert document["output_root"] == str(transactions / transaction_key)
+
+
+def test_compaction_handoff_requires_an_authenticated_source_abi(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    requests = tmp_path / "requests"
+    transactions = tmp_path / "transactions"
+    source = tmp_path / "session.jsonl"
+    requests.mkdir(mode=0o700)
+    transactions.mkdir(mode=0o700)
+    source.write_text('{"type":"session","id":"session-one"}\n', encoding="utf-8")
+    source.chmod(0o600)
+    environment = handoff_environment(source, requests, transactions, "session-one")
+    environment.pop("QWEN_PI_COMPACTION_HANDOFF_ABI_SHA256")
+    result = run_node(
+        f"import handoff from {json.dumps(HANDOFF.as_uri())}; handoff({{ on() {{}} }});",
+        environment,
+    )
+    assert result.returncode != 0
+    assert "COMPACTION_HANDOFF_ABI_SHA256 is missing or invalid" in result.stderr
 
 
 def test_overflow_resume_control_is_invisible_and_submitted_once(tmp_path: Path) -> None:
@@ -641,5 +673,5 @@ def test_installed_pi_hands_off_manual_compaction_before_appending(tmp_path: Pat
     stdout, stderr = process.communicate(timeout=10)
     assert request is not None, f"stdout={stdout}\nstderr={stderr}"
     assert source.read_bytes() == before
-    assert request.parent.name == hashlib.sha256(before).hexdigest()
+    assert request.parent.name == compaction_transaction_key(hashlib.sha256(before).hexdigest())
     assert "durable manual compaction handoff recorded" in stderr

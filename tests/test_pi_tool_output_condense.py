@@ -34,7 +34,7 @@ def test_launcher_loads_tool_output_condensation_extension() -> None:
     assert "sed -n" in extension
     assert "literal pattern or tight start_line/end_line range" in extension
     assert "event.toolName === REHYDRATE_TOOL_NAME" in extension
-    assert "export const DEFAULT_MAX_CONTEXT_BYTES = 1536;" in extension
+    assert "export const DEFAULT_MAX_CONTEXT_BYTES = 8 * 1024;" in extension
 
 
 def test_tool_result_condensation_lifecycle(tmp_path: Path) -> None:
@@ -124,7 +124,7 @@ if (await handlers.get("tool_result")(small) !== undefined) process.exit(12);
 const lines = [];
 for (let index = 1; index <= 180; index += 1) {{
   if (index === 91) lines.push("WARNING: bounded diagnostic marker");
-  else lines.push(`line-${{String(index).padStart(3, "0")}} ${{"x".repeat(35)}}`);
+  else lines.push(`line-${{String(index).padStart(3, "0")}} ${{"x".repeat(60)}}`);
 }}
 const fullText = lines.join("\\n") + "\\n";
 await handlers.get("tool_execution_start")({{ toolCallId: "large/call" }});
@@ -195,8 +195,8 @@ if (await handlers.get("tool_result")({{
 const targeted = await rehydrateDefinition.execute("targeted", {{
   sha256: retainedSha,
   start_line: 1,
-  end_line: 80,
-  max_lines: 80,
+  end_line: 180,
+  max_lines: 180,
 }});
 if (Buffer.byteLength(targeted.content[0].text, "utf8") <= DEFAULT_MAX_CONTEXT_BYTES) {{
   process.exit(51);
@@ -208,7 +208,7 @@ await handlers.get("tool_execution_start")({{ toolCallId: "rehydrated-targeted" 
 if (await handlers.get("tool_result")({{
   toolName: "qwen_rehydrate_tool_turn",
   toolCallId: "rehydrated-targeted",
-  input: {{ sha256: retainedSha, start_line: 1, end_line: 80, max_lines: 80 }},
+  input: {{ sha256: retainedSha, start_line: 1, end_line: 180, max_lines: 180 }},
   content: targeted.content,
   details: targeted.details,
   isError: false,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import ctypes
 import errno
 import hashlib
@@ -606,12 +607,42 @@ def message_thinking(record: dict[str, Any]) -> str:
 
 
 def token_ids_digest(tokens: list[int]) -> str:
+    """Digest semantic-summary journal tokens using its v1 ABI."""
     digest = hashlib.sha256(TOKEN_DIGEST_DOMAIN)
     for token in tokens:
         if not isinstance(token, int) or isinstance(token, bool) or not 0 <= token <= 0xFFFFFFFF:
             raise SemanticCompactionError("semantic token journal contains an invalid token ID")
         digest.update(token.to_bytes(4, "big"))
     return digest.hexdigest()
+
+
+def snapshot_token_ids_digest(tokens: list[int]) -> str:
+    """Digest a snapshot token vector using the controller's length-bound ABI."""
+    digest = hashlib.sha256(TOKEN_DIGEST_DOMAIN)
+    digest.update(struct.pack(">Q", len(tokens)))
+    for token in tokens:
+        if not isinstance(token, int) or isinstance(token, bool) or not 0 <= token <= 0xFFFFFFFF:
+            raise SemanticCompactionError("snapshot token vector contains an invalid token ID")
+        digest.update(struct.pack(">I", token))
+    return digest.hexdigest()
+
+
+def authenticate_successor_pipeline_prompt(
+    tokens: list[int],
+    export: dict[str, Any],
+    summary: bytes,
+    pipeline_receipt: dict[str, Any],
+) -> str:
+    digest = snapshot_token_ids_digest(tokens)
+    if (
+        export.get("placeholder_sha256") != sha256(summary)
+        or pipeline_receipt.get("prompt_tokens") != len(tokens)
+        or pipeline_receipt.get("prefix_token_ids_sha256") != digest
+    ):
+        raise SemanticCompactionError(
+            "prefilled successor differs from Pi's exact final provider prompt"
+        )
+    return digest
 
 
 def authenticate_summary_token_journal(
@@ -739,6 +770,11 @@ def completed_summary(text: str) -> bytes | None:
     summary = normalized[: -len(marker_suffix)].rstrip()
     if not summary or SUMMARY_COMPLETE_MARKER in summary:
         raise SemanticCompactionError("semantic summary has an invalid completion marker")
+    first_line = summary.splitlines()[0].strip()
+    if first_line != "### Goal":
+        raise SemanticCompactionError(
+            "semantic summary has content before its required Goal heading"
+        )
     return summary.encode()
 
 
@@ -793,6 +829,40 @@ def publish_summary_settlement(
         "path": str(settlement_path),
         "sha256": sha256(settlement_payload),
     }
+
+
+def authenticate_summary_settlement_file(settlement_path: Path, token_path: Path) -> dict[str, Any]:
+    payload = stable_regular(settlement_path, 0o400, 64 * 1024)
+    token_payload = stable_regular(token_path, 0o400, 16 * 1024 * 1024)
+    try:
+        settlement = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SemanticCompactionError("semantic summary settlement is invalid JSON") from error
+    summary = settlement.get("summary") if isinstance(settlement, dict) else None
+    token_journal = settlement.get("token_journal") if isinstance(settlement, dict) else None
+    if (
+        not isinstance(settlement, dict)
+        or set(settlement) != {"provider_request_settled", "schema", "summary", "token_journal"}
+        or settlement.get("provider_request_settled") is not True
+        or settlement.get("schema") != SUMMARY_SETTLED_SCHEMA
+        or not isinstance(summary, dict)
+        or set(summary) != {"bytes", "sha256"}
+        or not isinstance(summary.get("bytes"), int)
+        or isinstance(summary.get("bytes"), bool)
+        or summary["bytes"] <= 0
+        or not isinstance(summary.get("sha256"), str)
+        or DIGEST_RE.fullmatch(summary["sha256"]) is None
+        or not isinstance(token_journal, dict)
+        or set(token_journal) != {"bytes", "output_tokens", "path", "sha256"}
+        or token_journal.get("bytes") != len(token_payload)
+        or not isinstance(token_journal.get("output_tokens"), int)
+        or isinstance(token_journal.get("output_tokens"), bool)
+        or token_journal["output_tokens"] <= 0
+        or token_journal.get("path") != str(token_path)
+        or token_journal.get("sha256") != sha256(token_payload)
+    ):
+        raise SemanticCompactionError("semantic summary settlement has an invalid contract")
+    return settlement
 
 
 def active_branch_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1121,7 +1191,7 @@ def journal_attempts(root: Path, label: str) -> list[int]:
     pattern = re.compile(
         r"^attempt-([0-9]{4})\."
         r"(jsonl|stderr\.log|rpc\.jsonl|rpc\.partial\.jsonl|"
-        r"tokens\.jsonl|tokens\.jsonl\.partial)$"
+        r"tokens\.jsonl|tokens\.jsonl\.partial|settled\.json)$"
     )
     records: dict[int, set[str]] = {}
     for path in root.iterdir():
@@ -1162,6 +1232,14 @@ def journal_attempts(root: Path, label: str) -> list[int]:
                     f"{label} attempt has both partial and sealed token journals"
                 )
             stable_regular(Path(f"{stem}.tokens.jsonl.partial"), 0o400, 16 * 1024 * 1024)
+        if "settled.json" in kinds:
+            if "tokens.jsonl" not in kinds:
+                raise SemanticCompactionError(
+                    f"{label} attempt has settlement evidence without a sealed token journal"
+                )
+            authenticate_summary_settlement_file(
+                Path(f"{stem}.settled.json"), Path(f"{stem}.tokens.jsonl")
+            )
     return ordinals
 
 
@@ -1702,18 +1780,31 @@ def tokenize_successor_payload(
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SemanticCompactionError("successor payload export is invalid JSON") from error
     payload = export.get("payload") if isinstance(export, dict) else None
+    payload_bytes = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        if isinstance(payload, dict)
+        else b""
+    )
     if (
         export.get("schema") != "urn:qwen-r9700:compaction-successor-payload-template:v1"
         or not isinstance(payload, dict)
-        or export.get("payload_bytes")
-        != len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
-        or export.get("payload_sha256")
-        != sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+        or export.get("payload_bytes") != len(payload_bytes)
+        or export.get("payload_sha256") != sha256(payload_bytes)
     ):
         raise SemanticCompactionError("successor payload export failed authentication")
+    tokens = tokenize_provider_payload(base_url, payload)
+    return tokens, export
+
+
+def tokenize_provider_payload(base_url: str, payload: dict[str, Any]) -> list[int]:
+    # Preserve Pi/JavaScript's insertion order byte-for-byte. Qwen's chat template
+    # serializes nested tool schemas into prompt text, so recursively sorting JSON
+    # keys produces a different token vector even though the JSON values compare
+    # equal. The live fixed-slot extension also sends JSON.stringify order.
+    payload_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     request = urllib.request.Request(
         base_url.removesuffix("/v1").rstrip("/") + "/tokenize",
-        data=canonical_json(payload),
+        data=payload_bytes,
         headers={"content-type": "application/json"},
         method="POST",
     )
@@ -1733,7 +1824,56 @@ def tokenize_successor_payload(
         )
     ):
         raise SemanticCompactionError("final successor tokenizer returned invalid token IDs")
-    return tokens, export
+    return tokens
+
+
+def authenticate_successor_resume_compatibility(
+    base_url: str,
+    export: dict[str, Any],
+    cached_tokens: list[int],
+    head: dict[str, Any],
+) -> dict[str, object]:
+    payload = export.get("payload")
+    replay_tokens = head.get("replay_boundary_tokens")
+    expected_digest = head.get("replay_prefix_token_ids_sha256")
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("messages"), list)
+        or not isinstance(replay_tokens, int)
+        or isinstance(replay_tokens, bool)
+        or not 1 <= replay_tokens <= len(cached_tokens)
+        or not isinstance(expected_digest, str)
+        or DIGEST_RE.fullmatch(expected_digest) is None
+    ):
+        raise SemanticCompactionError("successor resume probe contract is invalid")
+    probe_payload = copy.deepcopy(payload)
+    probe_payload["messages"].append(
+        {"role": "user", "content": "qwen-r9700 prefix-continuation probe"}
+    )
+    resumed_tokens = tokenize_provider_payload(base_url, probe_payload)
+    common_tokens = 0
+    for cached, resumed in zip(cached_tokens, resumed_tokens, strict=False):
+        if cached != resumed:
+            break
+        common_tokens += 1
+    cached_digest = snapshot_token_ids_digest(cached_tokens[:replay_tokens])
+    resumed_digest = snapshot_token_ids_digest(resumed_tokens[:replay_tokens])
+    if (
+        len(resumed_tokens) < replay_tokens
+        or common_tokens < replay_tokens
+        or cached_digest != expected_digest
+        or resumed_digest != expected_digest
+    ):
+        raise SemanticCompactionError(
+            "successor snapshot is not prefix-compatible with the first resumed user turn"
+        )
+    return {
+        "common_prefix_tokens": common_tokens,
+        "probe_prompt_tokens": len(resumed_tokens),
+        "replay_boundary_tokens": replay_tokens,
+        "replay_prefix_token_ids_sha256": expected_digest,
+        "schema": "urn:qwen-r9700:compaction-successor-resume-probe:v1",
+    }
 
 
 def prepare_successor_template(
@@ -2551,6 +2691,7 @@ def main() -> int:
     pipeline_receipt: dict[str, Any] | None = None
     pipeline_attempt: Path | None = None
     final_prompt_evidence: dict[str, Any] | None = None
+    resume_probe_evidence: dict[str, object] | None = None
     summary_attempts = semantic_root / "summary-attempts"
     protected_directory(summary_attempts, create=True)
     ordinals = journal_attempts(summary_attempts, "semantic summary")
@@ -2769,10 +2910,17 @@ def main() -> int:
                     "completed semantic compaction RPC has an incomplete transcript"
                 )
             continue
-        authenticate_semantic_tail(source_payload, candidate)
+        try:
+            authenticate_semantic_tail(source_payload, candidate)
+            compacted_prefix = candidate
+        except SemanticCompactionError as direct_error:
+            try:
+                compacted_prefix = authenticated_semantic_tail_prefix(source_payload, candidate)
+            except SemanticCompactionError:
+                raise direct_error from None
         if ordinal != ordinals[-1]:
             raise SemanticCompactionError("a recovered semantic compaction has later retries")
-        work_payload = candidate
+        work_payload = compacted_prefix
         compacted_work = attempt_path
         break
     if work_payload is None:
@@ -2849,15 +2997,12 @@ def main() -> int:
         final_tokens, final_export = tokenize_successor_payload(
             arguments.base_url, final_export_payload
         )
-        final_digest = token_ids_digest(final_tokens)
-        if (
-            final_export.get("placeholder_sha256") != sha256(entry["summary"].encode())
-            or pipeline_receipt.get("prompt_tokens") != len(final_tokens)
-            or pipeline_receipt.get("prefix_token_ids_sha256") != final_digest
-        ):
-            raise SemanticCompactionError(
-                "prefilled successor differs from Pi's exact final provider prompt"
-            )
+        final_digest = authenticate_successor_pipeline_prompt(
+            final_tokens,
+            final_export,
+            entry["summary"].encode(),
+            pipeline_receipt,
+        )
         final_prompt_evidence = {
             "export_bytes": len(final_export_payload),
             "export_sha256": sha256(final_export_payload),
@@ -2867,6 +3012,15 @@ def main() -> int:
             "prefix_token_ids_sha256": final_digest,
             "prompt_tokens": len(final_tokens),
         }
+        final_head = pipeline_receipt.get("final_head")
+        if not isinstance(final_head, dict):
+            raise SemanticCompactionError("successor pipeline lacks its authenticated final head")
+        resume_probe_evidence = authenticate_successor_resume_compatibility(
+            arguments.base_url,
+            final_export,
+            final_tokens,
+            final_head,
+        )
 
     publish_create_only(final_path, work_payload, 0o600)
     final_payload = stable_regular(final_path, 0o600, 256 * 1024 * 1024)
@@ -2923,7 +3077,11 @@ def main() -> int:
             "sha256": sha256(source_payload),
         },
         "successor_pipeline": (
-            {**pipeline_receipt, "final_prompt_evidence": final_prompt_evidence}
+            {
+                **pipeline_receipt,
+                "final_prompt_evidence": final_prompt_evidence,
+                "resume_probe_evidence": resume_probe_evidence,
+            }
             if pipeline_receipt is not None
             else None
         ),

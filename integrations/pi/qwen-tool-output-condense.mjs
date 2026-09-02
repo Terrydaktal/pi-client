@@ -42,11 +42,12 @@ const JSON_PATTERN = /^\s*(?:[{}\[\]]|"[^"\n]+"\s*:)/;
 const MAX_LINE_CHARACTERS = 180;
 const GUIDANCE_MARKER = "Qwen bounded tool-output discipline:";
 
-// Keep the ordinary post-tool incremental prefill below roughly one scheduler
-// page on the production lane.  The exact result is still published to its
-// authenticated content-addressed archive before this bounded view is returned
-// to the model, so reducing the inline budget does not discard evidence.
-export const DEFAULT_MAX_CONTEXT_BYTES = 1536;
+// Keep ordinary, decision-relevant tool results inline. The former 1.5 KiB
+// budget archived small source excerpts and immediately forced extra model
+// turns to retrieve them again. Results beyond this budget are still published
+// to the authenticated content-addressed archive before the bounded view is
+// returned to the model, so condensation never discards evidence.
+export const DEFAULT_MAX_CONTEXT_BYTES = 8 * 1024;
 export const TOOL_OUTPUT_GUIDANCE = `${GUIDANCE_MARKER}
 - Keep command output small at its source. Prefer rg with a narrow pattern and path, jq projections or selected keys, sed -n with a focused line range, and focused tests.
 - Do not dump whole files, recursive trees, unbounded searches, complete logs, or full test suites when a targeted query answers the question.

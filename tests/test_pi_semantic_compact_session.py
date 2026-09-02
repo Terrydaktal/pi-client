@@ -6,14 +6,176 @@ import os
 import runpy
 import signal
 import stat
+import struct
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = ROOT / "scripts/pi-semantic-compact-session"
+
+
+def test_snapshot_digest_is_length_bound_without_changing_summary_journal_abi() -> None:
+    namespace = runpy.run_path(str(PROGRAM), run_name="semantic_compaction_digest")
+    tokens = [0, 1, 0xFFFFFFFF, 42]
+    domain = b"qwen-r9700-token-ids-u32be-v1\0"
+
+    summary_digest = hashlib.sha256(domain)
+    snapshot_digest = hashlib.sha256(domain)
+    snapshot_digest.update(struct.pack(">Q", len(tokens)))
+    for token in tokens:
+        encoded = struct.pack(">I", token)
+        summary_digest.update(encoded)
+        snapshot_digest.update(encoded)
+
+    assert namespace["token_ids_digest"](tokens) == summary_digest.hexdigest()
+    assert namespace["snapshot_token_ids_digest"](tokens) == snapshot_digest.hexdigest()
+    assert summary_digest.hexdigest() != snapshot_digest.hexdigest()
+
+    summary = b"### Goal\nPreserve the exact state."
+    export = {"placeholder_sha256": hashlib.sha256(summary).hexdigest()}
+    receipt = {
+        "prefix_token_ids_sha256": snapshot_digest.hexdigest(),
+        "prompt_tokens": len(tokens),
+    }
+    assert (
+        namespace["authenticate_successor_pipeline_prompt"](tokens, export, summary, receipt)
+        == snapshot_digest.hexdigest()
+    )
+
+    receipt["prefix_token_ids_sha256"] = summary_digest.hexdigest()
+    with pytest.raises(
+        namespace["SemanticCompactionError"],
+        match="prefilled successor differs",
+    ):
+        namespace["authenticate_successor_pipeline_prompt"](tokens, export, summary, receipt)
+
+
+def test_successor_tokenizer_preserves_provider_json_key_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = runpy.run_path(str(PROGRAM), run_name="semantic_compaction_tokenizer_order")
+    payload = {
+        "model": "qwen3.8-27b-frozenlock",
+        "messages": [{"role": "user", "content": "continue"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "description": "Search",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string", "description": "Query"}},
+                        "required": ["query"],
+                    },
+                },
+            }
+        ],
+    }
+    payload_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    sorted_bytes = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode()
+    assert payload_bytes != sorted_bytes
+    export = {
+        "schema": "urn:qwen-r9700:compaction-successor-payload-template:v1",
+        "payload": payload,
+        "payload_bytes": len(payload_bytes),
+        "payload_sha256": hashlib.sha256(payload_bytes).hexdigest(),
+    }
+
+    class Response:
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"tokens":[1,2,3]}'
+
+    def fake_urlopen(request: urllib.request.Request, *, timeout: int) -> Response:
+        assert timeout == 60
+        assert request.full_url == "http://127.0.0.1:8011/tokenize"
+        assert request.data == payload_bytes
+        assert request.data != sorted_bytes
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    tokens, observed_export = namespace["tokenize_successor_payload"](
+        "http://127.0.0.1:8011/v1", json.dumps(export, separators=(",", ":")).encode()
+    )
+    assert tokens == [1, 2, 3]
+    assert observed_export == export
+
+
+def test_successor_resume_probe_requires_the_first_user_turn_to_extend_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = runpy.run_path(str(PROGRAM), run_name="semantic_compaction_resume_probe")
+    cached = list(range(100))
+    replay_tokens = 90
+    expected_digest = namespace["snapshot_token_ids_digest"](cached[:replay_tokens])
+    export = {
+        "payload": {
+            "model": "qwen3.8-27b-frozenlock",
+            "messages": [{"role": "user", "content": "checkpoint"}],
+        }
+    }
+    head = {
+        "replay_boundary_tokens": replay_tokens,
+        "replay_prefix_token_ids_sha256": expected_digest,
+    }
+    resumed = [*cached[:95], 500, 501, 502]
+
+    class Response:
+        def __init__(self, tokens: list[int]) -> None:
+            self.tokens = tokens
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"tokens": self.tokens}).encode()
+
+    def compatible_urlopen(request: urllib.request.Request, *, timeout: int) -> Response:
+        assert timeout == 60
+        request_payload = json.loads(request.data or b"")
+        assert request_payload["messages"][-1] == {
+            "role": "user",
+            "content": "qwen-r9700 prefix-continuation probe",
+        }
+        return Response(resumed)
+
+    monkeypatch.setattr(urllib.request, "urlopen", compatible_urlopen)
+    evidence = namespace["authenticate_successor_resume_compatibility"](
+        "http://127.0.0.1:8011/v1", export, cached, head
+    )
+    assert evidence["common_prefix_tokens"] == 95
+    assert evidence["replay_boundary_tokens"] == replay_tokens
+    assert evidence["replay_prefix_token_ids_sha256"] == expected_digest
+
+    incompatible = cached.copy()
+    incompatible[50] += 1
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _request, *, timeout: Response(incompatible),
+    )
+    with pytest.raises(
+        namespace["SemanticCompactionError"],
+        match="not prefix-compatible",
+    ):
+        namespace["authenticate_successor_resume_compatibility"](
+            "http://127.0.0.1:8011/v1", export, cached, head
+        )
 
 
 def history_recovery_suffix(output: Path | None = None) -> bytes:
@@ -64,7 +226,7 @@ def session_payload() -> bytes:
 
 def compaction_entry(output: Path | None = None) -> dict[str, object]:
     summary = (
-        "## Goal\nPreserve the authenticated evidence." + history_recovery_suffix(output).decode()
+        "### Goal\nPreserve the authenticated evidence." + history_recovery_suffix(output).decode()
     )
     return {
         "details": {
@@ -84,6 +246,32 @@ def compaction_entry(output: Path | None = None) -> dict[str, object]:
         "type": "compaction",
         "usage": {"input": 1000, "output": 30},
     }
+
+
+def successor_export_records(parent_id: str) -> list[dict[str, object]]:
+    return [
+        {
+            "content": "successor payload export transport control",
+            "customType": "qwen-compaction-successor-payload-export-v1",
+            "display": False,
+            "id": "payload-export-control",
+            "parentId": parent_id,
+            "type": "custom_message",
+        },
+        {
+            "id": "payload-export-result",
+            "message": {
+                "content": [],
+                "errorMessage": "Request aborted",
+                "model": "qwen3.8-27b-frozenlock",
+                "provider": "qwen-r9700",
+                "role": "assistant",
+                "stopReason": "aborted",
+            },
+            "parentId": "payload-export-control",
+            "type": "message",
+        },
+    ]
 
 
 def test_summary_process_loads_the_complete_snapshot_prompt_capsule() -> None:
@@ -133,7 +321,7 @@ def write_fake_pi(
     summary_prefix: str = "",
     rpc_trims_summary: bool = False,
 ) -> None:
-    summary_text = summary_prefix + "## Goal\nPreserve the authenticated evidence."
+    summary_text = summary_prefix + "### Goal\nPreserve the authenticated evidence."
     path.write_text(
         f"""#!/usr/bin/env python3
 import hashlib
@@ -481,12 +669,15 @@ def test_node_payload_publish_window_is_reconciled_without_losing_final(
 
 def test_summary_settlement_binds_provider_bytes_and_complete_journal(tmp_path: Path) -> None:
     tmp_path.chmod(0o700)
+    attempt_path = tmp_path / "attempt-0000.jsonl"
+    attempt_path.write_bytes(b'{"type":"session"}\n')
+    attempt_path.chmod(0o600)
     token_path = tmp_path / "attempt-0000.tokens.jsonl"
     token_payload = b'{"type":"complete"}\n'
     token_path.write_bytes(token_payload)
     token_path.chmod(0o400)
     namespace = runpy.run_path(str(PROGRAM))
-    summary = b"## Goal\nPreserve the exact state."
+    summary = b"### Goal\nPreserve the exact state."
     evidence = {
         "bytes": len(token_payload),
         "output_tokens": 600,
@@ -502,9 +693,24 @@ def test_summary_settlement_binds_provider_bytes_and_complete_journal(tmp_path: 
     assert settled["provider_request_settled"] is True
     assert settled["summary"]["sha256"] == hashlib.sha256(summary).hexdigest()
     assert settled["token_journal"]["sha256"] == hashlib.sha256(token_payload).hexdigest()
+    assert namespace["journal_attempts"](tmp_path, "semantic summary") == [0]
 
     with pytest.raises(namespace["SemanticCompactionError"], match="cannot produce"):
         namespace["publish_summary_settlement"](evidence, b" changed")
+
+    missing_root = tmp_path / "missing-token-journal"
+    missing_root.mkdir(mode=0o700)
+    missing_attempt = missing_root / "attempt-0000.jsonl"
+    missing_attempt.write_bytes(b'{"type":"session"}\n')
+    missing_attempt.chmod(0o600)
+    missing_settlement = missing_root / "attempt-0000.settled.json"
+    missing_settlement.write_text("{}\n")
+    missing_settlement.chmod(0o400)
+    with pytest.raises(
+        namespace["SemanticCompactionError"],
+        match="settlement evidence without a sealed token journal",
+    ):
+        namespace["journal_attempts"](missing_root, "semantic summary")
 
 
 def test_successor_template_recovers_compaction_prefix_after_payload_export_rpc() -> None:
@@ -512,21 +718,7 @@ def test_successor_template_recovers_compaction_prefix_after_payload_export_rpc(
     compaction = (
         json.dumps(compaction_entry(), separators=(",", ":"), sort_keys=True).encode() + b"\n"
     )
-    export_records = [
-        {
-            "type": "custom_message",
-            "id": "payload-export-control",
-            "parentId": "compact1",
-            "customType": "qwen-successor-payload-export",
-            "data": {},
-        },
-        {
-            "type": "message",
-            "id": "payload-export-result",
-            "parentId": "payload-export-control",
-            "message": {"role": "assistant", "content": []},
-        },
-    ]
+    export_records = successor_export_records("compact1")
     mutated = (
         source
         + compaction
@@ -760,6 +952,20 @@ def test_semantic_compaction_seals_one_pi_entry_and_is_idempotent(tmp_path: Path
     assert counter.read_text() == "2"
     assert manifest_path.read_bytes() == manifest_before
     assert final.read_bytes() == final_before
+
+
+def test_semantic_compaction_rejects_model_preamble_before_goal(tmp_path: Path) -> None:
+    source, output = prepare(tmp_path)
+    pi = tmp_path / "fake-pi"
+    counter = tmp_path / "counter"
+    write_fake_pi(pi, counter, summary_prefix='"`\nLet me write this densely.\n')
+
+    result = invoke(source, output, pi)
+
+    assert result.returncode == 1
+    assert "content before its required Goal heading" in result.stderr
+    assert not (output / "semantic-compaction/summary.txt").exists()
+    assert not (output / "semantic-compaction/manifest.json").exists()
 
 
 def test_repeated_compaction_inherits_every_authenticated_history_source(
@@ -1096,6 +1302,19 @@ def test_restart_after_pi_append_seals_without_repeating_model_work(tmp_path: Pa
     semantic.mkdir(mode=0o700)
     summary = str(compaction_entry(output)["summary"]).encode()
     write_sealed_summary_evidence(source, semantic, summary)
+    namespace = runpy.run_path(str(PROGRAM), run_name="semantic_compaction_restart")
+    token_path = semantic / "summary-attempts/attempt-0000.tokens.jsonl"
+    token_payload = token_path.read_bytes()
+    token_terminal = json.loads(token_payload.splitlines()[-1])
+    namespace["publish_summary_settlement"](
+        {
+            "bytes": len(token_payload),
+            "output_tokens": token_terminal["output_tokens"],
+            "path": str(token_path),
+            "sha256": hashlib.sha256(token_payload).hexdigest(),
+        },
+        summary[: -len(history_recovery_suffix(output))],
+    )
     attempts = semantic / "compaction-attempts"
     attempts.mkdir(mode=0o700)
     work = attempts / "attempt-0000.jsonl"
@@ -1103,6 +1322,10 @@ def test_restart_after_pi_append_seals_without_repeating_model_work(tmp_path: Pa
         source.read_bytes()
         + json.dumps(compaction_entry(output), separators=(",", ":"), sort_keys=True).encode()
         + b"\n"
+        + b"".join(
+            json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+            for record in successor_export_records("compact1")
+        )
     )
     work.chmod(0o600)
     pi = tmp_path / "fake-pi"
