@@ -521,6 +521,96 @@ if (untouched !== undefined) process.exit(27);
     assert result.returncode == 0, result.stderr
 
 
+def test_pi_repetition_guard_recovers_announced_action_without_tool_call() -> None:
+    extension_url = (PI_DIR / "qwen-repetition-guard.mjs").as_uri()
+    harness = f"""
+import guard from {json.dumps(extension_url)};
+
+const handlers = new Map();
+guard({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+const statuses = [];
+const ctx = {{
+  mode: "tui",
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+  ui: {{ setStatus(key, message) {{ statuses.push([key, message]); }} }},
+}};
+const payload = {{
+  model: "qwen3.8-27b-frozenlock", stream: true,
+  temperature: 0, top_p: 1, top_k: 1, messages: [],
+}};
+const base = {{
+  role: "assistant", provider: "qwen-r9700", api: "openai-completions",
+  model: "qwen3.8-27b-frozenlock", stopReason: "stop", rawStopReason: "stop",
+  usage: {{ input: 200000, output: 156 }},
+}};
+
+await handlers.get("before_provider_request")({{ payload }}, ctx);
+const omitted = await handlers.get("message_end")({{
+  message: {{ ...base, content: [{{
+    type: "text",
+    text: "I have the complete implementations. Now I'll vendor them into lib/truncate.ts:",
+  }}] }},
+}}, ctx);
+if (omitted.message.stopReason !== "error") process.exit(9);
+if (omitted.message.rawStopReason !== "premature_action_stop") process.exit(10);
+if (omitted.message.content.length !== 0) process.exit(11);
+if (!omitted.message.errorMessage.includes("server error")) process.exit(12);
+if (!statuses.at(-1)[1].includes("retrying once")) process.exit(13);
+
+const retry = await handlers.get("before_provider_request")({{ payload }}, ctx);
+if (retry.temperature !== 1 || retry.top_p !== 0.95 || retry.top_k !== 20) process.exit(14);
+const recovered = await handlers.get("message_end")({{
+  message: {{
+    ...base,
+    stopReason: "toolUse",
+    rawStopReason: "toolUse",
+    content: [
+      {{ type: "text", text: "I'll write the file now:" }},
+      {{ type: "toolCall", id: "write-1", name: "edit", arguments: {{}} }},
+    ],
+  }},
+}}, ctx);
+if (recovered !== undefined) process.exit(15);
+if (!statuses.at(-1)[1].includes("recovery succeeded")) process.exit(16);
+
+await handlers.get("before_provider_request")({{ payload }}, ctx);
+const ordinary = await handlers.get("message_end")({{
+  message: {{ ...base, content: [{{ type: "text", text: "The implementation is complete." }}] }},
+}}, ctx);
+if (ordinary !== undefined) process.exit(17);
+
+await handlers.get("before_provider_request")({{ payload }}, ctx);
+const first = await handlers.get("message_end")({{
+  message: {{
+    ...base,
+    content: [{{ type: "text", text: "Let me test this exact implementation:" }}],
+  }},
+}}, ctx);
+if (!first.message.errorMessage.includes("server error")) process.exit(18);
+await handlers.get("before_provider_request")({{ payload }}, ctx);
+const second = await handlers.get("message_end")({{
+  message: {{ ...base, content: [{{ type: "text", text: "Now I'll run the test suite:" }}] }},
+}}, ctx);
+if (second.message.errorMessage.includes("server error")) process.exit(19);
+if (!second.message.errorMessage.includes("omitted again")) process.exit(20);
+
+await handlers.get("agent_settled")({{}}, ctx);
+await handlers.get("before_provider_request")({{ payload }}, ctx);
+const period = await handlers.get("message_end")({{
+  message: {{ ...base, content: [{{ type: "text", text: "Now I'll create the file." }}] }},
+}}, ctx);
+if (!period.message.errorMessage.includes("server error")) process.exit(21);
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_pi_progress_extension_lifecycle() -> None:
     extension_url = (PI_DIR / "qwen-progress.mjs").as_uri()
     harness = f"""

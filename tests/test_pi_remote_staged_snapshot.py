@@ -569,7 +569,8 @@ def test_modern_explicit_snapshot_uses_pinned_replay_only_contract() -> None:
     )
     assert "elif ((snapshot_contract_auto == 1 && snapshot_active_pointer == 0)); then" in launcher
     assert "Interactive active-pointer chats deliberately remain ordinary" in launcher
-    assert "flush_latest_snapshot_head commits one" in launcher
+    assert "After each completed agent turn, a private worker" in launcher
+    assert "the final drain" in launcher
     assert "fixed-slot snapshot %s enabled" in launcher
     assert "reject_active_pointer_branch_alias" in launcher
     assert "explicit snapshot branch aliases an active production chat" in launcher
@@ -579,6 +580,28 @@ def test_modern_explicit_snapshot_uses_pinned_replay_only_contract() -> None:
     assert '"QWEN_PI_FIXED_SLOT_MANIFEST_SHA256=$snapshot_manifest_sha256"' in launcher
     assert '"QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS=$snapshot_resume_prefix_tokens"' in launcher
     assert "Legacy heads" in launcher
+
+
+def test_active_pointer_turns_publish_and_adopt_deep_heads_in_the_background() -> None:
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+
+    for required in (
+        'SNAPSHOT_BACKGROUND_PUBLISHER="$project_root/scripts/qwen-snapshot-background-publisher"',
+        "QWEN_PI_FIXED_SLOT_BACKGROUND_RUN_ID",
+        "start_snapshot_background_publisher",
+        "publisher-ready.json",
+        "snapshot-background-publisher-ready:v1",
+        "wait_snapshot_background_publisher",
+        "latest %s-token prompt was already sealed and deep-verified in the background",
+        ".deep_evidence.all_groups_verified == true",
+        ".deep_evidence.total_groups == 69",
+    ):
+        assert required in launcher
+    start_call = launcher.rindex("start_snapshot_background_publisher\n")
+    wait_call = launcher.rindex("wait_snapshot_background_publisher\n")
+    assert launcher.index("pi_start=$(awk") < start_call
+    assert start_call < launcher.index('set +e\nwait "$pi_pid"', start_call)
+    assert wait_call < launcher.index("flush_latest_snapshot_head\nfi", wait_call)
 
 
 def test_snapshot_mode_truth_table_keeps_active_pointer_turns_resident() -> None:

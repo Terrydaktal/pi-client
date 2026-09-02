@@ -405,6 +405,14 @@ const bounded = await definition.execute("call", {{
   max_lines: 3,
 }});
 if (!bounded.content[0].text.includes("Selected lines: 3")) process.exit(14);
+const absent = await definition.execute("call", {{
+  sha256: {json.dumps(digest)},
+  pattern: "literal-that-is-not-in-the-archive",
+  context: 0,
+}});
+if (!absent.content[0].text.includes("No literal matches in the requested range")) {{
+  process.exit(16);
+}}
 let traversal = false;
 try {{ await definition.execute("call", {{ sha256: "../../etc/passwd" }}); }}
 catch {{ traversal = true; }}

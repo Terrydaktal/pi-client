@@ -92,6 +92,7 @@ readonly SNAPSHOT_STAGE_INCREMENT_TOKENS='8240'
 readonly SNAPSHOT_STAGE_CONTROLLER_SHA256='c08c601843a9222e94c341c8779fbcef3dfe409d8dd3f2cfc1f7b086c73a23e0'
 readonly SNAPSHOT_HEAD_ADVANCE_SHA256='ac9c39822977401de8a22863ecb7bb2df97a856eeb0d5c8a4e9cb1e00ce023e6'
 readonly SNAPSHOT_VERIFY_SHA256='7cfb601b77b4a185ac0000457a0a60c628397281d37dea707fb427aafc45d3dc'
+readonly SNAPSHOT_BACKGROUND_PUBLISHER_SHA256='71b1ea051f25f74ba2c5dd45a65ccc2968bc2463658535e2c1374f80b057af61'
 # LIVE62_V14_* remains the transaction-ABI field name for backward-compatible
 # launcher plumbing. Its value is the currently promoted live62 lane, which
 # chains the v15 request-safe lane and retains an authenticated same-process
@@ -240,12 +241,13 @@ OPTIONS
         Quest96, and authenticated fixed-slot controls in the backend
         environment. Only the SSH tunnel is cleaned up on exit.
 
-    --live62
-		Attach to the separately launched exact live62 backend. This implies the
-		live47-dense snapshot client contract and --reuse-existing. Supplying a
-		--session enables authenticated snapshot resume automatically. The remote
-		process must advertise the exact sealed live62 compatibility identities;
-		a generic live47 or live47-dense process is rejected.
+	    --live62
+		Select the exact live62 backend. By default, reuse an already-running
+		authenticated live62 backend or start the sealed backend when remote port
+		8000 is absent. An occupied incompatible or ambiguous backend is rejected.
+		Adding --reuse-existing changes this to a strict attach-only requirement.
+		Supplying a --session enables authenticated snapshot resume automatically.
+		A generic live47 or live47-dense process is rejected.
 
 	    --snapshot-resume
 		Enable authenticated fixed-slot snapshot resume for --profile live47 or
@@ -474,7 +476,8 @@ readonly SNAPSHOT_HEAD_ADVANCE="$project_root/scripts/qwen-snapshot-head-advance
 readonly ACTIVE_CHAT_POINTER_PROGRAM="$project_root/scripts/qwen-active-chat-pointer"
 readonly COMPACTION_SUPERVISOR_PROGRAM="$project_root/scripts/qwen-live62-compaction-supervisor"
 readonly COMPACTION_TRANSACTION_PROGRAM="$project_root/scripts/qwen-compaction-snapshot-transaction"
-readonly ACTIVE_CHAT_POINTER_SHA256='2b9a2423f9d248cbec27fd5098c9e078ac73d81299dea2ca59d32e7cfa569484'
+readonly SNAPSHOT_BACKGROUND_PUBLISHER="$project_root/scripts/qwen-snapshot-background-publisher"
+readonly ACTIVE_CHAT_POINTER_SHA256='c09342812b96aea225ed5848c0127500784e6dd9f35da95930ae9df1bcbd8dfb'
 : "${HOME:?HOME must be set}"
 
 remote_host=$DEFAULT_REMOTE
@@ -1316,6 +1319,10 @@ snapshot_exit_plan_root=''
 snapshot_exit_journal_root=''
 snapshot_exit_verifier_source=''
 snapshot_exit_remote_verifier=''
+snapshot_background_run_id=''
+snapshot_background_pid=''
+snapshot_background_start=''
+snapshot_background_status=0
 if ((snapshot_capture == 1)); then
 	# Bootstrap exports the complete rendered prompt, but its admission floor is
 	# the qualified short-root geometry. Leaving the legacy 60,298-token default
@@ -1420,6 +1427,13 @@ owned_pi_process() {
 	[[ -r /proc/$pi_pid/status && -r /proc/$pi_pid/stat ]] || return 1
 	[[ $(awk '/^Uid:/ {print $2}' "/proc/$pi_pid/status" 2>/dev/null) == "$(id -u)" ]] || return 1
 	[[ $(awk '{print $22}' "/proc/$pi_pid/stat" 2>/dev/null) == "$pi_start" ]]
+}
+
+owned_snapshot_background_publisher() {
+	[[ $snapshot_background_pid =~ ^[1-9][0-9]*$ && $snapshot_background_start =~ ^[1-9][0-9]*$ ]] || return 1
+	[[ -r /proc/$snapshot_background_pid/status && -r /proc/$snapshot_background_pid/stat ]] || return 1
+	[[ $(awk '/^Uid:/ {print $2}' "/proc/$snapshot_background_pid/status" 2>/dev/null) == "$(id -u)" ]] || return 1
+	[[ $(awk '{print $22}' "/proc/$snapshot_background_pid/stat" 2>/dev/null) == "$snapshot_background_start" ]]
 }
 
 # Invoked from cleanup(), which is itself trap-owned.
@@ -1845,6 +1859,9 @@ cleanup() {
 	if owned_pi_process; then
 		kill -TERM "$pi_pid" 2>/dev/null || true
 		wait "$pi_pid" 2>/dev/null || true
+	fi
+	if owned_snapshot_background_publisher; then
+		wait "$snapshot_background_pid" 2>/dev/null || status=2
 	fi
 	if ((snapshot_capture == 1 && snapshot_capture_authenticated == 0 && snapshot_stage_execution_started == 1)); then
 		printf 'pi-remote-qwen: stopping the exact owned backend after an incomplete staged snapshot transaction\n' >&2
@@ -2527,6 +2544,14 @@ prepare_snapshot_exit_flush() {
 	ensure_protected_directory "$snapshot_exit_journal_root"
 	snapshot_exit_verifier_source="$snapshot_exit_flush_root/qwen-snapshot-verify.py"
 	snapshot_exit_remote_verifier="$snapshot_exit_flush_root/remote-verifier"
+	snapshot_background_run_id="run-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+	[[ $snapshot_background_run_id =~ ^run-[0-9a-f]{32}$ ]] ||
+		die 'cannot create a background snapshot publication run ID'
+	[[ -f $SNAPSHOT_BACKGROUND_PUBLISHER && ! -L $SNAPSHOT_BACKGROUND_PUBLISHER &&
+		$(stat -c '%u:%a:%h' -- "$SNAPSHOT_BACKGROUND_PUBLISHER") == "$(id -u):755:1" ]] ||
+		die 'snapshot background publisher has an unsafe identity'
+	[[ $(sha256sum -- "$SNAPSHOT_BACKGROUND_PUBLISHER" | awk '{print $1}') == "$SNAPSHOT_BACKGROUND_PUBLISHER_SHA256" ]] ||
+		die 'snapshot background publisher differs from the pinned ABI'
 	verifier_sha256=$(seal_snapshot_program \
 		"$SNAPSHOT_VERIFY_SCRIPT" "$snapshot_exit_verifier_source" 0755 0400 \
 		'snapshot exit-flush verifier source') ||
@@ -2562,6 +2587,61 @@ REMOTE_EXIT_VERIFIER_ADAPTER
 		"$adapter_candidate" "$snapshot_exit_remote_verifier" ||
 		die 'cannot publish or authenticate the snapshot exit-flush verifier adapter'
 	rm -f -- "$adapter_candidate"
+}
+
+start_snapshot_background_publisher() {
+	((snapshot_exit_flush == 1)) || return 0
+	local ready_file="$snapshot_exit_token_root/publisher-ready.json" attempt
+	"$SNAPSHOT_BACKGROUND_PUBLISHER" \
+		--token-root "$snapshot_exit_token_root" \
+		--plan-root "$snapshot_exit_plan_root" \
+		--journal-root "$snapshot_exit_journal_root" \
+		--head-advance "$SNAPSHOT_HEAD_ADVANCE" \
+		--base-url "http://127.0.0.1:$local_port" \
+		--snapshot-root "$REMOTE_FIXED_SLOT_CACHE_ROOT" \
+		--verify-program "$snapshot_exit_remote_verifier" \
+		--verify-evidence-sha256 "$SNAPSHOT_VERIFY_SHA256" \
+		--session-id "$snapshot_session_id" \
+		--branch "$snapshot_branch" \
+		--model "$SERVED_MODEL" \
+		--run-id "$snapshot_background_run_id" \
+		--pi-pid "$pi_pid" \
+		--pi-start-ticks "$pi_start" &
+	snapshot_background_pid=$!
+	snapshot_background_start=$(awk '{print $22}' "/proc/$snapshot_background_pid/stat" 2>/dev/null || true)
+	[[ $snapshot_background_start =~ ^[1-9][0-9]*$ ]] ||
+		die 'cannot authenticate the snapshot background publisher start time'
+	for ((attempt = 1; attempt <= 50; attempt++)); do
+		if ! owned_snapshot_background_publisher; then
+			set +e
+			wait "$snapshot_background_pid"
+			snapshot_background_status=$?
+			set -e
+			die "snapshot background publisher exited before readiness (status $snapshot_background_status)"
+		fi
+		if [[ -f $ready_file && ! -L $ready_file &&
+			$(stat -c '%u:%a:%h' -- "$ready_file") == "$(id -u):600:1" ]] &&
+			jq -e --arg run "$snapshot_background_run_id" --argjson pid "$snapshot_background_pid" '
+			.schema == "urn:qwen-r9700:snapshot-background-publisher-ready:v1"
+			and .run_id == $run and .publisher_pid == $pid and .state == "ready"
+			and keys == ["publisher_pid", "run_id", "schema", "state"]
+			' "$ready_file" >/dev/null; then
+			return 0
+		fi
+		sleep 0.1
+	done
+	die 'snapshot background publisher did not publish an authenticated readiness receipt'
+}
+
+wait_snapshot_background_publisher() {
+	((snapshot_exit_flush == 1)) || return 0
+	set +e
+	wait "$snapshot_background_pid"
+	snapshot_background_status=$?
+	set -e
+	if ((snapshot_background_status != 0)); then
+		printf 'background snapshot publication did not finish cleanly; retrying the latest exact vector in the final drain\n' >&2
+	fi
 }
 resolve_session_reference
 resolve_active_chat_pointer
@@ -4073,6 +4153,26 @@ flush_latest_snapshot_head() {
 			and .prefix_token_ids_sha256 == $prefix and .prompt_tokens == $tokens
 		' "$snapshot_exit_latest_receipt" >/dev/null ||
 		die 'latest snapshot token receipt differs from the active branch contract'
+	local background_head="$snapshot_exit_token_root/durable-head.json"
+	if ((snapshot_background_status == 0)) &&
+		[[ -f $background_head && ! -L $background_head &&
+			$(stat -c '%u:%a:%h' -- "$background_head") == "$(id -u):600:1" ]] &&
+		jq -e --arg run "$snapshot_background_run_id" \
+			--arg session "$snapshot_session_id" --arg branch "$snapshot_branch" \
+			--arg prefix "$prefix_sha" --arg token_file_sha "$token_file_sha" \
+			--argjson tokens "$prompt_tokens" '
+			.schema == "urn:qwen-r9700:authenticated-snapshot-head:v1"
+			and .run_id == $run and .session_id == $session and .branch == $branch
+			and .prefix_token_ids_sha256 == $prefix and .prompt_tokens == $tokens
+			and .settled_token_file_sha256 == $token_file_sha
+			and .store_drained == true
+			and .deep_evidence.all_groups_verified == true
+			and .deep_evidence.total_groups == 69
+		' "$background_head" >/dev/null; then
+		printf 'latest %s-token prompt was already sealed and deep-verified in the background\n' \
+			"$prompt_tokens" >&2
+		return 0
+	fi
 	[[ -f $SNAPSHOT_HEAD_ADVANCE && ! -L $SNAPSHOT_HEAD_ADVANCE &&
 		$(stat -c '%u:%a:%h' -- "$SNAPSHOT_HEAD_ADVANCE") == "$(id -u):755:1" ]] ||
 		die 'snapshot head-advance controller has an unsafe identity'
@@ -4171,12 +4271,11 @@ if ((snapshot_resume == 1)); then
 		snapshot_pi_mode=capture_checkpoint
 	elif ((snapshot_contract_auto == 1 && snapshot_active_pointer == 0)); then
 		# Explicit auto-selected snapshot transactions advance their branch on this
-		# request.  Interactive active-pointer chats deliberately remain ordinary
-		# authenticated resumes: the same-process all-69 continuation can then carry
-		# the just-generated assistant state into the next tool turn without waiting
-		# for a disk generation to publish.  flush_latest_snapshot_head commits one
-		# final resume_checkpoint transaction on clean exit/Ctrl-C; an interrupted
-		# flush leaves the old head current and the next launch fills only its suffix.
+		# request. Interactive active-pointer chats deliberately remain ordinary
+		# authenticated resumes. After each completed agent turn, a private worker
+		# advances and deep-verifies the exact latest outgoing prompt while the user
+		# reads the answer. The next request adopts that atomic head; the final drain
+		# retries only when the latest vector was not already sealed in the background.
 		snapshot_pi_mode=resume_checkpoint
 	fi
 	pi_environment+=(
@@ -4202,6 +4301,7 @@ if ((snapshot_resume == 1)); then
 		if ((snapshot_exit_flush == 1)); then
 			pi_environment+=(
 				"QWEN_PI_FIXED_SLOT_LATEST_TOKEN_ROOT=$snapshot_exit_token_root"
+				"QWEN_PI_FIXED_SLOT_BACKGROUND_RUN_ID=$snapshot_background_run_id"
 			)
 		fi
 		if [[ $snapshot_pi_mode == resume ]]; then
@@ -4248,6 +4348,7 @@ fi
 pi_pid=$!
 pi_start=$(awk '{print $22}' "/proc/$pi_pid/stat" 2>/dev/null || true)
 [[ $pi_start =~ ^[1-9][0-9]*$ ]] || die 'cannot authenticate the Pi process start time'
+start_snapshot_background_publisher
 watch_backend &
 backend_watch_pid=$!
 set +e
@@ -4267,6 +4368,7 @@ if [[ -n $backend_watch_pid ]] && kill -0 "$backend_watch_pid" 2>/dev/null; then
 	kill TERM "$backend_watch_pid" 2>/dev/null || true
 	wait "$backend_watch_pid" 2>/dev/null || true
 fi
+wait_snapshot_background_publisher
 compaction_handoff_prepared=0
 set +e
 pending_request=$(pending_compaction_request)

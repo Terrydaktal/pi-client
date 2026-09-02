@@ -19,6 +19,12 @@ const RETRYABLE_REPETITION_ERROR =
 	"Qwen repetition guard server error: a periodic suffix was blocked before release; retrying once with stock stochastic sampling";
 const TERMINAL_REPETITION_ERROR =
 	"Qwen repetition guard stopped the response because repetition recurred during stochastic recovery";
+const RETRYABLE_PREMATURE_ACTION_ERROR =
+	"Qwen premature-action guard server error: the response stopped after announcing a tool action without emitting it; retrying once with stock stochastic sampling";
+const TERMINAL_PREMATURE_ACTION_ERROR =
+	"Qwen premature-action guard stopped the response because an announced tool action was omitted again during stochastic recovery";
+const ANNOUNCED_ACTION =
+	/(?:^|[.!?]\s+|\n)\s*(?:(?:now|next)[,:]?\s+)?(?:i(?:'ll| will| am going to)|let me)\s+(?:(?:first|now|also|then)\s+)?(?:create|write|vendor|edit|modify|patch|implement|apply|run|execute|test|check|inspect|read|open|search|look\s+up|find|fix|update|add|remove|replace|try)\b[^\n]{0,600}[.:]\s*$/i;
 
 function isRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -53,6 +59,19 @@ function isRepetitionStop(message) {
 	);
 }
 
+function isPrematureActionStop(message) {
+	if (message?.role !== "assistant" || message.stopReason !== "stop" || !Array.isArray(message.content)) {
+		return false;
+	}
+	if (message.content.some((item) => item?.type === "toolCall")) return false;
+	const text = message.content
+		.filter((item) => item?.type === "text" && typeof item.text === "string")
+		.map((item) => item.text)
+		.join("\n")
+		.trim();
+	return text.length > 0 && ANNOUNCED_ACTION.test(text.slice(-800));
+}
+
 function guardedPayload(payload, useFallback) {
 	return {
 		...payload,
@@ -61,18 +80,26 @@ function guardedPayload(payload, useFallback) {
 	};
 }
 
-function rejectedMessage(message, retryable) {
+function rejectedMessage(message, retryable, kind) {
+	const repetition = kind === "repetition";
 	return {
 		...message,
 		content: [],
 		stopReason: "error",
-		rawStopReason: "repetition",
-		errorMessage: retryable ? RETRYABLE_REPETITION_ERROR : TERMINAL_REPETITION_ERROR,
+		rawStopReason: repetition ? "repetition" : "premature_action_stop",
+		errorMessage: retryable
+			? repetition
+				? RETRYABLE_REPETITION_ERROR
+				: RETRYABLE_PREMATURE_ACTION_ERROR
+			: repetition
+				? TERMINAL_REPETITION_ERROR
+				: TERMINAL_PREMATURE_ACTION_ERROR,
 	};
 }
 
 export default function qwenRepetitionGuard(pi) {
 	let recoveryState = "none";
+	let recoveryKind = "none";
 	let requestMode = "none";
 
 	pi.on("before_provider_request", (event, ctx) => {
@@ -83,7 +110,12 @@ export default function qwenRepetitionGuard(pi) {
 			recoveryState = "active";
 			requestMode = "fallback";
 			if (ctx.mode === "tui") {
-				ctx.ui.setStatus?.(STATUS_KEY, "Qwen repetition blocked; stochastic recovery in progress");
+				ctx.ui.setStatus?.(
+					STATUS_KEY,
+					recoveryKind === "premature-action"
+						? "Qwen omitted an announced tool action; stochastic recovery in progress"
+						: "Qwen repetition blocked; stochastic recovery in progress",
+				);
 			}
 		} else if (isGreedy(event.payload)) {
 			requestMode = "greedy";
@@ -102,28 +134,45 @@ export default function qwenRepetitionGuard(pi) {
 			return undefined;
 		}
 
-		if (isRepetitionStop(message)) {
+		const failureKind = isRepetitionStop(message)
+			? "repetition"
+			: isPrematureActionStop(message)
+				? "premature-action"
+				: undefined;
+		if (failureKind !== undefined) {
 			const retryable =
 				(requestMode === "greedy" || requestMode === "stochastic") &&
 				recoveryState === "none";
 			recoveryState = retryable ? "pending" : "none";
+			recoveryKind = retryable ? failureKind : "none";
 			requestMode = "none";
 			if (ctx.mode === "tui") {
 				ctx.ui.setStatus?.(
 					STATUS_KEY,
-					retryable
-						? "Qwen repetition blocked; retrying once with stochastic sampling"
-						: "Qwen repetition blocked again; stopped safely",
+					failureKind === "premature-action"
+						? retryable
+							? "Qwen omitted an announced tool action; retrying once with stochastic sampling"
+							: "Qwen omitted an announced tool action again; stopped safely"
+						: retryable
+							? "Qwen repetition blocked; retrying once with stochastic sampling"
+							: "Qwen repetition blocked again; stopped safely",
 				);
 			}
-			return { message: rejectedMessage(message, retryable) };
+			return { message: rejectedMessage(message, retryable, failureKind) };
 		}
 
 		if (recoveryState === "active" && message.stopReason !== "error" && message.stopReason !== "aborted") {
+			const completedKind = recoveryKind;
 			recoveryState = "none";
+			recoveryKind = "none";
 			requestMode = "none";
 			if (ctx.mode === "tui") {
-				ctx.ui.setStatus?.(STATUS_KEY, "Qwen repetition recovery succeeded");
+				ctx.ui.setStatus?.(
+					STATUS_KEY,
+					completedKind === "premature-action"
+						? "Qwen announced-action recovery succeeded"
+						: "Qwen repetition recovery succeeded",
+				);
 			}
 		}
 		return undefined;
@@ -134,6 +183,7 @@ export default function qwenRepetitionGuard(pi) {
 		// non-retryable transport failure ended the run. Never carry it into the
 		// next user turn.
 		recoveryState = "none";
+		recoveryKind = "none";
 		requestMode = "none";
 	});
 }

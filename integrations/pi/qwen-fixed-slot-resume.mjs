@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import {
 	closeSync,
 	constants,
+	fstatSync,
 	fsyncSync,
 	linkSync,
 	lstatSync,
@@ -31,6 +32,9 @@ const BOOTSTRAP_AUTOSTART_ENV = "QWEN_PI_FIXED_SLOT_BOOTSTRAP_AUTOSTART";
 const PREFIX_SHA256_ENV = "QWEN_PI_FIXED_SLOT_PREFIX_SHA256";
 const RESUME_PREFIX_TOKENS_ENV = "QWEN_PI_FIXED_SLOT_RESUME_PREFIX_TOKENS";
 const LATEST_TOKEN_ROOT_ENV = "QWEN_PI_FIXED_SLOT_LATEST_TOKEN_ROOT";
+const BACKGROUND_RUN_ID_ENV = "QWEN_PI_FIXED_SLOT_BACKGROUND_RUN_ID";
+const SETTLED_SCHEMA = "urn:qwen-r9700:pi-fixed-slot-settled-token-vector:v1";
+const DURABLE_HEAD_SCHEMA = "urn:qwen-r9700:authenticated-snapshot-head:v1";
 const TOKEN_DIGEST_DOMAIN = Buffer.from("qwen-r9700-token-ids-u32be-v1\0", "utf8");
 const STAGED_TOKEN_MAGIC = Buffer.from("QWENSTG1", "ascii");
 
@@ -57,6 +61,7 @@ function loadContract() {
 	const resumePrefixTokensValue = process.env[RESUME_PREFIX_TOKENS_ENV];
 	const bootstrapAutostartValue = process.env[BOOTSTRAP_AUTOSTART_ENV];
 	const latestTokenRoot = process.env[LATEST_TOKEN_ROOT_ENV];
+	const backgroundRunId = process.env[BACKGROUND_RUN_ID_ENV];
 	if (!isIdentifier(sessionId)) throw new Error(`${SESSION_ENV} is missing or invalid`);
 	if (!isIdentifier(branch)) throw new Error(`${BRANCH_ENV} is missing or invalid`);
 	if (
@@ -102,6 +107,12 @@ function loadContract() {
 	) {
 		throw new Error(`${LATEST_TOKEN_ROOT_ENV} is invalid`);
 	}
+	if ((latestTokenRoot === undefined) !== (backgroundRunId === undefined)) {
+		throw new Error(`${LATEST_TOKEN_ROOT_ENV} and ${BACKGROUND_RUN_ID_ENV} must be supplied together`);
+	}
+	if (backgroundRunId !== undefined && !isIdentifier(backgroundRunId)) {
+		throw new Error(`${BACKGROUND_RUN_ID_ENV} is invalid`);
+	}
 	if (mode === "resume" && !isSha256(manifest)) {
 		throw new Error(`${MANIFEST_ENV} is missing or invalid`);
 	}
@@ -139,6 +150,7 @@ function loadContract() {
 		throw new Error(`${PREFIX_SHA256_ENV} must be absent in capture mode`);
 	}
 	return Object.freeze({
+		backgroundRunId,
 		bootstrapAutostart,
 		latestTokenRoot,
 		mode,
@@ -384,6 +396,56 @@ function writeDurableReplaceBuffer(path, payload) {
 	}
 }
 
+function readOptionalProtectedJson(path, expectedMode, maximumBytes) {
+	protectedParentDirectory(path);
+	let before;
+	try {
+		before = lstatSync(path);
+	} catch (error) {
+		if (error?.code === "ENOENT") return undefined;
+		throw error;
+	}
+	if (
+		!before.isFile() ||
+		before.isSymbolicLink() ||
+		before.uid !== process.getuid() ||
+		before.nlink !== 1 ||
+		(before.mode & 0o777) !== expectedMode ||
+		before.size < 1 ||
+		before.size > maximumBytes
+	) {
+		throw new Error(`background snapshot artifact has unsafe identity or mode: ${path}`);
+	}
+	const descriptor = openSync(path, constants.O_RDONLY | constants.O_CLOEXEC | constants.O_NOFOLLOW);
+	let payload;
+	try {
+		const opened = fstatSync(descriptor);
+		if (opened.dev !== before.dev || opened.ino !== before.ino) {
+			throw new Error(`background snapshot artifact changed before read: ${path}`);
+		}
+		payload = readFileSync(descriptor);
+	} finally {
+		closeSync(descriptor);
+	}
+	const after = lstatSync(path);
+	if (
+		after.dev !== before.dev ||
+		after.ino !== before.ino ||
+		after.size !== before.size ||
+		after.mtimeMs !== before.mtimeMs ||
+		after.ctimeMs !== before.ctimeMs
+	) {
+		throw new Error(`background snapshot artifact changed during read: ${path}`);
+	}
+	try {
+		const value = JSON.parse(payload.toString("utf8"));
+		if (!isRecord(value)) throw new Error("JSON value is not an object");
+		return value;
+	} catch (error) {
+		throw new Error(`background snapshot artifact is invalid JSON: ${path}: ${error.message}`);
+	}
+}
+
 function recordLatestTokenVector(tokens, contract) {
 	if (contract.latestTokenRoot === undefined) return;
 	const root = contract.latestTokenRoot;
@@ -394,25 +456,126 @@ function recordLatestTokenVector(tokens, contract) {
 	const tokenFileSha256 = createHash("sha256").update(encoded).digest("hex");
 	const tokenFile = join(vectors, `${tokenFileSha256}.qwenstg1`);
 	writeDurableCreateOnlyBuffer(tokenFile, encoded);
+	const receipt = {
+		branch: contract.qwen_250k_cache.branch,
+		prefix_token_ids_sha256: tokenDigest(tokens),
+		prompt_tokens: tokens.length,
+		schema: "urn:qwen-r9700:pi-fixed-slot-latest-token-vector:v1",
+		session_id: contract.qwen_250k_cache.session_id,
+		token_file: tokenFile,
+		token_file_sha256: tokenFileSha256,
+	};
 	writeDurableReplaceBuffer(
 		join(root, "latest.json"),
-		Buffer.from(
-			`${JSON.stringify(
-				{
-					branch: contract.qwen_250k_cache.branch,
-					prefix_token_ids_sha256: tokenDigest(tokens),
-					prompt_tokens: tokens.length,
-					schema: "urn:qwen-r9700:pi-fixed-slot-latest-token-vector:v1",
-					session_id: contract.qwen_250k_cache.session_id,
-					token_file: tokenFile,
-					token_file_sha256: tokenFileSha256,
-				},
-				null,
-				2,
-			)}\n`,
-			"utf8",
-		),
+		Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`, "utf8"),
 	);
+	return receipt;
+}
+
+function validateSettledReceipt(value, contract) {
+	const expectedKeys = [
+		"branch",
+		"prefix_token_ids_sha256",
+		"prompt_tokens",
+		"run_id",
+		"schema",
+		"session_id",
+		"token_file",
+		"token_file_sha256",
+	];
+	return (
+		isRecord(value) &&
+		JSON.stringify(Object.keys(value).sort()) === JSON.stringify(expectedKeys) &&
+		value.schema === SETTLED_SCHEMA &&
+		value.session_id === contract.qwen_250k_cache.session_id &&
+		value.branch === contract.qwen_250k_cache.branch &&
+		value.run_id === contract.backgroundRunId &&
+		Number.isSafeInteger(value.prompt_tokens) &&
+		value.prompt_tokens >= 8_258 &&
+		value.prompt_tokens <= 253_792 &&
+		isSha256(value.prefix_token_ids_sha256) &&
+		isSha256(value.token_file_sha256) &&
+		value.token_file ===
+			join(contract.latestTokenRoot, "vectors", `${value.token_file_sha256}.qwenstg1`)
+	);
+}
+
+function contractFromDurableHead(head, contract) {
+	if (
+		head.schema !== DURABLE_HEAD_SCHEMA ||
+		head.session_id !== contract.qwen_250k_cache.session_id ||
+		head.branch !== contract.qwen_250k_cache.branch ||
+		head.run_id !== contract.backgroundRunId ||
+		!Number.isSafeInteger(head.generation) ||
+		head.generation < 1 ||
+		!Number.isSafeInteger(head.prompt_tokens) ||
+		head.prompt_tokens < 8_258 ||
+		head.prompt_tokens > 253_792 ||
+		!Number.isSafeInteger(head.replay_boundary_tokens) ||
+		head.replay_boundary_tokens < 1 ||
+		head.replay_boundary_tokens > head.prompt_tokens ||
+		!isSha256(head.manifest_sha256) ||
+		!isSha256(head.replay_prefix_token_ids_sha256) ||
+		!isSha256(head.settled_token_file_sha256) ||
+		head.store_drained !== true ||
+		!isRecord(head.deep_evidence) ||
+		head.deep_evidence.all_groups_verified !== true ||
+		head.deep_evidence.total_groups !== 69
+	) {
+		throw new Error("background publisher durable head has an invalid all-69 contract");
+	}
+	return Object.freeze({
+		...contract,
+		prefixSha256: head.replay_prefix_token_ids_sha256,
+		resumePrefixTokens: head.replay_boundary_tokens,
+		snapshotTokens: head.prompt_tokens,
+		qwen_250k_cache: Object.freeze({
+			...contract.qwen_250k_cache,
+			manifest_sha256: head.manifest_sha256,
+		}),
+	});
+}
+
+async function currentResumeContract(contract, ctx) {
+	if (contract.latestTokenRoot === undefined) return contract;
+	const settledPath = join(contract.latestTokenRoot, "settled.json");
+	const durablePath = join(contract.latestTokenRoot, "durable-head.json");
+	const errorPath = join(contract.latestTokenRoot, "publisher-error.json");
+	const deadline = Date.now() + 15 * 60 * 1000;
+	while (true) {
+		const observedSettled = readOptionalProtectedJson(settledPath, 0o600, 64 * 1024);
+		const settled = observedSettled?.run_id === contract.backgroundRunId ? observedSettled : undefined;
+		if (settled !== undefined && !validateSettledReceipt(settled, contract)) {
+			throw new Error("background publisher settled receipt has an invalid contract");
+		}
+		const observedDurable = readOptionalProtectedJson(durablePath, 0o600, 4 * 1024 * 1024);
+		const durable = observedDurable?.run_id === contract.backgroundRunId ? observedDurable : undefined;
+		const active = durable === undefined ? contract : contractFromDurableHead(durable, contract);
+		if (
+			settled === undefined ||
+			(durable !== undefined &&
+				durable.prompt_tokens >= settled.prompt_tokens &&
+				durable.settled_token_file_sha256 === settled.token_file_sha256)
+		) {
+			return active;
+		}
+		const failure = readOptionalProtectedJson(errorPath, 0o600, 64 * 1024);
+		if (
+			failure?.run_id === contract.backgroundRunId &&
+			failure?.settled_token_file_sha256 === settled.token_file_sha256
+		) {
+			throw new Error(`background snapshot publication failed: ${failure.diagnostic ?? "unknown error"}`);
+		}
+		if (Date.now() >= deadline) {
+			throw new Error("background snapshot publication did not finish before the next provider request");
+		}
+		if (ctx.mode === "tui") {
+			ctx.ui.setWorkingMessage?.(
+				`Sealing durable snapshot through ${settled.prompt_tokens.toLocaleString("en-US")} tokens`,
+			);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
 }
 
 function stagedTokenFile(tokens) {
@@ -614,6 +777,8 @@ async function bootstrapSnapshot(payload, contract) {
 export default function qwenFixedSlotResume(pi) {
 	const contract = loadContract();
 	let bootstrapPromise;
+	let turnTokenReceipt;
+	let turnCompleted = false;
 	if (contract?.bootstrapAutostart === true) {
 		const controlType = "qwen-snapshot-bootstrap-control-v1";
 		let triggered = false;
@@ -638,6 +803,10 @@ export default function qwenFixedSlotResume(pi) {
 			);
 		});
 	}
+	pi.on("agent_start", () => {
+		turnTokenReceipt = undefined;
+		turnCompleted = false;
+	});
 	pi.on("before_provider_request", async (event, ctx) => {
 		const payload = event?.payload;
 		if (contract === undefined || !isTarget(ctx, payload)) return undefined;
@@ -651,18 +820,23 @@ export default function qwenFixedSlotResume(pi) {
 			}
 		}
 		let tokenIds;
+		let activeContract;
 		try {
+			// A settled turn may have published a newer branch head while the user was
+			// reading the answer. Never race that atomic ref swap with a request still
+			// carrying the previous manifest.
+			activeContract = await currentResumeContract(contract, ctx);
 			// Revalidate every outgoing request. A branch edit can change tokens
 			// before the fixed boundary after an earlier request has succeeded.
-			tokenIds = await validateResumePrefix(payload, contract);
-			recordLatestTokenVector(tokenIds, contract);
+			tokenIds = await validateResumePrefix(payload, activeContract);
+			turnTokenReceipt = recordLatestTokenVector(tokenIds, activeContract);
 		} catch (error) {
 			return stopProviderRequest(ctx, payload, error);
 		}
 		const requestContract =
-			contract.mode === "resume_checkpoint"
-				? { ...contract.qwen_250k_cache, checkpoint_tokens: tokenIds.length }
-				: contract.qwen_250k_cache;
+			activeContract.mode === "resume_checkpoint"
+				? { ...activeContract.qwen_250k_cache, checkpoint_tokens: tokenIds.length }
+				: activeContract.qwen_250k_cache;
 		if (payload.kv_transfer_params !== undefined) {
 			const existing = payload.kv_transfer_params;
 			if (!sameContract(existing, requestContract)) {
@@ -678,5 +852,34 @@ export default function qwenFixedSlotResume(pi) {
 			...payload,
 			kv_transfer_params: { qwen_250k_cache: requestContract },
 		};
+	});
+	pi.on("message_end", (event) => {
+		const message = event?.message;
+		if (
+			message?.role === "assistant" &&
+			message.provider === TARGET_PROVIDER &&
+			message.api === TARGET_API
+		) {
+			turnCompleted = message.stopReason !== "error" && message.stopReason !== "aborted";
+		}
+	});
+	pi.on("agent_settled", () => {
+		if (
+			contract?.latestTokenRoot === undefined ||
+			contract.backgroundRunId === undefined ||
+			!turnCompleted ||
+			turnTokenReceipt === undefined
+		) {
+			return;
+		}
+		const settled = {
+			...turnTokenReceipt,
+			run_id: contract.backgroundRunId,
+			schema: SETTLED_SCHEMA,
+		};
+		writeDurableReplaceBuffer(
+			join(contract.latestTokenRoot, "settled.json"),
+			Buffer.from(`${JSON.stringify(settled, null, 2)}\n`, "utf8"),
+		);
 	});
 }

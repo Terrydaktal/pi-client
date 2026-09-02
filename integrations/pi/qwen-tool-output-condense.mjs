@@ -20,6 +20,7 @@ const MAX_CONTEXT_BYTES_ENV = "QWEN_PI_TOOL_RESULT_MAX_BYTES";
 const OUTPUT_DIR_ENV = "QWEN_PI_TOOL_RESULT_DIR";
 const FIXED_SLOT_RESUME_ENV = "QWEN_PI_FIXED_SLOT_RESUME";
 const LIVE_ARCHIVE_SCHEMA = "qwen-pi-live-tool-result-v1";
+const REHYDRATE_TOOL_NAME = "qwen_rehydrate_tool_turn";
 const DEFAULT_OUTPUT_DIR = join(
     process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
     "qwen-r9700",
@@ -50,7 +51,20 @@ export const TOOL_OUTPUT_GUIDANCE = `${GUIDANCE_MARKER}
 - Keep command output small at its source. Prefer rg with a narrow pattern and path, jq projections or selected keys, sed -n with a focused line range, and focused tests.
 - Do not dump whole files, recursive trees, unbounded searches, complete logs, or full test suites when a targeted query answers the question.
 - For potentially large commands, obtain counts first and request bounded sections or matched diagnostic blocks.
-- Oversized tool results are retained as immutable SHA-256-addressed archives. Use qwen_rehydrate_tool_turn when available, or a targeted read of the recorded archive path, for exact follow-up evidence.`;
+- Oversized tool results are retained as immutable SHA-256-addressed archives. Use qwen_rehydrate_tool_turn with a literal pattern or tight start_line/end_line range for exact follow-up evidence; a digest-only call returns only a small preview.`;
+
+const UNBOUNDED_ROOT_FIND_PATTERN =
+    /(?:^|[\s;&|()])(?:\/(?:usr\/)?bin\/)?find\s+\/(?=\s|$)/;
+const UNBOUNDED_ROOT_FIND_REASON =
+    "Refusing an unbounded find / scan. Search a known bounded root such as the working directory or the relevant package/state directory, and narrow by name or pattern.";
+
+export function isUnboundedRootFind(toolName, input) {
+    return (
+        toolName === "bash" &&
+        typeof input?.command === "string" &&
+        UNBOUNDED_ROOT_FIND_PATTERN.test(input.command)
+    );
+}
 
 function monotonicNow() {
     return typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now();
@@ -377,7 +391,7 @@ export function buildCondensedSummary(
         `Archive SHA-256: ${archive.sha256}`,
         `Content-addressed archive: ${archive.path}`,
         "Semantic summary: absent; the exact archive is authoritative.",
-        "Do not infer omitted content. Before depending on it, call qwen_rehydrate_tool_turn with the SHA-256 above, or read the archive path.",
+        "Do not infer omitted content. Before depending on it, call qwen_rehydrate_tool_turn with this SHA-256 and a literal pattern or tight start_line/end_line range.",
     ].join("\n");
     const durationLine = `Duration: ${duration}`;
     const metadata =
@@ -441,9 +455,19 @@ export default function qwenToolOutputCondense(pi) {
         started.set(event.toolCallId, monotonicNow());
     });
 
+    pi.on("tool_call", (event) => {
+        if (!isUnboundedRootFind(event.toolName, event.input)) return undefined;
+        return { block: true, reason: UNBOUNDED_ROOT_FIND_REASON };
+    });
+
     pi.on("tool_result", async (event) => {
         const startedAt = started.get(event.toolCallId);
         started.delete(event.toolCallId);
+        // Rehydration has already authenticated and bounded the authoritative
+        // archive. Re-condensing its output creates a second digest, obscures
+        // the original archive identity, and can send the model into a
+        // recursive rehydrate/condense loop.
+        if (event.toolName === REHYDRATE_TOOL_NAME) return undefined;
         const contentText = textContent(event.content);
         if (contentText === undefined) return undefined;
 

@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PI_DIR = ROOT / "integrations" / "pi"
 EXTENSION = PI_DIR / "qwen-tool-output-condense.mjs"
+REHYDRATE = PI_DIR / "qwen-tool-turn-rehydrate.mjs"
 LAUNCHER = ROOT / "scripts" / "pi-remote-qwen"
 
 
@@ -25,11 +26,14 @@ def test_launcher_loads_tool_output_condensation_extension() -> None:
     assert launcher.count(invocation) == 1
     assert launcher.index(progress) < launcher.index(invocation) < launcher.index(repetition)
     assert 'pi.on("tool_result"' in extension
+    assert 'pi.on("tool_call"' in extension
     assert 'pi.on("tool_execution_start"' in extension
     assert 'pi.on("before_agent_start"' in extension
     assert "rg with a narrow pattern" in extension
     assert "jq projections" in extension
     assert "sed -n" in extension
+    assert "literal pattern or tight start_line/end_line range" in extension
+    assert "event.toolName === REHYDRATE_TOOL_NAME" in extension
     assert "export const DEFAULT_MAX_CONTEXT_BYTES = 1536;" in extension
 
 
@@ -37,8 +41,17 @@ def test_tool_result_condensation_lifecycle(tmp_path: Path) -> None:
     extension_url = EXTENSION.as_uri()
     harness = f"""
 import {{ createHash }} from "node:crypto";
-import {{ chmodSync, existsSync, linkSync, readFileSync, statSync, writeFileSync }} from "node:fs";
+import {{
+  chmodSync,
+  existsSync,
+  linkSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+}} from "node:fs";
 import condense, {{ DEFAULT_MAX_CONTEXT_BYTES }} from {json.dumps(extension_url)};
+import rehydrate from {json.dumps(REHYDRATE.as_uri())};
 
 let now = 1000;
 Object.defineProperty(globalThis, "performance", {{
@@ -48,9 +61,30 @@ Object.defineProperty(globalThis, "performance", {{
 
 const handlers = new Map();
 condense({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+let rehydrateDefinition;
+rehydrate({{ registerTool(value) {{ rehydrateDefinition = value; }} }});
+if (!rehydrateDefinition || rehydrateDefinition.name !== "qwen_rehydrate_tool_turn") {{
+  process.exit(41);
+}}
 
 const ctx = {{ model: {{ provider: "qwen-r9700" }} }};
 delete process.env.QWEN_PI_FIXED_SLOT_RESUME;
+
+const blockedRootFind = await handlers.get("tool_call")({{
+  toolName: "bash",
+  input: {{ command: 'find / -name "pi-coding-agent" -type d 2>/dev/null | head' }},
+}});
+if (!blockedRootFind?.block || !blockedRootFind.reason.includes("unbounded find /")) {{
+  process.exit(42);
+}}
+if (await handlers.get("tool_call")({{
+  toolName: "bash",
+  input: {{ command: 'find /home/example/tasks -name "pi-coding-agent" -type d' }},
+}}) !== undefined) process.exit(43);
+if (await handlers.get("tool_call")({{
+  toolName: "bash",
+  input: {{ command: "cd /tmp && find / -name '*.json'" }},
+}})?.block !== true) process.exit(44);
 const prompt = await handlers.get("before_agent_start")({{
   systemPrompt: "base prompt",
 }}, ctx);
@@ -121,8 +155,95 @@ if (!retained.endsWith(`/sha256/${{retainedSha.slice(0, 2)}}/${{retainedSha}}.tx
 }}
 if (large.details.qwenToolResultArchive.sha256 !== retainedSha) process.exit(29);
 if (!summary.includes(`Archive SHA-256: ${{retainedSha}}`)) process.exit(30);
-if (!summary.includes("call qwen_rehydrate_tool_turn with the SHA-256 above")) process.exit(31);
+if (!summary.includes("literal pattern or tight start_line/end_line range")) process.exit(31);
 if (!summary.includes("Do not infer omitted content")) process.exit(40);
+
+const preview = await rehydrateDefinition.execute("preview", {{ sha256: retainedSha }});
+const previewText = preview.content[0].text;
+if (Buffer.byteLength(previewText, "utf8") > DEFAULT_MAX_CONTEXT_BYTES) process.exit(45);
+if (!previewText.includes(`Archive path: ${{retained}}`)) process.exit(46);
+if (!previewText.includes("digest-only preview (first 12 lines maximum)")) process.exit(47);
+if (preview.details.archivePath !== retained || preview.details.selectedLines.length !== 12) {{
+  process.exit(48);
+}}
+const repeatedPreview = await rehydrateDefinition.execute(
+  "preview-again",
+  {{ sha256: retainedSha }},
+);
+if (repeatedPreview.content[0].text !== previewText) process.exit(49);
+const exactMatch = await rehydrateDefinition.execute("exact-match", {{
+  sha256: retainedSha,
+  pattern: "WARNING: bounded diagnostic marker",
+  context: 0,
+  max_lines: 1,
+}});
+if (exactMatch.details.selectedLines.join(",") !== "91") process.exit(57);
+if (!exactMatch.content[0].text.includes("91: WARNING: bounded diagnostic marker")) {{
+  process.exit(58);
+}}
+
+await handlers.get("tool_execution_start")({{ toolCallId: "rehydrated-preview" }});
+if (await handlers.get("tool_result")({{
+  toolName: "qwen_rehydrate_tool_turn",
+  toolCallId: "rehydrated-preview",
+  input: {{ sha256: retainedSha }},
+  content: preview.content,
+  details: preview.details,
+  isError: false,
+}}) !== undefined) process.exit(50);
+
+const targeted = await rehydrateDefinition.execute("targeted", {{
+  sha256: retainedSha,
+  start_line: 1,
+  end_line: 80,
+  max_lines: 80,
+}});
+if (Buffer.byteLength(targeted.content[0].text, "utf8") <= DEFAULT_MAX_CONTEXT_BYTES) {{
+  process.exit(51);
+}}
+if (!targeted.content[0].text.includes("Selection mode: explicit targeted retrieval")) {{
+  process.exit(52);
+}}
+await handlers.get("tool_execution_start")({{ toolCallId: "rehydrated-targeted" }});
+if (await handlers.get("tool_result")({{
+  toolName: "qwen_rehydrate_tool_turn",
+  toolCallId: "rehydrated-targeted",
+  input: {{ sha256: retainedSha, start_line: 1, end_line: 80, max_lines: 80 }},
+  content: targeted.content,
+  details: targeted.details,
+  isError: false,
+}}) !== undefined) process.exit(53);
+
+const secondaryArchiveFor = (text) => {{
+  const digest = createHash("sha256").update(text).digest("hex");
+  return [
+    process.env.QWEN_PI_TOOL_RESULT_DIR,
+    "sha256",
+    digest.slice(0, 2),
+    `${{digest}}.txt`,
+  ].join("/");
+}};
+if (existsSync(secondaryArchiveFor(previewText))) process.exit(54);
+if (existsSync(secondaryArchiveFor(targeted.content[0].text))) process.exit(59);
+const retainedDirectory = retained.slice(0, retained.lastIndexOf("/"));
+const archiveCount = () =>
+  readdirSync(retainedDirectory).filter((name) => name.endsWith(".txt")).length;
+if (archiveCount() !== 1) process.exit(55);
+
+const controller = new AbortController();
+controller.abort();
+let cancelled = false;
+try {{
+  await rehydrateDefinition.execute(
+    "cancelled",
+    {{ sha256: retainedSha }},
+    controller.signal,
+  );
+}}
+catch (error) {{ cancelled = String(error).includes("cancelled"); }}
+if (!cancelled || archiveCount() !== 1) {{
+  process.exit(56);
+}}
 
 const interruptedLink = retained.replace(
   `${{retainedSha}}.txt`,
