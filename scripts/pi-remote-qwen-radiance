@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+
+launcher_original_script=${QWEN_PI_RADIANCE_ORIGINAL_SCRIPT:-}
+if [[ ${QWEN_PI_RADIANCE_SOURCE_SEALED:-0} != 1 ]]; then
+	launcher_source=$(readlink -e -- "${BASH_SOURCE[0]}") || {
+		printf 'pi-remote-qwen-radiance: cannot resolve its launcher source\n' >&2
+		exit 2
+	}
+	exec /usr/bin/python3 -c '
+import fcntl
+import os
+import sys
+
+source_path = sys.argv[1]
+source_fd = os.open(source_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+before = os.fstat(source_fd)
+source = bytearray()
+while chunk := os.read(source_fd, 1024 * 1024):
+    source.extend(chunk)
+after = os.fstat(source_fd)
+os.close(source_fd)
+identity = lambda value: (
+    value.st_dev,
+    value.st_ino,
+    value.st_size,
+    value.st_mtime_ns,
+    value.st_ctime_ns,
+)
+if identity(before) != identity(after) or len(source) != before.st_size:
+    raise SystemExit("pi-remote-qwen-radiance: source changed while sealing")
+sealed_fd = os.memfd_create("pi-remote-qwen-radiance", os.MFD_ALLOW_SEALING)
+offset = 0
+while offset < len(source):
+    offset += os.write(sealed_fd, source[offset:])
+os.lseek(sealed_fd, 0, os.SEEK_SET)
+fcntl.fcntl(
+    sealed_fd,
+    fcntl.F_ADD_SEALS,
+    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE,
+)
+os.set_inheritable(sealed_fd, True)
+environment = os.environ.copy()
+environment["QWEN_PI_RADIANCE_SOURCE_SEALED"] = "1"
+environment["QWEN_PI_RADIANCE_ORIGINAL_SCRIPT"] = source_path
+os.execve(
+    "/usr/bin/bash",
+    ["/usr/bin/bash", f"/proc/self/fd/{sealed_fd}", *sys.argv[2:]],
+    environment,
+)
+' "$launcher_source" "$@"
+fi
+unset QWEN_PI_RADIANCE_SOURCE_SEALED QWEN_PI_RADIANCE_ORIGINAL_SCRIPT
+
+set -euo pipefail
+
+readonly PROGRAM=pi-remote-qwen-radiance
+readonly PI_VERSION=0.84.2
+readonly MODEL_ID=qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate
+readonly PI_MODEL="qwen-r9700/$MODEL_ID"
+readonly SNAPSHOT_ABI=74aef30706ffab186ee2fb89d3827c9895496918bdfb3d61188196daeced5b94
+readonly SNAPSHOT_PATCH_SHA256=fe09c09b07c38a226be6c4947595cf6352f7cb62f856e20eb485853deb1a39e3
+readonly REMOTE_LAUNCHER_SHA256=36279973c5ec9436167169cf892a460441d18d96ce1a95dae45822c4413a159d
+readonly IMAGE_ID=bebc00145d7d7c908fa2755c727952f9ecaca7e0e56e8bf772ca506f8eaed4a8
+readonly DEFAULT_REMOTE=pi-user@backend.example.invalid
+readonly DEFAULT_LOCAL_PORT=8012
+readonly DEFAULT_THINKING=xhigh
+readonly REMOTE_PORT=8080
+readonly REMOTE_ROOT=/home/example/projects/r9700-public-clean-20260906/qwen3.6-vllm-gfx1201-launchers
+readonly REMOTE_CACHE=/home/example/.cache/qwen-radiance-public-clean-snapshot-v1
+readonly CONTAINER=qwen38-27b-uncensored-mxfp4-public-snapshot-candidate
+
+usage() {
+	cat <<'EOF'
+NAME
+    pi-remote-qwen-radiance - run Pi on the snapshot-qualified public Radiance lane
+
+SYNOPSIS
+    pi-remote-qwen-radiance [OPTIONS] [-- PI_OPTIONS...]
+    pi-remote-qwen-radiance --help
+
+DESCRIPTION
+    Authenticates or starts the isolated Qwen3.8 unrestricted MXFP4 Radiance
+    backend on pi-user@backend.example.invalid, opens a loopback-only SSH tunnel, and launches Pi.
+    Durable hybrid snapshots are content-addressed by the exact model/runtime
+    ABI and restore attention KV plus GDN/convolution state across restarts.
+    Eleven tools are enabled by default, including bounded repository searches,
+    web research, and archived-output retrieval. Pi operating preferences are
+    appended directly; AGENTS.md and CLAUDE.md discovery is disabled.
+
+OPTIONS
+    --remote HOST
+        SSH destination. Default: pi-user@backend.example.invalid.
+
+    --local-port PORT
+        Local loopback port forwarded to remote port 8080. Default: 8012.
+
+    --thinking LEVEL
+        Pi reasoning effort: off, low, medium, or xhigh. Default: xhigh.
+
+    --no-install
+        Require the existing verified Pi 0.84.2 installation.
+
+    --reuse-existing
+        Refuse to start a backend; attach only to the exact authenticated lane.
+
+    --preflight-only
+        Authenticate local and remote release inputs without starting the GPU.
+
+    --dry-run
+        Validate local arguments and print the selected immutable contract.
+
+    -h, --help
+        Show this help text and exit.
+
+OPERATION
+    The launcher rejects unknown listeners and containers. When port 8080 is
+    free it starts the hash-pinned launcher detached, waits for the exact served
+    model, then starts Pi. Pi exit closes only this invocation's SSH tunnel; the
+    backend remains available for another chat and may be stopped explicitly.
+
+EXAMPLES
+    scripts/pi-remote-qwen-radiance --no-install --thinking xhigh
+
+    scripts/pi-remote-qwen-radiance --no-install --local-port 8012 \
+        --thinking xhigh --session /path/to/session.jsonl
+
+    scripts/pi-remote-qwen-radiance --reuse-existing --no-install -- \
+        -p "Call the bash tool once, then report its output."
+
+FILES
+    integrations/pi/models-radiance-public-clean-snapshot.json
+        Single-model Pi provider contract using the public stochastic sampling.
+
+    experiments/radiance-public/snapshot-abi-chat-cache-v1.json
+        Authenticated model, runtime, serving, and durable-snapshot ABI.
+
+    experiments/radiance-public/launch_public_clean_snapshot_server.sh
+        Exact remote backend launcher.
+
+PATHS
+    ~/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate/
+        Generated Pi configuration and tunnel/backend logs.
+
+    /home/example/.cache/qwen-radiance-public-clean-snapshot-v1/snapshots/
+        Remote content-addressed durable hybrid snapshots.
+
+SECURITY NOTES
+    All local API listeners are loopback-only. Remote files, image identity,
+    snapshot ABI, container arguments, and served model are checked before Pi
+    is launched. An occupied but unauthenticated endpoint is never stopped.
+
+EXIT STATUS
+    0 when Pi exits successfully; 2 for validation, startup, or health failure;
+    otherwise Pi's exit status.
+
+AUTHORS
+    Qwen R9700 inference lab maintainers.
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$PROGRAM" "$*" >&2
+	exit 2
+}
+
+is_port() {
+	[[ $1 =~ ^[0-9]+$ ]] && ((1 <= 10#$1 && 10#$1 <= 65535))
+}
+
+owned_process() {
+	local pid=$1 start=$2 observed
+	[[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[1-9][0-9]*$ && -r /proc/$pid/stat ]] || return 1
+	observed=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null) || return 1
+	[[ $observed == "$start" ]]
+}
+
+project_root=$(cd "$(dirname "${launcher_original_script:-${BASH_SOURCE[0]}}")/.." && pwd)
+remote_host=$DEFAULT_REMOTE
+local_port=$DEFAULT_LOCAL_PORT
+thinking=$DEFAULT_THINKING
+no_install=0
+reuse_existing=0
+preflight_only=0
+dry_run=0
+declare -a pi_args=()
+
+while (($# > 0)); do
+	case $1 in
+	--remote)
+		(($# >= 2)) || die '--remote requires a value'
+		remote_host=$2
+		shift 2
+		;;
+	--local-port)
+		(($# >= 2)) || die '--local-port requires a value'
+		local_port=$2
+		shift 2
+		;;
+	--thinking)
+		(($# >= 2)) || die '--thinking requires a value'
+		thinking=$2
+		shift 2
+		;;
+	--no-install)
+		no_install=1
+		shift
+		;;
+	--reuse-existing)
+		reuse_existing=1
+		shift
+		;;
+	--preflight-only)
+		preflight_only=1
+		shift
+		;;
+	--dry-run)
+		dry_run=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		pi_args=("$@")
+		break
+		;;
+	--session | --session=*)
+		pi_args=("$@")
+		break
+		;;
+	*) die "unknown launcher option: $1 (pass Pi options after --)" ;;
+	esac
+done
+
+is_port "$local_port" || die "invalid local port: $local_port"
+case $thinking in off | low | medium | xhigh) ;; *) die "unsupported thinking level: $thinking" ;; esac
+((dry_run == 0 || preflight_only == 0)) || die '--dry-run and --preflight-only are mutually exclusive'
+
+readonly models_source="$project_root/integrations/pi/models-radiance-public-clean-snapshot.json"
+readonly settings_source="$project_root/integrations/pi/settings-radiance.json"
+readonly operating_prompt="$project_root/integrations/pi/qwen-radiance-operating-prompt.md"
+readonly abi_source="$project_root/experiments/radiance-public/snapshot-abi-chat-cache-v1.json"
+readonly launcher_source="$project_root/experiments/radiance-public/launch_public_clean_snapshot_server.sh"
+readonly patch_source="$project_root/experiments/radiance-public/patch_streaming_snapshot.py"
+readonly cache_module="$project_root/src/qwen_r9700_lab/radiance_cache.py"
+readonly cache_tier_module="$project_root/experiments/radiance-public/radiance_chat_tier.py"
+readonly cache_patch_module="$project_root/experiments/radiance-public/patch_chat_snapshot.py"
+readonly install_script="$project_root/scripts/install-pi-coding-agent"
+readonly deploy_script="$project_root/scripts/deploy-pi-models-config"
+readonly progress_extension="$project_root/integrations/pi/qwen-progress.mjs"
+readonly tool_output_extension="$project_root/integrations/pi/qwen-tool-output-condense.mjs"
+readonly rehydrate_extension="$project_root/integrations/pi/qwen-tool-turn-rehydrate.mjs"
+readonly searchtool_extension=/home/example/projects/recovery-5/index.ts
+readonly searchtool_recovery_extension="$project_root/integrations/pi/qwen-searchtool-recovery.mjs"
+readonly compaction_extension="$project_root/integrations/pi/qwen-radiance-compaction.ts"
+readonly compaction_core="$project_root/integrations/pi/qwen-radiance-compaction.mjs"
+readonly cache_extension="$project_root/integrations/pi/qwen-radiance-cache.mjs"
+readonly compaction_prompt="$project_root/integrations/pi/qwen-loss-sensitive-compact-prompt.md"
+
+for command_name in awk chmod cmp curl env jq mkdir mktemp mv readlink sha256sum ssh stat; do
+	command -v "$command_name" >/dev/null 2>&1 || die "required command is missing: $command_name"
+done
+[[ -f $models_source && ! -L $models_source ]] || die 'Pi model configuration is missing or unsafe'
+for config_file in "$settings_source" "$operating_prompt" "$rehydrate_extension"; do
+	[[ -f $config_file && ! -L $config_file &&
+		$(stat -c '%u:%h' -- "$config_file") == "$(id -u):1" ]] ||
+		die "Pi configuration dependency is missing or unsafe: $config_file"
+done
+jq -e '.defaultTools | type == "array" and length > 0 and all(.[]; type == "string")' \
+	"$settings_source" >/dev/null || die 'Pi default tool configuration is invalid'
+[[ -f $abi_source && ! -L $abi_source ]] || die 'snapshot ABI is missing or unsafe'
+[[ -f $launcher_source && ! -L $launcher_source ]] || die 'server launcher is missing or unsafe'
+[[ -f $patch_source && ! -L $patch_source ]] || die 'snapshot patch is missing or unsafe'
+[[ -f $searchtool_extension && ! -L $searchtool_extension &&
+	$(stat -c '%u:%h' -- "$searchtool_extension") == "$(id -u):1" ]] ||
+	die "searchtool extension is missing or unsafe: $searchtool_extension"
+recovery_active=0
+recovery_desc=''
+case $(pwd -P) in
+/home/example/projects/recovery-5)
+	recovery_active=1
+	recovery_desc='searchtool session 01940001-0000-7000-8000-000000000001 only; max 2 continuations per user message'
+	;;
+/home/example/projects/recovery-3)
+	recovery_active=1
+	recovery_desc='money session 01940003-0000-7000-8000-000000000003 only; max 2 continuations per user message'
+	;;
+/home/example/projects/recovery-4)
+	recovery_active=1
+	recovery_desc='moneychat session 01940004-0000-7000-8000-000000000004 only; max 2 continuations per user message'
+	;;
+esac
+
+if ((recovery_active)); then
+	[[ -f $searchtool_recovery_extension && ! -L $searchtool_recovery_extension &&
+		$(stat -c '%u:%h' -- "$searchtool_recovery_extension") == "$(id -u):1" ]] ||
+		die "recovery extension is missing or unsafe: $searchtool_recovery_extension"
+fi
+for compaction_file in "$compaction_extension" "$compaction_core" "$compaction_prompt" "$cache_extension"; do
+	[[ -f $compaction_file && ! -L $compaction_file &&
+		$(stat -c '%u:%h' -- "$compaction_file") == "$(id -u):1" ]] ||
+		die "prefix compaction dependency is missing or unsafe: $compaction_file"
+done
+[[ $(sha256sum -- "$abi_source" | awk '{print $1}') == "$SNAPSHOT_ABI" ]] || die 'local snapshot ABI hash mismatch'
+[[ $(sha256sum -- "$launcher_source" | awk '{print $1}') == "$REMOTE_LAUNCHER_SHA256" ]] || die 'local server launcher hash mismatch'
+[[ $(sha256sum -- "$patch_source" | awk '{print $1}') == "$SNAPSHOT_PATCH_SHA256" ]] || die 'local snapshot patch hash mismatch'
+for module in "$cache_module" "$cache_tier_module" "$cache_patch_module"; do
+	[[ -f $module && ! -L $module ]] || die "missing chat storage module: $module"
+	expected=$(jq -r --arg name "${module##*/}" '.runtime.chat_storage.modules[$name]' "$abi_source")
+	[[ $(sha256sum "$module" | awk '{print $1}') == "$expected" ]] || die "chat storage module hash mismatch: $module"
+done
+jq -e --arg model "$MODEL_ID" '
+  [.providers["qwen-r9700"].models[] | select(.id == $model)] as $models
+  | ($models | length) == 1
+  and $models[0].contextWindow == 253792
+  and $models[0].maxTokens == 32768
+	  and $models[0].samplingParams == {temperature: 1, top_p: 0.95, top_k: 20}
+' "$models_source" >/dev/null || die 'local Pi model contract is invalid'
+
+if ((dry_run)); then
+	printf 'model:        %s\n' "$PI_MODEL"
+	printf 'remote:       %s:%s\n' "$remote_host" "$REMOTE_PORT"
+	printf 'local API:    http://127.0.0.1:%s/v1\n' "$local_port"
+	printf 'snapshot ABI: %s\n' "$SNAPSHOT_ABI"
+	printf 'context:      253792\n'
+	printf 'sampling:     public stochastic 1/0.95/20\n'
+	printf 'default tools: %s\n' "$(jq -r '.defaultTools | join(", ")' "$settings_source")"
+	printf 'preferences:  %s\n' "$operating_prompt"
+	printf 'context files: disabled\n'
+	if ((recovery_active)); then
+		printf 'recovery:     %s\n' "$recovery_desc"
+	fi
+	exit 0
+fi
+
+remote_launcher="$REMOTE_ROOT/launch_public_clean_snapshot_server.sh"
+remote_patch="$REMOTE_ROOT/radiance-vllm-mxfp4/patch_streaming_snapshot.py"
+remote_abi="$REMOTE_CACHE/snapshots/$SNAPSHOT_ABI/abi.json"
+
+ssh -T "$remote_host" /usr/bin/bash -s -- \
+	"$remote_launcher" "$REMOTE_LAUNCHER_SHA256" \
+	"$remote_patch" "$SNAPSHOT_PATCH_SHA256" \
+	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_cache.py" "$(jq -r '.runtime.chat_storage.modules["radiance_cache.py"]' "$abi_source")" \
+	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_chat_tier.py" "$(jq -r '.runtime.chat_storage.modules["radiance_chat_tier.py"]' "$abi_source")" \
+	"$REMOTE_ROOT/radiance-vllm-mxfp4/patch_chat_snapshot.py" "$(jq -r '.runtime.chat_storage.modules["patch_chat_snapshot.py"]' "$abi_source")" \
+	"$remote_abi" "$SNAPSHOT_ABI" <<'REMOTE_PREFLIGHT'
+set -euo pipefail
+while (($#)); do
+    path=$1
+    expected=$2
+    shift 2
+    [[ -f $path && ! -L $path && $(stat -c '%U:%h' -- "$path") == 'lewis:1' ]] || exit 2
+    [[ $(sha256sum -- "$path" | awk '{print $1}') == "$expected" ]] || exit 2
+done
+REMOTE_PREFLIGHT
+
+((preflight_only == 0)) || exit 0
+
+backend_log=$(
+	ssh -T "$remote_host" /usr/bin/bash -s -- \
+		"$CONTAINER" "$MODEL_ID" "$IMAGE_ID" "$REMOTE_PORT" \
+		"$remote_launcher" "$REMOTE_CACHE" "$SNAPSHOT_ABI" "$reuse_existing" <<'REMOTE_BACKEND'
+set -euo pipefail
+container=$1
+model=$2
+image_id=$3
+port=$4
+launcher=$5
+cache=$6
+abi=$7
+reuse=$8
+
+validate_backend() {
+    local inspect models args
+    inspect=$(podman inspect "$container") || return 1
+	jq -e --arg image "$image_id" --arg name "$container" '
+      length == 1 and .[0].State.Running == true
+      and .[0].Image == $image and .[0].Name == $name
+    ' <<<"$inspect" >/dev/null || return 1
+    args=$(jq -r '.[0].Args | join(" ")' <<<"$inspect") || return 1
+    [[ $args == *"--served-model-name $model"* \
+        && $args == *'--max-model-len 253792'* \
+		        && $args == *"/cache/snapshots/$abi/data"* \
+		        && $args == *'qwen_chat_fs'* \
+        && $args == *'--kv-cache-dtype fp8'* \
+        && $args == *'--speculative-config'* ]] || return 1
+    models=$(curl -fsS --max-time 5 "http://127.0.0.1:$port/v1/models") || return 1
+    jq -e --arg model "$model" '.data | length == 1 and .[0].id == $model' \
+        <<<"$models" >/dev/null
+}
+
+if podman container exists "$container"; then
+    validate_backend || {
+        echo 'existing Radiance container differs from the authenticated lane' >&2
+        exit 2
+    }
+    printf 'existing\n'
+    exit 0
+fi
+if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    echo "remote port $port is occupied by an unowned endpoint" >&2
+    exit 2
+fi
+((reuse == 0)) || {
+    echo 'the authenticated Radiance backend is not running' >&2
+    exit 2
+}
+
+mkdir -p "$cache/logs"
+log="$cache/logs/pi-radiance-$(date -u +%Y%m%dT%H%M%SZ).log"
+nohup "$launcher" >"$log" 2>&1 </dev/null &
+for _ in {1..1200}; do
+    if validate_backend 2>/dev/null; then
+        printf '%s\n' "$log"
+        exit 0
+    fi
+    if ! kill -0 $! 2>/dev/null && ! podman container exists "$container"; then
+        tail -n 80 "$log" >&2 || true
+        exit 2
+    fi
+    sleep 0.2
+done
+tail -n 80 "$log" >&2 || true
+exit 2
+REMOTE_BACKEND
+) || die 'remote Radiance backend authentication/startup failed'
+
+readonly state_root="$HOME/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
+readonly agent_dir="$state_root/agent-$local_port"
+mkdir -p "$agent_dir"
+chmod 0700 "$state_root" "$agent_dir"
+readonly config_destination="$agent_dir/models.json"
+config_stage=$(mktemp "$state_root/.models.json.XXXXXX") || die 'cannot create Pi model configuration stage'
+cleanup_stage() {
+	[[ -z ${config_stage:-} || ! -f $config_stage || -L $config_stage ]] || rm -f -- "$config_stage"
+}
+trap cleanup_stage EXIT
+jq -S --arg base "http://127.0.0.1:$local_port/v1" \
+	'.providers["qwen-r9700"].baseUrl = $base' "$models_source" >"$config_stage" ||
+	die 'cannot render Pi model configuration'
+if [[ -e $config_destination || -L $config_destination ]]; then
+	[[ -f $config_destination && ! -L $config_destination && $(stat -c '%u' -- "$config_destination") == "$(id -u)" ]] ||
+		die 'existing Pi model configuration is unsafe'
+	"$deploy_script" --replace-provider --source "$config_stage" --destination "$config_destination" >/dev/null
+else
+	"$deploy_script" --source "$config_stage" --destination "$config_destination" >/dev/null
+fi
+rm -f -- "$config_stage"
+config_stage=$(mktemp "$agent_dir/.settings.json.XXXXXX") || die 'cannot create Pi settings stage'
+readonly settings="$agent_dir/settings.json"
+if [[ -e $settings || -L $settings ]]; then
+	[[ -f $settings && ! -L $settings && $(stat -c '%u:%h' -- "$settings") == "$(id -u):1" ]] ||
+		die 'existing Pi settings are unsafe'
+	jq -S --slurpfile defaults "$settings_source" '$defaults[0] * .' "$settings" >"$config_stage" ||
+		die 'cannot merge Pi default settings'
+else
+	jq -S . "$settings_source" >"$config_stage" || die 'cannot render Pi default settings'
+fi
+chmod 0600 "$config_stage"
+if cmp -s -- "$config_stage" "$settings"; then
+	rm -f -- "$config_stage"
+else
+	mv -f -- "$config_stage" "$settings"
+fi
+config_stage=''
+trap - EXIT
+
+pi_link="$HOME/.local/bin/pi"
+if ((no_install)); then
+	[[ -L $pi_link && -x $pi_link ]] || die "verified Pi link is missing: $pi_link"
+elif [[ ! -L $pi_link || ! -x $pi_link ]] || ! "$pi_link" --version 2>/dev/null | grep -qx "$PI_VERSION"; then
+	"$install_script" >/dev/null
+fi
+[[ -L $pi_link && -x $pi_link && $("$pi_link" --version) == "$PI_VERSION" ]] || die "Pi $PI_VERSION is unavailable"
+
+if ss -H -ltn "sport = :$local_port" | grep -q .; then
+	die "local TCP port $local_port is already listening"
+fi
+tunnel_log="$state_root/tunnel-$(date -u +%Y%m%dT%H%M%SZ).log"
+ssh -N -T -o ExitOnForwardFailure=yes \
+	-L "127.0.0.1:$local_port:127.0.0.1:$REMOTE_PORT" "$remote_host" >"$tunnel_log" 2>&1 &
+tunnel_pid=$!
+tunnel_start=$(awk '{print $22}' "/proc/$tunnel_pid/stat" 2>/dev/null || true)
+[[ $tunnel_start =~ ^[1-9][0-9]*$ ]] || die 'cannot authenticate SSH tunnel process'
+cleanup() {
+	local status=$?
+	if owned_process "$tunnel_pid" "$tunnel_start"; then
+		kill -TERM "$tunnel_pid" 2>/dev/null || true
+		wait "$tunnel_pid" 2>/dev/null || true
+	fi
+	exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
+for _ in {1..100}; do
+	if curl -fsS --max-time 2 "http://127.0.0.1:$local_port/health" >/dev/null 2>&1; then
+		break
+	fi
+	owned_process "$tunnel_pid" "$tunnel_start" || die 'SSH tunnel exited during startup'
+	sleep 0.2
+done
+models=$(curl -fsS --max-time 5 "http://127.0.0.1:$local_port/v1/models") || die 'local Radiance endpoint is unavailable'
+jq -e --arg model "$MODEL_ID" '.data | length == 1 and .[0].id == $model' <<<"$models" >/dev/null ||
+	die 'local endpoint advertises the wrong model'
+
+printf 'Radiance unrestricted backend ready; snapshot ABI %s; backend log %s\n' \
+	"$SNAPSHOT_ABI" "$backend_log" >&2
+declare -a pi_options=(
+	--no-context-files
+	--append-system-prompt "$operating_prompt"
+	--no-extensions
+	--extension "$progress_extension"
+	--extension "$tool_output_extension"
+	--extension "$rehydrate_extension"
+	--extension "$searchtool_extension"
+	--extension "$compaction_extension"
+	--extension "$cache_extension"
+)
+if ((recovery_active)); then
+	pi_options+=(--extension "$searchtool_recovery_extension")
+fi
+if [[ -t 0 && -t 1 ]]; then
+	env PI_CODING_AGENT_DIR="$agent_dir" PI_OFFLINE=1 \
+		UV_CACHE_DIR=/data/.cache/uv \
+		QWEN_RADIANCE_CACHE_HOST="$remote_host" QWEN_RADIANCE_CACHE_ROOT="$REMOTE_CACHE" QWEN_RADIANCE_CACHE_ABI="$SNAPSHOT_ABI" \
+		"$pi_link" --model "$PI_MODEL" --thinking "$thinking" \
+		"${pi_options[@]}" "${pi_args[@]}" </dev/tty
+else
+	env PI_CODING_AGENT_DIR="$agent_dir" PI_OFFLINE=1 \
+		UV_CACHE_DIR=/data/.cache/uv \
+		QWEN_RADIANCE_CACHE_HOST="$remote_host" QWEN_RADIANCE_CACHE_ROOT="$REMOTE_CACHE" QWEN_RADIANCE_CACHE_ABI="$SNAPSHOT_ABI" \
+		"$pi_link" --model "$PI_MODEL" --thinking "$thinking" \
+		"${pi_options[@]}" "${pi_args[@]}"
+fi

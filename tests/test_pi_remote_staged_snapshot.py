@@ -204,7 +204,7 @@ def test_snapshot_dry_run_after_session_has_no_state_or_remote_side_effects(
 
     assert result.returncode == 0, result.stderr
     assert "snapshot staging: 8258-token root + 8240-token increments" in result.stdout
-    assert "20260902T-live62-snapshot-compatible-v45-create-only/command.sh" in result.stdout
+    assert "20260903T-live62-snapshot-compatible-v47-create-only/command.sh" in result.stdout
     assert not ssh_marker.exists()
     assert not (home / ".local/state/qwen-r9700").exists()
 
@@ -381,14 +381,14 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
 
     assert (
         "LIVE62_V14_COMMAND_SHA256="
-        "'44b9c3d2ca842a82f376239b979b04fbf2f4e4c7428e7263129e5f501091ebba'"
+        "'d10bb7d38257ad0608be1b4bbb9154a9e42663975056696c42a685c519ad61fa'"
     ) in source
     assert (
-        "LIVE62_V14_SITE_SHA256='e4aa0365a5befcf156d090a196de19829b7fd28f084c4cea4f26cd86c1168e9c'"
+        "LIVE62_V14_SITE_SHA256='76769aed69446162c1019b080170a847c6c472ac494df46ff159cd526434a7f3'"
     ) in source
     assert (
         "LIVE62_V14_MANIFEST_SHA256="
-        "'7c36b4dab270c27cb6c450bb26813a09eb0311b536e8c66635aad7bc83f7a519'"
+        "'71cb1865e35973b1d60fc7c8035aaf6931a33aaca402a5e760e3e0047c82b13f'"
     ) in source
     assert (
         "LIVE62_V10_COMMAND_SHA256="
@@ -427,6 +427,8 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
     assert "QWEN_LIVE62_V15_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V45_CAPTURE_CACHE_BYPASS=1" in source
     assert "QWEN_LIVE62_V45_SITE_SHA256=" in source
+    assert "VLLM_ENFORCE_STRICT_TOOL_CALLING=1" in source
+    assert "QWEN_LIVE62_V47_SITE_SHA256=" in source
     assert "QWEN_LIVE62_V38_QUEST_SUFFIX_REPLAY=1" not in source
     assert "QWEN_QUEST_SUFFIX_REPLAY=1" not in source
     assert "QWEN_W4_FUSED_GATE_PRECAST=1" in source
@@ -440,8 +442,8 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
     assert "QWEN_LIVE62_GDN_BINDER_SHA256=" in source
     assert "QWEN_LIVE62_GDN_SOURCE_SHA256=" in source
     pythonpath_gate = (
-        '[[ $pythonpath == "$live62_root:$project/artifacts/qualifications/'
-        "20260901T-live62-snapshot-compatible-v15-create-only:$live62_fused_root:"
+        '[[ $pythonpath == "$live62_root:$live62_v45_root:'
+        "$project/artifacts/qualifications/20260901T-live62-snapshot-compatible-v15-create-only:$live62_fused_root:"
         "$live62_base_v14_root:"
         "$live62_v13_root:$live62_v12_root:$live62_v11_root:"
         '$live62_v10_root:$live62_v7_root:"* ]]'
@@ -460,14 +462,14 @@ def test_live62_v14_gates_replay_only_and_checkpoint_recovery() -> None:
         "5bcb4580d4ec526e54c1ef7111730d8535dd8bade67a89411b609305ec988a14",
         "cb2b7677ad86e8e7de4ace09e4e2ef60e319df740d7c1c1108e694937003c1b3",
         "ed7b44318ca74cfed92ee4fd3466d2a2bb1aa6454b93b11bcd05f60488d2b062",
-        "c399728cac8154a1033d825374b55f930a4d5ad61b5d3539a8d3c6c2bfb9ec90",
+        "fb7d52ca3ef9556a4fa58c366f2c00b9e7b6368369f1505bfa4105bae72d9a85",
         "ddaa76595252b3e584579972d88dd940221d88d6e138ed89b49266469bd2d98c",
         "31efd55386d49d6fb263a4be65546ae3dc398e5fc35e7f19f1debd15718552ab",
-        "885e86efe7ea36857e304ba6c810fa49d054181f81c6bf266a7fd90e3e728cf2",
-        "f7f47ad6993c8a0afc75230a1d0559b7bb0badb08578407e70d9e224a53930d5",
-        "cb15b7c43a2b338f255e62c2aefb8f67f846c6536e8d817c64b5fbf6027c8b26",
+        "7a854d479fb3d7de3fdd48c5d5bb445660c4ec5bcfc70aae53b53ae230b55868",
+        "04ce37c0cc89c69ac0b90e1af21045b1d560cd5b805286941caa2d669d7bfd73",
+        "bf06db9101bdb92e29186f7bb16bcd5a42febf280418f3de2a3f079a14ebb445",
         "34e62b63ef5b13a0a12841a87f73e74ffc9248b0d7bf83328482b17bb9bf1113",
-        "2a2e9f1c5dd9c76eb2351bb6fd8ca861286e02faa6bf6b98707b41a2f63b24d8",
+        "3ad5e1fee091baf5f3a1c7f7bb526afaa955f05deb0985b4c42e2eaa80e58d4b",
     ):
         assert digest in source
 
@@ -567,10 +569,10 @@ def test_modern_explicit_snapshot_uses_pinned_replay_only_contract() -> None:
         "snapshot_contract_auto == 1 || 10#$snapshot_replay_prefix_tokens < "
         "10#$snapshot_tokens" in launcher
     )
+    assert "elif ((snapshot_exit_flush == 1)); then" in launcher
+    assert "already computes it" in launcher
+    assert "never issues a duplicate GPU prefill request" in launcher
     assert "elif ((snapshot_contract_auto == 1 && snapshot_active_pointer == 0)); then" in launcher
-    assert "Interactive active-pointer chats deliberately remain ordinary" in launcher
-    assert "After each completed agent turn, a private worker" in launcher
-    assert "the final drain" in launcher
     assert "fixed-slot snapshot %s enabled" in launcher
     assert "reject_active_pointer_branch_alias" in launcher
     assert "explicit snapshot branch aliases an active production chat" in launcher
@@ -592,6 +594,9 @@ def test_active_pointer_turns_publish_and_adopt_deep_heads_in_the_background() -
         "publisher-ready.json",
         "snapshot-background-publisher-ready:v1",
         "wait_snapshot_background_publisher",
+        'snapshot_background_log="$snapshot_exit_flush_root/background-publisher-',
+        '"${repost_arguments[@]}" >>"$snapshot_background_log" 2>&1 &',
+        "snapshot background publisher log has an unsafe identity",
         "background snapshot publication stopped after backend health loss",
         "backend_health_lost == 0",
         "latest %s-token prompt was already sealed and deep-verified in the background",
@@ -606,24 +611,25 @@ def test_active_pointer_turns_publish_and_adopt_deep_heads_in_the_background() -
     assert wait_call < launcher.index("flush_latest_snapshot_head\nelif", wait_call)
 
 
-def test_snapshot_mode_truth_table_keeps_active_pointer_turns_resident() -> None:
+def test_snapshot_mode_truth_table_checkpoints_active_pointer_turns_inline() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
     start = launcher.index("\tsnapshot_pi_mode=resume\n")
     end = launcher.index("\tpi_environment+=(\n", start)
     mode_fragment = launcher[start:end]
     cases = (
-        (0, 1, 1, "resume"),
-        (0, 1, 0, "resume_checkpoint"),
-        (0, 0, 0, "resume"),
-        (1, 1, 1, "capture_checkpoint"),
+        (0, 1, 1, 1, "resume_checkpoint"),
+        (0, 1, 0, 0, "resume_checkpoint"),
+        (0, 0, 0, 0, "resume"),
+        (1, 1, 1, 1, "capture_checkpoint"),
     )
 
-    for capture, automatic, active_pointer, expected in cases:
+    for capture, automatic, active_pointer, exit_flush, expected in cases:
         program = (
             "set -euo pipefail\n"
             f"snapshot_capture={capture}\n"
             f"snapshot_contract_auto={automatic}\n"
             f"snapshot_active_pointer={active_pointer}\n"
+            f"snapshot_exit_flush={exit_flush}\n"
             f"{mode_fragment}"
             'printf "%s\\n" "$snapshot_pi_mode"\n'
         )

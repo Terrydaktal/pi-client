@@ -40,6 +40,7 @@ const DIFF_PATTERN = /^(?:diff --git|index [0-9a-f]+\.\.[0-9a-f]+|@@ |--- |\+\+\
 const TABLE_PATTERN = /(?:^\s*\|.*\|\s*$)|(?:\S+\s{2,}\S+\s{2,}\S+)/;
 const JSON_PATTERN = /^\s*(?:[{}\[\]]|"[^"\n]+"\s*:)/;
 const MAX_LINE_CHARACTERS = 180;
+const MAX_SIGNAL_SCAN_CHARACTERS = 16 * 1024;
 const GUIDANCE_MARKER = "Qwen bounded tool-output discipline:";
 
 // Keep ordinary, decision-relevant tool results inline. The former 1.5 KiB
@@ -228,10 +229,10 @@ function retainText(text) {
 }
 
 function clampLine(line) {
-    const clean = cleanLine(line);
-    return clean.length <= MAX_LINE_CHARACTERS
-        ? clean
-        : `${clean.slice(0, MAX_LINE_CHARACTERS - 14)}... [trimmed]`;
+    const source = String(line);
+    const wasTrimmed = source.length > MAX_LINE_CHARACTERS;
+    const clean = cleanLine(wasTrimmed ? source.slice(0, MAX_LINE_CHARACTERS - 14) : source);
+    return wasTrimmed ? `${clean}... [trimmed]` : clean;
 }
 
 function cleanLine(line) {
@@ -247,9 +248,37 @@ function textLines(text) {
 function entriesMatching(lines, pattern, maximum = 24) {
     const entries = [];
     for (let index = 0; index < lines.length && entries.length < maximum; index += 1) {
-        if (pattern.test(lines[index])) entries.push({ line: index + 1, text: clampLine(lines[index]) });
+        const line = lines[index];
+        const matches =
+            pattern === TABLE_PATTERN
+                ? isTableLine(line)
+                : pattern.test(line.slice(0, MAX_SIGNAL_SCAN_CHARACTERS));
+        if (matches) entries.push({ line: index + 1, text: clampLine(line) });
     }
     return entries;
+}
+
+function isTableLine(line) {
+    const bounded = line.slice(0, MAX_SIGNAL_SCAN_CHARACTERS);
+    const trimmed = bounded.trim();
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) return true;
+
+    let separatedFields = 0;
+    let sawNonWhitespace = false;
+    for (let index = 0; index < bounded.length; ) {
+        if (!/\s/.test(bounded[index])) {
+            sawNonWhitespace = true;
+            index += 1;
+            continue;
+        }
+        const start = index;
+        while (index < bounded.length && /\s/.test(bounded[index])) index += 1;
+        if (sawNonWhitespace && index - start >= 2 && index < bounded.length) {
+            separatedFields += 1;
+            if (separatedFields >= 2) return true;
+        }
+    }
+    return false;
 }
 
 function errorBlocks(lines) {

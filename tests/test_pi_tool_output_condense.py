@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -394,3 +395,40 @@ if (!minimum.includes("Archive SHA-256: " + "a".repeat(64))) {{
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_single_line_megabyte_json_inspection_is_bounded() -> None:
+    extension_url = EXTENSION.as_uri()
+    harness = f"""
+import {{ inspectText }} from {json.dumps(extension_url)};
+
+const huge = JSON.stringify({{
+  tokensInUsd: Array.from({{ length: 80_000 }}, (_, index) => ({{
+    token: `asset-${{index}}`,
+    value: index,
+  }})),
+}});
+const started = performance.now();
+const inspection = inspectText(huge);
+const elapsedMs = performance.now() - started;
+if (inspection.lines !== 1 || inspection.bytes !== Buffer.byteLength(huge)) {{
+  throw new Error("large single-line JSON accounting changed");
+}}
+if (!inspection.signals.json.length) throw new Error("JSON signal was not retained");
+if (elapsedMs > 1_000) throw new Error(`inspection took ${{elapsedMs}} ms`);
+console.log(JSON.stringify({{ bytes: inspection.bytes, elapsedMs }}));
+"""
+    started = time.monotonic()
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    elapsed = time.monotonic() - started
+
+    assert result.returncode == 0, result.stderr
+    assert elapsed < 5
+    measurement = json.loads(result.stdout)
+    assert measurement["bytes"] > 2_000_000

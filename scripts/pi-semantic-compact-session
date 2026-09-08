@@ -38,6 +38,7 @@ TOKEN_JOURNAL_EXTENSION = PROJECT / "integrations/pi/qwen-semantic-summary-token
 SUCCESSOR_PAYLOAD_EXTENSION = (
     PROJECT / "integrations/pi/qwen-compaction-successor-payload-export.mjs"
 )
+STRUCTURED_OUTCOME_EXTENSION = PROJECT / "integrations/pi/qwen-structured-outcome.mjs"
 SUCCESSOR_PIPELINE = PROJECT / "scripts/qwen-compaction-successor-pipeline"
 SNAPSHOT_STAGE_CONTROLLER = PROJECT / "scripts/qwen-snapshot-stage-controller"
 HISTORY_QUERY = PROJECT / "scripts/qwen-compacted-history-query"
@@ -86,6 +87,9 @@ TOOLARCHIVE_V1_TOOL_NAMES = [
     "extract",
 ]
 DEFAULT_SUMMARY_TIMEOUT_SECONDS = 60
+DEFAULT_PROMPT_ABI = "searchtool-toolarchive-v1"
+OUTCOME_PROMPT_ABI = "searchtool-toolarchive-outcome-v1"
+ALLOWED_PROMPT_ABIS = (DEFAULT_PROMPT_ABI, OUTCOME_PROMPT_ABI)
 SUMMARY_COMPLETE_MARKER = "COMPACTION_SUMMARY_COMPLETE"
 INTERRUPTED_TURN_BRIDGE_TEXT = (
     "[The preceding turn was interrupted before an assistant response. "
@@ -1702,6 +1706,7 @@ def run_pi_payload_export(
     output: Path,
     placeholder: str,
     stderr_log: Path,
+    prompt_abi: str,
 ) -> bytes:
     environment = os.environ.copy()
     environment.update(
@@ -1719,8 +1724,13 @@ def run_pi_payload_export(
         REPETITION_EXTENSION,
         REHYDRATE_EXTENSION,
         SEARCHTOOL_EXTENSION,
-        SUCCESSOR_PAYLOAD_EXTENSION,
     ]
+    if prompt_abi == OUTCOME_PROMPT_ABI:
+        environment["QWEN_PI_STRUCTURED_OUTCOME"] = "1"
+        extensions.append(STRUCTURED_OUTCOME_EXTENSION)
+    elif prompt_abi != DEFAULT_PROMPT_ABI:
+        raise SemanticCompactionError("successor payload prompt ABI is unsupported")
+    extensions.append(SUCCESSOR_PAYLOAD_EXTENSION)
     command = [
         str(pi),
         "--model",
@@ -1888,6 +1898,7 @@ def prepare_successor_template(
     file_operations_suffix: bytes,
     attempt_root: Path,
     attempt: int,
+    prompt_abi: str,
 ) -> tuple[Path, str, Path]:
     protected_directory(attempt_root, create=True)
     placeholder = "QWEN-COMPACTION-SUCCESSOR-PLACEHOLDER-" + sha256(
@@ -1948,6 +1959,7 @@ def prepare_successor_template(
             output,
             placeholder,
             attempt_root / "payload-export.stderr.log",
+            prompt_abi,
         )
         reconcile_linked_publication(output)
     stable_regular(output, 0o400, 32 * 1024 * 1024)
@@ -2260,6 +2272,7 @@ def authenticate_committed_manifest(
     tool_manifest_payload: bytes,
     history_query_path: Path,
     history_sources: list[dict[str, object]],
+    prompt_abi: str,
 ) -> None:
     manifest = load_manifest(manifest_path)
     source_record = manifest.get("source")
@@ -2274,7 +2287,10 @@ def authenticate_committed_manifest(
         (source_record, source, source_payload, 0o600),
         (tool_record, tool_manifest_path, tool_manifest_payload, 0o600),
     )
-    if manifest.get("original_transcript_unchanged") is not True:
+    if (
+        manifest.get("original_transcript_unchanged") is not True
+        or manifest.get("prompt_abi") != prompt_abi
+    ):
         raise SemanticCompactionError("committed semantic manifest changed its source")
     for record, path, payload, _mode in expected_records:
         if (
@@ -2330,6 +2346,7 @@ def authenticate_committed_manifest(
         not isinstance(plan, dict)
         or plan.get("schema") != PLAN_SCHEMA
         or plan.get("strategy") != "snapshot-prefix-continuation"
+        or plan.get("prompt_abi") != prompt_abi
         or plan.get("source") != source_record
         or plan.get("tool_compaction_manifest") != tool_record
         or plan.get("file_operations") != file_operations_record
@@ -2363,6 +2380,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--session", required=True, type=Path)
     result.add_argument("--output-root", required=True, type=Path)
     result.add_argument("--tool-compaction-manifest", required=True, type=Path)
+    result.add_argument("--prompt-abi", choices=ALLOWED_PROMPT_ABIS, default=DEFAULT_PROMPT_ABI)
     result.add_argument("--resume-head", required=True, type=Path)
     result.add_argument("--base-url", required=True)
     result.add_argument("--pi-command", type=Path, default=DEFAULT_PI)
@@ -2532,6 +2550,7 @@ def main() -> int:
             tool_manifest_payload,
             history_query_path,
             history_sources,
+            arguments.prompt_abi,
         )
         print(
             json.dumps({"manifest": str(manifest_path), "session": str(final_path)}, sort_keys=True)
@@ -2571,6 +2590,8 @@ def main() -> int:
         "token_journal": program_record(TOKEN_JOURNAL_EXTENSION, 0o644),
         "tool_output_condense": program_record(TOOL_OUTPUT_CONDENSE_EXTENSION, 0o644),
     }
+    if arguments.prompt_abi == OUTCOME_PROMPT_ABI:
+        extensions["structured_outcome"] = program_record(STRUCTURED_OUTCOME_EXTENSION, 0o644)
     if pipeline_enabled:
         extensions["successor_pipeline"] = program_record(SUCCESSOR_PIPELINE, 0o755)
         extensions["snapshot_stage_controller"] = program_record(SNAPSHOT_STAGE_CONTROLLER, 0o755)
@@ -2620,6 +2641,7 @@ def main() -> int:
             "sha256": sha256(models_payload),
         },
         "pi": pi_record,
+        "prompt_abi": arguments.prompt_abi,
         "history_recovery": {
             "query_program": program_record(history_query_path, 0o755),
             "sources": history_sources,
@@ -2786,6 +2808,7 @@ def main() -> int:
                     deterministic_summary_suffix,
                     pipeline_attempt,
                     attempt,
+                    arguments.prompt_abi,
                 )
                 pipeline_session_id = f"{arguments.pipeline_snapshot_session_id}-a{attempt:04d}"
                 if SAFE_SNAPSHOT_NAME_RE.fullmatch(pipeline_session_id) is None:
@@ -2862,6 +2885,7 @@ def main() -> int:
             deterministic_summary_suffix,
             pipeline_attempt,
             summary_attempt_ordinal,
+            arguments.prompt_abi,
         )
         pipeline_session_id = (
             f"{arguments.pipeline_snapshot_session_id}-a{summary_attempt_ordinal:04d}"
@@ -2991,6 +3015,7 @@ def main() -> int:
                 final_export_path,
                 entry["summary"],
                 pipeline_attempt / "final-payload.stderr.log",
+                arguments.prompt_abi,
             )
             reconcile_linked_publication(final_export_path)
         final_export_payload = stable_regular(final_export_path, 0o400, 32 * 1024 * 1024)
@@ -3056,6 +3081,7 @@ def main() -> int:
             "suffix_sha256": sha256(history_recovery_suffix),
         },
         "original_transcript_unchanged": True,
+        "prompt_abi": arguments.prompt_abi,
         "plan": {
             "bytes": len(plan_payload),
             "path": str(plan_path),

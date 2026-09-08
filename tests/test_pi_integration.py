@@ -380,6 +380,7 @@ def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
     assert 'phase = "KV lookup/prefill"' in source
     assert 'update.type === "thinking_delta"' in source
     assert "continuous_usage_stats" in source
+    assert 'update.type === "usage_update"' in source
     assert "exactOutputTokens" in source
     assert "tok/s post-first" in source
     assert "setWorkingMessage" in source
@@ -389,6 +390,138 @@ def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
     assert 'pi.on("message_end"' in source
     assert 'pi.on("session_shutdown"' in source
     assert "event?.payload" in source
+
+
+def test_pi_progress_extension_advances_on_usage_only_updates() -> None:
+    extension_url = (PI_DIR / "qwen-progress.mjs").as_uri()
+    harness = f"""
+import progress from {json.dumps(extension_url)};
+
+const handlers = new Map();
+progress({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+const working = [];
+const ctx = {{
+  mode: "tui",
+  model: {{ provider: "qwen-r9700", api: "openai-completions" }},
+  getContextUsage() {{ return {{ tokens: 100_000 }}; }},
+  ui: {{
+    setStatus() {{}},
+    setWorkingMessage(value) {{ if (value !== undefined) working.push(value); }},
+  }},
+}};
+const payload = {{ stream: true }};
+await handlers.get("before_provider_request")({{ payload }}, ctx);
+const partial = {{ usage: {{ output: 898, reasoning: 898 }} }};
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{ type: "thinking_delta", delta: "x", partial }},
+}}, ctx);
+partial.usage.output = 4_000;
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{ type: "usage_update", partial }},
+}}, ctx);
+if (!working.at(-1).includes("Qwen reasoning: 4,000 tok (898 reasoning)")) process.exit(10);
+await handlers.get("session_shutdown")({{}}, ctx);
+"""
+    subprocess.run(["node", "--input-type=module", "-e", harness], check=True)
+
+
+def test_pi_progress_extension_never_reuses_a_stale_event_context() -> None:
+    extension_url = (PI_DIR / "qwen-progress.mjs").as_uri()
+    harness = f"""
+import progress from {json.dumps(extension_url)};
+
+const handlers = new Map();
+progress({{ on(name, handler) {{ handlers.set(name, handler); }} }});
+let stale = false;
+const ui = {{ setStatus() {{}}, setWorkingMessage() {{}} }};
+const ctx = {{
+  get mode() {{ if (stale) throw new Error("stale mode"); return "tui"; }},
+  get model() {{
+    if (stale) throw new Error("stale model");
+    return {{ provider: "qwen-r9700", api: "openai-completions" }};
+  }},
+  get ui() {{ if (stale) throw new Error("stale ui"); return ui; }},
+  getContextUsage() {{ if (stale) throw new Error("stale usage"); return {{ tokens: 40_000 }}; }},
+}};
+await handlers.get("before_provider_request")({{ payload: {{ stream: true }} }}, ctx);
+stale = true;
+await handlers.get("after_provider_response")({{}}, ctx);
+await handlers.get("message_update")({{
+  assistantMessageEvent: {{ type: "usage_update", partial: {{ usage: {{ output: 1 }} }} }},
+}}, ctx);
+await handlers.get("session_shutdown")({{}}, ctx);
+"""
+    subprocess.run(["node", "--input-type=module", "-e", harness], check=True)
+
+
+def test_pinned_pi_runtime_forwards_usage_only_stream_updates() -> None:
+    installer = (ROOT / "scripts" / "install-pi-coding-agent").read_text(encoding="utf-8")
+    patcher = ROOT / "scripts" / "patch-pi-streaming-usage"
+    source = patcher.read_text(encoding="utf-8")
+
+    assert patcher.stat().st_mode & 0o111
+    assert 'usage_patch_script="$project_root/scripts/patch-pi-streaming-usage"' in installer
+    assert '"$usage_patch_script" --apply "$runtime"' in installer
+    assert '"$usage_patch_script" --check "$runtime"' in installer
+    assert 'stream.push({ type: "usage_update", partial: output });' in source
+    assert 'case "usage_update":' in source
+
+
+def test_pinned_pi_runtime_requires_complete_final_tool_json() -> None:
+    installer = (ROOT / "scripts" / "install-pi-coding-agent").read_text(encoding="utf-8")
+    patcher = ROOT / "scripts" / "patch-pi-tool-call-integrity"
+    source = patcher.read_text(encoding="utf-8")
+
+    assert patcher.stat().st_mode & 0o111
+    assert (
+        'tool_integrity_patch_script="$project_root/scripts/patch-pi-tool-call-integrity"'
+        in installer
+    )
+    assert '"$tool_integrity_patch_script" --apply "$runtime"' in installer
+    assert '"$tool_integrity_patch_script" --check "$runtime"' in installer
+    assert "completeArguments = JSON.parse(block.partialArgs);" in source
+    assert "parseStreamingJson(block.partialArgs)" in source
+    assert "Provider tool-call integrity server error" in source
+    assert "chunk.error !== undefined" in source
+    assert "Provider streaming error" in source
+    assert "slice(0, 1024)" in source
+
+
+def test_pinned_pi_runtime_hides_only_authenticated_internal_guard_retries() -> None:
+    installer = (ROOT / "scripts" / "install-pi-coding-agent").read_text(encoding="utf-8")
+    patcher = ROOT / "scripts" / "patch-pi-internal-guard-retry"
+    source = patcher.read_text(encoding="utf-8")
+
+    assert patcher.stat().st_mode & 0o111
+    assert (
+        'internal_guard_retry_patch_script="$project_root/scripts/patch-pi-internal-guard-retry"'
+        in installer
+    )
+    assert '"$internal_guard_retry_patch_script" --apply "$runtime"' in installer
+    assert '"$internal_guard_retry_patch_script" --check "$runtime"' in installer
+    assert 'Symbol.for("qwen-r9700:internal-guard-retry:v1")' in source
+    assert "retrySettings.enabled" in source
+    assert "this._retryAttempt < retrySettings.maxRetries" in source
+    assert "this._isRetryableError(event.message)" in source
+
+
+def test_pinned_pi_runtime_compacts_before_tool_loop_continuations() -> None:
+    installer = (ROOT / "scripts" / "install-pi-coding-agent").read_text(encoding="utf-8")
+    patcher = ROOT / "scripts" / "patch-pi-precontinuation-compaction"
+    source = patcher.read_text(encoding="utf-8")
+
+    assert patcher.stat().st_mode & 0o111
+    assert (
+        'precontinuation_compaction_patch_script="$project_root/scripts/'
+        'patch-pi-precontinuation-compaction"'
+        in installer
+    )
+    assert '"$precontinuation_compaction_patch_script" --apply "$runtime"' in installer
+    assert '"$precontinuation_compaction_patch_script" --check "$runtime"' in installer
+    assert 'turn.message.stopReason === "toolUse"' in source
+    assert "estimateMessagesTokens(turn.toolResults)" in source
+    assert 'this._runAutoCompaction("threshold", false)' in source
+    assert "did not commit" in source
 
 
 def test_pi_repetition_guard_is_loaded_after_progress() -> None:
@@ -456,11 +589,13 @@ const repeated = {{
   ],
   usage: {{ input: 1, output: 8 }},
 }};
-const firstFailure = await handlers.get("message_end")({{ message: repeated }}, ctx);
-if (firstFailure.message.content.length !== 0) process.exit(12);
-if (firstFailure.message.stopReason !== "error") process.exit(13);
-if (!firstFailure.message.errorMessage.includes("server error")) process.exit(14);
-if (!statuses.at(-1)[1].includes("retrying once")) process.exit(15);
+	const firstFailure = await handlers.get("message_end")({{ message: repeated }}, ctx);
+	if (firstFailure.message.content.length !== 0) process.exit(12);
+	if (firstFailure.message.stopReason !== "error") process.exit(13);
+	if (!firstFailure.message.errorMessage.includes("server error")) process.exit(14);
+	const internalRetry = Symbol.for("qwen-r9700:internal-guard-retry:v1");
+	if (firstFailure.message[internalRetry] !== true) process.exit(34);
+	if (!statuses.at(-1)[1].includes("retrying once")) process.exit(15);
 
 const fallback = await handlers.get("before_provider_request")({{ payload: greedyPayload }}, ctx);
 if (
@@ -489,8 +624,9 @@ const secondFallback = await handlers.get("before_provider_request")(
 );
 if (secondFallback.temperature !== 1) process.exit(20);
 const secondFailure = await handlers.get("message_end")({{ message: repeated }}, ctx);
-if (secondFailure.message.content.length !== 0) process.exit(21);
-if (secondFailure.message.errorMessage.includes("server error")) process.exit(22);
+	if (secondFailure.message.content.length !== 0) process.exit(21);
+	if (secondFailure.message.errorMessage.includes("server error")) process.exit(22);
+	if (secondFailure.message[internalRetry] !== undefined) process.exit(35);
 if (!statuses.at(-1)[1].includes("stopped safely")) process.exit(23);
 
 await handlers.get("agent_settled")({{}}, ctx);
@@ -517,7 +653,46 @@ const untouched = await handlers.get("before_provider_request")({{
   payload: greedyPayload,
 }}, {{ ...ctx, model: {{ provider: "other", api: "openai-completions" }} }});
 if (untouched !== undefined) process.exit(27);
-"""
+
+for (const model of [
+  "qwen3.8-27b-frozenlock",
+  "qwen3.8-27b-hauhau-aggressive",
+  "qwen3.8-27b-philbert-aggressive",
+  "qwen3.8-27b-hauhau-delta-aggressive",
+]) {{
+  await handlers.get("agent_settled")({{}}, ctx);
+  const modelPayload = {{ ...greedyPayload, model }};
+  const guarded = await handlers.get("before_provider_request")(
+    {{ payload: modelPayload }}, ctx
+  );
+  if (guarded.temperature !== 0 || guarded.top_p !== 1 || guarded.top_k !== 1) {{
+    process.exit(30);
+  }}
+  const modelFailure = await handlers.get("message_end")({{
+    message: {{ ...repeated, model }},
+  }}, ctx);
+  if (!modelFailure.message.errorMessage.includes("server error")) process.exit(31);
+  const modelFallback = await handlers.get("before_provider_request")(
+    {{ payload: modelPayload }}, ctx
+  );
+  if (
+    modelFallback.temperature !== 1 || modelFallback.top_p !== 0.95 ||
+    modelFallback.top_k !== 20
+  ) process.exit(32);
+}}
+
+await handlers.get("agent_settled")({{}}, ctx);
+const untracked = await handlers.get("message_end")({{
+  message: {{
+    ...repeated,
+    model: "qwen3.8-27b-future-unqualified",
+    stopReason: "stop",
+    rawStopReason: "stop",
+    content: [{{ type: "text", text: "Now I'll run the command:" }}],
+  }},
+}}, ctx);
+if (untracked !== undefined) process.exit(33);
+	"""
     result = subprocess.run(
         ["node", "--input-type=module", "--eval", harness],
         check=False,
@@ -557,6 +732,8 @@ for (const [index, text] of [
   "Now, let's re-test the extension load using jiti:",
   "Next running the extension smoke test:",
   "I\\u2019ll inspect the emitted module now:",
+  "Both endpoints were empty. Let me probe what the service actually exposes:",
+  "Resuming. Let me confirm which endpoints exist and pull the DEX data I need:",
 ].entries()) {{
   await handlers.get("agent_settled")({{}}, ctx);
   await handlers.get("before_provider_request")({{ payload }}, ctx);
@@ -582,6 +759,9 @@ if (!statuses.at(-1)[1].includes("retrying once")) process.exit(13);
 
 const retry = await handlers.get("before_provider_request")({{ payload }}, ctx);
 if (retry.temperature !== 1 || retry.top_p !== 0.95 || retry.top_k !== 20) process.exit(14);
+const recoveryMarker = Symbol.for("qwen-r9700:ephemeral-recovery-request:v1");
+if (retry[recoveryMarker] !== true) process.exit(33);
+if (JSON.stringify(retry).includes("ephemeral-recovery")) process.exit(34);
 if (payload.messages.length !== 1 || retry.messages === payload.messages) process.exit(27);
 if (retry.messages.length !== 3) process.exit(28);
 if (

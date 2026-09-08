@@ -53,6 +53,17 @@ function reportedOutputTokens(update) {
 	return Number.isSafeInteger(output) && output >= 0 ? output : undefined;
 }
 
+function reportedReasoningTokens(update) {
+	const message =
+		update?.type === "done"
+			? update.message
+			: update?.type === "error"
+				? update.error
+				: update?.partial;
+	const reasoning = message?.usage?.reasoning;
+	return Number.isSafeInteger(reasoning) && reasoning >= 0 ? reasoning : undefined;
+}
+
 export default function qwenProgress(pi) {
 	let timer;
 	let startedAt = 0;
@@ -60,9 +71,11 @@ export default function qwenProgress(pi) {
 	let contextTokens;
 	let phase = "preparing request";
 	let exactOutputTokens;
+	let exactReasoningTokens;
 	let firstDataOutputTokens;
 	let finishedAt = 0;
-	let activeContext;
+	let activeMode;
+	let activeUi;
 
 	function postFirstRate(now, minimumSeconds = MIN_LIVE_RATE_SECONDS) {
 		if (
@@ -78,14 +91,18 @@ export default function qwenProgress(pi) {
 		return (exactOutputTokens - firstDataOutputTokens) / elapsedSeconds;
 	}
 
-	function publishFinalRate(ctx) {
-		if (ctx.mode !== "tui" || firstDataAt === 0 || exactOutputTokens === undefined) return;
+	function publishFinalRate() {
+		if (activeMode !== "tui" || firstDataAt === 0 || exactOutputTokens === undefined) return;
 		const rate = postFirstRate(finishedAt || monotonicNow(), 0);
 		const rateText = rate === undefined ? "short response" : `${rate.toFixed(1)} tok/s post-first`;
 		const firstData = formatFirstData(firstDataAt - startedAt);
-		ctx.ui.setStatus?.(
+		const reasoning =
+			exactReasoningTokens === undefined
+				? ""
+				: ` \u2022 ${exactReasoningTokens.toLocaleString("en-US")} reasoning tok`;
+		activeUi.setStatus?.(
 			STATUS_KEY,
-			`Qwen ${rateText} \u2022 ${exactOutputTokens.toLocaleString("en-US")} output tok \u2022 first data ${firstData}`,
+			`Qwen ${rateText} \u2022 ${exactOutputTokens.toLocaleString("en-US")} output tok${reasoning} \u2022 first data ${firstData}`,
 		);
 	}
 
@@ -96,21 +113,25 @@ export default function qwenProgress(pi) {
 		}
 	}
 
-	function render(ctx) {
-		if (ctx.mode !== "tui" || startedAt === 0) return;
+	function render() {
+		if (activeMode !== "tui" || startedAt === 0) return;
 
 		const now = monotonicNow();
 		const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
 		if (firstDataAt !== 0) {
 			const firstData = formatFirstData(firstDataAt - startedAt);
 			const rate = postFirstRate(now);
+			const reasoning =
+				exactReasoningTokens === undefined
+					? ""
+					: ` (${exactReasoningTokens.toLocaleString("en-US")} reasoning)`;
 			const output =
 				exactOutputTokens === undefined
 					? "exact tokens pending"
-					: `${exactOutputTokens.toLocaleString("en-US")} tok`;
+					: `${exactOutputTokens.toLocaleString("en-US")} tok${reasoning}`;
 			const rateText =
 				rate === undefined ? "measuring exact post-first t/s" : `${rate.toFixed(1)} tok/s post-first`;
-			ctx.ui.setWorkingMessage(
+			activeUi.setWorkingMessage(
 				`Qwen ${phase}: ${output} \u2022 ${rateText} ` +
 					`\u2022 first data ${firstData} \u2022 ${elapsedSeconds}s`,
 			);
@@ -119,35 +140,43 @@ export default function qwenProgress(pi) {
 
 		const formattedContext = formatContextTokens(contextTokens);
 		const context = formattedContext === undefined ? "" : ` (~${formattedContext} ctx)`;
-		ctx.ui.setWorkingMessage(`Qwen ${phase}${context} \u2022 ${elapsedSeconds}s`);
+		activeUi.setWorkingMessage(`Qwen ${phase}${context} \u2022 ${elapsedSeconds}s`);
 	}
 
 	function begin(ctx) {
 		stopTimer();
-		if (ctx.mode !== "tui") {
+		const mode = ctx.mode;
+		if (mode !== "tui") {
 			startedAt = 0;
-			activeContext = undefined;
+			activeMode = mode;
+			activeUi = undefined;
 			return;
 		}
-		activeContext = ctx;
+		// Event contexts become deliberately unusable after a Pi session replacement
+		// or shutdown. Retain only the already-resolved UI object and scalar mode; a
+		// timer or late lifecycle event must never dereference a stale ctx proxy.
+		activeMode = mode;
+		activeUi = ctx.ui;
 		startedAt = monotonicNow();
 		firstDataAt = 0;
 		exactOutputTokens = undefined;
+		exactReasoningTokens = undefined;
 		firstDataOutputTokens = undefined;
 		finishedAt = 0;
 		phase = "preparing request";
 		contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
-		ctx.ui.setStatus?.(STATUS_KEY, undefined);
-		render(ctx);
-		timer = setInterval(() => render(activeContext), TICK_MS);
+		activeUi.setStatus?.(STATUS_KEY, undefined);
+		render();
+		timer = setInterval(render, TICK_MS);
 		timer.unref?.();
 	}
 
-	function finish(ctx) {
+	function finish() {
 		stopTimer();
+		if (activeMode === "tui") activeUi?.setWorkingMessage();
 		startedAt = 0;
-		activeContext = undefined;
-		if (ctx.mode === "tui") ctx.ui.setWorkingMessage();
+		activeMode = undefined;
+		activeUi = undefined;
 	}
 
 	pi.on("agent_start", (_event, ctx) => begin(ctx));
@@ -162,28 +191,43 @@ export default function qwenProgress(pi) {
 		if (startedAt === 0) return replacementPayload;
 		contextTokens = ctx.getContextUsage()?.tokens ?? contextTokens;
 		phase = "KV lookup/prefill";
-		render(ctx);
+		render();
 		return replacementPayload;
 	});
 
-	pi.on("after_provider_response", (_event, ctx) => {
+	pi.on("after_provider_response", () => {
 		if (startedAt === 0) return;
 		// OpenAI streaming response headers can arrive before vLLM has finished
 		// prefill, so do not imply that the first model token already exists.
 		phase = "KV lookup/prefill (accepted)";
-		render(ctx);
+		render();
 	});
 
-	pi.on("message_update", (event, ctx) => {
+	pi.on("message_update", (event) => {
 		if (startedAt === 0) return;
 		const update = event.assistantMessageEvent;
 		const outputTokens = reportedOutputTokens(update);
+		const reasoningTokens = reportedReasoningTokens(update);
 		if (outputTokens !== undefined && (exactOutputTokens === undefined || outputTokens >= exactOutputTokens)) {
 			exactOutputTokens = outputTokens;
 		}
+		if (
+			reasoningTokens !== undefined &&
+			(exactReasoningTokens === undefined || reasoningTokens >= exactReasoningTokens)
+		) {
+			exactReasoningTokens = reasoningTokens;
+		}
+		// Pi's patched OpenAI adapter forwards continuous usage chunks even when
+		// the provider is buffering an incomplete structured tool call. They carry
+		// no content delta, so retain the current phase and refresh only the exact
+		// counter/rate.
+		if (update.type === "usage_update") {
+			render();
+			return;
+		}
 		if (update.type === "done" || update.type === "error") {
 			finishedAt = monotonicNow();
-			publishFinalRate(ctx);
+			publishFinalRate();
 			return;
 		}
 		if (
@@ -204,12 +248,13 @@ export default function qwenProgress(pi) {
 				: update.type === "toolcall_delta"
 					? "tool call"
 					: "answer";
-		render(ctx);
+		render();
 	});
 
-	pi.on("message_end", (event, ctx) => {
+	pi.on("message_end", (event) => {
 		if (startedAt === 0 || event.message?.role !== "assistant") return;
 		const outputTokens = event.message?.usage?.output;
+		const reasoningTokens = event.message?.usage?.reasoning;
 		if (
 			Number.isSafeInteger(outputTokens) &&
 			outputTokens >= 0 &&
@@ -217,12 +262,19 @@ export default function qwenProgress(pi) {
 		) {
 			exactOutputTokens = outputTokens;
 		}
+		if (
+			Number.isSafeInteger(reasoningTokens) &&
+			reasoningTokens >= 0 &&
+			(exactReasoningTokens === undefined || reasoningTokens >= exactReasoningTokens)
+		) {
+			exactReasoningTokens = reasoningTokens;
+		}
 		finishedAt = monotonicNow();
-		publishFinalRate(ctx);
+		publishFinalRate();
 	});
 
-	pi.on("turn_end", (_event, ctx) => finish(ctx));
-	pi.on("agent_end", (_event, ctx) => finish(ctx));
-	pi.on("agent_settled", (_event, ctx) => finish(ctx));
-	pi.on("session_shutdown", (_event, ctx) => finish(ctx));
+	pi.on("turn_end", () => finish());
+	pi.on("agent_end", () => finish());
+	pi.on("agent_settled", () => finish());
+	pi.on("session_shutdown", () => finish());
 }

@@ -1,7 +1,14 @@
 const STATUS_KEY = "qwen-repetition-guard";
 const TARGET_API = "openai-completions";
-const TARGET_MODEL = "qwen3.8-27b-frozenlock";
+const TARGET_MODELS = new Set([
+	"qwen3.8-27b-frozenlock",
+	"qwen3.8-27b-hauhau-aggressive",
+	"qwen3.8-27b-philbert-aggressive",
+	"qwen3.8-27b-hauhau-delta-aggressive",
+]);
 const TARGET_PROVIDER = "qwen-r9700";
+const EPHEMERAL_RECOVERY_REQUEST = Symbol.for("qwen-r9700:ephemeral-recovery-request:v1");
+const INTERNAL_GUARD_RETRY = Symbol.for("qwen-r9700:internal-guard-retry:v1");
 
 export const REPETITION_DETECTION = Object.freeze({
 	max_pattern_size: 8,
@@ -26,7 +33,7 @@ const TERMINAL_PREMATURE_ACTION_ERROR =
 const PREMATURE_ACTION_RECOVERY_INSTRUCTION =
 	"The preceding assistant attempt was rejected because it ended after announcing an action without emitting the structured tool call. Continue the original task now. Do not narrate, promise, or announce the next action again. If an external action is required, emit the actual structured tool call in this response before stopping. If no external action is required, provide the completed result directly.";
 const ANNOUNCED_ACTION =
-	/(?:^|[.!?]\s+|\n)\s*(?:(?:(?:now|next)[,:]?\s+)(?:(?:i(?:['’]ll| will| am going to)|let me|let(?:['’]s| us))\s+(?:(?:first|now|also|then)\s+)?)?|(?:i(?:['’]ll| will| am going to)|let me|let(?:['’]s| us))\s+(?:(?:first|now|also|then)\s+)?)(?:creat(?:e|ing)|writ(?:e|ing)|vendor(?:ing)?|edit(?:ing)?|modif(?:y|ying)|patch(?:ing)?|implement(?:ing)?|appl(?:y|ying)|run(?:ning)?|execut(?:e|ing)|(?:re-?)?test(?:ing)?|check(?:ing)?|inspect(?:ing)?|read(?:ing)?|open(?:ing)?|search(?:ing)?|look(?:ing)?\s+up|find(?:ing)?|fix(?:ing)?|updat(?:e|ing)|add(?:ing)?|remov(?:e|ing)|replac(?:e|ing)|try(?:ing)?)\b[^\n]{0,600}[.:]\s*$/i;
+	/(?:^|[.!?]\s+|\n)\s*(?:(?:(?:now|next)[,:]?\s+)(?:(?:i(?:['’]ll| will| am going to)|let me|let(?:['’]s| us))\s+(?:(?:first|now|also|then)\s+)?)?|(?:i(?:['’]ll| will| am going to)|let me|let(?:['’]s| us))\s+(?:(?:first|now|also|then)\s+)?)(?:creat(?:e|ing)|writ(?:e|ing)|vendor(?:ing)?|edit(?:ing)?|modif(?:y|ying)|patch(?:ing)?|implement(?:ing)?|appl(?:y|ying)|run(?:ning)?|execut(?:e|ing)|(?:re-?)?test(?:ing)?|check(?:ing)?|inspect(?:ing)?|read(?:ing)?|open(?:ing)?|search(?:ing)?|look(?:ing)?\s+up|find(?:ing)?|fix(?:ing)?|updat(?:e|ing)|add(?:ing)?|remov(?:e|ing)|replac(?:e|ing)|try(?:ing)?|construct(?:ing)?|build(?:ing)?|generat(?:e|ing)|compil(?:e|ing)|validat(?:e|ing)|verif(?:y|ying)|install(?:ing)?|load(?:ing)?|fetch(?:ing)?|quer(?:y|ying)|measur(?:e|ing)|benchmark(?:ing)?|debug(?:ging)?|diagnos(?:e|ing)|investigat(?:e|ing)|review(?:ing)?|confirm(?:ing)?|prob(?:e|ing)|pull(?:ing)?)\b[^\n]{0,600}[.:]\s*$/i;
 
 function isRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -37,7 +44,17 @@ function isTargetContext(ctx) {
 }
 
 function isTargetPayload(payload) {
-	return isRecord(payload) && payload.model === TARGET_MODEL && payload.stream === true;
+	return isRecord(payload) && TARGET_MODELS.has(payload.model) && payload.stream === true;
+}
+
+function isTargetMessage(message, requestModel) {
+	return (
+		message?.role === "assistant" &&
+		message.provider === TARGET_PROVIDER &&
+		message.api === TARGET_API &&
+		TARGET_MODELS.has(message.model) &&
+		message.model === requestModel
+	);
 }
 
 function isGreedy(payload) {
@@ -62,6 +79,12 @@ function isRepetitionStop(message) {
 }
 
 function isPrematureActionStop(message) {
+	if (message?.rawStopReason === "qwen_json_outcome_final") return false;
+	// Keep this guard active for every prompt ABI. The outcome ABI prefers a
+	// reserved structured final-answer tool, but the live serving path can still
+	// return an ordinary text stop. This handler runs before the outcome handler,
+	// so an announced-but-unperformed action is rejected while a substantive
+	// completed text answer remains valid and visible.
 	if (message?.role !== "assistant" || message.stopReason !== "stop" || !Array.isArray(message.content)) {
 		return false;
 	}
@@ -103,6 +126,7 @@ function guardedPayload(payload, useFallback, recoveryKind, recoveryActionText) 
 		...(useFallback ? STOCHASTIC_FALLBACK : {}),
 		...(messages === undefined ? {} : { messages }),
 		repetition_detection: { ...REPETITION_DETECTION },
+		...(useFallback ? { [EPHEMERAL_RECOVERY_REQUEST]: true } : {}),
 	};
 }
 
@@ -113,6 +137,7 @@ function rejectedMessage(message, retryable, kind) {
 		content: [],
 		stopReason: "error",
 		rawStopReason: repetition ? "repetition" : "premature_action_stop",
+		...(retryable ? { [INTERNAL_GUARD_RETRY]: true } : {}),
 		errorMessage: retryable
 			? repetition
 				? RETRYABLE_REPETITION_ERROR
@@ -128,9 +153,11 @@ export default function qwenRepetitionGuard(pi) {
 	let recoveryKind = "none";
 	let recoveryActionText = "";
 	let requestMode = "none";
+	let requestModel;
 
 	pi.on("before_provider_request", (event, ctx) => {
 		if (!isTargetContext(ctx) || !isTargetPayload(event?.payload)) return undefined;
+		requestModel = event.payload.model;
 
 		const useFallback = recoveryState === "pending" || recoveryState === "active";
 		if (useFallback) {
@@ -157,7 +184,10 @@ export default function qwenRepetitionGuard(pi) {
 
 	pi.on("message_end", (event, ctx) => {
 		const message = event?.message;
-		if (message?.role !== "assistant" || message.provider !== TARGET_PROVIDER || message.api !== TARGET_API) {
+		// A response without a matching tracked request must be left untouched. This
+		// prevents a newly added model from being classified as a failed *second*
+		// attempt merely because its request model was absent from TARGET_MODELS.
+		if (requestMode === "none" || !isTargetMessage(message, requestModel)) {
 			return undefined;
 		}
 
@@ -205,6 +235,10 @@ export default function qwenRepetitionGuard(pi) {
 				);
 			}
 		}
+		if (recoveryState !== "active") {
+			requestMode = "none";
+			requestModel = undefined;
+		}
 		return undefined;
 	});
 
@@ -216,5 +250,6 @@ export default function qwenRepetitionGuard(pi) {
 		recoveryKind = "none";
 		recoveryActionText = "";
 		requestMode = "none";
+		requestModel = undefined;
 	});
 }

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	closeSync,
 	constants,
@@ -18,8 +19,10 @@ import {
 
 const TARGET_PROVIDER = "qwen-r9700";
 const TARGET_API = "openai-completions";
-const TARGET_MODEL = "qwen3.8-27b-frozenlock";
+const DEFAULT_TARGET_MODEL = "qwen3.8-27b-frozenlock";
+const EPHEMERAL_RECOVERY_REQUEST = Symbol.for("qwen-r9700:ephemeral-recovery-request:v1");
 const ENABLE_ENV = "QWEN_PI_FIXED_SLOT_RESUME";
+const TARGET_MODEL_ENV = "QWEN_PI_FIXED_SLOT_TARGET_MODEL";
 const SESSION_ENV = "QWEN_PI_FIXED_SLOT_SESSION_ID";
 const BRANCH_ENV = "QWEN_PI_FIXED_SLOT_BRANCH";
 const MANIFEST_ENV = "QWEN_PI_FIXED_SLOT_MANIFEST_SHA256";
@@ -35,6 +38,9 @@ const LATEST_TOKEN_ROOT_ENV = "QWEN_PI_FIXED_SLOT_LATEST_TOKEN_ROOT";
 const BACKGROUND_RUN_ID_ENV = "QWEN_PI_FIXED_SLOT_BACKGROUND_RUN_ID";
 const SETTLED_SCHEMA = "urn:qwen-r9700:pi-fixed-slot-settled-token-vector:v1";
 const DURABLE_HEAD_SCHEMA = "urn:qwen-r9700:authenticated-snapshot-head:v1";
+const BACKGROUND_STATUS_KEY = "qwen-snapshot-background-publication";
+const BACKGROUND_STATUS_POLL_MS = 100;
+const FOOTER_PATCH_SYMBOL = Symbol.for("qwen-r9700.snapshot-status-footer.v1");
 const TOKEN_DIGEST_DOMAIN = Buffer.from("qwen-r9700-token-ids-u32be-v1\0", "utf8");
 const STAGED_TOKEN_MAGIC = Buffer.from("QWENSTG1", "ascii");
 
@@ -50,8 +56,58 @@ function isSha256(value) {
 	return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
+function fitFooterLine(value, width) {
+	const safe = value
+		.replace(/[\u0000-\u001f\u007f]/g, " ")
+		.replace(/ +/g, " ")
+		.trim();
+	if (!Number.isSafeInteger(width) || width < 1 || safe.length <= width) return safe;
+	if (width <= 3) return ".".repeat(width);
+	return `${safe.slice(0, width - 3)}...`;
+}
+
+async function installStackedSnapshotFooter(ctx) {
+	if (
+		ctx?.mode !== "tui" ||
+		typeof ctx.ui?.setStatus !== "function" ||
+		typeof process.argv[1] !== "string"
+	) {
+		return;
+	}
+	try {
+		const cli = realpathSync(process.argv[1]);
+		if (basename(cli) !== "cli.js") return;
+		const module = await import(pathToFileURL(join(dirname(cli), "index.js")).href);
+		const FooterComponent = module.FooterComponent;
+		if (typeof FooterComponent?.prototype?.render !== "function") return;
+		const prototype = FooterComponent.prototype;
+		if (prototype[FOOTER_PATCH_SYMBOL] === true) return;
+		const originalRender = prototype.render;
+		prototype.render = function renderWithSnapshotStatus(width) {
+			const statuses = this.footerData?.getExtensionStatuses?.();
+			const snapshotStatus = statuses?.get?.(BACKGROUND_STATUS_KEY);
+			if (typeof snapshotStatus !== "string" || snapshotStatus.length === 0) {
+				return originalRender.call(this, width);
+			}
+			statuses.delete(BACKGROUND_STATUS_KEY);
+			let lines;
+			try {
+				lines = originalRender.call(this, width);
+			} finally {
+				statuses.set(BACKGROUND_STATUS_KEY, snapshotStatus);
+			}
+			return [...lines, fitFooterLine(snapshotStatus, width)];
+		};
+		Object.defineProperty(prototype, FOOTER_PATCH_SYMBOL, { value: true });
+	} catch {
+		// The authenticated snapshot event still uses Pi's ordinary footer status
+		// if this pinned-version presentation enhancement is unavailable.
+	}
+}
+
 function loadContract() {
 	if (process.env[ENABLE_ENV] !== "1") return undefined;
+	const targetModel = process.env[TARGET_MODEL_ENV] ?? DEFAULT_TARGET_MODEL;
 	const sessionId = process.env[SESSION_ENV];
 	const branch = process.env[BRANCH_ENV];
 	const manifest = process.env[MANIFEST_ENV];
@@ -62,6 +118,7 @@ function loadContract() {
 	const bootstrapAutostartValue = process.env[BOOTSTRAP_AUTOSTART_ENV];
 	const latestTokenRoot = process.env[LATEST_TOKEN_ROOT_ENV];
 	const backgroundRunId = process.env[BACKGROUND_RUN_ID_ENV];
+	if (!isIdentifier(targetModel)) throw new Error(`${TARGET_MODEL_ENV} is invalid`);
 	if (!isIdentifier(sessionId)) throw new Error(`${SESSION_ENV} is missing or invalid`);
 	if (!isIdentifier(branch)) throw new Error(`${BRANCH_ENV} is missing or invalid`);
 	if (
@@ -157,6 +214,7 @@ function loadContract() {
 		prefixSha256,
 		resumePrefixTokens,
 		snapshotTokens,
+		targetModel,
 		qwen_250k_cache: Object.freeze({
 			branch,
 			checkpoint_tokens: null,
@@ -167,12 +225,12 @@ function loadContract() {
 	});
 }
 
-function isTarget(ctx, payload) {
+function isTarget(ctx, payload, contract) {
 	return (
 		ctx?.model?.provider === TARGET_PROVIDER &&
 		ctx.model.api === TARGET_API &&
 		isRecord(payload) &&
-		payload.model === TARGET_MODEL
+		payload.model === contract.targetModel
 	);
 }
 
@@ -531,12 +589,15 @@ function contractFromDurableHead(head, contract) {
 		snapshotTokens: head.prompt_tokens,
 		qwen_250k_cache: Object.freeze({
 			...contract.qwen_250k_cache,
-			manifest_sha256: head.manifest_sha256,
+			// Rolling publication always follows the branch's authenticated current
+			// head, so it must retain a null manifest. Ordinary resume remains pinned
+			// to the exact manifest it just adopted.
+			manifest_sha256: contract.mode === "resume" ? head.manifest_sha256 : null,
 		}),
 	});
 }
 
-async function currentResumeContract(contract, ctx) {
+async function currentResumeContract(contract, ctx, backgroundPublication) {
 	if (contract.latestTokenRoot === undefined) return contract;
 	const settledPath = join(contract.latestTokenRoot, "settled.json");
 	const durablePath = join(contract.latestTokenRoot, "durable-head.json");
@@ -551,6 +612,7 @@ async function currentResumeContract(contract, ctx) {
 		const observedDurable = readOptionalProtectedJson(durablePath, 0o600, 4 * 1024 * 1024);
 		const durable = observedDurable?.run_id === contract.backgroundRunId ? observedDurable : undefined;
 		const active = durable === undefined ? contract : contractFromDurableHead(durable, contract);
+		if (backgroundPublication.failed) return active;
 		if (
 			settled === undefined ||
 			(durable !== undefined &&
@@ -564,7 +626,15 @@ async function currentResumeContract(contract, ctx) {
 			failure?.run_id === contract.backgroundRunId &&
 			failure?.settled_token_file_sha256 === settled.token_file_sha256
 		) {
-			throw new Error(`background snapshot publication failed: ${failure.diagnostic ?? "unknown error"}`);
+			backgroundPublication.failed = true;
+			backgroundPublication.diagnostic = failure.diagnostic ?? "unknown error";
+			if (ctx.mode === "tui") {
+				ctx.ui.setStatus?.(
+					BACKGROUND_STATUS_KEY,
+					"background snapshot publication failed safely; continuing from the prior durable head",
+				);
+			}
+			return active;
 		}
 		if (Date.now() >= deadline) {
 			throw new Error("background snapshot publication did not finish before the next provider request");
@@ -777,8 +847,87 @@ async function bootstrapSnapshot(payload, contract) {
 export default function qwenFixedSlotResume(pi) {
 	const contract = loadContract();
 	let bootstrapPromise;
+	let backgroundStatusTimer;
+	const backgroundPublication = { diagnostic: undefined, failed: false };
 	let turnTokenReceipt;
 	let turnCompleted = false;
+	let turnPublishable = false;
+
+	function stopBackgroundStatusWatch() {
+		if (backgroundStatusTimer !== undefined) {
+			clearInterval(backgroundStatusTimer);
+			backgroundStatusTimer = undefined;
+		}
+	}
+
+	function watchBackgroundPublication(ctx, settled) {
+		if (ctx?.mode !== "tui" || typeof ctx.ui?.setStatus !== "function") return;
+		stopBackgroundStatusWatch();
+		const durablePath = join(contract.latestTokenRoot, "durable-head.json");
+		const errorPath = join(contract.latestTokenRoot, "publisher-error.json");
+		const inspect = () => {
+			try {
+				const observedDurable = readOptionalProtectedJson(durablePath, 0o600, 4 * 1024 * 1024);
+				if (observedDurable?.run_id === contract.backgroundRunId) {
+					contractFromDurableHead(observedDurable, contract);
+					if (
+						observedDurable.prompt_tokens >= settled.prompt_tokens &&
+						observedDurable.settled_token_file_sha256 === settled.token_file_sha256
+					) {
+						ctx.ui.setStatus(
+							BACKGROUND_STATUS_KEY,
+							`background durable snapshot head advanced to ${observedDurable.prompt_tokens} prompt tokens`,
+						);
+						stopBackgroundStatusWatch();
+						return;
+					}
+				}
+				const failure = readOptionalProtectedJson(errorPath, 0o600, 64 * 1024);
+				if (
+					failure?.run_id === contract.backgroundRunId &&
+					failure?.settled_token_file_sha256 === settled.token_file_sha256
+				) {
+					ctx.ui.setStatus(
+						BACKGROUND_STATUS_KEY,
+						"background snapshot publication failed safely; prior durable head retained",
+					);
+					stopBackgroundStatusWatch();
+				}
+			} catch {
+				ctx.ui.setStatus(
+					BACKGROUND_STATUS_KEY,
+					"background snapshot status authentication failed; prior durable head retained",
+				);
+				stopBackgroundStatusWatch();
+			}
+		};
+		inspect();
+		if (backgroundStatusTimer !== undefined) return;
+		backgroundStatusTimer = setInterval(inspect, BACKGROUND_STATUS_POLL_MS);
+		backgroundStatusTimer.unref?.();
+	}
+	function publishSettledTokenVector(ctx) {
+		if (
+			contract?.latestTokenRoot === undefined ||
+			contract.backgroundRunId === undefined ||
+			backgroundPublication.failed ||
+			!turnCompleted ||
+			!turnPublishable ||
+			turnTokenReceipt === undefined
+		) {
+			return;
+		}
+		const settled = {
+			...turnTokenReceipt,
+			run_id: contract.backgroundRunId,
+			schema: SETTLED_SCHEMA,
+		};
+		writeDurableReplaceBuffer(
+			join(contract.latestTokenRoot, "settled.json"),
+			Buffer.from(`${JSON.stringify(settled, null, 2)}\n`, "utf8"),
+		);
+		watchBackgroundPublication(ctx, settled);
+	}
 	if (contract?.bootstrapAutostart === true) {
 		const controlType = "qwen-snapshot-bootstrap-control-v1";
 		let triggered = false;
@@ -803,13 +952,19 @@ export default function qwenFixedSlotResume(pi) {
 			);
 		});
 	}
-	pi.on("agent_start", () => {
+	pi.on("agent_start", async (_event, ctx) => {
+		stopBackgroundStatusWatch();
+		if (ctx?.mode === "tui") {
+			ctx.ui.setStatus?.(BACKGROUND_STATUS_KEY, undefined);
+			await installStackedSnapshotFooter(ctx);
+		}
 		turnTokenReceipt = undefined;
 		turnCompleted = false;
+		turnPublishable = false;
 	});
 	pi.on("before_provider_request", async (event, ctx) => {
 		const payload = event?.payload;
-		if (contract === undefined || !isTarget(ctx, payload)) return undefined;
+		if (contract === undefined || !isTarget(ctx, payload, contract)) return undefined;
 		if (contract.mode === "capture" || contract.mode === "capture_checkpoint") {
 			bootstrapPromise ??= bootstrapSnapshot(payload, contract);
 			try {
@@ -819,17 +974,37 @@ export default function qwenFixedSlotResume(pi) {
 				return stopProviderRequest(ctx, payload, error);
 			}
 		}
+		const ephemeralRecovery = payload[EPHEMERAL_RECOVERY_REQUEST] === true;
+		if (ephemeralRecovery && payload.kv_transfer_params !== undefined) {
+			return stopProviderRequest(
+				ctx,
+				payload,
+				new Error("ephemeral recovery request must not contain kv_transfer_params"),
+			);
+		}
 		let tokenIds;
 		let activeContract;
 		try {
 			// A settled turn may have published a newer branch head while the user was
 			// reading the answer. Never race that atomic ref swap with a request still
 			// carrying the previous manifest.
-			activeContract = await currentResumeContract(contract, ctx);
+			activeContract = await currentResumeContract(contract, ctx, backgroundPublication);
 			// Revalidate every outgoing request. A branch edit can change tokens
 			// before the fixed boundary after an earlier request has succeeded.
 			tokenIds = await validateResumePrefix(payload, activeContract);
+			// Corrective retries append request-only steering that is deliberately
+			// absent from Pi's durable session. Do not give such a request a fixed-slot
+			// transport contract: the backend treats that contract as authority to
+			// promote the request prompt, independently of Pi's settled-turn publisher.
+			// It must also remain absent from the local latest-token journal so a final
+			// drain cannot publish it later. A shared symbol cannot enter the JSON request.
+			if (ephemeralRecovery) {
+				turnTokenReceipt = undefined;
+				turnPublishable = false;
+				return payload;
+			}
 			turnTokenReceipt = recordLatestTokenVector(tokenIds, activeContract);
+			turnPublishable = true;
 		} catch (error) {
 			return stopProviderRequest(ctx, payload, error);
 		}
@@ -853,7 +1028,7 @@ export default function qwenFixedSlotResume(pi) {
 			kv_transfer_params: { qwen_250k_cache: requestContract },
 		};
 	});
-	pi.on("message_end", (event) => {
+	pi.on("message_end", (event, ctx) => {
 		const message = event?.message;
 		if (
 			message?.role === "assistant" &&
@@ -861,25 +1036,9 @@ export default function qwenFixedSlotResume(pi) {
 			message.api === TARGET_API
 		) {
 			turnCompleted = message.stopReason !== "error" && message.stopReason !== "aborted";
+			publishSettledTokenVector(ctx);
 		}
 	});
-	pi.on("agent_settled", () => {
-		if (
-			contract?.latestTokenRoot === undefined ||
-			contract.backgroundRunId === undefined ||
-			!turnCompleted ||
-			turnTokenReceipt === undefined
-		) {
-			return;
-		}
-		const settled = {
-			...turnTokenReceipt,
-			run_id: contract.backgroundRunId,
-			schema: SETTLED_SCHEMA,
-		};
-		writeDurableReplaceBuffer(
-			join(contract.latestTokenRoot, "settled.json"),
-			Buffer.from(`${JSON.stringify(settled, null, 2)}\n`, "utf8"),
-		);
-	});
+	pi.on("agent_settled", (_event, ctx) => publishSettledTokenVector(ctx));
+	pi.on("session_shutdown", () => stopBackgroundStatusWatch());
 }

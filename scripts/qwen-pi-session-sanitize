@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""Derive a sanitized Pi transcript without mutating its source or active pointer."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import sys
+import uuid
+from collections import Counter
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "qwen-pi-session-sanitization-v1"
+DROP_SCHEMA = "qwen-pi-session-sanitize-drop-v1"
+THINKING_SCHEMA = "qwen-pi-session-sanitize-thinking-v1"
+SHA256_LENGTH = 64
+MAX_SOURCE_BYTES = 128 * 1024 * 1024
+MAX_ENTRIES = 1_000_000
+AUTO_STOP_REASONS = frozenset({"aborted", "error"})
+EXPLICIT_REASON = "explicit_unfinished_assistant_stop"
+THINKING_REASON = "proven_periodic_reasoning_contamination"
+
+HELP = """NAME
+    qwen-pi-session-sanitize - derive a fail-closed sanitized Pi session
+
+SYNOPSIS
+    qwen-pi-session-sanitize --session PATH --output-root PATH [OPTIONS]
+    qwen-pi-session-sanitize --session PATH --analyze [OPTIONS]
+
+DESCRIPTION
+    Strictly validates a stable Pi JSONL transcript and its active parent chain,
+    then creates a new transcript with structurally invalid control residue
+    removed. The source transcript and active-chat pointer are never modified.
+
+OPTIONS
+    --session PATH
+        Absolute path to an owned, regular, non-symlink Pi JSONL transcript.
+    --output-root PATH
+        Absolute, nonexistent directory in which to publish the derived session.
+    --drop-manifest PATH
+        Explicit authorization for named no-tool assistant stop entries. The
+        manifest must use qwen-pi-session-sanitize-drop-v1 and bind the source
+        SHA-256. No prose classifier or regular expression selects these drops.
+    --drop-manifest-sha256 SHA256
+        Required with --drop-manifest; pins the exact authorization bytes.
+    --thinking-manifest PATH
+        Explicit authorization to remove thinking blocks from named completed
+        assistant tool-call entries while preserving their text, calls, results,
+        IDs, order, and ancestry. Each item binds the exact thinking-block hash.
+    --thinking-manifest-sha256 SHA256
+        Required with --thinking-manifest; pins the exact authorization bytes.
+    --analyze
+        Validate and print the derivation plan without writing anything.
+    -h, --help
+        Show this help text.
+
+OPERATION
+    Assistant error/aborted entries without tool calls are dropped
+    structurally. A user message is dropped as resume control only when its
+    entire content is exactly one text block containing "resume" and later
+    substantive work exists on the active chain. Ordinary assistant stops are
+    retained unless their exact entry IDs are authorized by a pinned drop
+    manifest. Tool calls and results are never dropped, and their ledger is
+    revalidated after derivation. A separately pinned thinking manifest may
+    remove only authenticated thinking blocks from completed tool-call entries.
+    Children of removed entries are reparented to the nearest retained ancestor.
+
+EXAMPLES
+    scripts/qwen-pi-session-sanitize --session /abs/chat.jsonl --analyze
+    scripts/qwen-pi-session-sanitize --session /abs/chat.jsonl \\
+        --drop-manifest /abs/drop.json --drop-manifest-sha256 SHA256 \\
+        --output-root /abs/new-derived-session
+
+FILES
+    OUTPUT_ROOT/session/*.jsonl
+        Create-only derived transcript, mode 0600.
+    OUTPUT_ROOT/manifest.json
+        Source identity, authorization identity, kept/dropped/reparented IDs,
+        and provider-context audit, mode 0600.
+
+PATHS
+    Input and output paths must be absolute and free of symlink traversal. The
+    output root must not exist before publication and is created mode 0700.
+
+SECURITY NOTES
+    The tool performs no model, backend, GPU, snapshot, pointer, or network
+    operation. Explicit drops are authenticated by an exact CLI SHA-256 and the
+    manifest's source digest. Publication is create-only and fsync-backed.
+
+EXIT STATUS
+    0 on valid analysis or publication; 1 on unsafe input or failed validation;
+    2 on invalid command-line usage.
+
+AUTHORS
+    Terrydaktal qwen-r9700-lab contributors.
+"""
+
+
+class SanitizeError(RuntimeError):
+    """Fail-closed transcript sanitation error."""
+
+
+@dataclass(frozen=True)
+class StableFile:
+    path: Path
+    data: bytes
+    stat: os.stat_result
+
+
+@dataclass(frozen=True)
+class Transcript:
+    entries: list[dict[str, Any]]
+    active_indices: list[int]
+    id_to_index: dict[str, int]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_sha256(value: str) -> bool:
+    return len(value) == SHA256_LENGTH and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def json_bytes(value: Any, *, pretty: bool = False) -> bytes:
+    separators = None if pretty else (",", ":")
+    rendered = json.dumps(
+        value,
+        ensure_ascii=False,
+        indent=2 if pretty else None,
+        separators=separators,
+        sort_keys=True,
+    )
+    return f"{rendered}\n".encode()
+
+
+def safe_absolute_path(value: str, *, must_exist: bool) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        raise SanitizeError(f"path is not absolute: {path}")
+    try:
+        resolved = path.resolve(strict=must_exist)
+    except OSError as error:
+        raise SanitizeError(f"cannot resolve path {path}: {error}") from error
+    if resolved != path:
+        raise SanitizeError(f"path traverses a symlink or is not canonical: {path}")
+    return path
+
+
+def read_stable_owned_file(path: Path, *, maximum_bytes: int | None = None) -> StableFile:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise SanitizeError(f"cannot open input {path}: {error}") from error
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
+            raise SanitizeError(f"input is not an owned regular file: {path}")
+        if maximum_bytes is not None and before.st_size > maximum_bytes:
+            raise SanitizeError(f"input exceeds {maximum_bytes} bytes: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    identity_before = (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    )
+    identity_after = (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    )
+    data = b"".join(chunks)
+    if identity_before != identity_after or len(data) != after.st_size:
+        raise SanitizeError(f"input changed while it was read: {path}")
+    current = path.lstat()
+    if stat.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (
+        after.st_dev,
+        after.st_ino,
+    ):
+        raise SanitizeError(f"input path identity changed while it was read: {path}")
+    return StableFile(path=path, data=data, stat=after)
+
+
+def file_identity(source: StableFile) -> dict[str, Any]:
+    metadata = source.stat
+    return {
+        "bytes": len(source.data),
+        "ctime_ns": metadata.st_ctime_ns,
+        "device": metadata.st_dev,
+        "gid": metadata.st_gid,
+        "inode": metadata.st_ino,
+        "mode": f"{stat.S_IMODE(metadata.st_mode):04o}",
+        "mtime_ns": metadata.st_mtime_ns,
+        "path": str(source.path),
+        "sha256": sha256_bytes(source.data),
+        "uid": metadata.st_uid,
+    }
+
+
+def parse_jsonl(data: bytes, source: Path) -> list[dict[str, Any]]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SanitizeError(f"transcript is not UTF-8: {source}: {error}") from error
+    if not text.endswith("\n"):
+        raise SanitizeError(f"transcript has an unterminated final JSONL record: {source}")
+    lines = text.splitlines()
+    if len(lines) > MAX_ENTRIES:
+        raise SanitizeError(f"transcript exceeds {MAX_ENTRIES} entries: {source}")
+    entries: list[dict[str, Any]] = []
+    for line_number, line in enumerate(lines, start=1):
+        if not line:
+            raise SanitizeError(f"blank JSONL line {line_number}: {source}")
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise SanitizeError(f"invalid JSONL line {line_number}: {source}: {error}") from error
+        if not isinstance(entry, dict):
+            raise SanitizeError(f"JSONL line {line_number} is not an object: {source}")
+        entries.append(entry)
+    if not entries or entries[0].get("type") != "session":
+        raise SanitizeError(f"transcript does not begin with a Pi session entry: {source}")
+    session_id = entries[0].get("id")
+    if not isinstance(session_id, str):
+        raise SanitizeError("session header has no valid id")
+    try:
+        uuid.UUID(session_id)
+    except ValueError as error:
+        raise SanitizeError("session header id is not a UUID") from error
+    for index, entry in enumerate(entries[1:], start=2):
+        if entry.get("type") == "session":
+            raise SanitizeError(f"transcript contains a second session header at line {index}")
+        if entry.get("type") != "message":
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+            raise SanitizeError(f"message entry at line {index} has no valid role")
+        content = message.get("content")
+        if not isinstance(content, list) or any(not isinstance(block, dict) for block in content):
+            raise SanitizeError(f"message entry at line {index} has malformed content blocks")
+        if any(not isinstance(block.get("type"), str) for block in content):
+            raise SanitizeError(f"message entry at line {index} has a content block without a type")
+    return entries
+
+
+def content_blocks(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    return [block for block in content if isinstance(block, dict)]
+
+
+def tool_calls(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    return [block for block in content_blocks(entry) if block.get("type") == "toolCall"]
+
+
+def active_chain(entries: list[dict[str, Any]], id_to_index: dict[str, int]) -> list[int]:
+    if len(entries) == 1:
+        return []
+    cursor = len(entries) - 1
+    chain: list[int] = []
+    visited: set[int] = set()
+    while cursor > 0:
+        if cursor in visited:
+            raise SanitizeError("active transcript branch contains a parent cycle")
+        visited.add(cursor)
+        chain.append(cursor)
+        parent_id = entries[cursor].get("parentId")
+        if parent_id is None:
+            break
+        parent_index = id_to_index.get(parent_id)
+        if parent_index is None:
+            raise SanitizeError(f"active branch parent is missing: {parent_id}")
+        cursor = parent_index
+    chain.reverse()
+    return chain
+
+
+def validate_graph(entries: list[dict[str, Any]]) -> tuple[dict[str, int], list[int]]:
+    seen: dict[str, int] = {}
+    for index, entry in enumerate(entries[1:], start=1):
+        entry_id = entry.get("id")
+        if not isinstance(entry_id, str) or not entry_id or entry_id in seen:
+            raise SanitizeError(f"entry {index + 1} has a missing or duplicate id")
+        parent_id = entry.get("parentId")
+        if parent_id is not None and (not isinstance(parent_id, str) or parent_id not in seen):
+            raise SanitizeError(
+                f"entry {entry_id} references a missing or later parent {parent_id}"
+            )
+        seen[entry_id] = index
+    return seen, active_chain(entries, seen)
+
+
+def validate_tool_ledger(
+    entries: list[dict[str, Any]], active_indices: list[int]
+) -> dict[str, Any]:
+    calls: dict[str, tuple[int, str]] = {}
+    results: dict[str, int] = {}
+    active_set = set(active_indices)
+    id_to_index = {
+        candidate["id"]: candidate_index
+        for candidate_index, candidate in enumerate(entries[1:], start=1)
+    }
+    for index, entry in enumerate(entries[1:], start=1):
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        blocks = tool_calls(entry)
+        if role == "assistant":
+            if blocks and message.get("stopReason") in AUTO_STOP_REASONS:
+                raise SanitizeError(
+                    f"assistant entry {entry.get('id')} has tool calls in a provider-filtered "
+                    f"{message.get('stopReason')} response"
+                )
+            for block in blocks:
+                call_id = block.get("id")
+                name = block.get("name")
+                if (
+                    not isinstance(call_id, str)
+                    or not call_id
+                    or not isinstance(name, str)
+                    or not name
+                    or not isinstance(block.get("arguments"), dict)
+                    or call_id in calls
+                ):
+                    raise SanitizeError(
+                        f"assistant entry {entry.get('id')} has an invalid or duplicate tool call"
+                    )
+                calls[call_id] = (index, name)
+        elif blocks:
+            raise SanitizeError(f"non-assistant entry {entry.get('id')} contains a tool call")
+        if role != "toolResult":
+            continue
+        call_id = message.get("toolCallId")
+        tool_name = message.get("toolName")
+        if not isinstance(call_id, str) or call_id not in calls:
+            raise SanitizeError(f"tool result {entry.get('id')} has no preceding tool call")
+        if call_id in results:
+            raise SanitizeError(f"tool call {call_id} has more than one result")
+        call_index, call_name = calls[call_id]
+        if tool_name != call_name:
+            raise SanitizeError(f"tool result {entry.get('id')} has a mismatched tool name")
+        cursor = index
+        ancestors: set[int] = set()
+        while cursor > 0:
+            parent_id = entries[cursor].get("parentId")
+            if parent_id is None:
+                break
+            cursor = id_to_index[parent_id]
+            ancestors.add(cursor)
+        if call_index not in ancestors:
+            raise SanitizeError(
+                f"tool result {entry.get('id')} is not descended from tool call {call_id}"
+            )
+        results[call_id] = index
+    active_calls = {call_id for call_id, (index, _name) in calls.items() if index in active_set}
+    active_results = {call_id for call_id, index in results.items() if index in active_set}
+    if active_calls != active_results:
+        unresolved = sorted(active_calls - active_results)
+        orphaned = sorted(active_results - active_calls)
+        raise SanitizeError(
+            "active tool ledger is incomplete: "
+            f"unresolved_calls={unresolved}, orphaned_results={orphaned}"
+        )
+    return {
+        "active_tool_call_ids": sorted(active_calls),
+        "active_tool_result_ids": sorted(active_results),
+        "all_tool_calls": len(calls),
+        "all_tool_results": len(results),
+    }
+
+
+def parse_transcript(data: bytes, source: Path) -> Transcript:
+    entries = parse_jsonl(data, source)
+    id_to_index, active_indices = validate_graph(entries)
+    validate_tool_ledger(entries, active_indices)
+    return Transcript(entries=entries, active_indices=active_indices, id_to_index=id_to_index)
+
+
+def message_role(entry: dict[str, Any]) -> str | None:
+    message = entry.get("message")
+    return message.get("role") if isinstance(message, dict) else None
+
+
+def exact_resume(entry: dict[str, Any]) -> bool:
+    message = entry.get("message")
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    content = message.get("content")
+    return (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") == "text"
+        and content[0].get("text") == "resume"
+    )
+
+
+def superseded_duplicate_user_control(
+    transcript: Transcript, active_position: int
+) -> bool:
+    active = transcript.active_indices
+    entry = transcript.entries[active[active_position]]
+    message = entry.get("message")
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    content = message.get("content")
+    for later_index in active[active_position + 1 :]:
+        later = transcript.entries[later_index]
+        later_message = later.get("message")
+        if (
+            isinstance(later_message, dict)
+            and later_message.get("role") == "assistant"
+            and later_message.get("stopReason") in AUTO_STOP_REASONS
+            and not tool_calls(later)
+        ):
+            continue
+        return (
+            isinstance(later_message, dict)
+            and later_message.get("role") == "user"
+            and later_message.get("content") == content
+        )
+    return False
+
+
+def is_substantive_later_entry(entry: dict[str, Any]) -> bool:
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return entry.get("type") in {"compaction", "branch_summary"}
+    if message.get("role") == "user":
+        return not exact_resume(entry)
+    if message.get("role") == "toolResult":
+        return True
+    if message.get("role") != "assistant" or message.get("stopReason") in AUTO_STOP_REASONS:
+        return False
+    return bool(content_blocks(entry))
+
+
+def load_drop_authorization(
+    path_value: str | None,
+    expected_digest: str | None,
+    source: StableFile,
+) -> tuple[set[str], dict[str, Any] | None]:
+    if path_value is None and expected_digest is None:
+        return set(), None
+    if path_value is None or expected_digest is None:
+        raise SanitizeError("--drop-manifest and --drop-manifest-sha256 must be supplied together")
+    digest = expected_digest.lower()
+    if not is_sha256(digest):
+        raise SanitizeError("--drop-manifest-sha256 is not a lowercase SHA-256 digest")
+    path = safe_absolute_path(path_value, must_exist=True)
+    authorization = read_stable_owned_file(path, maximum_bytes=1024 * 1024)
+    actual_digest = sha256_bytes(authorization.data)
+    if actual_digest != digest:
+        raise SanitizeError(
+            f"drop manifest digest mismatch: expected {digest}, found {actual_digest}"
+        )
+    try:
+        document = json.loads(authorization.data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SanitizeError(f"drop manifest is not valid UTF-8 JSON: {path}: {error}") from error
+    if not isinstance(document, dict) or document.get("schema") != DROP_SCHEMA:
+        raise SanitizeError(f"drop manifest does not use {DROP_SCHEMA}")
+    if document.get("source_sha256") != sha256_bytes(source.data):
+        raise SanitizeError("drop manifest does not bind the exact source transcript")
+    drops = document.get("drops")
+    if not isinstance(drops, list):
+        raise SanitizeError("drop manifest drops is not a list")
+    entry_ids: set[str] = set()
+    for offset, item in enumerate(drops):
+        if not isinstance(item, dict) or set(item) != {"entry_id", "reason"}:
+            raise SanitizeError(f"drop manifest item {offset} has unexpected fields")
+        entry_id = item.get("entry_id")
+        if (
+            not isinstance(entry_id, str)
+            or not entry_id
+            or item.get("reason") != EXPLICIT_REASON
+            or entry_id in entry_ids
+        ):
+            raise SanitizeError(f"drop manifest item {offset} is invalid or duplicated")
+        entry_ids.add(entry_id)
+    return entry_ids, {
+        "bytes": len(authorization.data),
+        "mode": f"{stat.S_IMODE(authorization.stat.st_mode):04o}",
+        "path": str(path),
+        "sha256": actual_digest,
+    }
+
+
+def load_thinking_authorization(
+    path_value: str | None,
+    expected_digest: str | None,
+    source: StableFile,
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    if path_value is None and expected_digest is None:
+        return {}, None
+    if path_value is None or expected_digest is None:
+        raise SanitizeError(
+            "--thinking-manifest and --thinking-manifest-sha256 must be supplied together"
+        )
+    digest = expected_digest.lower()
+    if not is_sha256(digest):
+        raise SanitizeError("--thinking-manifest-sha256 is not a lowercase SHA-256 digest")
+    path = safe_absolute_path(path_value, must_exist=True)
+    authorization = read_stable_owned_file(path, maximum_bytes=1024 * 1024)
+    actual_digest = sha256_bytes(authorization.data)
+    if actual_digest != digest:
+        raise SanitizeError(
+            f"thinking manifest digest mismatch: expected {digest}, found {actual_digest}"
+        )
+    try:
+        document = json.loads(authorization.data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SanitizeError(
+            f"thinking manifest is not valid UTF-8 JSON: {path}: {error}"
+        ) from error
+    if not isinstance(document, dict) or document.get("schema") != THINKING_SCHEMA:
+        raise SanitizeError(f"thinking manifest does not use {THINKING_SCHEMA}")
+    if document.get("source_sha256") != sha256_bytes(source.data):
+        raise SanitizeError("thinking manifest does not bind the exact source transcript")
+    scrubs = document.get("scrubs")
+    if not isinstance(scrubs, list):
+        raise SanitizeError("thinking manifest scrubs is not a list")
+    authorized: dict[str, str] = {}
+    for offset, item in enumerate(scrubs):
+        if not isinstance(item, dict) or set(item) != {
+            "entry_id",
+            "reason",
+            "thinking_blocks_sha256",
+        }:
+            raise SanitizeError(f"thinking manifest item {offset} has unexpected fields")
+        entry_id = item.get("entry_id")
+        thinking_digest = item.get("thinking_blocks_sha256")
+        if (
+            not isinstance(entry_id, str)
+            or not entry_id
+            or not isinstance(thinking_digest, str)
+            or not is_sha256(thinking_digest)
+            or item.get("reason") != THINKING_REASON
+            or entry_id in authorized
+        ):
+            raise SanitizeError(f"thinking manifest item {offset} is invalid or duplicated")
+        authorized[entry_id] = thinking_digest
+    return authorized, {
+        "bytes": len(authorization.data),
+        "mode": f"{stat.S_IMODE(authorization.stat.st_mode):04o}",
+        "path": str(path),
+        "sha256": actual_digest,
+    }
+
+
+def validate_thinking_scrubs(
+    transcript: Transcript, authorized: dict[str, str]
+) -> dict[str, list[dict[str, Any]]]:
+    active_ids = {transcript.entries[index]["id"] for index in transcript.active_indices}
+    missing = set(authorized) - active_ids
+    if missing:
+        raise SanitizeError(f"thinking scrubs are not on the active branch: {sorted(missing)}")
+    validated: dict[str, list[dict[str, Any]]] = {}
+    for entry_id, expected_digest in authorized.items():
+        entry = transcript.entries[transcript.id_to_index[entry_id]]
+        message = entry.get("message")
+        thinking = [block for block in content_blocks(entry) if block.get("type") == "thinking"]
+        if (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+            or message.get("stopReason") != "toolUse"
+            or not tool_calls(entry)
+            or not thinking
+        ):
+            raise SanitizeError(
+                f"thinking scrub {entry_id} is not a completed assistant tool-call entry"
+            )
+        observed_digest = sha256_bytes(json_bytes(thinking))
+        if observed_digest != expected_digest:
+            raise SanitizeError(
+                f"thinking scrub {entry_id} digest mismatch: expected {expected_digest}, "
+                f"found {observed_digest}"
+            )
+        validated[entry_id] = thinking
+    return validated
+
+
+def select_drops(
+    transcript: Transcript, explicit_ids: set[str]
+) -> tuple[dict[str, str], Counter[str]]:
+    active_ids = {transcript.entries[index]["id"] for index in transcript.active_indices}
+    missing = explicit_ids - active_ids
+    if missing:
+        raise SanitizeError(f"explicit drops are not on the active branch: {sorted(missing)}")
+    selected: dict[str, str] = {}
+    active = transcript.active_indices
+    for position, index in enumerate(active):
+        entry = transcript.entries[index]
+        entry_id = entry["id"]
+        message = entry.get("message")
+        calls = tool_calls(entry)
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            stop_reason = message.get("stopReason")
+            if stop_reason in AUTO_STOP_REASONS and not calls:
+                selected[entry_id] = f"assistant_{stop_reason}_control"
+        if exact_resume(entry) and any(
+            is_substantive_later_entry(transcript.entries[later])
+            for later in active[position + 1 :]
+        ):
+            selected[entry_id] = "superseded_resume_control"
+        elif superseded_duplicate_user_control(transcript, position):
+            selected[entry_id] = "superseded_duplicate_user_control"
+    for entry_id in explicit_ids:
+        entry = transcript.entries[transcript.id_to_index[entry_id]]
+        message = entry.get("message")
+        if (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+            or message.get("stopReason") in AUTO_STOP_REASONS
+            or tool_calls(entry)
+            or message.get("stopReason") not in {"stop", "length"}
+        ):
+            raise SanitizeError(
+                f"explicit drop {entry_id} is not a no-tool assistant stop/length entry"
+            )
+        selected[entry_id] = EXPLICIT_REASON
+    return selected, Counter(selected.values())
+
+
+def transform(
+    transcript: Transcript,
+    selected: dict[str, str],
+    thinking_scrubs: dict[str, list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    output: list[dict[str, Any]] = [transcript.entries[0]]
+    reparents: list[dict[str, Any]] = []
+    scrubbed: list[dict[str, Any]] = []
+    for entry in transcript.entries[1:]:
+        entry_id = entry["id"]
+        if entry_id in selected:
+            continue
+        parent_id = entry.get("parentId")
+        skipped: list[str] = []
+        while parent_id in selected:
+            skipped.append(parent_id)
+            parent = transcript.entries[transcript.id_to_index[parent_id]]
+            parent_id = parent.get("parentId")
+        transformed_entry = entry
+        if entry_id in thinking_scrubs:
+            message = entry["message"]
+            retained_content = [
+                block for block in message["content"] if block.get("type") != "thinking"
+            ]
+            copied_message = dict(message)
+            copied_message["content"] = retained_content
+            transformed_entry = dict(entry)
+            transformed_entry["message"] = copied_message
+            removed = thinking_scrubs[entry_id]
+            scrubbed.append(
+                {
+                    "derived_entry_sha256": sha256_bytes(json_bytes(transformed_entry)),
+                    "entry_id": entry_id,
+                    "removed_block_count": len(removed),
+                    "removed_bytes": sum(len(json_bytes(block)) for block in removed),
+                    "source_entry_sha256": sha256_bytes(json_bytes(entry)),
+                    "thinking_blocks_sha256": sha256_bytes(json_bytes(removed)),
+                    "reason": THINKING_REASON,
+                }
+            )
+        if parent_id != entry.get("parentId"):
+            copied = dict(transformed_entry)
+            copied["parentId"] = parent_id
+            output.append(copied)
+            reparents.append(
+                {
+                    "entry_id": entry_id,
+                    "from_parent_id": entry.get("parentId"),
+                    "through_dropped_entry_ids": skipped,
+                    "to_parent_id": parent_id,
+                }
+            )
+        else:
+            output.append(transformed_entry)
+    return output, reparents, scrubbed
+
+
+def provider_context_record(
+    entries: list[dict[str, Any]], active_indices: list[int]
+) -> dict[str, Any]:
+    active_entries = [entries[index] for index in active_indices]
+    messages = [
+        {"entry_id": entry["id"], "message": entry["message"]}
+        for entry in active_entries
+        if isinstance(entry.get("message"), dict)
+    ]
+    roles = Counter(item["message"].get("role", "<missing>") for item in messages)
+    provider_candidates = [
+        item["message"]
+        for item in messages
+        if not (
+            item["message"].get("role") == "assistant"
+            and item["message"].get("stopReason") in AUTO_STOP_REASONS
+        )
+    ]
+    ledger = validate_tool_ledger(entries, active_indices)
+    return {
+        "active_entry_ids": [entry["id"] for entry in active_entries],
+        "active_leaf_id": active_entries[-1]["id"] if active_entries else None,
+        "message_entry_ids": [item["entry_id"] for item in messages],
+        "message_roles": dict(sorted(roles.items())),
+        "provider_candidate_message_count": len(provider_candidates),
+        "provider_candidate_payload_sha256": sha256_bytes(json_bytes(provider_candidates)),
+        "tool_ledger": ledger,
+    }
+
+
+def build_derivation(
+    source: StableFile,
+    transcript: Transcript,
+    explicit_ids: set[str],
+    authorization: dict[str, Any] | None,
+    thinking_ids: dict[str, str],
+    thinking_authorization: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    selected, reason_counts = select_drops(transcript, explicit_ids)
+    thinking_scrubs = validate_thinking_scrubs(transcript, thinking_ids)
+    if set(selected) & set(thinking_scrubs):
+        raise SanitizeError("an entry cannot be both dropped and thinking-scrubbed")
+    transformed, reparents, scrubbed = transform(transcript, selected, thinking_scrubs)
+    if not selected and not scrubbed:
+        raise SanitizeError("no entries are eligible or authorized for sanitation")
+    transformed_data = b"".join(json_bytes(entry) for entry in transformed)
+    reparsed = parse_transcript(transformed_data, Path("<derived-transcript>"))
+    original_ids = [entry["id"] for entry in transcript.entries[1:]]
+    output_ids = [entry["id"] for entry in transformed[1:]]
+    expected_ids = [entry_id for entry_id in original_ids if entry_id not in selected]
+    if output_ids != expected_ids:
+        raise SanitizeError("derived transcript did not preserve the ordered kept-entry identity")
+    expected_active_ids = [
+        transcript.entries[index]["id"]
+        for index in transcript.active_indices
+        if transcript.entries[index]["id"] not in selected
+    ]
+    if not expected_active_ids or output_ids[-1] != expected_active_ids[-1]:
+        raise SanitizeError(
+            "removal would make a different physical branch the active transcript branch"
+        )
+    source_audit = provider_context_record(transcript.entries, transcript.active_indices)
+    output_audit = provider_context_record(reparsed.entries, reparsed.active_indices)
+    if (
+        source_audit["tool_ledger"]["active_tool_call_ids"]
+        != output_audit["tool_ledger"]["active_tool_call_ids"]
+    ):
+        raise SanitizeError("sanitation changed active tool-call identity")
+    if (
+        source_audit["tool_ledger"]["active_tool_result_ids"]
+        != output_audit["tool_ledger"]["active_tool_result_ids"]
+    ):
+        raise SanitizeError("sanitation changed active tool-result identity")
+    dropped = [
+        {
+            "entry_id": entry_id,
+            "entry_sha256": sha256_bytes(
+                json_bytes(transcript.entries[transcript.id_to_index[entry_id]])
+            ),
+            "reason": selected[entry_id],
+        }
+        for entry_id in original_ids
+        if entry_id in selected
+    ]
+    plan = {
+        "authorization": authorization,
+        "drop_reason_counts": dict(sorted(reason_counts.items())),
+        "dropped_entries": dropped,
+        "kept_entry_ids": output_ids,
+        "original_transcript_unchanged": True,
+        "provider_context_audit": {
+            "derived": output_audit,
+            "source": source_audit,
+            "tool_transactions_preserved_indivisibly": True,
+        },
+        "reparented_entries": reparents,
+        "schema": SCHEMA,
+        "source": file_identity(source),
+        "thinking_authorization": thinking_authorization,
+        "thinking_scrubbed_entries": scrubbed,
+    }
+    return transformed, plan
+
+
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def ensure_new_directory(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        raise SanitizeError(f"output root already exists: {path}")
+    parent = path.parent
+    metadata = parent.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or stat.S_ISLNK(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+    ):
+        raise SanitizeError(f"output parent is not a regular directory: {parent}")
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
+    fsync_directory(parent)
+
+
+def publish_create_only(path: Path, data: bytes, mode: int) -> None:
+    temporary = path.parent / f".{path.name}.tmp-{uuid.uuid4()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, mode)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise SanitizeError(f"short write while publishing {path}")
+            view = view[written:]
+        os.fchmod(descriptor, mode)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    try:
+        os.link(temporary, path, follow_symlinks=False)
+        fsync_directory(path.parent)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    temporary.unlink()
+    fsync_directory(path.parent)
+
+
+def source_is_unchanged(source: StableFile) -> bool:
+    current = read_stable_owned_file(source.path, maximum_bytes=MAX_SOURCE_BYTES)
+    return (
+        current.data == source.data
+        and current.stat.st_dev == source.stat.st_dev
+        and current.stat.st_ino == source.stat.st_ino
+        and current.stat.st_mtime_ns == source.stat.st_mtime_ns
+        and current.stat.st_ctime_ns == source.stat.st_ctime_ns
+    )
+
+
+def execute(arguments: argparse.Namespace) -> dict[str, Any]:
+    source_path = safe_absolute_path(arguments.session, must_exist=True)
+    source = read_stable_owned_file(source_path, maximum_bytes=MAX_SOURCE_BYTES)
+    transcript = parse_transcript(source.data, source.path)
+    explicit_ids, authorization = load_drop_authorization(
+        arguments.drop_manifest, arguments.drop_manifest_sha256, source
+    )
+    thinking_ids, thinking_authorization = load_thinking_authorization(
+        arguments.thinking_manifest, arguments.thinking_manifest_sha256, source
+    )
+    transformed, plan = build_derivation(
+        source,
+        transcript,
+        explicit_ids,
+        authorization,
+        thinking_ids,
+        thinking_authorization,
+    )
+    if arguments.analyze:
+        return {**plan, "publication": "analysis_only"}
+    if arguments.output_root is None:
+        raise SanitizeError("--output-root is required unless --analyze is used")
+    output_root = safe_absolute_path(arguments.output_root, must_exist=False)
+    if not source_is_unchanged(source):
+        raise SanitizeError("source transcript changed while the derivation was planned")
+    ensure_new_directory(output_root)
+    session_directory = output_root / "session"
+    session_directory.mkdir(mode=0o700)
+    session_directory.chmod(0o700)
+    fsync_directory(output_root)
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+    session_id = transcript.entries[0]["id"]
+    output_path = session_directory / f"{timestamp}_{session_id}.jsonl"
+    transcript_data = b"".join(json_bytes(entry) for entry in transformed)
+    publish_create_only(output_path, transcript_data, 0o600)
+    manifest = {
+        **plan,
+        "created_at": datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "derived_session": {
+            "authentication": "immutable_prefix_allow_append_only_jsonl_tail",
+            "bytes": len(transcript_data),
+            "entries": len(transformed),
+            "id": session_id,
+            "mode": "0600",
+            "path": str(output_path),
+            "sha256": sha256_bytes(transcript_data),
+        },
+        "publication": "create_only_transcript_then_manifest",
+    }
+    manifest_path = output_root / "manifest.json"
+    publish_create_only(manifest_path, json_bytes(manifest, pretty=True), 0o600)
+    fsync_directory(output_root)
+    if not source_is_unchanged(source):
+        raise SanitizeError("source transcript changed during publication")
+    if output_path.read_bytes() != transcript_data:
+        raise SanitizeError("published derived transcript failed byte validation")
+    return manifest
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(add_help=False)
+    result.add_argument("--session")
+    result.add_argument("--output-root")
+    result.add_argument("--drop-manifest")
+    result.add_argument("--drop-manifest-sha256")
+    result.add_argument("--thinking-manifest")
+    result.add_argument("--thinking-manifest-sha256")
+    result.add_argument("--analyze", action="store_true")
+    result.add_argument("-h", "--help", action="store_true")
+    return result
+
+
+def main() -> int:
+    arguments = parser().parse_args()
+    if arguments.help:
+        print(HELP, end="")
+        return 0
+    if not arguments.session:
+        print("qwen-pi-session-sanitize: --session is required", file=sys.stderr)
+        return 2
+    try:
+        result = execute(arguments)
+    except (OSError, SanitizeError) as error:
+        print(f"qwen-pi-session-sanitize: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

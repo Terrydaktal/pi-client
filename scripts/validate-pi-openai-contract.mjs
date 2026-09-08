@@ -140,14 +140,18 @@ const mockFetch = async (_input, init) => {
       object: "chat.completion.chunk",
       created: 1,
       model: model.id,
-      choices: [{ index: 0, delta: { role: "assistant", reasoning: "inspect" } }],
+      choices: [
+        { index: 0, delta: { role: "assistant", reasoning: "inspect" }, token_ids: [111] },
+      ],
     },
     {
       id: "offline-1",
       object: "chat.completion.chunk",
       created: 1,
       model: model.id,
-      choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }],
+      choices: [
+        { index: 0, delta: { content: "done" }, finish_reason: "stop", token_ids: [222] },
+      ],
     },
     {
       id: "offline-1",
@@ -169,7 +173,11 @@ const expectations = {
   off: { enable: false, effort: undefined, budget: undefined },
   low: { enable: true, effort: "low", budget: 2048 },
   medium: { enable: true, effort: "medium", budget: 8192 },
-  xhigh: { enable: true, effort: "xhigh", budget: 15360 },
+  xhigh: {
+    enable: true,
+    effort: "xhigh",
+    budget: Math.min(16384, Math.max(0, model.maxTokens - 1024)),
+  },
 };
 const results = {};
 
@@ -184,8 +192,8 @@ for (const [level, expected] of Object.entries(expectations)) {
   if (payload === undefined) {
     throw new Error(`mock fetch was not invoked for ${level}: ${JSON.stringify(result)}`);
   }
-  assert.equal(payload.model, "qwen3.8-27b-frozenlock");
-  assert.equal(payload.max_completion_tokens, 16384);
+  assert.equal(payload.model, model.id);
+  assert.equal(payload.max_completion_tokens, model.maxTokens);
   assert.equal(payload.temperature, 1.0);
   assert.equal(payload.top_p, 0.95);
   assert.equal(payload.top_k, 20);
@@ -200,8 +208,34 @@ for (const [level, expected] of Object.entries(expectations)) {
   const thinking = result.content.find((block) => block.type === "thinking");
   assert.equal(thinking.thinking, "inspect");
   assert.equal(thinking.thinkingSignature, "reasoning");
+  assert.deepEqual(result[Symbol.for("qwen-r9700:raw-completion-token-ids:v1")], [111, 222]);
   results[level] = result;
 }
+
+const mockProviderErrorFetch = async () => {
+  const chunk = {
+    error: {
+      message: "rolling resume prefix differs before the authenticated boundary",
+      type: "GenerationError",
+    },
+  };
+  return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+};
+const providerErrorResult = await streamSimple(model, context, {
+  apiKey: "local",
+  fetch: mockProviderErrorFetch,
+  maxRetries: 0,
+  reasoning: "xhigh",
+}).result();
+assert.equal(providerErrorResult.stopReason, "error");
+assert.match(
+  providerErrorResult.errorMessage,
+  /rolling resume prefix differs before the authenticated boundary/,
+);
+assert.doesNotMatch(providerErrorResult.errorMessage, /without finish_reason/);
 
 const replayContext = {
   ...context,
@@ -231,6 +265,8 @@ process.stdout.write(
       tools: "sent-without-tool_choice",
       streamedReasoningField: "reasoning",
       replayedReasoningField: "reasoning",
+      rawTokenTransport: "ephemeral-symbol",
+      providerSseErrors: "surface-original-cause",
       network: "mock-fetch-only",
     },
     null,
