@@ -52,6 +52,25 @@ def test_unknown_runtime_bytes_fail_closed(tmp_path: Path) -> None:
         api["run"](tmp_path, apply=True)
 
 
+def test_partially_patched_runtime_is_authenticated_before_upgrade(tmp_path: Path) -> None:
+    api = load_api()
+    relative = "node_modules/example/interactive-mode.js"
+    base = b"spinner old\nsummary old\n"
+    patch_type = api["FilePatch"]
+    patches = (
+        patch_type(relative, hashlib.sha256(base).hexdigest(), b"spinner old", b"spinner new"),
+        patch_type(relative, hashlib.sha256(base).hexdigest(), b"summary old", b"summary new"),
+    )
+    api["run"].__globals__["PATCHES"] = patches
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"spinner new\nsummary old\n")
+
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == b"spinner new\nsummary new\n"
+    api["run"](tmp_path, apply=False)
+
+
 def test_real_patch_compacts_at_the_inter_tool_boundary_and_fails_closed() -> None:
     api = load_api()
     patch = api["PATCHES"][0]
@@ -63,3 +82,11 @@ def test_real_patch_compacts_at_the_inter_tool_boundary_and_fails_closed() -> No
     assert b"afterCompactionId === beforeCompactionId" in patch.new
     assert b"did not commit" in patch.new
     assert b"this.sessionManager.buildSessionContext()" in patch.new
+    combined = b"\n".join(item.new for item in api["PATCHES"])
+    assert b"qwen-radiance-compaction-timing-v1" in combined
+    assert b"component.setElapsedMs(timing.elapsedMs)" in combined
+    assert b"Compacted from ${tokenStr} tokens${timing}" in combined
+    assert b"event.result.details?.elapsedMs" in combined
+    assert b"this.activeStatusIndicator === undefined" in combined
+    assert b"this.workingVisible && this.session.isStreaming" in combined
+    assert b"this.showStatusIndicator(new WorkingStatusIndicator" in combined

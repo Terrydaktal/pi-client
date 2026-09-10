@@ -50,3 +50,21 @@ def test_unknown_runtime_bytes_fail_closed(tmp_path: Path) -> None:
 
     with pytest.raises(api["PatchError"], match="differs from both pinned patch states"):
         api["run"](tmp_path, apply=True)
+
+
+def test_upgrade_authenticates_the_previous_usage_patch(tmp_path: Path) -> None:
+    api = load_api()
+    target = configure_fixture(api, tmp_path)
+    from dataclasses import replace
+
+    patch = replace(api["run"].__globals__["PATCHES"][0], previous=b"before\nold-usage\n")
+    api["run"].__globals__["PATCHES"] = (patch,)
+    target.write_bytes(patch.previous)
+    with pytest.raises(api["PatchError"], match="patch is absent"):
+        api["run"](tmp_path, apply=False)
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == patch.new
+    api["run"](tmp_path, apply=False)
+    target.write_bytes(patch.previous + b"unexpected change\n")
+    with pytest.raises(api["PatchError"], match="differs from both pinned patch states"):
+        api["run"](tmp_path, apply=True)

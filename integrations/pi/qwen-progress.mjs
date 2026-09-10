@@ -1,5 +1,9 @@
+import { createSchedulerTelemetry } from "./qwen-radiance-scheduler-telemetry.mjs";
+
 const TICK_MS = 1000;
 const MIN_LIVE_RATE_SECONDS = 0.5;
+const OUTPUT_IDLE_MS = 2000;
+const ROLLING_RATE_MS = 3000;
 const STATUS_KEY = "qwen-output-rate";
 const TARGET_API = "openai-completions";
 const TARGET_PROVIDER = "qwen-r9700";
@@ -64,7 +68,7 @@ function reportedReasoningTokens(update) {
 	return Number.isSafeInteger(reasoning) && reasoning >= 0 ? reasoning : undefined;
 }
 
-export default function qwenProgress(pi) {
+export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry() } = {}) {
 	let timer;
 	let startedAt = 0;
 	let firstDataAt = 0;
@@ -74,36 +78,293 @@ export default function qwenProgress(pi) {
 	let exactReasoningTokens;
 	let firstDataOutputTokens;
 	let finishedAt = 0;
+	let lastOutputAt = 0;
+	let toolsFinishedAt = 0;
+	let argumentsStartedAt = 0;
+	let generatingToolName;
+	const runningTools = new Map();
+	const rateSamples = [];
 	let activeMode;
 	let activeUi;
+	let providerHeadersReceived = false;
+	let schedulerSignature;
+	let schedulerStateSince = 0;
+	let schedulerComputedTokens;
+	let schedulerProgressAt = 0;
+	let schedulerProgressObserved = false;
+	let schedulerRatePauseAt = 0;
+	let excludedSchedulerWaitMs = 0;
+	let firstDataRateAt = 0;
+	let lastOutputRateAt = 0;
 
-	function postFirstRate(now, minimumSeconds = MIN_LIVE_RATE_SECONDS) {
+	function resetSchedulerObservation() {
+		schedulerSignature = undefined;
+		schedulerStateSince = 0;
+		schedulerComputedTokens = undefined;
+		schedulerProgressAt = 0;
+		schedulerProgressObserved = false;
+	}
+
+	function schedulerObservation(now) {
+		let observation;
+		try {
+			observation = scheduler.read?.(Date.now()) ?? { available: false };
+		} catch {
+			observation = { available: false };
+		}
+		if (!observation.available) return observation;
+		const request = observation.request;
+		const signature = request
+			? `${request.state}:${observation.otherRunningChatId ?? ""}`
+			: `absent:${observation.otherRunningChatId ?? ""}`;
+		if (signature !== schedulerSignature) {
+			schedulerSignature = signature;
+			schedulerStateSince = now;
+			schedulerComputedTokens = undefined;
+			schedulerProgressAt = now;
+			schedulerProgressObserved = false;
+		}
+		if (request !== undefined) {
+			if (
+				schedulerComputedTokens !== undefined &&
+				request.computed_tokens > schedulerComputedTokens
+			) {
+				schedulerProgressAt = now;
+				schedulerProgressObserved = true;
+			}
+			if (
+				schedulerComputedTokens === undefined ||
+				request.computed_tokens >= schedulerComputedTokens
+			) {
+				schedulerComputedTokens = request.computed_tokens;
+			}
+		}
+		return {
+			...observation,
+			stateSeconds: Math.max(0, Math.floor((now - schedulerStateSince) / 1000)),
+			progressSeconds: Math.max(0, Math.floor((now - schedulerProgressAt) / 1000)),
+			progressObserved: schedulerProgressObserved,
+		};
+	}
+
+	function otherChat(observation) {
+		return observation.otherRunningChatId
+			? `another chat ${observation.otherRunningChatId.slice(0, 12)}`
+			: "another chat";
+	}
+
+	function rateClock(now) {
+		const currentWait = schedulerRatePauseAt === 0 ? 0 : Math.max(0, now - schedulerRatePauseAt);
+		return now - excludedSchedulerWaitMs - currentWait;
+	}
+
+	function resumeRateClock(now) {
+		if (schedulerRatePauseAt === 0) return;
+		excludedSchedulerWaitMs += Math.max(0, now - schedulerRatePauseAt);
+		schedulerRatePauseAt = 0;
+	}
+
+	function syncRateClock(observation, now) {
+		if (firstDataAt === 0 || !observation.available) return;
+		const request = observation.request;
+		const physicalOtherChat = observation.workerAvailable === true &&
+			observation.activeChat != null && observation.cacheResidency !== "gpu";
+		const waitingForOtherChat = physicalOtherChat || (
+			observation.otherRunningChatId !== undefined && request?.state !== "running"
+		);
+		if (waitingForOtherChat) {
+			schedulerRatePauseAt ||= now;
+			return;
+		}
+		resumeRateClock(now);
+	}
+
+	function promptProgress(observation) {
+		const request = observation.request;
+		if (request.input_tokens <= 0 || request.computed_tokens >= request.input_tokens) return "";
+		if (request.computed_tokens === 0) {
+			if (observation.cacheResidency === "ram") {
+				return " · KV cache parked in RAM; restore follows GPU handover";
+			}
+			return " · cache lookup/reuse pending after GPU admission";
+		}
+		const position = `${request.computed_tokens.toLocaleString("en-US")} / ` +
+			`${request.input_tokens.toLocaleString("en-US")} tok`;
+		return observation.cacheResidency === "ram"
+			? ` · KV state through ${position} parked in RAM`
+			: ` · prompt/KV state through ${position} preserved`;
+	}
+
+	function blockedStatus(observation, beforeFirstToken) {
+		const request = observation.request;
+		if (request?.state === "paused") {
+				return {
+					phase: beforeFirstToken ? "request paused" : "generation paused",
+					detail: `${otherChat(observation)} has the GPU · paused ${observation.stateSeconds}s` +
+						promptProgress(observation),
+			};
+		}
+		if (request?.state === "queued") {
+			return {
+				phase: "queued for GPU",
+					detail: observation.otherRunningChatId
+						? `${otherChat(observation)} has the GPU · queued ${observation.stateSeconds}s` +
+							promptProgress(observation)
+						: `waiting for scheduler/cache admission ${observation.stateSeconds}s` +
+							promptProgress(observation),
+			};
+		}
+		return undefined;
+	}
+
+	function firstTokenStatus(observation) {
+		const blocked = blockedStatus(observation, true);
+		if (blocked) return `${blocked.phase} · ${blocked.detail}`;
+		if (!observation.available) {
+			return providerHeadersReceived
+				? observation.configured === false
+					? "backend response open · waiting for provider stream"
+					: "scheduler telemetry unavailable · backend wait unknown"
+				: undefined;
+		}
+		const request = observation.request;
+		if (request?.state === "running") {
+			if (request.computed_tokens < request.input_tokens) {
+				if (request.computed_tokens === 0) {
+					return "GPU active · checking/restoring reusable KV cache; prompt reuse pending";
+				}
+				return `GPU active · prompt/KV state (restored or prefilled) ` +
+					`${request.computed_tokens.toLocaleString("en-US")} / ` +
+					`${request.input_tokens.toLocaleString("en-US")} tok`;
+			}
+			return "GPU active · prompt ready; generating first token";
+		}
+		if (observation.otherRunningChatId) {
+			return `scheduler admission pending · ${otherChat(observation)} has the GPU`;
+		}
+		return providerHeadersReceived ? "backend response open · scheduler admission pending" : undefined;
+	}
+
+	function idleStatus(observation, idleSeconds) {
+		const blocked = blockedStatus(observation, false);
+		if (blocked) return blocked;
+		const subject = argumentsStartedAt !== 0
+			? `${generatingToolName ?? "tool"} arguments`
+			: "model output";
+		if (!observation.available) {
+			if (observation.configured !== false) {
+				return {
+					phase: "scheduler telemetry unavailable",
+					detail: `backend wait unknown while awaiting ${subject} · ` +
+						`client stream unchanged ${idleSeconds}s`,
+				};
+			}
+			return {
+				phase: `waiting for ${subject}`,
+				detail: `provider stream unchanged ${idleSeconds}s · scheduler telemetry not configured`,
+			};
+		}
+		const request = observation.request;
+		if (request?.state === "running") {
+			if (request.computed_tokens < request.input_tokens) {
+				return {
+					phase: "GPU active",
+					detail: request.computed_tokens === 0
+						? "checking/restoring reusable KV cache; prompt reuse pending"
+						: `prompt/KV state (restored or prefilled) ` +
+							`${request.computed_tokens.toLocaleString("en-US")} / ` +
+							`${request.input_tokens.toLocaleString("en-US")} tok`,
+				};
+			}
+			if (observation.progressObserved && observation.progressSeconds <= 1) {
+				return {
+					phase: "GPU active",
+					detail: `backend token count advancing · next ${subject} stream update pending ` +
+						`(${idleSeconds}s since client update)`,
+				};
+			}
+			return {
+				phase: "GPU active",
+				detail: `backend token count observed unchanged ${observation.progressSeconds}s · ` +
+					`client stream unchanged ${idleSeconds}s`,
+			};
+		}
+		return {
+			phase: `waiting for ${subject}`,
+			detail: observation.otherRunningChatId
+				? `this request is no longer scheduled · ${otherChat(observation)} has the GPU · ` +
+					`client completion pending ${idleSeconds}s`
+				: `this request is no longer scheduled · client completion pending ${idleSeconds}s`,
+		};
+	}
+
+	function postFirstRate(minimumSeconds = MIN_LIVE_RATE_SECONDS) {
 		if (
 			firstDataAt === 0 ||
 			exactOutputTokens === undefined ||
 			firstDataOutputTokens === undefined ||
-			exactOutputTokens <= firstDataOutputTokens
+			exactOutputTokens <= firstDataOutputTokens ||
+			lastOutputRateAt === 0
 		) {
 			return undefined;
 		}
-		const elapsedSeconds = (Math.max(now, firstDataAt) - firstDataAt) / 1000;
+		const elapsedSeconds = (lastOutputRateAt - firstDataRateAt) / 1000;
 		if (elapsedSeconds <= 0 || elapsedSeconds < minimumSeconds) return undefined;
 		return (exactOutputTokens - firstDataOutputTokens) / elapsedSeconds;
 	}
 
-	function publishFinalRate() {
-		if (activeMode !== "tui" || firstDataAt === 0 || exactOutputTokens === undefined) return;
-		const rate = postFirstRate(finishedAt || monotonicNow(), 0);
-		const rateText = rate === undefined ? "short response" : `${rate.toFixed(1)} tok/s post-first`;
-		const firstData = formatFirstData(firstDataAt - startedAt);
-		const reasoning =
-			exactReasoningTokens === undefined
-				? ""
-				: ` \u2022 ${exactReasoningTokens.toLocaleString("en-US")} reasoning tok`;
-		activeUi.setStatus?.(
-			STATUS_KEY,
-			`Qwen ${rateText} \u2022 ${exactOutputTokens.toLocaleString("en-US")} output tok${reasoning} \u2022 first data ${firstData}`,
-		);
+	function trimRateSamples(cutoff) {
+		// Retain one count at/before the window boundary for interpolation.
+		let discard = 0;
+		while (discard + 1 < rateSamples.length && rateSamples[discard + 1].at <= cutoff) discard++;
+		if (discard) rateSamples.splice(0, discard);
+	}
+
+	function recordRateSample(at, tokens) {
+		const previous = rateSamples.at(-1);
+		if (previous?.at === at) previous.tokens = tokens;
+		else rateSamples.push({ at, tokens });
+		trimRateSamples(at - ROLLING_RATE_MS);
+	}
+
+	function rollingRate(now) {
+		if (firstDataAt === 0 || exactOutputTokens === undefined || rateSamples.length === 0) return undefined;
+		const activeNow = rateClock(now);
+		const start = Math.max(firstDataRateAt, activeNow - ROLLING_RATE_MS);
+		const seconds = (activeNow - start) / 1000;
+		if (seconds < MIN_LIVE_RATE_SECONDS) return undefined;
+		trimRateSamples(start);
+		const [before, after] = rateSamples;
+		let tokensAtStart = before.tokens;
+		if (after && before.at < start) {
+			// Sparse counters only locate output between two reports. Interpolate
+			// the boundary instead of assigning a whole delayed batch to this window.
+			tokensAtStart += (after.tokens - before.tokens) * (start - before.at) / (after.at - before.at);
+		}
+		return Math.max(0, exactOutputTokens - tokensAtStart) / seconds;
+	}
+
+	function observeOutput(outputTokens, reasoningTokens, hasDelta = false, now = monotonicNow()) {
+		const advanced = outputTokens !== undefined && outputTokens > (exactOutputTokens ?? 0);
+		const reasoningAdvanced = reasoningTokens !== undefined && reasoningTokens > (exactReasoningTokens ?? 0);
+		if (outputTokens !== undefined && (exactOutputTokens === undefined || outputTokens >= exactOutputTokens)) {
+			exactOutputTokens = outputTokens;
+		}
+		if (reasoningTokens !== undefined && (exactReasoningTokens === undefined || reasoningTokens >= exactReasoningTokens)) {
+			exactReasoningTokens = reasoningTokens;
+		}
+		// A late reasoning breakdown of an unchanged total is accounting, not
+		// evidence of more output. Use it only while total usage is unavailable.
+		const active = advanced || hasDelta || (exactOutputTokens === undefined && reasoningAdvanced);
+		if (active) {
+			// Streamed output proves that this chat is running even if the shared
+			// scheduler sample has not yet published the hand-back transition.
+			resumeRateClock(now);
+			lastOutputAt = now;
+			if (firstDataAt !== 0) lastOutputRateAt = rateClock(now);
+		}
+		if (advanced && firstDataAt !== 0) recordRateSample(rateClock(now), exactOutputTokens);
+		return active;
 	}
 
 	function stopTimer() {
@@ -118,21 +379,45 @@ export default function qwenProgress(pi) {
 
 		const now = monotonicNow();
 		const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+		if (runningTools.size > 0) {
+			const tools = [...runningTools.values()];
+			const descriptions = tools.slice(0, 3).map((tool) =>
+				`${tool.name === "edit" ? "applying edit" : `running ${tool.name}`} ` +
+				`${Math.max(0, Math.floor((now - tool.startedAt) / 1000))}s`);
+			if (tools.length > 3) descriptions.push(`+${tools.length - 3} more`);
+			activeUi.setWorkingMessage(`Qwen ${descriptions.join(", ")} \u2022 model output ended`);
+			return;
+		}
+		if (finishedAt !== 0) {
+			const waitingSince = toolsFinishedAt || finishedAt;
+			activeUi.setWorkingMessage(`Qwen ${toolsFinishedAt ? "tools finished" : "model response ended"} ` +
+				`\u2022 waiting for next step ${Math.max(0, Math.floor((now - waitingSince) / 1000))}s`);
+			return;
+		}
+		const schedulerState = schedulerObservation(now);
+		syncRateClock(schedulerState, now);
 		if (firstDataAt !== 0) {
 			const firstData = formatFirstData(firstDataAt - startedAt);
-			const rate = postFirstRate(now);
+			const idle = now - lastOutputAt >= OUTPUT_IDLE_MS;
+			const rate = postFirstRate();
+			const recentRate = rollingRate(now);
 			const reasoning =
-				exactReasoningTokens === undefined
-					? ""
-					: ` (${exactReasoningTokens.toLocaleString("en-US")} reasoning)`;
+				exactReasoningTokens > 0
+					? ` (${exactReasoningTokens.toLocaleString("en-US")} reasoning)`
+					: "";
 			const output =
 				exactOutputTokens === undefined
 					? "exact tokens pending"
 					: `${exactOutputTokens.toLocaleString("en-US")} tok${reasoning}`;
-			const rateText =
-				rate === undefined ? "measuring exact post-first t/s" : `${rate.toFixed(1)} tok/s post-first`;
+			const blocked = blockedStatus(schedulerState, false);
+			const idleSeconds = Math.floor((now - lastOutputAt) / 1000);
+			const waiting = blocked ?? (idle ? idleStatus(schedulerState, idleSeconds) : undefined);
+			const rateText = waiting?.detail ??
+				(rate === undefined || recentRate === undefined
+					? "measuring t/s"
+					: `${recentRate.toFixed(1)} t/s, ${rate.toFixed(1)} t/s avg`);
 			activeUi.setWorkingMessage(
-				`Qwen ${phase}: ${output} \u2022 ${rateText} ` +
+				`Qwen ${waiting?.phase ?? phase}: ${output} \u2022 ${rateText} ` +
 					`\u2022 first data ${firstData} \u2022 ${elapsedSeconds}s`,
 			);
 			return;
@@ -140,11 +425,18 @@ export default function qwenProgress(pi) {
 
 		const formattedContext = formatContextTokens(contextTokens);
 		const context = formattedContext === undefined ? "" : ` (~${formattedContext} ctx)`;
-		activeUi.setWorkingMessage(`Qwen ${phase}${context} \u2022 ${elapsedSeconds}s`);
+		const schedulerPhase = firstTokenStatus(schedulerState);
+		activeUi.setWorkingMessage(`Qwen ${schedulerPhase ?? phase}${context} \u2022 ${elapsedSeconds}s`);
 	}
 
 	function begin(ctx) {
 		stopTimer();
+		runningTools.clear();
+		rateSamples.length = 0;
+		schedulerRatePauseAt = 0;
+		excludedSchedulerWaitMs = 0;
+		firstDataRateAt = 0;
+		lastOutputRateAt = 0;
 		const mode = ctx.mode;
 		if (mode !== "tui") {
 			startedAt = 0;
@@ -157,12 +449,19 @@ export default function qwenProgress(pi) {
 		// timer or late lifecycle event must never dereference a stale ctx proxy.
 		activeMode = mode;
 		activeUi = ctx.ui;
+		scheduler.bind?.(ctx);
 		startedAt = monotonicNow();
 		firstDataAt = 0;
 		exactOutputTokens = undefined;
 		exactReasoningTokens = undefined;
 		firstDataOutputTokens = undefined;
 		finishedAt = 0;
+		lastOutputAt = 0;
+		providerHeadersReceived = false;
+		resetSchedulerObservation();
+		toolsFinishedAt = 0;
+		argumentsStartedAt = 0;
+		generatingToolName = undefined;
 		phase = "preparing request";
 		contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
 		activeUi.setStatus?.(STATUS_KEY, undefined);
@@ -173,12 +472,30 @@ export default function qwenProgress(pi) {
 
 	function finish() {
 		stopTimer();
+		runningTools.clear();
+		rateSamples.length = 0;
+		schedulerRatePauseAt = 0;
+		excludedSchedulerWaitMs = 0;
+		firstDataRateAt = 0;
+		lastOutputRateAt = 0;
+		scheduler.clear?.();
+		resetSchedulerObservation();
 		if (activeMode === "tui") activeUi?.setWorkingMessage();
 		startedAt = 0;
 		activeMode = undefined;
 		activeUi = undefined;
 	}
 
+	// Clear the last-response footer left by an earlier extension version and
+	// register this Pi window with the singleton scheduler telemetry stream.
+	pi.on("session_start", (_event, ctx) => {
+		ctx.ui?.setStatus?.(STATUS_KEY, undefined);
+		scheduler.start?.(ctx);
+	});
+	pi.on("session_switch", (_event, ctx) => {
+		ctx.ui?.setStatus?.(STATUS_KEY, undefined);
+		scheduler.start?.(ctx);
+	});
 	pi.on("agent_start", (_event, ctx) => begin(ctx));
 
 	pi.on("before_provider_request", (event, ctx) => {
@@ -197,25 +514,45 @@ export default function qwenProgress(pi) {
 
 	pi.on("after_provider_response", () => {
 		if (startedAt === 0) return;
-		// OpenAI streaming response headers can arrive before vLLM has finished
-		// prefill, so do not imply that the first model token already exists.
-		phase = "KV lookup/prefill (accepted)";
+		providerHeadersReceived = true;
+		phase = "backend response open; locating scheduler state";
 		render();
 	});
 
 	pi.on("message_update", (event) => {
-		if (startedAt === 0) return;
+		if (startedAt === 0 || finishedAt !== 0) return;
 		const update = event.assistantMessageEvent;
+		const now = monotonicNow();
+		syncRateClock(schedulerObservation(now), now);
 		const outputTokens = reportedOutputTokens(update);
 		const reasoningTokens = reportedReasoningTokens(update);
-		if (outputTokens !== undefined && (exactOutputTokens === undefined || outputTokens >= exactOutputTokens)) {
-			exactOutputTokens = outputTokens;
+		const terminal = update.type === "done" || update.type === "error";
+		const hasDelta = ["thinking_delta", "text_delta", "toolcall_delta"].includes(update.type) &&
+			typeof update.delta === "string" && update.delta.length > 0;
+		const advanced = observeOutput(outputTokens, reasoningTokens, hasDelta, now);
+		// Usage can advance before the adapter releases buffered tool-call text.
+		// Duplicate counters, empty deltas and lifecycle events are not new output.
+		if (firstDataAt === 0 && advanced && !terminal) {
+			firstDataAt = lastOutputAt;
+			firstDataOutputTokens = exactOutputTokens ?? 0;
+			firstDataRateAt = rateClock(firstDataAt);
+			lastOutputRateAt = firstDataRateAt;
+			recordRateSample(firstDataRateAt, firstDataOutputTokens);
+			if (argumentsStartedAt === 0) phase = "generating (buffered output)";
 		}
-		if (
-			reasoningTokens !== undefined &&
-			(exactReasoningTokens === undefined || reasoningTokens >= exactReasoningTokens)
-		) {
-			exactReasoningTokens = reasoningTokens;
+		if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
+			// Read only the tool name at the event's index, never its arguments.
+			if (update.type === "toolcall_start") {
+				argumentsStartedAt = monotonicNow();
+				generatingToolName = undefined;
+			}
+			const block = update.partial?.content?.[update.contentIndex];
+			const name = block?.type === "toolCall" ? block.name : undefined;
+			if (typeof name === "string" && /^[\w.-]{1,80}$/.test(name)) generatingToolName = name;
+			argumentsStartedAt ||= monotonicNow();
+			phase = `generating ${generatingToolName ?? "tool"} arguments`;
+			render();
+			return;
 		}
 		// Pi's patched OpenAI adapter forwards continuous usage chunks even when
 		// the provider is buffering an incomplete structured tool call. They carry
@@ -227,27 +564,15 @@ export default function qwenProgress(pi) {
 		}
 		if (update.type === "done" || update.type === "error") {
 			finishedAt = monotonicNow();
-			publishFinalRate();
+			render();
 			return;
 		}
-		if (
-			update.type !== "thinking_delta" &&
-			update.type !== "text_delta" &&
-			update.type !== "toolcall_delta"
-		) {
-			return;
+		if (update.type !== "thinking_delta" && update.type !== "text_delta") return;
+		if (hasDelta) {
+			argumentsStartedAt = 0;
+			generatingToolName = undefined;
+			phase = update.type === "thinking_delta" ? "reasoning" : "answer";
 		}
-
-		if (firstDataAt === 0) {
-			firstDataAt = monotonicNow();
-			firstDataOutputTokens = exactOutputTokens ?? 0;
-		}
-		phase =
-			update.type === "thinking_delta"
-				? "reasoning"
-				: update.type === "toolcall_delta"
-					? "tool call"
-					: "answer";
 		render();
 	});
 
@@ -255,26 +580,32 @@ export default function qwenProgress(pi) {
 		if (startedAt === 0 || event.message?.role !== "assistant") return;
 		const outputTokens = event.message?.usage?.output;
 		const reasoningTokens = event.message?.usage?.reasoning;
-		if (
-			Number.isSafeInteger(outputTokens) &&
-			outputTokens >= 0 &&
-			(exactOutputTokens === undefined || outputTokens >= exactOutputTokens)
-		) {
-			exactOutputTokens = outputTokens;
-		}
-		if (
-			Number.isSafeInteger(reasoningTokens) &&
-			reasoningTokens >= 0 &&
-			(exactReasoningTokens === undefined || reasoningTokens >= exactReasoningTokens)
-		) {
-			exactReasoningTokens = reasoningTokens;
-		}
-		finishedAt = monotonicNow();
-		publishFinalRate();
+		observeOutput(Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? outputTokens : undefined,
+			Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 ? reasoningTokens : undefined);
+		finishedAt ||= monotonicNow();
+		render();
+	});
+
+	pi.on("tool_execution_start", (event) => {
+		if (startedAt === 0) return;
+		// Track only tool identity and duration, never its arguments or output.
+		const name = typeof event.toolName === "string" && /^[\w.-]{1,80}$/.test(event.toolName) ? event.toolName : "tool";
+		runningTools.set(event.toolCallId, { name, startedAt: monotonicNow() });
+		toolsFinishedAt = 0;
+		render();
+	});
+
+	pi.on("tool_execution_end", (event) => {
+		if (startedAt === 0 || !runningTools.delete(event.toolCallId)) return;
+		if (runningTools.size === 0) toolsFinishedAt = monotonicNow();
+		render();
 	});
 
 	pi.on("turn_end", () => finish());
 	pi.on("agent_end", () => finish());
 	pi.on("agent_settled", () => finish());
-	pi.on("session_shutdown", () => finish());
+	pi.on("session_shutdown", () => {
+		finish();
+		scheduler.stop?.();
+	});
 }

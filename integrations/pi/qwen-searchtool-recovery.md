@@ -1,16 +1,20 @@
 # Radiance chat automatic continuation
 
-Enabled by `scripts/pi-remote-qwen-radiance` when launched from the physical
-directories:
+`scripts/pi-remote-qwen-radiance` enables recovery from omitted tool announcements
+for every chat using its Radiance model, regardless of session ID or working
+directory. The earlier, broader repair of malformed structured output and
+reasoning-only stops remains enabled for these sessions:
+
 - `/home/example/projects/recovery-5` (session `01940001-0000-7000-8000-000000000001`)
 - `/home/example/projects/recovery-3` (session `01940003-0000-7000-8000-000000000003` or `01940002-0000-7000-8000-000000000002`)
 - `/home/example/projects/recovery-4` (session `01940004-0000-7000-8000-000000000004`)
 
-The extension independently requires that each directory matches in both Pi's
-context and session header, with the Qwen OpenAI-compatible provider and the
-corresponding authorized session ID. Other sessions and working directories are
-unaffected. The change takes effect on the next launch of that session with this
-launcher; it does not patch an already-running Pi.
+That broader repair independently requires the listed directory to match Pi's
+context and session header, with the corresponding session ID. Ordinary
+announcement recovery instead checks the Radiance model and Qwen provider/API.
+Restart Pi through the Radiance launcher to enable this in previously excluded
+projects. An existing Pi window that already loaded this extension can use
+`/reload` while idle.
 
 The launcher explicitly loads `qwen-searchtool-recovery.mjs` because its
 `--no-extensions` flag disables normal discovery. The dependency is checked
@@ -19,9 +23,22 @@ and snapshot ABI are unchanged. No old transcript or snapshot was edited.
 
 ## Behaviour
 
-- Recognized structured-output failures, short unquoted action announcements,
-  and reasoning-only stops get a queued automatic continuation, up to twice per
-  real user message. The model creates the new call; no arguments are fabricated.
+- A normal provider stop ending with a colon or a short action announcement,
+  without a tool call, gets a queued internal continuation after `agent_end`. A colon in a
+  streaming response is never a trigger. The final response is checked again at
+  the end of the run, so a later tool step or completed answer cancels the pending
+  recovery.
+- A trailing colon is sufficient, including `Results:` and trailing whitespace.
+  It does not need an action verb, a particular wording, or a short paragraph;
+  this rule also applies inside unfinished code and quotations. Without a final
+  colon, explicit announcements ending with a full stop still use the wording
+  heuristic. That fallback handles balanced inline commands and Markdown emphasis
+  but excludes quotations, fenced/indented code, headings, conditional promises,
+  questions and permission requests.
+- Recovery is bounded to two continuations per real user message. The model
+  creates the complete call; no command or tool arguments are fabricated.
+- The previously enabled structured-output and reasoning-only recovery follows
+  the same bound within its existing session scope.
 - Earlier text/reasoning stays in history. Failed partial tool entries cannot
   dispatch. The extension avoids Pi's older error-retry path, which removes the
   failed message. It does not hide the original failure or restart successful
@@ -31,16 +48,21 @@ and snapshot ABI are unchanged. No old transcript or snapshot was edited.
   new call IDs. Semantically equivalent commands with different arguments cannot
   be universally identified by this check. Recovery instructions also explicitly
   tell the model to use existing results and respect pending approval.
-- Cancellation and queued/steered user input take precedence. Ordinary answers,
-  quoted/fenced examples, conditional promises and approval questions do not
-  trigger the short-announcement heuristic. It is a heuristic, not proof of
-  intent or of the cause of the original stop.
+- Cancellation and queued/steered user input take precedence. A colon requests
+  continuation, never grants user approval. Recovery still tells the model to
+  respect pending approval and give a final answer if the task is already complete.
+  The colon rule is a chosen recovery policy, not proof of the original stop's cause.
 - Context/token limits, ordinary transport errors, and tool execution errors
   retain their existing handling; this extension does not blindly retry them.
-- The hidden continuation message is a normal durable Pi custom-message entry.
-  It carries a reason and attempt number. Reload restores its budget from the
-  session branch, preventing unlimited retries through reload. After two failures,
-  a visible warning ends recovery rather than spinning indefinitely.
+- The continuation uses Pi's `sendMessage` with `display: false`, rather than
+  `sendUserMessage`. No visible or persisted user `go ahead` entry is created.
+  There is still a small durable **extension** entry containing the instruction,
+  reason and attempt number. Reload restores its budget from these entries, and
+  the stable appended context avoids removing a temporary instruction from the
+  middle of a cached prefix on the next tool turn. It is hidden from the normal
+  chat UI, not erased from diagnostics.
+- Recovery uses a temporary working message; it does not pin a footer status.
+  After two attempts a warning reports that recovery stopped.
 
 This is a client continuation mechanism, distinct from the isolated parser and
 generation-grammar candidates in `experiments/radiance-public`. It does not
@@ -54,14 +76,12 @@ shellcheck scripts/pi-remote-qwen-radiance
 shfmt -d scripts/pi-remote-qwen-radiance
 ```
 
-28 tests passed with no skips on the installed Pi 0.84.2 runtime. Three actual
-Pi scheduling tests used a fully in-memory provider and a number-lookup tool:
-protocol failure, a dangling action announcement, and reasoning with no final
-outcome. Each continued automatically to a final answer, retained the earlier
-output, and blocked the duplicate completed lookup. Dedicated unit tests verify
-that searchtool, money, and moneychat chats each receive task-specific
-instructions and status updates, while mismatched paths/sessions are rejected.
-No network request, GPU generation, real search or user-session action was executed by those tests.
-
-The local launcher dry run also passed from searchtool, money, and moneychat directories.
-This is not a claim that a new real generation has already been observed.
+Tests exercise actual Pi 0.84.2 scheduling with a synthetic provider and number
+lookup tool, including a new Radiance session outside the older scope, inline
+commands, shorthand announcements, bare trailing colons, and repeated failure that exhausts the
+budget. They verify earlier output survives, completed tool calls do not execute
+twice, the provider prefix remains intact, and only the genuine user's prompt
+is saved with role `user`. Saved-history checks read only transcripts created by
+the tests. No network request, GPU generation, real search or private user-session
+action is executed by these tests. A launcher dry run from a temporary project
+also verifies that recovery is enabled outside the older directory list.

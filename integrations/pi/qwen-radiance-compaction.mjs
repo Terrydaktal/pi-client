@@ -4,12 +4,18 @@ import { lstat, mkdir, open, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { withRadianceChat } from "./qwen-radiance-cache.mjs";
+import {
+  flushRadianceSnapshotTail,
+  radianceIdentityPath,
+  withRadianceChat,
+} from "./qwen-radiance-cache.mjs";
+import { appendCompactionTiming, startCompactionProgress, getCompactionProgress, clearCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
 
 // This is a Pi-only adapter. It does not change the serving/snapshot ABI, model
 // sampling in ordinary turns, or the old fixed-slot compaction implementation.
 export const CONTRACT = "radiance-prefix-compaction-v1";
 export const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
+export const CHECKPOINT_MAX_TOKENS = 12288;
 const CAPTURE = "RADIANCE_COMPACTION_CAPTURE_BEFORE_NETWORK";
 const OPEN = "<|im_start|>assistant\n<think>\n";
 const CLOSED = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -17,6 +23,8 @@ const HEADINGS = ["Goal", "Current Authoritative State", "Constraints & Invarian
   "Measurements & Evidence", "Key Decisions", "Rejected / Failed Approaches",
   "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
 const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const receiptDirectory = () => join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "radiance-compaction-receipts");
+const progressReceiptKey = (sessionFile) => `${hash({ sessionFile: radianceIdentityPath(sessionFile) })}.progress`;
 
 function headingKey(text) {
   return text.replace(/\s+#+\s*$/, "").replace(/[*_`]/g, "").replace(/:\s*$/, "")
@@ -66,6 +74,7 @@ export function normalizeSummaryHeadings(summary) {
   for (const heading of HEADINGS) {
     if (!seen.has(heading)) throw new Error(`checkpoint is missing required section: ${heading}`);
   }
+  if (fence) throw new Error("checkpoint ends inside a code fence");
   return normalized;
 }
 
@@ -89,6 +98,21 @@ export function assertTokens(tokens) {
   return tokens;
 }
 
+export function checkpointOutputBudget({ promptTokens, contextWindow, modelMaxTokens, reserveTokens }) {
+  for (const [name, value] of Object.entries({ promptTokens, contextWindow, modelMaxTokens, reserveTokens })) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid checkpoint token budget: ${name}`);
+  }
+  if (reserveTokens < 4096) throw new Error("compaction reserve must allow at least 2048 summary tokens plus 2048 instruction tokens");
+  const available = contextWindow - promptTokens;
+  if (available < 2048) {
+    throw new Error(`checkpoint has only ${Math.max(0, available)} tokens of context remaining; at least 2048 required; original transcript retained`);
+  }
+  if (modelMaxTokens < 2048) throw new Error("model output limit must allow at least 2048 checkpoint tokens");
+  // Keep the short prose target, but let a verbose checkpoint finish. The actual
+  // rendered prompt can be larger than Pi's estimate at the compaction trigger.
+  return Math.min(CHECKPOINT_MAX_TOKENS, modelMaxTokens, reserveTokens - 2048, available);
+}
+
 export function closeSummaryThinking(history, continuation, openHeader, closedHeader, capacity, maxTokens) {
   for (const tokens of [history, continuation, openHeader, closedHeader]) assertTokens(tokens);
   const mismatch = history.findIndex((token, i) => token !== continuation[i]);
@@ -106,12 +130,14 @@ export function closeSummaryThinking(history, continuation, openHeader, closedHe
 
 export function validateSummary(text, finishReason, marker) {
   if (finishReason !== "stop") throw new Error(`incomplete checkpoint (finish_reason=${finishReason ?? "missing"})`);
-  const trimmed = text.trim();
-  const markerLines = trimmed.split("\n").filter((line) => line.trim() === marker);
-  if (trimmed.split("\n").at(-1) !== marker || markerLines.length !== 1) {
+  const lines = text.trim().split("\n");
+  // Qwen sometimes makes the final marker a Markdown bullet. Remove only that
+  // wrapper, never invent a marker or accept inline prose as a terminator.
+  const isMarker = (line) => line.trim().replace(/^[-*+]\s+/, "") === marker;
+  if (!isMarker(lines.at(-1)) || lines.filter(isMarker).length !== 1) {
     throw new Error("checkpoint completion marker missing or duplicated");
   }
-  const summary = trimmed.slice(0, -marker.length).trim();
+  const summary = lines.slice(0, -1).join("\n").trim();
   if (/<\/?(?:think|tool_call|tool_response)>|<\|im_/.test(summary)) throw new Error("checkpoint contains reasoning/tool protocol output");
   return normalizeSummaryHeadings(summary);
 }
@@ -251,7 +277,7 @@ export function compactionRetryIdentities(branchEntries, sourceIdentity) {
 }
 
 export async function compactFromPayload({ payload, preparation, policy, customInstructions, model, headers,
-  signal, receiptDirectory, sourceIdentity, retryIdentities = [], progress = () => {}, fetcher = fetch }) {
+  signal, receiptDirectory, sourceIdentity, retryIdentities = [], progress = () => {}, diagnostics = () => undefined, fetcher = fetch }) {
   const started = performance.now();
   signal?.throwIfAborted();
   const keyFor = (identity) => compactionReceiptKey({ payload, preparation, policy, customInstructions, model, sourceIdentity: identity });
@@ -265,7 +291,11 @@ export async function compactFromPayload({ payload, preparation, policy, customI
       if (identity.sessionFile !== sourceIdentity.sessionFile) throw new Error("cross-session compaction recovery refused");
       const candidateKey = keyFor(identity);
       const prior = await readReceipt(receiptDirectory, candidateKey);
-      if (prior) return { ...prior, details: { ...prior.details, receiptReused: true } };
+      if (prior) {
+        progress({ phase: "validate", reusedCheckpoint: true, inputTokens: prior.usage.input + prior.usage.cacheRead,
+          outputTokens: prior.usage.output, cacheRead: prior.usage.cacheRead });
+        return { ...prior, details: { ...prior.details, receiptReused: true } };
+      }
       const failed = await readPrivateJson(receiptDirectory, `${candidateKey}.failed`);
       if (!failed) continue;
       if (failed.contract !== CONTRACT || failed.marker !== marker || hash(failed.sourceIdentity) !== hash(identity)) {
@@ -284,23 +314,24 @@ export async function compactFromPayload({ payload, preparation, policy, customI
     chat_template_kwargs: payload.chat_template_kwargs, add_special_tokens: false };
   const instruction = summaryInstruction(policy, marker, customInstructions);
   const tokenize = async (body) => assertTokens((await (await postJson(tokenizerUrl, body, headers, signal, fetcher)).json()).tokens);
-  progress({ phase: "checking cached prefix" });
+  progress({ phase: "tokenize" });
   const [history, continuation, openHeader, closedHeader] = await Promise.all([
     tokenize({ ...chat, add_generation_prompt: false }),
     tokenize({ ...chat, messages: [...chat.messages, { role: "user", content: instruction }], add_generation_prompt: true }),
     tokenize({ model: payload.model, prompt: OPEN, add_special_tokens: false }),
     tokenize({ model: payload.model, prompt: CLOSED, add_special_tokens: false }),
   ]);
-  const maxTokens = Math.min(6144, model.maxTokens, preparation.settings.reserveTokens - 2048);
-  if (maxTokens < 2048) throw new Error("compaction reserve must allow at least 2048 summary tokens plus 2048 instruction tokens");
-  const prompt = closeSummaryThinking(history, continuation, openHeader, closedHeader, model.contextWindow, maxTokens);
-  progress({ phase: recovered ? "revalidating saved checkpoint (no generation)" : "cached-prefix lookup / suffix prefill", inputTokens: prompt.length });
+  const prompt = closeSummaryThinking(history, continuation, openHeader, closedHeader, model.contextWindow, 0);
+  const maxTokens = checkpointOutputBudget({ promptTokens: prompt.length, contextWindow: model.contextWindow,
+    modelMaxTokens: model.maxTokens, reserveTokens: preparation.settings.reserveTokens });
+  progress({ phase: recovered ? "validate" : "submit", inputTokens: prompt.length, reusedCheckpoint: Boolean(recovered),
+    ...(!recovered ? { outputTokenLimit: maxTokens } : {}) });
   let completion;
   if (recovered) {
     if (recovered.promptSha256 && recovered.promptSha256 !== hash(prompt)) throw new Error("saved checkpoint token prefix differs");
     completion = recovered.completion;
   } else {
-    const response = await postJson(`${baseUrl}/completions`, {
+    const responsePending = postJson(`${baseUrl}/completions`, {
       model: payload.model, prompt, max_tokens: maxTokens, temperature: 0.3, top_p: 0.95, top_k: 20,
       add_special_tokens: false, stream: true, stream_options: { include_usage: true, continuous_usage_stats: true },
       // Do not make the terminator a server stop-string: the model may quote the
@@ -308,19 +339,28 @@ export async function compactFromPayload({ payload, preparation, policy, customI
       // Continuous usage gives progress without echoing all 250K prompt token IDs
       // into the first SSE frame (vLLM's return_token_ids also includes the prompt).
       skip_special_tokens: false,
-      ...(payload.cache_salt ? { cache_salt: payload.cache_salt, kv_transfer_params: payload.kv_transfer_params } : {}),
+      ...(payload.cache_salt ? { cache_salt: payload.cache_salt,
+        kv_transfer_params: { ...payload.kv_transfer_params, qwen_snapshot_force_flush: true } } : {}),
     }, headers, signal, fetcher);
+    // fetch() has synchronously started the request. Begin scheduler observation
+    // before awaiting response headers so queueing and cache work are not charged
+    // to the HTTP-submission stage.
+    progress({ phase: "wait" });
+    const response = await responsePending;
     completion = await readCompletion(response, signal, (outputTokens, characters, usage) => progress({
-      phase: outputTokens || characters ? "writing checkpoint" : "waiting for cached prefix",
+      phase: outputTokens || characters ? "generate" : "wait",
       outputTokens, characters, cacheRead: usage?.prompt_tokens_details?.cached_tokens,
     }));
   }
+  progress({ phase: "validate", outputTokens: completion.usage?.completion_tokens,
+    cacheRead: completion.usage?.prompt_tokens_details?.cached_tokens, finishReason: completion.finishReason });
   let checkpoint;
   try {
     checkpoint = validateSummary(completion.text, completion.finishReason, marker);
   } catch (error) {
     if (receiptDirectory) await writeReceipt(receiptDirectory, `${key}.failed`, {
       contract: CONTRACT, sourceIdentity, marker, error: error.message, completion, promptSha256: hash(prompt),
+      diagnostics: diagnostics(),
     });
     throw error;
   }
@@ -341,25 +381,66 @@ export async function compactFromPayload({ payload, preparation, policy, customI
     details: { readFiles: ops.readFiles, modifiedFiles: ops.modifiedFiles, contract: CONTRACT,
       sourceIdentity, promptSha256: hash(prompt), historicalTokens: history.length, prefixVerified: true,
       summaryRequests: recovered ? 0 : 1, splitTurn: preparation.isSplitTurn, elapsedMs: Math.round(performance.now() - started),
+      diagnostics: diagnostics(),
       ...(recovered ? { recoveredCompletedSummary: true, recoveredReceiptKey: recovered.key } : {}) } };
   signal?.throwIfAborted();
   if (receiptDirectory) await writeReceipt(receiptDirectory, key, { contract: CONTRACT, key, marker, result, resultHash: hash(result) });
   return result;
 }
 
-export function installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions }) {
+export function installRadianceCompaction(pi, {
+  convertToLlm,
+  streamSimpleOpenAICompletions,
+  flushSnapshotTail = flushRadianceSnapshotTail,
+}) {
   const policy = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "qwen-loss-sensitive-compact-prompt.md"), "utf8");
+  pi.on("session_start", async (_event, ctx) => {
+    await clearCompactionProgress(ctx);
+    if (ctx.model?.id !== MODEL) return;
+    try {
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      if (!sessionFile) return;
+      const report = await readPrivateJson(receiptDirectory(), progressReceiptKey(sessionFile));
+      if (!report?.transcriptAppended || !["complete", "cleanup_pending", "commit_unconfirmed"].includes(report.state)) return;
+      const compactionEntry = ctx.sessionManager.getBranch().filter((entry) => entry.type === "compaction").at(-1);
+      if (!compactionEntry || compactionEntry.details?.diagnostics?.attemptId !== report.attemptId) return;
+      appendCompactionTiming(pi, { compactionEntry }, ctx, report);
+    } catch (error) {
+      ctx.ui.notify(`Could not restore completed compaction duration: ${error.message}`, "warning");
+    }
+  });
+  pi.on("session_shutdown", async (_event, ctx) => clearCompactionProgress(ctx));
+  pi.on("session_switch", async (_event, ctx) => clearCompactionProgress(ctx));
+  pi.on("agent_settled", async (_event, ctx) => {
+    const progress = getCompactionProgress(ctx);
+    if (progress?.snapshot().state === "running") await progress.finish("commit_unconfirmed");
+  });
+  pi.on("session_compact", async (event, ctx) => {
+    const progress = getCompactionProgress(ctx);
+    if (!progress || progress.snapshot().state !== "running") return;
+    progress.markAppended();
+    // With disk snapshots enabled, the cache extension owns the durable flush
+    // and cleanup stages. Otherwise Pi's append completes this operation.
+    if (!process.env.QWEN_RADIANCE_CACHE_ABI) {
+      await progress.finish("complete");
+      try { appendCompactionTiming(pi, event, ctx, progress); }
+      catch (error) { ctx.ui.notify(`Could not save completed compaction duration: ${error.message}`, "warning"); }
+    }
+  });
   pi.on("session_before_compact", async (event, ctx) => {
     if (ctx.model?.id !== MODEL) return;
-    const leaf = ctx.sessionManager.getLeafId();
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    const started = performance.now();
-    let status = { phase: "preparing prefix-preserving checkpoint" };
-    const display = () => ctx.ui.setWorkingMessage(`Qwen compaction: ${status.phase}` +
-      (status.outputTokens ? ` • ${status.outputTokens} output tok` : "") +
-      ` • ${Math.round((performance.now() - started) / 1000)}s`);
-    const timer = setInterval(display, 1000);
+    let progress;
     try {
+      const leaf = ctx.sessionManager.getLeafId();
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      const receiptSessionFile = radianceIdentityPath(sessionFile);
+      const directory = receiptDirectory();
+      await clearCompactionProgress(ctx);
+      progress = startCompactionProgress(ctx, { signal: event.signal,
+        // Replace the previous timing report for this session; never store its
+        // messages, summary, tool output, title or path in the diagnostic report.
+        save: (report) => writeReceipt(directory, progressReceiptKey(sessionFile), report) });
+      event.signal.throwIfAborted();
       const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
       if (!auth.ok) throw new Error(auth.error);
       const model = { ...ctx.model, baseUrl: auth.baseUrl ?? ctx.model.baseUrl };
@@ -377,26 +458,30 @@ export function installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAI
       payload = withRadianceChat(payload, ctx);
       const headers = { "Content-Type": "application/json", ...(auth.apiKey ? { Authorization: `Bearer ${auth.apiKey}` } : {}),
         ...Object.fromEntries(Object.entries(auth.headers ?? {}).filter(([, value]) => value != null)) };
-      const directory = join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "radiance-compaction-receipts");
       const compaction = await compactFromPayload({ payload, preparation: event.preparation, policy,
         customInstructions: event.customInstructions, model, headers, signal: event.signal,
-        receiptDirectory: directory, sourceIdentity: { sessionFile, leaf },
-        retryIdentities: compactionRetryIdentities(event.branchEntries ?? [], { sessionFile, leaf }),
-        progress: (value) => { status = value; display(); } });
+        receiptDirectory: directory, sourceIdentity: { sessionFile: receiptSessionFile, leaf },
+        retryIdentities: compactionRetryIdentities(event.branchEntries ?? [], { sessionFile: receiptSessionFile, leaf }),
+        progress: progress.update, diagnostics: progress.snapshot });
+      if (process.env.QWEN_RADIANCE_CACHE_ABI) {
+        progress.update({ phase: "flush" });
+        await flushSnapshotTail(payload.kv_transfer_params.qwen_chat);
+        compaction.details.snapshotTailFlushed = true;
+      }
       event.signal.throwIfAborted();
       if (ctx.sessionManager.getLeafId() !== leaf || ctx.sessionManager.getSessionFile() !== sessionFile) {
         throw new Error("session changed during compaction; original branch retained");
       }
-      ctx.ui.setStatus("qwen-compaction", `Compacted: ${compaction.usage.output} summary tok • ${compaction.usage.cacheRead.toLocaleString()} cached input tok`);
+      // Returning a validated checkpoint is not a committed conversation. Keep
+      // the timer alive until Pi appends it and the cache hook finishes cleanup.
+      progress.update({ phase: "commit" });
       return { compaction };
     } catch (error) {
       // Pi swallows exceptions from extension handlers. Return cancel explicitly
       // so an error never silently falls through to its expensive stock compactor.
       ctx.ui.notify(`Radiance compaction not committed: ${error.message}. Transcript retained; retry /compact.`, "error");
+      await progress?.finish(event.signal.aborted ? "cancelled" : "failed");
       return { cancel: true };
-    } finally {
-      clearInterval(timer);
-      ctx.ui.setWorkingMessage();
     }
   });
 }

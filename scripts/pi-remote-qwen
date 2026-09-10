@@ -253,9 +253,10 @@ DESCRIPTION
         component parity, both lifecycle contexts, zero containment leakage,
         visible >=70 t/s, and an independent Artificial Analysis score >=51.
 
-    --local-port PORT
-        Local tunnel/API port. Default: 8000. The backend remains on remote
-        loopback port 8000.
+	    --local-port PORT
+	        Require this exact local tunnel/API port. Vanilla and Hauhau default
+	        to 8000. Radiance automatically reserves the first available port in
+	        8012..8099 when this option is omitted.
 
     --no-install
         Do not install Pi; require the verified ~/.local/bin/pi already exists.
@@ -391,8 +392,10 @@ DESCRIPTION
         accepted environment values are exactly 0 and 1.
 
     --session SESSION, --session=SESSION
-        Resume a Pi session. This flag and subsequent Pi options are forwarded
-        to Pi; the literal `--` separator remains supported for other options.
+        Resume a Pi session from the current development folder. `last` selects
+        its newest session; a UUID, UUID prefix, or absolute path is also accepted.
+        This flag and subsequent Pi options are forwarded to Pi; the literal `--`
+        separator remains supported for other options.
 
     -h, --help
         Show this help text and exit.
@@ -554,6 +557,7 @@ lane=$DEFAULT_LANE
 lane_explicit=0
 thinking=$DEFAULT_THINKING
 local_port=$DEFAULT_LOCAL_PORT
+local_port_explicit=0
 no_install=0
 dry_run=0
 preflight_only=0
@@ -654,6 +658,7 @@ while (($# > 0)); do
 	--local-port)
 		(($# >= 2)) || die '--local-port requires a value'
 		local_port=$2
+		local_port_explicit=1
 		shift 2
 		;;
 	--no-install)
@@ -1010,6 +1015,7 @@ tool_output_condense_extension="$project_root/integrations/pi/qwen-tool-output-c
 latency_audit_extension="$project_root/integrations/pi/qwen-latency-audit.mjs"
 tool_turn_rehydrate_extension="$project_root/integrations/pi/qwen-tool-turn-rehydrate.mjs"
 compacted_history_query="$project_root/scripts/qwen-compacted-history-query"
+history_program="$project_root/scripts/pi-session-history"
 repetition_guard_extension="$project_root/integrations/pi/qwen-repetition-guard.mjs"
 tool_call_integrity_extension="$project_root/integrations/pi/qwen-tool-call-integrity.mjs"
 aggressive_launcher="$project_root/scripts/pi-remote-qwen-aggressive"
@@ -1030,6 +1036,9 @@ fi
 	die "Pi archived tool-turn rehydration extension is missing: $tool_turn_rehydrate_extension"
 [[ -x $compacted_history_query && -f $compacted_history_query && ! -L $compacted_history_query ]] ||
 	die "compacted-history query program is missing or unsafe: $compacted_history_query"
+[[ -x $history_program && -f $history_program && ! -L $history_program &&
+	$(stat -c '%u:%h' -- "$history_program") == "$(id -u):1" ]] ||
+	die "project session history helper is missing or unsafe: $history_program"
 [[ -r $repetition_guard_extension ]] || die "Pi repetition guard extension is missing: $repetition_guard_extension"
 [[ -r $tool_call_integrity_extension ]] ||
 	die "Pi tool-call integrity extension is missing: $tool_call_integrity_extension"
@@ -1095,9 +1104,9 @@ delegate_radiance_model() {
 	local preflight=$2
 	local -a launcher_args=(
 		--remote "$remote_host"
-		--local-port "$local_port"
 		--thinking "$thinking"
 	)
+	((local_port_explicit == 0)) || launcher_args+=(--local-port "$local_port")
 	((no_install == 0)) || launcher_args+=(--no-install)
 	((reuse_existing_explicit == 0)) || launcher_args+=(--reuse-existing)
 	((dry == 0)) || launcher_args+=(--dry-run)
@@ -2320,42 +2329,38 @@ fi
 # a model.  This catches malformed/short sessions locally.  The remote runtime
 # still authenticates token identity. The Pi extension also checks the outgoing
 # token prefix before any generation request and aborts instead of cold-filling.
-# Pi stores sessions below the generated profile directory.  A profile's
-# local port is part of that directory name, so changing --local-port can
-# make an otherwise valid UUID look missing even though the session exists
-# in another generated port store.  Resolve an ID across this wrapper's own
-# state root before invoking Pi; explicit paths remain untouched.
+# Historical Pi stores were split by profile and port. Resolve every selector
+# through the current development folder's model-neutral .pi/sessions store.
+# The helper migrates standard legacy names as hard links without opening them.
 resolve_session_reference() {
-	local i arg value candidate base
-	local -a matches=()
+	local i arg value replacement found=0
+	local project_cwd
+	project_cwd=$(pwd -P)
 	for ((i = 0; i < ${#pi_extra_args[@]}; i++)); do
 		arg=${pi_extra_args[i]}
 		if [[ $arg == --session=* ]]; then
 			value=${arg#--session=}
-		elif [[ $arg == --session ]] && ((i + 1 < ${#pi_extra_args[@]})); then
+		elif [[ $arg == --session ]]; then
+			((i + 1 < ${#pi_extra_args[@]})) || die '--session requires a value'
 			i=$((i + 1))
 			value=${pi_extra_args[i]}
 		else
 			continue
 		fi
-		[[ $value =~ ^[[:xdigit:]-]{4,}$ ]] || continue
-		matches=()
-		while IFS= read -r -d '' candidate; do
-			base=${candidate##*/}
-			if [[ $base == *_${value}.jsonl || $base == *"$value"*.jsonl ]]; then
-				matches+=("$candidate")
-			fi
-		done < <(find "$state_root" -type f -path '*/sessions/*' -name '*.jsonl' -print0)
-		if ((${#matches[@]} > 1)); then
-			die "session reference is ambiguous across Pi stores: $value"
-		elif ((${#matches[@]} == 1)); then
-			if [[ $arg == --session=* ]]; then
-				pi_extra_args[i]=--session=${matches[0]}
-			else
-				pi_extra_args[i]=${matches[0]}
-			fi
-			printf 'resolved Pi session %s to %s\n' "$value" "${matches[0]}" >&2
+		((found += 1))
+		((found == 1)) || die 'only one --session argument is supported'
+		if [[ $value == /* ]]; then
+			replacement=$value
+		else
+			replacement=$("$history_program" resolve "$value" --cwd "$project_cwd") ||
+				die "cannot resolve project session: $value"
 		fi
+		if [[ $arg == --session=* ]]; then
+			pi_extra_args[i]="--session=$replacement"
+		else
+			pi_extra_args[i]=$replacement
+		fi
+		printf 'resolved Pi session %s to %s\n' "$value" "$replacement" >&2
 	done
 }
 

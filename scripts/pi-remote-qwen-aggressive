@@ -158,6 +158,10 @@ OPTIONS
     --thinking LEVEL
         Pi reasoning effort. Default: xhigh.
 
+    --session PATH|ID|last
+        Resume a session from the current development folder. `last` selects
+        its newest session; an absolute path can select another project.
+
     --no-install
         Require the already-verified Pi 0.84.2 installation.
 
@@ -375,6 +379,7 @@ snapshot_head_advance="$project_root/scripts/qwen-snapshot-head-advance"
 snapshot_background_publisher="$project_root/scripts/qwen-snapshot-background-publisher"
 snapshot_verify_source="$project_root/scripts/qwen-snapshot-verify"
 remote_snapshot_verify="$project_root/scripts/qwen-remote-snapshot-verify"
+history_program="$project_root/scripts/pi-session-history"
 searchtool_extension='/home/example/projects/recovery-5/index.ts'
 pi_link="$HOME/.local/bin/pi"
 state_parent="$HOME/.local/state/qwen-r9700"
@@ -383,6 +388,48 @@ agent_dir="$state_root/agent-$local_port"
 tool_result_root="$state_root/tool-results"
 mkdir -p -- "$state_parent" "$state_parent/pi-remote" "$state_root" "$agent_dir" "$tool_result_root"
 chmod 0700 -- "$state_parent" "$state_parent/pi-remote" "$state_root" "$agent_dir" "$tool_result_root"
+[[ -f $history_program && ! -L $history_program && -x $history_program &&
+	$(stat -c '%u:%h' -- "$history_program") == "$(id -u):1" ]] ||
+	die "project session history helper is missing or unsafe: $history_program"
+
+project_cwd=$(pwd -P)
+resolved_argument_session=''
+resolved_argument_index=-1
+resolved_argument_joined=0
+resolve_project_session_argument() {
+	local index argument selector replacement found=0
+	for ((index = 0; index < ${#pi_extra_args[@]}; index++)); do
+		argument=${pi_extra_args[index]}
+		if [[ $argument == --session=* ]]; then
+			selector=${argument#--session=}
+		elif [[ $argument == --session ]]; then
+			((index + 1 < ${#pi_extra_args[@]})) || die '--session requires a value'
+			index=$((index + 1))
+			selector=${pi_extra_args[index]}
+		else
+			continue
+		fi
+		((found += 1))
+		((found == 1)) || die 'only one --session argument is supported'
+		if [[ $selector == /* ]]; then
+			replacement=$selector
+		else
+			replacement=$("$history_program" resolve "$selector" --cwd "$project_cwd") ||
+				die "cannot resolve project session: $selector"
+		fi
+		if [[ $argument == --session=* ]]; then
+			pi_extra_args[index]="--session=$replacement"
+			resolved_argument_index=$index
+			resolved_argument_joined=1
+		else
+			pi_extra_args[index]=$replacement
+			resolved_argument_index=$index
+			resolved_argument_joined=0
+		fi
+		resolved_argument_session=$replacement
+	done
+}
+resolve_project_session_argument
 
 ensure_protected_directory() {
 	local directory=$1
@@ -393,22 +440,16 @@ ensure_protected_directory() {
 	[[ $(stat -c '%u:%a' -- "$directory") == "$(id -u):700" ]]
 }
 
-resolved_session=${QWEN_PI_AGGRESSIVE_RESOLVED_SESSION:-}
+resolved_session_environment=${QWEN_PI_AGGRESSIVE_RESOLVED_SESSION:-}
 unset QWEN_PI_AGGRESSIVE_RESOLVED_SESSION
-if [[ -z $resolved_session ]]; then
-	for ((argument_index = 0; argument_index < ${#pi_extra_args[@]}; argument_index++)); do
-		argument=${pi_extra_args[argument_index]}
-		if [[ $argument == --session=* ]]; then
-			candidate=${argument#--session=}
-			[[ $candidate == /* ]] && resolved_session=$candidate
-			break
-		fi
-		if [[ $argument == --session ]] && ((argument_index + 1 < ${#pi_extra_args[@]})); then
-			candidate=${pi_extra_args[argument_index + 1]}
-			[[ $candidate == /* ]] && resolved_session=$candidate
-			break
-		fi
-	done
+resolved_session=$resolved_argument_session
+if [[ -z $resolved_session && -n $resolved_session_environment ]]; then
+	if [[ $resolved_session_environment == /* ]]; then
+		resolved_session=$resolved_session_environment
+	else
+		resolved_session=$("$history_program" resolve "$resolved_session_environment" --cwd "$project_cwd") ||
+			die "cannot resolve inherited project session: $resolved_session_environment"
+	fi
 fi
 
 snapshot_continuation=0
@@ -437,9 +478,22 @@ snapshot_stage_journal_root=''
 if [[ $REMOTE_FS_CACHE_ROOT != none && -n $resolved_session && $fresh_state == 0 ]]; then
 	[[ $resolved_session == /* && -f $resolved_session && ! -L $resolved_session ]] ||
 		die "resolved Pi session is missing or unsafe: $resolved_session"
+	if [[ $(stat -c '%h' -- "$resolved_session") != 1 ]]; then
+		unverified_session=$resolved_session
+		resolved_session=$("$history_program" verify "$unverified_session" --cwd "$project_cwd") ||
+			die "cannot authenticate project session hard links: $unverified_session"
+	fi
+	if ((resolved_argument_index >= 0)); then
+		if ((resolved_argument_joined)); then
+			pi_extra_args[resolved_argument_index]="--session=$resolved_session"
+		else
+			pi_extra_args[resolved_argument_index]=$resolved_session
+		fi
+	fi
 	resolved_session_identity=$(stat -c '%u:%a:%h' -- "$resolved_session")
 	case $resolved_session_identity in
-	"$(id -u):600:1" | "$(id -u):640:1" | "$(id -u):644:1") ;;
+	"$(id -u):600:1" | "$(id -u):640:1" | "$(id -u):644:1" | \
+		"$(id -u):600:2" | "$(id -u):640:2" | "$(id -u):644:2") ;;
 	*) die 'resolved Pi session ownership, mode, or link count is unsafe' ;;
 	esac
 	session_base=${resolved_session##*/}

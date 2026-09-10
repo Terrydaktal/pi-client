@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Apply and authenticate Pi's pre-continuation compaction patch."""
+"""Apply and authenticate Pi's compaction scheduling and spinner patches."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ class FilePatch:
     preimage_sha256: str
     old: bytes
     new: bytes
+    legacy: tuple[bytes, ...] = ()
 
 
 PATCHES = (
@@ -101,6 +102,221 @@ PATCHES = (
     }
 """,
     ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""            setWorkingMessage: (message) => {
+                this.workingMessage = message;
+                if (this.activeStatusIndicator?.kind === "working") {
+                    this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
+                }
+            },
+""",
+        new=b"""            setWorkingMessage: (message) => {
+                this.workingMessage = message;
+                if (this.activeStatusIndicator?.kind === "working") {
+                    this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
+                }
+                else if (this.activeStatusIndicator?.kind === "compaction" && message !== undefined) {
+                    // Extension compaction progress belongs to the existing
+                    // spinner. compaction_end owns disposal and Escape cleanup;
+                    // clearing the override must not stop an ongoing compaction.
+                    this.activeStatusIndicator.setMessage(message);
+                }
+                else if (this.activeStatusIndicator === undefined && message !== undefined &&
+                    this.workingVisible && this.session.isStreaming) {
+                    // A compaction can end between provider requests in one tool
+                    // loop. That continuation has no new agent_start event, so
+                    // restore the ordinary working indicator when progress resumes.
+                    this.showStatusIndicator(new WorkingStatusIndicator(this.ui, message, this.workingIndicatorOptions));
+                }
+            },
+""",
+        legacy=(b"""            setWorkingMessage: (message) => {
+                this.workingMessage = message;
+                if (this.activeStatusIndicator?.kind === "working") {
+                    this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
+                }
+                else if (this.activeStatusIndicator?.kind === "compaction" && message !== undefined) {
+                    // Extension compaction progress belongs to the existing
+                    // spinner. compaction_end owns disposal and Escape cleanup;
+                    // clearing the override must not stop an ongoing compaction.
+                    this.activeStatusIndicator.setMessage(message);
+                }
+            },
+""",),
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""                else if (event.result) {
+                    this.chatContainer.clear();
+                    this.rebuildChatFromMessages();
+                    this.addMessageToChat(createCompactionSummaryMessage(event.result.summary, event.result.tokensBefore, new Date().toISOString()));
+                    this.footer.invalidate();
+                }
+""",
+        new=b"""                else if (event.result) {
+                    this.chatContainer.clear();
+                    this.rebuildChatFromMessages();
+                    const message = createCompactionSummaryMessage(event.result.summary, event.result.tokensBefore, new Date().toISOString());
+                    const elapsedMs = event.result.details?.elapsedMs;
+                    if (Number.isSafeInteger(elapsedMs) && elapsedMs >= 0) {
+                        message.elapsedMs = elapsedMs;
+                    }
+                    this.addMessageToChat(message);
+                    this.footer.invalidate();
+                }
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""    addCustomEntryToChat(entry) {
+        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
+        if (!renderer) {
+            return;
+        }
+        const component = new CustomEntryComponent(entry, renderer);
+        component.setExpanded(this.toolOutputExpanded);
+        if (!component.hasContent()) {
+            return;
+        }
+        if (this.streamingComponent) {
+            const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
+            if (streamingIndex >= 0) {
+                this.chatContainer.children.splice(streamingIndex, 0, component);
+                return;
+            }
+        }
+        this.chatContainer.addChild(component);
+    }
+""",
+        new=b"""    addCustomEntryToChat(entry) {
+        if (entry.customType === "qwen-radiance-compaction-timing-v1") {
+            const timing = entry.data;
+            if (timing && typeof timing.compactionEntryId === "string" &&
+                Number.isSafeInteger(timing.elapsedMs) && timing.elapsedMs >= 0) {
+                for (let index = this.chatContainer.children.length - 1; index >= 0; index--) {
+                    const component = this.chatContainer.children[index];
+                    if (component instanceof CompactionSummaryMessageComponent) {
+                        component.setElapsedMs(timing.elapsedMs);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
+        if (!renderer) {
+            return;
+        }
+        const component = new CustomEntryComponent(entry, renderer);
+        component.setExpanded(this.toolOutputExpanded);
+        if (!component.hasContent()) {
+            return;
+        }
+        if (this.streamingComponent) {
+            const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
+            if (streamingIndex >= 0) {
+                this.chatContainer.children.splice(streamingIndex, 0, component);
+                return;
+            }
+        }
+        this.chatContainer.addChild(component);
+    }
+""",
+        legacy=(b"""    addCustomEntryToChat(entry) {
+        if (entry.customType === "qwen-radiance-compaction-timing-v1") {
+            const timing = entry.data;
+            if (timing && entry.parentId === timing.compactionEntryId &&
+                Number.isSafeInteger(timing.elapsedMs) && timing.elapsedMs >= 0) {
+                for (let index = this.chatContainer.children.length - 1; index >= 0; index--) {
+                    const component = this.chatContainer.children[index];
+                    if (component instanceof CompactionSummaryMessageComponent) {
+                        component.setElapsedMs(timing.elapsedMs);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
+        if (!renderer) {
+            return;
+        }
+        const component = new CustomEntryComponent(entry, renderer);
+        component.setExpanded(this.toolOutputExpanded);
+        if (!component.hasContent()) {
+            return;
+        }
+        if (this.streamingComponent) {
+            const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
+            if (streamingIndex >= 0) {
+                this.chatContainer.children.splice(streamingIndex, 0, component);
+                return;
+            }
+        }
+        this.chatContainer.addChild(component);
+    }
+""",),
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/compaction-summary-message.js",
+        preimage_sha256="87d366e0c6864cb969e9059ff437ebc7d103b0ab5b3f6ce8b9ec7249e99fd19a",
+        old=b"""    updateDisplay() {
+        this.clear();
+        const tokenStr = this.message.tokensBefore.toLocaleString();
+        const label = theme.fg("customMessageLabel", `\\x1b[1m[compaction]\\x1b[22m`);
+        this.addChild(new Text(label, 0, 0));
+        this.addChild(new Spacer(1));
+        if (this.expanded) {
+            const header = `**Compacted from ${tokenStr} tokens**\\n\\n`;
+            this.addChild(new Markdown(header + this.message.summary, 0, 0, this.markdownTheme, {
+                color: (text) => theme.fg("customMessageText", text),
+            }));
+        }
+        else {
+            this.addChild(new Text(theme.fg("customMessageText", `Compacted from ${tokenStr} tokens (`) +
+                theme.fg("dim", keyText("app.tools.expand")) +
+                theme.fg("customMessageText", " to expand)"), 0, 0));
+        }
+    }
+""",
+        new=b"""    setElapsedMs(elapsedMs) {
+        if (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0) {
+            return;
+        }
+        this.message.elapsedMs = elapsedMs;
+        this.updateDisplay();
+    }
+    updateDisplay() {
+        this.clear();
+        const tokenStr = this.message.tokensBefore.toLocaleString();
+        const elapsedMs = this.message.elapsedMs;
+        const elapsed = Number.isSafeInteger(elapsedMs) && elapsedMs >= 0
+            ? elapsedMs < 60000
+                ? `${(elapsedMs / 1000).toFixed(1)}s`
+                : `${Math.floor(elapsedMs / 60000)}m ${Math.floor((elapsedMs % 60000) / 1000)}s`
+            : undefined;
+        const timing = elapsed ? ` in ${elapsed}` : "";
+        const label = theme.fg("customMessageLabel", `\\x1b[1m[compaction]\\x1b[22m`);
+        this.addChild(new Text(label, 0, 0));
+        this.addChild(new Spacer(1));
+        if (this.expanded) {
+            const header = `**Compacted from ${tokenStr} tokens${timing}**\\n\\n`;
+            this.addChild(new Markdown(header + this.message.summary, 0, 0, this.markdownTheme, {
+                color: (text) => theme.fg("customMessageText", text),
+            }));
+        }
+        else {
+            this.addChild(new Text(theme.fg("customMessageText", `Compacted from ${tokenStr} tokens${timing} (`) +
+                theme.fg("dim", keyText("app.tools.expand")) +
+                theme.fg("customMessageText", " to expand)"), 0, 0));
+        }
+    }
+""",
+    ),
 )
 
 
@@ -128,16 +344,38 @@ def stable_read(path: Path) -> tuple[bytes, os.stat_result]:
     return data, before
 
 
-def classify(data: bytes, patch: FilePatch) -> str:
-    old_count = data.count(patch.old)
-    new_count = data.count(patch.new)
-    if old_count == 1 and new_count == 0 and sha256(data) == patch.preimage_sha256:
+def classify(data: bytes, patches: FilePatch | tuple[FilePatch, ...]) -> str:
+    if isinstance(patches, FilePatch):
+        patches = (patches,)
+    preimages = {patch.preimage_sha256 for patch in patches}
+    relative_paths = {patch.relative_path for patch in patches}
+    if len(preimages) != 1 or len(relative_paths) != 1:
+        raise PatchError("grouped patches disagree about their file or preimage")
+    candidate = data
+    applied = 0
+    legacy_applied = 0
+    for patch in patches:
+        old_count = candidate.count(patch.old)
+        new_count = candidate.count(patch.new)
+        if old_count == 1 and new_count == 0:
+            continue
+        if old_count == 0 and new_count == 1:
+            candidate = candidate.replace(patch.new, patch.old)
+            applied += 1
+            continue
+        matching_legacy = [legacy for legacy in patch.legacy if candidate.count(legacy) == 1]
+        if old_count == 0 and new_count == 0 and len(matching_legacy) == 1:
+            candidate = candidate.replace(matching_legacy[0], patch.old)
+            legacy_applied += 1
+            continue
+        raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
+    if sha256(candidate) != next(iter(preimages)):
+        raise PatchError(f"file differs from both pinned patch states: {patches[0].relative_path}")
+    if applied == 0 and legacy_applied == 0:
         return "unpatched"
-    if new_count == 1:
-        candidate = data.replace(patch.new, patch.old)
-        if sha256(candidate) == patch.preimage_sha256:
-            return "patched"
-    raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
+    if applied == len(patches) and legacy_applied == 0:
+        return "patched"
+    return "partial"
 
 
 def atomic_write(path: Path, data: bytes, source: os.stat_result) -> None:
@@ -173,17 +411,29 @@ def validate_root(root: Path) -> None:
 
 def run(root: Path, *, apply: bool) -> None:
     validate_root(root)
+    grouped: dict[str, list[FilePatch]] = {}
     for patch in PATCHES:
-        path = root / patch.relative_path
+        grouped.setdefault(patch.relative_path, []).append(patch)
+    for relative_path, file_patches in grouped.items():
+        patches = tuple(file_patches)
+        path = root / relative_path
         data, details = stable_read(path)
-        state = classify(data, patch)
-        if state == "unpatched":
+        state = classify(data, patches)
+        if state != "patched":
             if not apply:
                 raise PatchError(f"pre-continuation compaction patch is absent: {path}")
-            updated = data.replace(patch.old, patch.new)
+            updated = data
+            for patch in patches:
+                if patch.old in updated and patch.new not in updated:
+                    updated = updated.replace(patch.old, patch.new)
+                    continue
+                for legacy in patch.legacy:
+                    if legacy in updated and patch.new not in updated:
+                        updated = updated.replace(legacy, patch.new)
+                        break
             atomic_write(path, updated, details)
             data, _ = stable_read(path)
-            if classify(data, patch) != "patched":
+            if classify(data, patches) != "patched":
                 raise PatchError(f"failed to authenticate patched file: {path}")
 
 

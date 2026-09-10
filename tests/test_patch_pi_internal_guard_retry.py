@@ -62,3 +62,26 @@ def test_real_patch_requires_retry_policy_and_retryable_classification() -> None
     assert b"this._isRetryableError(event.message)" in patch.new
     assert b"if (!internalGuardRetry)" in patch.new
     assert b"if (!internalGuardRetry && event.message.role" in patch.new
+
+
+def test_later_compaction_patch_is_authenticated_without_reverting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = load_api()
+    target = configure_fixture(api, tmp_path)
+    api["run"](tmp_path, apply=True)
+    guard_bytes = target.read_bytes()
+    later = api["FilePatch"](
+        relative_path="node_modules/example/agent-session.js",
+        preimage_sha256=hashlib.sha256(guard_bytes).hexdigest(),
+        old=guard_bytes,
+        new=guard_bytes + b"compact before continuing the tool loop\n",
+    )
+    monkeypatch.setattr(api["runpy"], "run_path", lambda _path: {"PATCHES": (later,)})
+    target.write_bytes(later.new)
+    api["run"](tmp_path, apply=False)
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == later.new
+    target.write_bytes(later.new + b"unexpected edit\n")
+    with pytest.raises(api["PatchError"], match="differs from both pinned patch states"):
+        api["run"](tmp_path, apply=True)

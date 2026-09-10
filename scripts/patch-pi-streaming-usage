@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply and authenticate Pi's usage-only streaming progress patch."""
+"""Apply and authenticate Pi's continuous streaming-usage propagation."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ class FilePatch:
     preimage_sha256: str
     old: bytes
     new: bytes
+    previous: bytes | None = None
 
 
 PATCHES = (
@@ -36,6 +37,29 @@ PATCHES = (
             b"                    continue;\n"
         ),
         new=(
+            b"                const choice = Array.isArray(chunk.choices) ? "
+            b"chunk.choices[0] : undefined;\n"
+            b"                // Buffered structured arguments can carry usage "
+            b"with an empty delta.\n"
+            b"                // Forward that progress without inventing text "
+            b"or executing the tool.\n"
+            b"                if (chunk.usage && choice &&\n"
+            b"                    !choice.delta?.content && !choice.delta?.reasoning_content &&\n"
+            b"                    !choice.delta?.reasoning && !choice.delta?.reasoning_text &&\n"
+            b"                    !choice.delta?.tool_calls?.length) {\n"
+            b'                    stream.push({ type: "usage_update", partial: output });\n'
+            b"                }\n"
+            b"                if (!choice) {\n"
+            b"                    // Continuous-usage chunks deliberately have no choice. Forward\n"
+            b"                    // their updated partial so progress consumers do not freeze\n"
+            b"                    // while a provider buffers an incomplete structured tool call.\n"
+            b"                    if (chunk.usage) {\n"
+            b'                        stream.push({ type: "usage_update", partial: output });\n'
+            b"                    }\n"
+            b"                    continue;\n"
+            b"                }\n"
+        ),
+        previous=(
             b"                const choice = Array.isArray(chunk.choices) ? "
             b"chunk.choices[0] : undefined;\n"
             b"                if (!choice) {\n"
@@ -214,6 +238,10 @@ def classify(data: bytes, patch: FilePatch) -> str:
         candidate = normalized.replace(patch.new, patch.old)
         if sha256(candidate) == patch.preimage_sha256:
             return "patched"
+    if patch.previous is not None and normalized.count(patch.previous) == 1:
+        candidate = normalized.replace(patch.previous, patch.old)
+        if sha256(candidate) == patch.preimage_sha256:
+            return "outdated"
     raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
 
 
@@ -254,10 +282,11 @@ def run(root: Path, *, apply: bool) -> None:
         path = root / patch.relative_path
         data, details = stable_read(path)
         state = classify(data, patch)
-        if state == "unpatched":
+        if state != "patched":
             if not apply:
                 raise PatchError(f"usage streaming patch is absent: {path}")
-            updated = data.replace(patch.old, patch.new)
+            old = patch.previous if state == "outdated" else patch.old
+            updated = data.replace(old, patch.new)
             atomic_write(path, updated, details)
             data, _ = stable_read(path)
             if classify(data, patch) != "patched":

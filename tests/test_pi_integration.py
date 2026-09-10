@@ -67,6 +67,19 @@ def test_pi_model_maps_only_supported_thinking_modes() -> None:
     assert model["samplingParams"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
 
 
+def test_radiance_dry_run_enables_announcement_recovery_in_every_project(tmp_path: Path) -> None:
+    launcher = ROOT / "scripts" / "pi-remote-qwen-radiance"
+    result = subprocess.run(
+        [str(launcher), "--dry-run", "--no-install"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "all Radiance chats; hidden continuation after omitted tool announcements; max 2 per user message" in result.stdout
+
+
 def test_agent262_pi_lane_defaults_to_dflash_and_fail_closes_reuse() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
 
@@ -371,8 +384,14 @@ def test_pi_starts_offline_and_tunnel_wait_has_no_fixed_one_second_delay() -> No
 
 def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
     launcher = (ROOT / "scripts" / "pi-remote-qwen").read_text(encoding="utf-8")
+    radiance_launcher = (ROOT / "scripts" / "pi-remote-qwen-radiance").read_text(
+        encoding="utf-8"
+    )
     extension = PI_DIR / "qwen-progress.mjs"
     source = extension.read_text(encoding="utf-8")
+    scheduler_module = PI_DIR / "qwen-radiance-scheduler-telemetry.mjs"
+    scheduler_source = scheduler_module.read_text(encoding="utf-8")
+    scheduler_helper = ROOT / "scripts" / "qwen-radiance-scheduler-status"
 
     assert 'progress_extension="$project_root/integrations/pi/qwen-progress.mjs"' in launcher
     assert '--extension "$progress_extension"' in launcher
@@ -382,7 +401,7 @@ def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
     assert "continuous_usage_stats" in source
     assert 'update.type === "usage_update"' in source
     assert "exactOutputTokens" in source
-    assert "tok/s post-first" in source
+    assert "t/s avg" in source
     assert "setWorkingMessage" in source
     assert "setStatus" in source
     assert "setInterval" in source
@@ -390,6 +409,25 @@ def test_pi_progress_extension_reports_prefill_and_hidden_reasoning() -> None:
     assert 'pi.on("message_end"' in source
     assert 'pi.on("session_shutdown"' in source
     assert "event?.payload" in source
+    assert "createSchedulerTelemetry" in source
+    assert 'request?.state === "paused"' in source
+    assert "another chat" in source
+    assert "backend token count observed unchanged" in source
+    assert scheduler_helper.stat().st_mode & 0o111
+    assert (
+        'scheduler_telemetry_module="$project_root/integrations/pi/'
+        'qwen-radiance-scheduler-telemetry.mjs"' in radiance_launcher
+    )
+    assert (
+        'scheduler_status_helper="$project_root/scripts/'
+        'qwen-radiance-scheduler-status"' in radiance_launcher
+    )
+    assert (
+        'QWEN_RADIANCE_SCHEDULER_HELPER="$scheduler_status_helper"'
+        in radiance_launcher
+    )
+    assert "radianceChatIdentity" in scheduler_source
+    assert "scheduler.json" in scheduler_source
 
 
 def test_pi_progress_extension_advances_on_usage_only_updates() -> None:
@@ -465,6 +503,32 @@ def test_pinned_pi_runtime_forwards_usage_only_stream_updates() -> None:
     assert '"$usage_patch_script" --check "$runtime"' in installer
     assert 'stream.push({ type: "usage_update", partial: output });' in source
     assert 'case "usage_update":' in source
+
+
+def test_pinned_pi_runtime_wraps_the_footer_and_inlines_shared_gpu_temperatures() -> None:
+    installer = (ROOT / "scripts" / "install-pi-coding-agent").read_text(encoding="utf-8")
+    launcher = (ROOT / "scripts" / "pi-remote-qwen-radiance").read_text(encoding="utf-8")
+    patcher = ROOT / "scripts" / "patch-pi-footer"
+    helper = ROOT / "scripts" / "qwen-radiance-gpu-temperature"
+    extension = PI_DIR / "qwen-gpu-temperature.mjs"
+    patch_source = patcher.read_text(encoding="utf-8")
+    extension_source = extension.read_text(encoding="utf-8")
+
+    assert patcher.stat().st_mode & 0o111
+    assert helper.stat().st_mode & 0o111
+    assert 'footer_patch_script="$project_root/scripts/patch-pi-footer"' in installer
+    assert '"$footer_patch_script" --apply "$runtime"' in installer
+    assert '"$footer_patch_script" --check "$runtime"' in installer
+    assert "wrapTextWithAnsi" in patch_source
+    assert "wrappedRight" in patch_source
+    assert 'qwen-gpu-temperature' in patch_source
+    assert 'gpu_temperature_extension="$project_root/integrations/pi/qwen-gpu-temperature.mjs"' in launcher
+    assert '--extension "$gpu_temperature_extension"' in launcher
+    assert 'QWEN_RADIANCE_GPU_TEMPERATURE_STATE="$gpu_temperature_state"' in launcher
+    assert 'QWEN_RADIANCE_GPU_TEMPERATURE_HELPER="$gpu_temperature_helper"' in launcher
+    assert "junction_millicelsius" in extension_source
+    assert "edge_millicelsius" in extension_source
+    assert "fan_percent" in extension_source
 
 
 def test_pinned_pi_runtime_requires_complete_final_tool_json() -> None:
@@ -888,7 +952,9 @@ if (replacement.stream_options.continuous_usage_stats !== true) process.exit(10)
 if (replacement.stream_options.retained !== "yes") process.exit(11);
 if (!messages.at(-1).includes("KV lookup/prefill (~59.4K ctx)")) process.exit(10);
 await handlers.get("after_provider_response")({{}}, ctx);
-if (!messages.at(-1).includes("KV lookup/prefill (accepted)")) process.exit(12);
+if (
+  !messages.at(-1).includes("backend response open · waiting for provider stream")
+) process.exit(12);
 
 now = 11_000;
 await handlers.get("message_update")({{
@@ -899,7 +965,7 @@ await handlers.get("message_update")({{
   }},
 }}, ctx);
 if (!messages.at(-1).includes("Qwen reasoning: 8 tok")) process.exit(13);
-if (!messages.at(-1).includes("measuring exact post-first t/s")) process.exit(14);
+if (!messages.at(-1).includes("measuring t/s")) process.exit(14);
 
 now = 12_000;
 await handlers.get("message_update")({{
@@ -909,15 +975,16 @@ await handlers.get("message_update")({{
     partial: {{ usage: {{ output: 79 }} }},
   }},
 }}, ctx);
-if (!messages.at(-1).includes("71.0 tok/s post-first")) process.exit(15);
+if (!messages.at(-1).includes("71.0 t/s, 71.0 t/s avg")) process.exit(15);
 if (!messages.at(-1).includes("first data")) process.exit(16);
 
 now = 13_000;
 await handlers.get("message_end")({{
   message: {{ role: "assistant", usage: {{ output: 157 }} }},
 }}, ctx);
-if (!statuses.at(-1)[1].includes("74.5 tok/s post-first")) process.exit(17);
-if (!statuses.at(-1)[1].includes("157 output tok")) process.exit(18);
+if (statuses.at(-1)[1] !== undefined) process.exit(17);
+if (!messages.at(-1).includes("model response ended")) process.exit(18);
+if (messages.at(-1).includes("t/s")) process.exit(25);
 
 // A second provider request in the same tool-using agent turn must have its own
 // clock and output-token baseline.  The 20 seconds spent between requests must
@@ -943,7 +1010,7 @@ await handlers.get("message_update")({{
     partial: {{ usage: {{ output: 70 }} }},
   }},
 }}, ctx);
-if (!messages.at(-1).includes("60.0 tok/s post-first")) process.exit(24);
+if (!messages.at(-1).includes("60.0 t/s, 60.0 t/s avg")) process.exit(24);
 
 await handlers.get("agent_settled")({{}}, ctx);
 if (messages.at(-1) !== undefined) process.exit(19);

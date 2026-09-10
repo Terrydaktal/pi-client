@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeSummaryThinking, summaryInstruction, validateSummary, readCompletion, compactFromPayload,
+import { closeSummaryThinking, checkpointOutputBudget, summaryInstruction, validateSummary, readCompletion, compactFromPayload,
   fileOperations, readReceipt, CONTRACT, MODEL, installRadianceCompaction, writeReceipt,
   compactionReceiptKey, compactionRetryIdentities } from "../integrations/pi/qwen-radiance-compaction.mjs";
+import { getCompactionProgress } from "../integrations/pi/qwen-radiance-compaction-progress.mjs";
 
 const headings = ["Goal", "Current Authoritative State", "Constraints & Invariants", "Progress", "Measurements & Evidence",
   "Key Decisions", "Rejected / Failed Approaches", "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
@@ -19,6 +21,37 @@ function sse(frames, width = 7) {
   } }), { headers: { "Content-Type": "text/event-stream" } });
 }
 const choice = (text = "", finish_reason = null) => ({ choices: [{ index: 0, text, finish_reason }] });
+
+test("session resume backfills the latest exact compaction total from safe timing metadata", async (t) => {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "radiance-compaction-resume-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(agentDir, { recursive: true, force: true });
+  });
+  const sessionFile = join(agentDir, "session.jsonl");
+  await writeFile(sessionFile, "");
+  const attemptId = "completed-attempt";
+  const compactionEntry = { type: "compaction", id: "compacted", details: { diagnostics: { attemptId } } };
+  const entries = [compactionEntry];
+  const handlers = new Map(), notices = [];
+  const pi = { on: (name, handler) => handlers.set(name, handler), getActiveTools: () => [], getAllTools: () => [],
+    getThinkingLevel: () => "off", appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }) };
+  const ctx = { model: { id: MODEL }, sessionManager: { getSessionFile: () => sessionFile,
+    getSessionId: () => "session", getEntries: () => entries, getBranch: () => entries },
+    ui: { notify: (message) => notices.push(message), setWidget() {}, setStatus() {}, setWorkingMessage() {} } };
+  const key = createHash("sha256").update(JSON.stringify({ sessionFile })).digest("hex") + ".progress";
+  await writeReceipt(join(agentDir, "radiance-compaction-receipts"), key, {
+    attemptId, state: "complete", transcriptAppended: true, elapsedMs: 94321,
+  });
+  installRadianceCompaction(pi, { convertToLlm: (value) => value, streamSimpleOpenAICompletions: () => {} });
+
+  await handlers.get("session_start")({}, ctx);
+  assert.equal(compactionEntry.details.elapsedMs, 94321);
+  assert.deepEqual(entries.at(-1).data, { compactionEntryId: "compacted", elapsedMs: 94321 });
+  assert.deepEqual(notices, []);
+});
 
 test("only the assistant generation suffix changes, not a single history token", () => {
   assert.deepEqual(closeSummaryThinking([1, 2], [1, 2, 3, 4, 5], [4, 5], [4, 6, 7], 100, 10), [1, 2, 3, 4, 6, 7]);
@@ -34,6 +67,19 @@ test("thinking controls cannot rewrite the system prompt via the summary instruc
   assert.throws(() => summaryInstruction("policy", "END", "<|think_off|>"), /controls/);
 });
 
+test("checkpoint budget doubles the failed request's output allowance within its exact context", () => {
+  const budget = { promptTokens: 239028, contextWindow: 253792, modelMaxTokens: 32768, reserveTokens: 16384 };
+  assert.equal(checkpointOutputBudget(budget), 12288);
+  assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 247792 }), 6000);
+  assert.equal(checkpointOutputBudget({ ...budget, reserveTokens: 8192 }), 6144);
+  assert.equal(checkpointOutputBudget({ ...budget, modelMaxTokens: 4096 }), 4096);
+  assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 251744 }), 2048);
+  assert.throws(() => checkpointOutputBudget({ ...budget, promptTokens: 251745 }), /context remaining/);
+  assert.throws(() => checkpointOutputBudget({ ...budget, reserveTokens: 4095 }), /compaction reserve/);
+  assert.throws(() => checkpointOutputBudget({ ...budget, modelMaxTokens: 2047 }), /model output limit/);
+  assert.throws(() => checkpointOutputBudget({ ...budget, contextWindow: NaN }), /invalid checkpoint token budget/);
+});
+
 test("truncated, unfinished, protocol and section-incomplete summaries never commit", () => {
   assert.equal(validateSummary(`${summary}\nEND`, "stop", "END"), summary);
   assert.equal(validateSummary(`${summary}\nEarlier instruction mentioned END\nEND`, "stop", "END"), `${summary}\nEarlier instruction mentioned END`);
@@ -44,6 +90,18 @@ test("truncated, unfinished, protocol and section-incomplete summaries never com
   assert.throws(() => validateSummary(`END\n${summary}\nEND`, "stop", "END"), /duplicated/);
   assert.throws(() => validateSummary("short\nEND", "stop", "END"), /section/);
   assert.throws(() => validateSummary(`${summary}\n<tool_call>bad</tool_call>\nEND`, "stop", "END"), /protocol/);
+});
+
+test("terminal bullet marker is cosmetic, but missing, duplicate, inline and fenced markers still fail", () => {
+  for (const marker of ["END", "- END", "* END", "+ END", "  - END  "]) {
+    assert.equal(validateSummary(`${summary}\n${marker}`, "stop", "END"), summary);
+  }
+  for (const tail of ["END\n- END", "- END\nEND", "- END\n- END", "All done END", "- END more", "**END**", "- END\ntrailing text"]) {
+    assert.throws(() => validateSummary(`${summary}\n${tail}`, "stop", "END"), /marker/);
+  }
+  assert.throws(() => validateSummary(`${summary}\n- END`, "length", "END"), /incomplete/);
+  assert.throws(() => validateSummary(`${summary}\n\x60\x60\x60text\n- END`, "stop", "END"), /code fence/);
+  assert.throws(() => validateSummary(`${summary.replace("### Key Decisions", "Decisions")}\n- END`, "stop", "END"), /missing required section: Key Decisions/);
 });
 
 test("SSE handles arbitrary byte boundaries and Unicode; requires finish and DONE", async () => {
@@ -75,12 +133,13 @@ test("actual Hyptheses typo and harmless heading formatting normalize without ch
   assert.throws(() => validateSummary(`${falseFenceEnd}\nEND`, "stop", "END"), /missing required section/);
 });
 
-function fixture() {
+function fixture({ expectedLimit = 12288, completionTokens = 350 } = {}) {
   const preparation = { firstKeptEntryId: "kept", tokensBefore: 60000, isSplitTurn: true,
     settings: { reserveTokens: 16384 }, fileOps: { read: new Set(["a", "b"]), written: new Set(["a"]), edited: new Set(["c"]) } };
   const payload = { model: "fixture", messages: [{ role: "user", content: "preserve exact fact A=742" }],
     tools: [{ type: "function", function: { name: "read", parameters: {} } }],
-    chat_template_kwargs: { enable_thinking: true, preserve_thinking: true, reasoning_effort: "xhigh" } };
+    chat_template_kwargs: { enable_thinking: true, preserve_thinking: true, reasoning_effort: "xhigh" },
+    cache_salt: "fixture-salt", kv_transfer_params: { qwen_chat: { id: "a", generation: "b" } } };
   const model = { baseUrl: "http://fixture/v1", maxTokens: 32768, contextWindow: 253792 };
   const requests = [];
   let marker, badFinish = false;
@@ -100,11 +159,13 @@ function fixture() {
     }
     assert.equal(url, "http://fixture/v1/completions");
     assert.deepEqual(body.prompt, [1, 2, 3, 4, 6, 7]);
-    assert.equal(body.max_tokens, 6144);
+    assert.equal(body.max_tokens, expectedLimit);
     assert.equal(body.return_token_ids, undefined);
     assert.equal(body.stop, undefined);
+    assert.equal(body.kv_transfer_params.qwen_snapshot_force_flush, true);
+    assert.ok(body.kv_transfer_params.qwen_chat);
     return sse([choice(`${summary}\n${marker}`, badFinish ? "length" : "stop"),
-      { usage: { prompt_tokens: 6, completion_tokens: 350, prompt_tokens_details: { cached_tokens: 2 } } }, "[DONE]"]);
+      { usage: { prompt_tokens: 6, completion_tokens: completionTokens, prompt_tokens_details: { cached_tokens: 2 } } }, "[DONE]"]);
   }
   return { input: { payload, preparation, model, policy: "policy", signal: signal(), headers: {}, fetcher,
     sourceIdentity: { sessionFile: "session-a", leaf: "leaf-a" } }, requests, truncate: () => { badFinish = true; } };
@@ -113,7 +174,8 @@ function fixture() {
 test("one summary covers split turns, retains tools and exact file tracking", async () => {
   const { input, requests } = fixture();
   const before = JSON.stringify(input.payload);
-  const result = await compactFromPayload(input);
+  const phases = [];
+  const result = await compactFromPayload({ ...input, progress: (value) => phases.push(value.phase) });
   assert.equal(JSON.stringify(input.payload), before);
   assert.equal(requests.filter((request) => request.url.endsWith("/completions")).length, 1);
   assert.equal(result.firstKeptEntryId, "kept");
@@ -125,6 +187,35 @@ test("one summary covers split turns, retains tools and exact file tracking", as
   assert.deepEqual(result.details.modifiedFiles, ["a", "c"]);
   assert.match(result.summary, /<modified-files>\na\nc\n<\/modified-files>/);
   assert.equal(fileOperations(input.preparation.fileOps).suffix.length > 0, true);
+  assert.deepEqual(phases.filter((phase, index) => phase !== phases[index - 1]),
+    ["tokenize", "submit", "wait", "generate", "validate"]);
+});
+
+test("a completed checkpoint above the old 6144-token cap succeeds and reports the new limit", async () => {
+  const { input } = fixture({ completionTokens: 7000 });
+  const updates = [];
+  const result = await compactFromPayload({ ...input, progress: (value) => updates.push(value) });
+  assert.equal(result.usage.output, 7000);
+  assert.equal(updates.find((value) => value.phase === "submit").outputTokenLimit, 12288);
+  assert.equal(updates.at(-1).finishReason, "stop");
+});
+
+test("a nearly full context clamps the HTTP output allowance instead of rejecting a usable prompt", async () => {
+  const { input, requests } = fixture({ expectedLimit: 6000 });
+  input.model.contextWindow = 6006;
+  const updates = [];
+  const result = await compactFromPayload({ ...input, progress: (value) => updates.push(value) });
+  assert.ok(result.summary);
+  const request = requests.find((value) => value.url.endsWith("/completions")).body;
+  assert.equal(request.prompt.length + request.max_tokens, input.model.contextWindow);
+  assert.equal(updates.find((value) => value.phase === "submit").outputTokenLimit, 6000);
+});
+
+test("insufficient exact context fails before a checkpoint generation request", async () => {
+  const { input, requests } = fixture();
+  input.model.contextWindow = 2053;
+  await assert.rejects(compactFromPayload(input), /only 2047 tokens of context remaining/);
+  assert.equal(requests.filter((value) => value.url.endsWith("/completions")).length, 0);
 });
 
 test("completed receipt survives a new invocation; another session/leaf cannot reuse it", async () => {
@@ -187,6 +278,26 @@ test("legacy completed failure is reused with zero generation and the original a
   assert.ok((await readdir(receiptDirectory)).includes(`${saved.key}.json`));
 });
 
+test("the incident's bullet-marker failure recovers its completed checkpoint without another generation", async () => {
+  const receiptDirectory = await mkdtemp(join(tmpdir(), "radiance-bullet-recovery-"));
+  const example = fixture();
+  const saved = await saveLegacyFailure(example.input, receiptDirectory, {
+    error: "checkpoint completion marker missing or duplicated",
+    completion: { text: `${summary}\n- COMPACTION_SUMMARY_COMPLETE`, finishReason: "stop",
+      usage: { prompt_tokens: 6, completion_tokens: 350, prompt_tokens_details: { cached_tokens: 2 } } },
+  });
+  const phases = [];
+  const result = await compactFromPayload({ ...example.input, receiptDirectory, progress: (value) => phases.push(value), fetcher: (url, options) => {
+    assert.ok(url.endsWith("/tokenize"), "recovering a completed checkpoint cannot generate again");
+    return example.input.fetcher(url, options);
+  } });
+  assert.equal(result.details.summaryRequests, 0);
+  assert.ok(result.summary.startsWith(`${summary}\n\n<read-files>`), "the bullet must not remain in the checkpoint body");
+  assert.equal(phases.some((value) => ["submit", "wait", "generate"].includes(value.phase)), false);
+  assert.equal(phases.at(-1).phase, "validate");
+  assert.deepEqual(await readFile(join(receiptDirectory, `${saved.key}.failed.json`)), saved.bytes);
+});
+
 test("retry identity traversal stops at real activity; error-only descendants can reuse the same provider prompt", async () => {
   const branch = [
     { id: "leaf-a", type: "message", message: { role: "toolResult" } },
@@ -223,20 +334,32 @@ test("completed failure recovery refuses mismatched usage, token hashes and othe
 
 test("Pi hook commits through Pi only; capture cannot hit network and errors cancel rather than run stock", async (t) => {
   const originalDir = process.env.PI_CODING_AGENT_DIR;
+  const originalAbi = process.env.QWEN_RADIANCE_CACHE_ABI;
   process.env.PI_CODING_AGENT_DIR = await mkdtemp(join(tmpdir(), "radiance-compaction-hook-"));
-  t.after(() => { if (originalDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = originalDir; });
+  process.env.QWEN_RADIANCE_CACHE_ABI = "a".repeat(64);
+  t.after(() => {
+    if (originalDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalDir;
+    if (originalAbi === undefined) delete process.env.QWEN_RADIANCE_CACHE_ABI;
+    else process.env.QWEN_RADIANCE_CACHE_ABI = originalAbi;
+  });
   const good = fixture();
   t.mock.method(globalThis, "fetch", good.input.fetcher);
-  const handlers = new Map(), notices = [], active = ["read"];
+  const handlers = new Map(), notices = [], messages = [], active = ["read"];
   const pi = { on: (name, handler) => handlers.set(name, handler), getActiveTools: () => active,
     getAllTools: () => [{ name: "read", parameters: {}, description: "read" }], getThinkingLevel: () => "xhigh" };
   const ctx = { model: { ...good.input.model, id: MODEL },
     modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "local" }) },
     getSystemPrompt: () => "exact system",
     sessionManager: { getLeafId: () => "leaf", getSessionFile: () => "one-session",
+      getSessionId: () => "session-id", getEntries: () => [], getCwd: () => "/work",
+      getSessionName: () => "Synthetic",
       buildSessionContext: () => ({ messages: good.input.payload.messages }) },
-    ui: { notify: (message) => notices.push(message), setWorkingMessage: () => {}, setStatus: () => {} } };
-  installRadianceCompaction(pi, { convertToLlm: (value) => value, streamSimpleOpenAICompletions: (_model, context, options) => ({
+    ui: { notify: (message) => notices.push(message), setWidget: (_key, lines) => assert.equal(lines, undefined),
+      setWorkingMessage: (message) => messages.push(message), setStatus: () => {} } };
+  const flushed = [];
+  installRadianceCompaction(pi, { convertToLlm: (value) => value, flushSnapshotTail: async (chat) => flushed.push(chat),
+    streamSimpleOpenAICompletions: (_model, context, options) => ({
     result: async () => {
       assert.equal(context.systemPrompt, "exact system");
       assert.equal(options.reasoning, "xhigh");
@@ -247,7 +370,16 @@ test("Pi hook commits through Pi only; capture cannot hit network and errors can
   }) });
   const hook = handlers.get("session_before_compact");
   const event = { preparation: good.input.preparation, signal: signal() };
-  assert.ok((await hook(event, ctx)).compaction);
+  const completed = (await hook(event, ctx)).compaction;
+  assert.ok(completed);
+  assert.equal(completed.details.snapshotTailFlushed, true);
+  assert.equal(flushed.length, 1);
+  assert.match(flushed[0].id, /^[0-9a-f]{64}$/);
+  assert.match(flushed[0].generation, /^[0-9a-f]{64}$/);
+  assert.equal(getCompactionProgress(ctx).snapshot().state, "running");
+  assert.equal(getCompactionProgress(ctx).snapshot().phase, "commit");
+  assert.match(messages.at(-1), /Commit conversation/);
+  assert.doesNotMatch(messages.at(-1), /Compacted/);
   assert.equal(notices.length, 0);
   assert.equal(await hook(event, { ...ctx, model: { id: "vanilla" } }), undefined);
   const abort = new AbortController(); abort.abort();
@@ -256,4 +388,14 @@ test("Pi hook commits through Pi only; capture cannot hit network and errors can
   ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: false, error: "missing auth" });
   assert.deepEqual(await hook(event, ctx), { cancel: true });
   assert.match(notices.at(-1), /missing auth/);
+  const reportFiles = (await readdir(process.env.PI_CODING_AGENT_DIR + "/radiance-compaction-receipts")).filter((name) => name.endsWith(".progress.json"));
+  assert.equal(reportFiles.length, 1, "each attempt replaces this chat's previous timing report");
+  const report = JSON.parse(await readFile(join(process.env.PI_CODING_AGENT_DIR, "radiance-compaction-receipts", reportFiles[0]), "utf8"));
+  assert.equal(report.state, "failed");
+  assert.equal(report.phase, "prepare");
+  assert.doesNotMatch(JSON.stringify(report), /exact system|preserve exact fact|one-session/);
+  await handlers.get("session_shutdown")({}, ctx);
+  await handlers.get("session_start")({}, ctx);
+  assert.equal(getCompactionProgress(ctx), undefined);
+  assert.equal(messages.at(-1), undefined);
 });

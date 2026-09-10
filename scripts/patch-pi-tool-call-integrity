@@ -30,7 +30,7 @@ PATCHES = (
     FilePatch(
         relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
         # This is the authenticated Pi 0.84.2 file after patch-pi-streaming-usage.
-        preimage_sha256="a86ae57120ee886914a2b6c9cbb8dd2e6ba252d59590b785c3895eebf9fc230b",
+        preimage_sha256="00de85392e4739502aa697f05e2a79149e685eeeaee78bf47cf3852d44afd372",
         old=b"""                    else {
                         block.arguments = parseStreamingJson(block.partialArgs);
                     }
@@ -65,7 +65,7 @@ PATCHES = (
         # This is the authenticated Pi 0.84.2 file after the strict final
         # argument patch above.  Raw token IDs stay on a Symbol property: Pi's
         # extensions can inspect them, while session JSON cannot serialize them.
-        preimage_sha256="18881f7264cea5ef216cd8d6fb281a15ce316e1064a01ddbf289c5fb37fc9caa",
+        preimage_sha256="5018a2afe129146c01b28b000a8af9d50b2e89108f23336410605be9ac6d067b",
         old=b"""                    continue;
                 }
                 // Fallback: some providers (e.g., Moonshot) return usage
@@ -97,7 +97,7 @@ PATCHES = (
         # admission/runtime failure as a top-level SSE error object after the
         # HTTP 200 headers have already been sent. Pi must surface that cause
         # instead of discarding the chunk and reporting a missing finish_reason.
-        preimage_sha256="ca6335a182eac5bac96a1aad3283601960241b29d8ad54ee3cf7bf056e7e2162",
+        preimage_sha256="15f2337ffbc3bbeab02ccfcd5282538c77f49eaa1ffc28dda651b466870a8608",
         old=(
             b"                const choice = Array.isArray(chunk.choices) ? "
             b"chunk.choices[0] : undefined;\n"

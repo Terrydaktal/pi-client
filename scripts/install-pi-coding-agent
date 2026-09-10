@@ -22,9 +22,11 @@ DESCRIPTION
     Verifies the v0.84.2 Git tag, npm gitHead, registry integrity, and tracked npm
     lock, then installs @earendil-works/pi-coding-agent 0.84.2 without root or
     lifecycle scripts. Pinned local patches propagate usage-only streaming
-    updates, require complete final JSON before any tool arguments are accepted,
+    updates, preserve and wrap the full footer with inline GPU temperatures,
+    require complete final JSON before any tool arguments are accepted,
     keep authenticated internal guard retries out of the transcript and TUI,
-    and compact long tool loops before their next provider continuation.
+    compact long tool loops before their next provider continuation, and keep
+    session history in each project's .pi/sessions directory for every model.
     The pi command is exposed only through a symbolic link.
 
 OPTIONS
@@ -43,7 +45,7 @@ OPTIONS
 
 OPERATION
     Origin metadata is checked online before npm ci uses the exact tracked lock.
-    Both patchers accept only exact pinned preimages or their authenticated
+    The patchers accept only exact pinned preimages or their authenticated
     postimages. Installation occurs in a fresh staging
     directory and is atomically renamed to INSTALL_ROOT/0.84.2 only after every Pi
     workspace package and the patch are verified. A failed staging directory is
@@ -59,9 +61,11 @@ FILES
     integrations/pi/package-lock.json
     integrations/pi/provenance.json
     scripts/patch-pi-streaming-usage
+    scripts/patch-pi-footer
     scripts/patch-pi-tool-call-integrity
     scripts/patch-pi-internal-guard-retry
     scripts/patch-pi-precontinuation-compaction
+    scripts/patch-pi-project-history
     $HOME/.local/share/qwen-r9700/pi/0.84.2
     $HOME/.local/bin/pi
 
@@ -70,8 +74,8 @@ PATHS
     directly to the versioned package's dist/cli.js entry point.
 
 SECURITY NOTES
-    The script never uses root. npm lifecycle scripts are disabled. The patcher
-    replaces only exact, single-link, owner-controlled runtime files using
+    The script never uses root. npm lifecycle scripts are disabled. The patchers
+    replace only exact, single-link, owner-controlled runtime files using
     same-directory atomic publication and refuses unknown bytes. Existing command
     paths are validated or refused.
 
@@ -120,20 +124,26 @@ verify_runtime() {
 	done
 	"$usage_patch_script" --check "$runtime" ||
 		die "Pi continuous-usage streaming patch is not authenticated: $runtime"
+	"$footer_patch_script" --check "$runtime" ||
+		die "Pi wrapping footer patch is not authenticated: $runtime"
 	"$tool_integrity_patch_script" --check "$runtime" ||
 		die "Pi strict tool-call parsing patch is not authenticated: $runtime"
 	"$internal_guard_retry_patch_script" --check "$runtime" ||
 		die "Pi internal guard-retry patch is not authenticated: $runtime"
 	"$precontinuation_compaction_patch_script" --check "$runtime" ||
 		die "Pi pre-continuation compaction patch is not authenticated: $runtime"
+	"$project_history_patch_script" --check "$runtime" ||
+		die "Pi project-local history patch is not authenticated: $runtime"
 }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 project_root=$(cd -- "$script_dir/.." && pwd -P)
 usage_patch_script="$project_root/scripts/patch-pi-streaming-usage"
+footer_patch_script="$project_root/scripts/patch-pi-footer"
 tool_integrity_patch_script="$project_root/scripts/patch-pi-tool-call-integrity"
 internal_guard_retry_patch_script="$project_root/scripts/patch-pi-internal-guard-retry"
 precontinuation_compaction_patch_script="$project_root/scripts/patch-pi-precontinuation-compaction"
+project_history_patch_script="$project_root/scripts/patch-pi-project-history"
 manifest_dir="$project_root/integrations/pi"
 : "${HOME:?HOME must be set}"
 install_root="$HOME/.local/share/qwen-r9700/pi"
@@ -171,9 +181,11 @@ for command_name in git jq node npm; do
 done
 for patch_script in \
 	"$usage_patch_script" \
+	"$footer_patch_script" \
 	"$tool_integrity_patch_script" \
 	"$internal_guard_retry_patch_script" \
-	"$precontinuation_compaction_patch_script"; do
+	"$precontinuation_compaction_patch_script" \
+	"$project_history_patch_script"; do
 	[[ -f $patch_script && ! -L $patch_script && -x $patch_script ]] ||
 		die "missing executable Pi runtime patcher: $patch_script"
 done
@@ -230,12 +242,15 @@ fi
 runtime="$install_root/$VERSION"
 if [[ -e $runtime || -L $runtime ]]; then
 	"$usage_patch_script" --apply "$runtime" || die "cannot patch existing Pi runtime: $runtime"
+	"$footer_patch_script" --apply "$runtime" || die "cannot patch existing Pi footer: $runtime"
 	"$tool_integrity_patch_script" --apply "$runtime" ||
 		die "cannot patch strict tool-call parsing in existing Pi runtime: $runtime"
 	"$internal_guard_retry_patch_script" --apply "$runtime" ||
 		die "cannot patch internal guard retries in existing Pi runtime: $runtime"
 	"$precontinuation_compaction_patch_script" --apply "$runtime" ||
 		die "cannot patch pre-continuation compaction in existing Pi runtime: $runtime"
+	"$project_history_patch_script" --apply "$runtime" ||
+		die "cannot patch project-local history in existing Pi runtime: $runtime"
 	verify_runtime "$runtime"
 	printf 'verified existing Pi runtime %s\n' "$runtime"
 else
@@ -248,12 +263,16 @@ else
 	fi
 	"$usage_patch_script" --apply "$stage_path" ||
 		die "cannot patch staged Pi runtime: $stage_path"
+	"$footer_patch_script" --apply "$stage_path" ||
+		die "cannot patch staged Pi footer: $stage_path"
 	"$tool_integrity_patch_script" --apply "$stage_path" ||
 		die "cannot patch strict tool-call parsing in staged Pi runtime: $stage_path"
 	"$internal_guard_retry_patch_script" --apply "$stage_path" ||
 		die "cannot patch internal guard retries in staged Pi runtime: $stage_path"
 	"$precontinuation_compaction_patch_script" --apply "$stage_path" ||
 		die "cannot patch pre-continuation compaction in staged Pi runtime: $stage_path"
+	"$project_history_patch_script" --apply "$stage_path" ||
+		die "cannot patch project-local history in staged Pi runtime: $stage_path"
 	verify_runtime "$stage_path"
 	mv -T -n -- "$stage_path" "$runtime" || die "cannot publish runtime: $runtime"
 	[[ ! -e $stage_path ]] || die "runtime appeared during publication; staged directory retained: $stage_path"
