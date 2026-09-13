@@ -10,12 +10,12 @@ import {
   withRadianceChat,
 } from "./qwen-radiance-cache.mjs";
 import { appendCompactionTiming, startCompactionProgress, getCompactionProgress, clearCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
+import { BACKEND_ERROR_ENTRY, backendErrorMessage, reportBackendFailure } from "./qwen-radiance-errors.mjs";
 
 // This is a Pi-only adapter. It does not change the serving/snapshot ABI, model
 // sampling in ordinary turns, or the old fixed-slot compaction implementation.
 export const CONTRACT = "radiance-prefix-compaction-v1";
 export const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
-export const CHECKPOINT_MAX_TOKENS = 12288;
 const CAPTURE = "RADIANCE_COMPACTION_CAPTURE_BEFORE_NETWORK";
 const OPEN = "<|im_start|>assistant\n<think>\n";
 const CLOSED = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -98,19 +98,18 @@ export function assertTokens(tokens) {
   return tokens;
 }
 
-export function checkpointOutputBudget({ promptTokens, contextWindow, modelMaxTokens, reserveTokens }) {
-  for (const [name, value] of Object.entries({ promptTokens, contextWindow, modelMaxTokens, reserveTokens })) {
+export function checkpointOutputBudget({ promptTokens, contextWindow }) {
+  for (const [name, value] of Object.entries({ promptTokens, contextWindow })) {
     if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid checkpoint token budget: ${name}`);
   }
-  if (reserveTokens < 4096) throw new Error("compaction reserve must allow at least 2048 summary tokens plus 2048 instruction tokens");
   const available = contextWindow - promptTokens;
   if (available < 2048) {
     throw new Error(`checkpoint has only ${Math.max(0, available)} tokens of context remaining; at least 2048 required; original transcript retained`);
   }
-  if (modelMaxTokens < 2048) throw new Error("model output limit must allow at least 2048 checkpoint tokens");
-  // Keep the short prose target, but let a verbose checkpoint finish. The actual
-  // rendered prompt can be larger than Pi's estimate at the compaction trigger.
-  return Math.min(CHECKPOINT_MAX_TOKENS, modelMaxTokens, reserveTokens - 2048, available);
+  // The exact prompt already includes the checkpoint instructions. Neither Pi's
+  // compaction reserve nor stale model metadata should cap the checkpoint.
+  // Like ordinary Radiance replies, it can use all remaining context.
+  return available;
 }
 
 export function closeSummaryThinking(history, continuation, openHeader, closedHeader, capacity, maxTokens) {
@@ -260,15 +259,17 @@ export function compactionReceiptKey({ payload, policy, customInstructions, mode
     firstKeptEntryId: preparation.firstKeptEntryId, sourceIdentity, fileOps: fileOperations(preparation.fileOps) });
 }
 
-// Only walk back across provider-discarded error/abort messages. A real user,
+// Walk back across discarded error/abort messages and display-only diagnostics. A real user,
 // assistant or tool result is a new context and must never reuse an old summary.
 export function compactionRetryIdentities(branchEntries, sourceIdentity) {
   const result = [];
   let index = branchEntries.findIndex((entry) => entry.id === sourceIdentity.leaf);
   while (index > 0 && result.length < 16) {
     const entry = branchEntries[index];
-    if (entry.type !== "message" || entry.message?.role !== "assistant" ||
-      !["error", "aborted"].includes(entry.message.stopReason)) break;
+    const discarded = entry.type === "message" && entry.message?.role === "assistant" &&
+      ["error", "aborted"].includes(entry.message.stopReason);
+    const diagnostic = entry.type === "custom" && entry.customType === BACKEND_ERROR_ENTRY;
+    if (!discarded && !diagnostic) break;
     if (entry.parentId !== branchEntries[index - 1].id) break;
     index--;
     result.push({ ...sourceIdentity, leaf: branchEntries[index].id });
@@ -322,8 +323,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
     tokenize({ model: payload.model, prompt: CLOSED, add_special_tokens: false }),
   ]);
   const prompt = closeSummaryThinking(history, continuation, openHeader, closedHeader, model.contextWindow, 0);
-  const maxTokens = checkpointOutputBudget({ promptTokens: prompt.length, contextWindow: model.contextWindow,
-    modelMaxTokens: model.maxTokens, reserveTokens: preparation.settings.reserveTokens });
+  const maxTokens = checkpointOutputBudget({ promptTokens: prompt.length, contextWindow: model.contextWindow });
   progress({ phase: recovered ? "validate" : "submit", inputTokens: prompt.length, reusedCheckpoint: Boolean(recovered),
     ...(!recovered ? { outputTokenLimit: maxTokens } : {}) });
   let completion;
@@ -429,6 +429,7 @@ export function installRadianceCompaction(pi, {
   });
   pi.on("session_before_compact", async (event, ctx) => {
     if (ctx.model?.id !== MODEL) return;
+    const attemptStarted = Date.now();
     let progress;
     try {
       const leaf = ctx.sessionManager.getLeafId();
@@ -479,8 +480,9 @@ export function installRadianceCompaction(pi, {
     } catch (error) {
       // Pi swallows exceptions from extension handlers. Return cancel explicitly
       // so an error never silently falls through to its expensive stock compactor.
-      ctx.ui.notify(`Radiance compaction not committed: ${error.message}. Transcript retained; retry /compact.`, "error");
+      ctx.ui.notify(`Radiance compaction not committed: ${backendErrorMessage(error.message)}. Transcript retained; retry /compact.`, "error");
       await progress?.finish(event.signal.aborted ? "cancelled" : "failed");
+      await reportBackendFailure(pi, ctx, error.message, attemptStarted);
       return { cancel: true };
     }
   });

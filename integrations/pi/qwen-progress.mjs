@@ -1,4 +1,4 @@
-import { createSchedulerTelemetry } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { createSchedulerTelemetry, toolGraceDescription } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const TICK_MS = 1000;
 const MIN_LIVE_RATE_SECONDS = 0.5;
@@ -195,8 +195,11 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			: ` · prompt/KV state through ${position} preserved`;
 	}
 
-	function blockedStatus(observation, beforeFirstToken) {
-		const request = observation.request;
+		function blockedStatus(observation, beforeFirstToken) {
+			const request = observation.request;
+			if (observation.toolGrace && request?.state !== "running") {
+				return { phase: "queued for GPU", detail: toolGraceDescription(observation.toolGrace) };
+			}
 		if (request?.state === "paused") {
 				return {
 					phase: beforeFirstToken ? "request paused" : "generation paused",
@@ -205,10 +208,13 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			};
 		}
 		if (request?.state === "queued") {
+			const boundary = observation.policy === "response_boundary"
+				? "; waiting for its response to finish"
+				: "";
 			return {
 				phase: "queued for GPU",
 					detail: observation.otherRunningChatId
-						? `${otherChat(observation)} has the GPU · queued ${observation.stateSeconds}s` +
+						? `${otherChat(observation)} has the GPU${boundary} · queued ${observation.stateSeconds}s` +
 							promptProgress(observation)
 						: `waiting for scheduler/cache admission ${observation.stateSeconds}s` +
 							promptProgress(observation),
@@ -240,7 +246,8 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			return "GPU active · prompt ready; generating first token";
 		}
 		if (observation.otherRunningChatId) {
-			return `scheduler admission pending · ${otherChat(observation)} has the GPU`;
+			return `scheduler admission pending · ${otherChat(observation)} has the GPU` +
+				(observation.policy === "response_boundary" ? "; waiting for its response to finish" : "");
 		}
 		return providerHeadersReceived ? "backend response open · scheduler admission pending" : undefined;
 	}

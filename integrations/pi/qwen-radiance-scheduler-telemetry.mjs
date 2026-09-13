@@ -101,7 +101,8 @@ export function parseSchedulerSample(text, now = Date.now()) {
 	if (
 		!hasExactKeys(scheduler, [
 			"pid", "updated_at", "quantum_seconds", "switches", "cached_chats",
-			"max_cached_chats", "requests",
+				"max_cached_chats", "requests",
+				...(Object.hasOwn(scheduler ?? {}, "tool_grace") ? ["tool_grace"] : []),
 		]) ||
 		!Number.isSafeInteger(scheduler?.pid) ||
 		scheduler.pid <= 0 ||
@@ -109,7 +110,7 @@ export function parseSchedulerSample(text, now = Date.now()) {
 		!Number.isFinite(scheduler.updated_at) ||
 		typeof quantum !== "number" ||
 		!Number.isFinite(quantum) ||
-		quantum < 0.1 ||
+		(quantum !== 0 && quantum < 0.1) ||
 		quantum > 120 ||
 		!validCount(scheduler.switches) ||
 		!validCount(scheduler.cached_chats) ||
@@ -130,8 +131,16 @@ export function parseSchedulerSample(text, now = Date.now()) {
 	) {
 		throw new Error("invalid scheduler telemetry payload");
 	}
+	const grace = scheduler.tool_grace;
+	if (grace !== undefined && (
+		!hasExactKeys(grace, ["chat_id", "generation", "phase", "remaining_seconds"]) ||
+		!HEX_ID.test(grace.chat_id ?? "") || !HEX_ID.test(grace.generation ?? "") ||
+		!["tool_grace", "response_outcome"].includes(grace.phase) ||
+		typeof grace.remaining_seconds !== "number" || !Number.isFinite(grace.remaining_seconds) ||
+		grace.remaining_seconds < 0 || grace.remaining_seconds > 5
+	)) throw new Error("invalid tool handover grace telemetry");
 	const backendAge = now - scheduler.updated_at * 1_000;
-	if (backendAge < -5_000 || backendAge > Math.max(5_000, quantum * 2_000)) {
+	if (backendAge < -5_000 || backendAge > Math.max(5_000, (quantum || 15) * 2_000)) {
 		throw new Error("stale scheduler telemetry payload");
 	}
 	const worker = backend.worker;
@@ -202,7 +211,17 @@ export function schedulerStatusForChat(scheduler, chat) {
 		ramCacheBytes: ramImage?.data_bytes,
 		workerAvailable: scheduler.worker !== undefined,
 		quantumSeconds: scheduler.quantum_seconds,
+		policy: scheduler.quantum_seconds === 0 ? "response_boundary" : "time_slice",
+		...(scheduler.tool_grace && !matchesChat(scheduler.tool_grace)
+			? { toolGrace: scheduler.tool_grace } : {}),
 	};
+}
+
+export function toolGraceDescription(grace) {
+	const owner = `chat ${grace.chat_id.slice(0, 12)}`;
+	return grace.phase === "tool_grace"
+		? `giving ${owner}'s tool time to finish · ${grace.remaining_seconds.toFixed(1)}s grace remaining`
+		: `confirming whether ${owner} finished with a tool call`;
 }
 
 function configuration() {

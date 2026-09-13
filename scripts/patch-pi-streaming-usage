@@ -178,6 +178,30 @@ TOOL_CALL_STREAM_ERROR_NEW = (
 )
 
 
+RADIANCE_OUTPUT_OLD = b"""            if (nextParams !== undefined) {
+                params = nextParams;
+            }
+            const requestOptions = {
+"""
+RADIANCE_OUTPUT_NEW = b"""            if (nextParams !== undefined) {
+                params = nextParams;
+            }
+            if (model.provider === "qwen-r9700" && [
+                "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+                "qwen3.8-27b-uncensored-mxfp4-experimental",
+            ].includes(model.id)) {
+                // Radiance derives output space from the exact tokenized prompt.
+                // Apply after payload hooks so ordinary/tool continuations and
+                // native summaries cannot reintroduce fixed or estimated caps.
+                params = { ...params };
+                delete params.max_tokens;
+                delete params.max_completion_tokens;
+                delete params.thinking_token_budget;
+            }
+            const requestOptions = {
+"""
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -210,6 +234,14 @@ def classify(data: bytes, patch: FilePatch) -> str:
         # textual normalization; all semantic bytes remain hash-pinned.
         if normalized.endswith(b"\n"):
             normalized = normalized[:-1]
+        output_new_count = normalized.count(RADIANCE_OUTPUT_NEW)
+        output_old_count = normalized.count(RADIANCE_OUTPUT_OLD)
+        if output_new_count == 1 and output_old_count == 0:
+            normalized = normalized.replace(RADIANCE_OUTPUT_NEW, RADIANCE_OUTPUT_OLD)
+        elif output_new_count > 0 or output_old_count != 1:
+            raise PatchError(
+                f"Radiance output compatibility bytes are ambiguous: {patch.relative_path}"
+            )
         stream_error_old_count = normalized.count(TOOL_CALL_STREAM_ERROR_OLD)
         stream_error_new_count = normalized.count(TOOL_CALL_STREAM_ERROR_NEW)
         if stream_error_new_count == 1:

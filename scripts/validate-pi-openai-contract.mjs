@@ -113,6 +113,11 @@ const model = {
   compat: provider.compat,
 };
 
+const uncappedRadiance = providerId === "qwen-r9700" && [
+  "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+  "qwen3.8-27b-uncensored-mxfp4-experimental",
+].includes(model.id);
+
 const context = {
   systemPrompt: "Offline protocol validation only.",
   messages: [{ role: "user", content: "Read the named file.", timestamp: 1 }],
@@ -193,7 +198,8 @@ for (const [level, expected] of Object.entries(expectations)) {
     throw new Error(`mock fetch was not invoked for ${level}: ${JSON.stringify(result)}`);
   }
   assert.equal(payload.model, model.id);
-  assert.equal(payload.max_completion_tokens, model.maxTokens);
+  assert.equal(payload.max_completion_tokens, uncappedRadiance ? undefined : model.maxTokens);
+  assert.equal(payload.max_tokens, undefined);
   assert.equal(payload.temperature, 1.0);
   assert.equal(payload.top_p, 0.95);
   assert.equal(payload.top_k, 20);
@@ -201,7 +207,8 @@ for (const [level, expected] of Object.entries(expectations)) {
   assert.equal(payload.chat_template_kwargs.enable_thinking, expected.enable);
   assert.equal(payload.chat_template_kwargs.preserve_thinking, true);
   assert.equal(payload.chat_template_kwargs.reasoning_effort, expected.effort);
-  assert.equal(payload.thinking_token_budget, expected.budget);
+  assert.equal(payload.thinking_token_budget,
+    uncappedRadiance || !provider.compat.supportsThinkingTokenBudget ? undefined : expected.budget);
   assert.equal(payload.tool_choice, undefined);
   assert.equal(payload.tools[0].function.name, "read_file");
 

@@ -61,14 +61,15 @@ test("context preparation separately times GPU queue, cache restore, prefill and
   f.advance(30000);
   f.advance(5000);
   assert.match(f.messages.at(-1), /GPU queue: 10.0s · another chat c{12} has the GPU and is prefilling 40,000 \/ 50,000 prompt tokens/);
-  assert.match(f.messages.at(-1), /Cache lookup and restore: 20.0s/);
+  assert.match(f.messages.at(-1), /Find and load cached context: 20.0s/);
   assert.match(f.messages.at(-1), /Prompt prefill: 30.0s/);
-  assert.match(f.messages.at(-1), /Generate first checkpoint token: 5.0s/);
+  assert.match(f.messages.at(-1), /Await first checkpoint output: 5.0s/);
   assert.match(f.messages.at(-1), /1m 8s total/);
   f.progress.update({ cacheRead: 0 });
   assert.match(f.messages.at(-1), /cached 0 \(0.0%\) · uncached 241,594/);
   f.progress.update({ phase: "generate", outputTokens: 1, cacheRead: 0 });
   assert.match(f.messages.at(-1), /cached 0 \(0.0%\) · uncached 241,594/);
+  assert.match(f.messages.at(-1), /Await first checkpoint output: 5.0s/);
   f.advance(10000);
   f.progress.update({ outputTokens: 400 });
   f.advance(1000);
@@ -99,6 +100,31 @@ test("checkpoint progress displays its effective output ceiling and retains a bo
   assert.equal(f.reports[0].finishReason, "length");
   assert.equal(f.reports[0].transcriptAppended, false);
   assert.equal(f.messages.at(-1), undefined);
+});
+
+test("compaction queue names the response boundary it is waiting for", async (t) => {
+  const f = fixture(t, { observationAt: () => ({
+    available: true, policy: "response_boundary",
+    request: { ...currentChat, state: "queued", computed_tokens: 0, input_tokens: 240_000 },
+    activeChat: otherChat, workerAvailable: true, otherRunningChatId: otherChat.chat_id,
+    otherRunningRequest: { ...otherChat, state: "running", computed_tokens: 51_000, input_tokens: 50_000 },
+  }) });
+  f.progress.update({ phase: "wait", inputTokens: 240_000 });
+  f.advance(20_000);
+  assert.match(f.messages.at(-1), /GPU queue.*another chat c{12} has the GPU and is generating; waiting for its response to finish/);
+  assert.doesNotMatch(f.messages.at(-1), /0 \/ 240,000/);
+});
+
+test("compaction distinguishes tool grace from a cache-bank transfer", (t) => {
+  const f = fixture(t, { observationAt: () => ({
+    available: true, request: { ...currentChat, state: "queued", computed_tokens: 0, input_tokens: 240_000 },
+    activeChat: otherChat, workerAvailable: true,
+    toolGrace: { ...otherChat, phase: "tool_grace", remaining_seconds: 1.4 },
+  }) });
+  f.progress.update({ phase: "wait", inputTokens: 240_000 });
+  f.advance(1000);
+  assert.match(f.messages.at(-1), /GPU queue.*chat c{12}'s tool.*1.4s grace remaining/);
+  assert.doesNotMatch(f.messages.at(-1), /transfer is still completing|0 \/ 240,000/);
 });
 
 test("checkpoint speed uses the last three seconds instead of the whole generation", (t) => {
@@ -196,14 +222,29 @@ test("a partial cache hit reports physical prefill separately from the cached-to
   assert.match(f.messages.at(-1), /cached 235,664 \(98.5%\) · uncached 3,601/);
 });
 
-test("a fully prepared prompt advances to first-token generation without claiming prefill", async (t) => {
+test("a fully prepared prompt waits for first output without claiming isolated GPU generation time", async (t) => {
   const f = fixture(t, { observationAt: () => ({ available: true,
     request: { ...currentChat, state: "running", computed_tokens: 239_265, input_tokens: 239_265 },
     activeChat: currentChat, workerAvailable: true }) });
   f.progress.update({ phase: "wait", inputTokens: 239265, cacheRead: 239265 });
-  assert.match(f.messages.at(-1), /Radiance compaction: Generate first checkpoint token/);
+  assert.match(f.messages.at(-1), /Radiance compaction: Await first checkpoint output/);
+  assert.match(f.messages.at(-1), /the prompt is ready; checkpoint output has not reached Pi yet/);
   assert.match(f.messages.at(-1), /Prompt prefill: not observed yet/);
   assert.match(f.messages.at(-1), /cached 239,265 \(100.0%\) · uncached 0/);
+});
+
+test("first-output waits missed between samples do not leave an unobserved or zero-duration row", (t) => {
+  const f = fixture(t, { observationAt: (clock) => ({ available: true,
+    request: { ...currentChat, state: "running", computed_tokens: clock < 500 ? 235_664 : 239_265, input_tokens: 239_265 },
+    activeChat: currentChat, workerAvailable: true }) });
+  f.progress.update({ phase: "wait", inputTokens: 239265 });
+  assert.doesNotMatch(f.messages.at(-1), /Await first checkpoint output|Generate first checkpoint token/);
+  // The final prompt-ready observation arrives in the same callback that
+  // announces the first generated token; there is no separately timed wait.
+  f.advance(500, false);
+  f.progress.update({ phase: "generate", outputTokens: 1 });
+  assert.doesNotMatch(f.messages.at(-1), /Await first checkpoint output|Generate first checkpoint token/);
+  assert.equal(f.progress.snapshot().waitPhases.first_token.elapsedMs, 0);
 });
 
 test("actual cached/uncached breakdown and saved-checkpoint recovery are explicit", async (t) => {

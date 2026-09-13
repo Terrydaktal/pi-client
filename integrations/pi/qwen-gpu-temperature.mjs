@@ -15,6 +15,7 @@ import { CacheResidencyTelemetry } from "./qwen-cache-residency.mjs";
 const STATUS_KEY = "qwen-gpu-temperature";
 const TARGET_PROVIDER = "qwen-r9700";
 const REFRESH_MS = 1_000;
+const RESIDENCY_REFRESH_MS = 500;
 const SAMPLE_STALE_MS = 15_000;
 const ENSURE_RETRY_MS = 10_000;
 const SAMPLE_SCHEMA_V1 = "urn:qwen-r9700:gpu-temperature:v1";
@@ -93,6 +94,7 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	let lastEnsureAt = 0;
 	let activeContext;
 	let lastResidency;
+	let lastTemperatureRefreshAt;
 
 	function refreshResidency() {
 		const value = residency.readBreakdown(activeContext?.getContextUsage?.()?.tokens);
@@ -126,6 +128,9 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	function refresh(config) {
 		const now = Date.now();
 		refreshResidency();
+		if (lastTemperatureRefreshAt !== undefined && now >= lastTemperatureRefreshAt &&
+			now - lastTemperatureRefreshAt < REFRESH_MS) return;
+		lastTemperatureRefreshAt = now;
 		try {
 			utimesSync(markerPath, now / 1_000, now / 1_000);
 		}
@@ -169,6 +174,7 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		activeUi = undefined;
 		lastStatus = UNKNOWN_STATUS;
 		lastEnsureAt = 0;
+		lastTemperatureRefreshAt = undefined;
 	}
 
 	function start(ctx) {
@@ -197,7 +203,7 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		residency.start(ctx);
 		ensureMonitor(config, Date.now(), true);
 		refresh(config);
-		timer = setInterval(() => refresh(config), REFRESH_MS);
+		timer = setInterval(() => refresh(config), RESIDENCY_REFRESH_MS);
 		timer.unref?.();
 	}
 

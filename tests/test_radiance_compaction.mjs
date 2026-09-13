@@ -67,16 +67,18 @@ test("thinking controls cannot rewrite the system prompt via the summary instruc
   assert.throws(() => summaryInstruction("policy", "END", "<|think_off|>"), /controls/);
 });
 
-test("checkpoint budget doubles the failed request's output allowance within its exact context", () => {
-  const budget = { promptTokens: 239028, contextWindow: 253792, modelMaxTokens: 32768, reserveTokens: 16384 };
-  assert.equal(checkpointOutputBudget(budget), 12288);
+test("checkpoint budget uses the exact remaining context without a fixed output cap", () => {
+  const budget = { promptTokens: 239028, contextWindow: 253792 };
+  assert.equal(checkpointOutputBudget(budget), 14764);
+  assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 229889 }), 23903);
+  assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 240478 }), 13314);
+  assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 100000 }), 153792);
   assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 247792 }), 6000);
-  assert.equal(checkpointOutputBudget({ ...budget, reserveTokens: 8192 }), 6144);
-  assert.equal(checkpointOutputBudget({ ...budget, modelMaxTokens: 4096 }), 4096);
   assert.equal(checkpointOutputBudget({ ...budget, promptTokens: 251744 }), 2048);
   assert.throws(() => checkpointOutputBudget({ ...budget, promptTokens: 251745 }), /context remaining/);
-  assert.throws(() => checkpointOutputBudget({ ...budget, reserveTokens: 4095 }), /compaction reserve/);
-  assert.throws(() => checkpointOutputBudget({ ...budget, modelMaxTokens: 2047 }), /model output limit/);
+  assert.throws(() => checkpointOutputBudget({ ...budget, promptTokens: 253793 }), /only 0 tokens of context remaining/);
+  assert.throws(() => checkpointOutputBudget({ ...budget, promptTokens: -1 }), /invalid checkpoint token budget/);
+  assert.throws(() => checkpointOutputBudget({ ...budget, promptTokens: 1.5 }), /invalid checkpoint token budget/);
   assert.throws(() => checkpointOutputBudget({ ...budget, contextWindow: NaN }), /invalid checkpoint token budget/);
 });
 
@@ -133,7 +135,7 @@ test("actual Hyptheses typo and harmless heading formatting normalize without ch
   assert.throws(() => validateSummary(`${falseFenceEnd}\nEND`, "stop", "END"), /missing required section/);
 });
 
-function fixture({ expectedLimit = 12288, completionTokens = 350 } = {}) {
+function fixture({ expectedLimit = 253786, completionTokens = 350 } = {}) {
   const preparation = { firstKeptEntryId: "kept", tokensBefore: 60000, isSplitTurn: true,
     settings: { reserveTokens: 16384 }, fileOps: { read: new Set(["a", "b"]), written: new Set(["a"]), edited: new Set(["c"]) } };
   const payload = { model: "fixture", messages: [{ role: "user", content: "preserve exact fact A=742" }],
@@ -191,12 +193,12 @@ test("one summary covers split turns, retains tools and exact file tracking", as
     ["tokenize", "submit", "wait", "generate", "validate"]);
 });
 
-test("a completed checkpoint above the old 6144-token cap succeeds and reports the new limit", async () => {
-  const { input } = fixture({ completionTokens: 7000 });
+test("a checkpoint can exceed former fixed, ordinary-response and reserve limits", async () => {
+  const { input } = fixture({ completionTokens: 35000 });
   const updates = [];
   const result = await compactFromPayload({ ...input, progress: (value) => updates.push(value) });
-  assert.equal(result.usage.output, 7000);
-  assert.equal(updates.find((value) => value.phase === "submit").outputTokenLimit, 12288);
+  assert.equal(result.usage.output, 35000);
+  assert.equal(updates.find((value) => value.phase === "submit").outputTokenLimit, 253786);
   assert.equal(updates.at(-1).finishReason, "stop");
 });
 
@@ -312,6 +314,13 @@ test("retry identity traversal stops at real activity; error-only descendants ca
   assert.deepEqual(retryIdentities.map((identity) => identity.leaf), ["error1", "leaf-a"]);
   const result = await compactFromPayload({ ...example.input, receiptDirectory, sourceIdentity, retryIdentities });
   assert.equal(result.details.summaryRequests, 0);
+  const diagnosticBranch = [...branch, { id: "diagnostic", parentId: "error2", type: "custom", customType: "qwen-radiance-backend-error-v1" }];
+  const diagnosticIdentity = { ...sourceIdentity, leaf: "diagnostic" };
+  const diagnosticRetries = compactionRetryIdentities(diagnosticBranch, diagnosticIdentity);
+  assert.deepEqual(diagnosticRetries.map((identity) => identity.leaf), ["error2", "error1", "leaf-a"]);
+  const retry = await compactFromPayload({ ...fixture().input, receiptDirectory, sourceIdentity: diagnosticIdentity,
+    retryIdentities: diagnosticRetries });
+  assert.equal(retry.details.summaryRequests, 0);
   branch.push({ id: "new-user", parentId: "error2", type: "message", message: { role: "user" } });
   assert.deepEqual(compactionRetryIdentities(branch, { ...sourceIdentity, leaf: "new-user" }), []);
   assert.deepEqual(compactionRetryIdentities(branch, { ...sourceIdentity, leaf: "unknown" }), []);

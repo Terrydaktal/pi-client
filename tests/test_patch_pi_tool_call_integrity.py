@@ -100,6 +100,10 @@ def test_usage_patcher_compatibility_bytes_match_this_patch_exactly() -> None:
     assert stream_error_patch.relative_path == patch.relative_path
     assert usage_api["TOOL_CALL_STREAM_ERROR_OLD"] == stream_error_patch.old
     assert usage_api["TOOL_CALL_STREAM_ERROR_NEW"] == stream_error_patch.new
+    output_patch = integrity_api["PATCHES"][3]
+    assert output_patch.relative_path == patch.relative_path
+    assert usage_api["RADIANCE_OUTPUT_OLD"] == output_patch.old
+    assert usage_api["RADIANCE_OUTPUT_NEW"] == output_patch.new
 
 
 def test_streaming_provider_error_patch_surfaces_bounded_cause() -> None:
@@ -120,7 +124,7 @@ def test_optional_raw_token_transport_accepts_standard_null_field() -> None:
     assert b"if (choice.token_ids !== undefined)" not in patch.new
 
 
-def test_patch_chain_accepts_only_a_terminal_newline_normalization() -> None:
+def test_patch_chain_accepts_only_a_terminal_newline_normalization(tmp_path: Path) -> None:
     api = load_api()
     patch_type = api["FilePatch"]
     relative = "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js"
@@ -146,3 +150,12 @@ def test_patch_chain_accepts_only_a_terminal_newline_normalization() -> None:
     assert api["classify_chain"](candidate + b"\n", patches) == len(patches)
     with pytest.raises(api["PatchError"], match="differs from both pinned patch states"):
         api["classify_chain"](candidate + b"\n\n", patches)
+
+    # Upgrading must use the same canonical bytes as verification and retain LF.
+    api["run"].__globals__["PATCHES"] = patches
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True)
+    target.write_bytes(first_new + b"\n")
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == candidate + b"\n"
+    api["run"](tmp_path, apply=False)

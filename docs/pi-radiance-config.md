@@ -14,6 +14,22 @@ the web extension and `qwen-tool-turn-rehydrate.mjs` alongside the output
 condensing, progress, compaction, and chat-cache extensions. Archived output can
 therefore be inspected through the retrieval tool named in the condensed result.
 
+Radiance generation has no separate output-token or thinking-token cap. Both
+Radiance model templates advertise the full context capacity as `maxTokens`.
+The installed provider patch in `scripts/patch-pi-tool-call-integrity` removes
+`max_tokens`, `max_completion_tokens`, and `thinking_token_budget` after Pi's
+payload hooks, covering normal replies, tool continuations, native branch
+summaries and native fallback summaries. This also bypasses Pi's estimated
+prompt-size clamp and its 4,096-token output safety margin. The backend's chat
+endpoint computes the allowance from its exact tokenized prompt, using the
+remaining portion of the 253,792-token context. Its pinned generation defaults
+and launch overrides have no additional output cap. No extra tokenization
+request or GPU work is added. EOS and cancellation still stop generation.
+The custom Radiance compactor already supplies its exact remaining context to
+the text-completion endpoint (whose omitted-field default is only 16 tokens).
+Restart Pi to load the provider patch; a running request keeps its original
+allowance. This setting does not alter the prompt, cache identity or snapshots.
+
 The launcher merges defaults into each port's Pi settings at startup:
 
 ```text
@@ -69,11 +85,47 @@ The vanilla and Hauhau launchers resolve the same local selectors. Hauhau's olde
 single-link safety check permits a migrated two-link session only after
 `pi-session-history verify` proves that the second name is the indexed legacy path.
 
-The backend uses a 15-second round-robin scheduler when two different chats have
-ongoing model requests. It parks the current request without freeing its logical
-cache, swaps one packed cache image through pinned RAM, and resumes the other chat.
+The backend completes each model response before handing the GPU to a waiting
+chat. Prefill, thinking, tool arguments, and answer tokens run uninterrupted.
+After emitting a complete tool call it gives the client two seconds to return
+the tool result and submit its continuation. A quick continuation reuses the
+current GPU bank immediately. If that grace expires, handover starts while the
+tool continues. A chat waiting at least 30 seconds gets priority at the next
+response boundary, bypassing grace; repeated short tools cannot starve it.
+Final answers and cancelled model requests hand over without the two-second grace.
+After handover starts, a tool result queues behind the response already
+selected, including its cache lookup and restore before vLLM admits it.
+The reservation lasts until completion or cancellation, so a quick continuation
+cannot reverse a paid cache swap while both requests still appear queued.
+Only admitted responses update fairness order; switching banks alone does not
+count as service. A long
+response therefore makes other chats wait longer, without repeated cache swaps.
+The API's existing tool parser reports an opaque per-request nonce and a tool/final
+boolean over local engine IPC. This does not wait for an acknowledgement before
+sending the response to Pi. The scheduler allows up to 250 ms for classification
+and skips grace if that notification fails. Missing feedback, cancelled requests,
+and duplicate notifications cannot create an unbounded hold. While idle in grace,
+the engine waits on its input queue and wakes immediately for a continuation;
+deadline checks run at most 50 times per second. No extra Pi temperature or cache
+probe is added. The existing shared telemetry carries the grace reason and countdown,
+which new Pi processes show in the response and compaction spinners.
+The [live tool-pause check](../experiments/radiance-public/results/tool-grace-20260910/result.json)
+kept chat A on the GPU across a 0.1-second tool pause, then served B. With a
+2.6-second pause it served A, B, then A's continuation, without interrupting a
+response during generation. Both cases used synthetic short prompts; these check
+scheduling correctness rather than large-context handover speed. All four test
+snapshot namespaces were flushed and removed afterward.
+One inactive packed cache image stays in pinned RAM for the next response.
 The V2 runner keeps two lightweight request-state slots but dispatches one sequence,
 so the model does not execute the chats as a parallel batch.
+Scheduler telemetry reports `quantum_seconds: 0` for this policy; positive values
+in older telemetry describe the former time slicing policy.
+The [September 10 synthetic check](../experiments/radiance-public/results/response-boundary-20260910/result.json)
+ran two concurrent 3,000-token responses in 43.25 seconds. Both matched their
+isolated greedy token hashes. The trace contains only queued/running states and
+one handover between responses (plus initial admission from the baseline bank).
+All four synthetic namespaces and their RAM tails were removed afterward. The
+qualification helper flushes its own pending tails before deleting test caches.
 The normal snapshot RAM arena is 18 GiB and remains useful between completed turns.
 The disk tier also keeps only the newest 15-block changing tail for up to five chats
 in a separate 6 GiB system-RAM journal. Immutable full-attention blocks are written
@@ -84,9 +136,9 @@ handover and tail RAM allocation, cumulative snapshot writes, disk usage, and NV
 records contain counts and identities, not prompt, response, reasoning, or tool text.
 
 Compaction updates Pi's native spinner in place, with a running total and separate
-timers for preparation, tokenization/prefix verification, HTTP request submission,
-scheduler admission, GPU queueing, GPU cache-bank handover, cache lookup/restore,
-physical prompt prefill, first-checkpoint-token generation, checkpoint generation,
+timers for preparation, preparing the prompt for cache reuse, HTTP request submission,
+scheduler admission, GPU queueing, GPU cache-bank handover, finding and loading cached context,
+physical prompt prefill, awaiting first checkpoint output, checkpoint generation,
 validation and receipt saving, pending-tail flush, conversation commit, and old-snapshot
 cleanup. Scheduler and physical GPU-bank telemetry determine the active predecode phase.
 When another chat blocks compaction, the queue row names its 12-character cache ID;
@@ -95,14 +147,55 @@ The exact total, cached percentage, cached tokens, and physically prefilled toke
 remain visible while the checkpoint is generated. New Pi processes load the extension
 and scheduler probe directly from this checkout; no backend restart is required.
 
-Checkpoint generation allows up to 12,288 output tokens, raised from 6,144 after
-verbose checkpoints hit `finish_reason=length`. The instructions still aim for
-2,500–3,000 tokens. The actual limit is the smallest of 12,288, the model's output
-limit, Pi's compaction reserve minus 2,048 instruction tokens, and the context
-remaining after the exact checkpoint prompt is tokenized. Pi's default 16,384-token
-reserve already accommodates this; compaction does not need to start earlier.
-The spinner shows generated tokens against this limit, for example
-`Checkpoint: 7,000 / 12,288 tokens`. Its `tok/s (3s)` figure uses the latest three
+The preparation timers classify sampled scheduler and GPU-bank state; they are
+wall-time estimates, not isolated GPU or disk profiles. Scheduler admission covers
+a submitted request that is not yet visible to the scheduler, or is queued without
+an identified GPU owner. `Find and load cached context` covers a queued request whose
+chat owns the GPU bank, including pending cache publication, matching KV blocks,
+and asynchronous RAM/disk restore. Prompt prefill covers a running request whose
+prepared-token count is still below its prompt length: GPU processing of missing
+tokens, with execution overhead and sampling delay included. Reusing data from
+disk is a cache restore; cold prefill recomputes missing state from prompt tokens.
+`Prepare prompt for cache reuse` converts the history and checkpoint request to exact token IDs and
+checks that adding checkpoint instructions preserves the history's token prefix;
+this makes cache reuse possible but does not establish cache residency. It also
+checks the generation header and remaining context capacity.
+
+`Await first checkpoint output` appears only when the prompt-ready state is
+observed before output reaches Pi. Its time can include generation, buffering and
+delivery; it is not an isolated first-token GPU measurement. The transition often
+falls between the half-second scheduler samples and one-second spinner updates.
+An unobserved or zero-duration completed phase is omitted rather than showing a
+permanent `not observed` row. Observed waits retain their measured duration.
+
+EngineCore failures also produce a collapsible diagnostic row in the transcript;
+Ctrl+O expands the backend traceback. Pi removes the misleading upstream instruction
+to look for a stack trace "above". The lookup reads the named container's retained
+user journal, so it can find a traceback after Podman removes a crashed container.
+It selects the fatal EngineCore logger's records and the request's time window,
+excluding adjacent prompt/configuration dumps and unrelated older crashes. If no
+traceback was recorded, or SSH fails, the row says so and shows current backend
+readiness when available. `/backend-error` explicitly shows the latest recorded
+failure, labelled separately from the current request.
+Diagnostics use Pi custom entries, which persist and support Ctrl+O without entering
+model context or adding user messages. They also preserve compaction receipt reuse
+on retry. Lookup runs only on an EngineCore error or the explicit command; simultaneous
+windows share a two-second parsed cache in private `/dev/shm` storage. Journal reads
+are limited to four seconds, 2 MiB and 4,096 recent matching records from the last
+24 hours. Tracebacks retain their beginning and final cause within about 32 KiB.
+No backend restart is required. Restart Pi to load the updated extension.
+
+Checkpoint generation uses all context remaining after the exact checkpoint prompt
+is tokenized, including its instructions and generation header. There is no fixed
+checkpoint output cap: the former 12,288-token cap, ordinary-response `maxTokens`,
+and Pi's compaction reserve no longer truncate a checkpoint while context remains.
+The instructions still aim for 2,500–3,000 tokens and allow an earlier natural finish.
+The reserve still controls when Pi starts automatic compaction. At least 2,048
+tokens of exact remaining context are required to start generating a checkpoint;
+an incomplete checkpoint still cannot replace the transcript.
+The spinner shows generated tokens against the available output budget, for example
+`Checkpoint: 2,032 / 13,314 tokens` for a 240,478-token prompt in a 253,792-token window.
+Its `tok/s (3s)` figure uses the latest three
 seconds of active generation, excluding preparation and observed GPU queue or
 handover pauses. During a confirmed pause it shows the blocker instead of a rate;
 after generation ends it removes the rate. Without a scheduler pause, a silent
@@ -218,29 +311,55 @@ The footer is one continuous line containing the directory, statistics, model,
 thinking level and extension statuses. It wraps only at terminal width; no
 separate directory, model or status rows are reserved, and nothing is truncated.
 Immediately before the temperatures, Radiance shows a breakdown such as
-`Cache ≈ GPU 60,000 · RAM 0 · Disk 6,000 · Cold 160 tok`. These are token coverage
-estimates for this chat's current compaction generation, counted once by the
-fastest available restore tier. GPU and RAM count complete cache coverage;
-Disk counts additional coverage requiring disk reads, including restores assisted
-by the buffered RAM tail. Cold is the remaining known context. They are not byte
-sizes or an advance guarantee of a prefix hit after editing/branching the prompt.
+`Cache ≈ GPU 60,000 · RAM 0 · Disk 58,000 · Cold 160 tok`.
+GPU and RAM show estimated resident token coverage for this chat's current
+compaction generation, counted once by the fastest available memory tier.
+Disk shows the verified tokens saved to disk and can overlap GPU/RAM. Cold shows
+the known context that needs prefill after available cache coverage is accounted
+for. These amounts are token counts, not byte sizes; they are not additive or an
+advance guarantee of a prefix hit after editing/branching the prompt.
 Exact prefix matching still happens when the next request reaches the backend.
 Once that request starts GPU computation, its remaining prompt tokens are prefill:
-the initial cache restore has already finished. The shared probe then limits disk
-coverage to the prepared prefix, so an older snapshot with a different token
+the initial cache restore has already finished. For the Cold calculation, the
+shared probe limits reusable disk coverage to the prepared prefix, so an older snapshot with a different token
 prefix cannot make a live rebuild appear to be a disk restore. This also applies
 while a request is parked in RAM for another chat's GPU turn. A queued async
-restore can reserve a token count before loading it; that reservation is shown
-as unknown GPU residency until execution starts. Idle and unadmitted requests
-still show stored coverage estimates until the backend resolves their prefix.
+restore can reserve a token count before loading it; that reservation alone
+cannot establish GPU residency. A new tool-continuation request starts its own
+counter at zero, while the monitor preserves the previously confirmed GPU bank
+count. The last handover's `activate` or `generation-replace` label is historical;
+it does not mean the bank has become empty again. Genuine execution with zero
+prepared tokens still reports a cold miss, and an unobserved bank remains unknown.
 
-Coverage refreshes once a second through the existing shared scheduler SSH
-connection. Its read-only probe reads tiny counters and snapshot manifests,
-checks published file fingerprints with `stat`, and never reads KV payloads or
-chat transcripts. Manifest parsing is reused until metadata changes. Idle RAM
-residency remains visible using the live backend's tail heartbeat. Missing,
-stale, invalid or mismatched-generation information is not treated as a cold
+`Disk` uses the former `Disk saved` value: the number of tokens in this
+generation's latest complete, verified disk snapshot. It does not include an
+unflushed RAM tail, incomplete candidate writes, cumulative write traffic, or
+previous compaction generations. It stays visible when the same tokens are in
+GPU/RAM and during temporary gaps in GPU telemetry. A failed publication leaves
+the previous verified count intact; a successful publication advances it. After
+compaction commits, the count is zero for the new generation until its first
+verified snapshot is published. Failed compaction keeps reporting the old
+generation. Missing verification is shown as `?`, and the raw backup count is not
+clamped to Pi's potentially older context estimate.
+
+GPU/RAM/Cold counters refresh every 0.5 seconds in the shared scheduler feed and
+the Pi footer. Disk verification and temperatures remain at one second. All
+windows share the same SSH probe; its transport rate remains twice a second.
+The read-only probe checks tiny counters on each update, reuses the verified disk
+inventory between one-second checks, and never reads KV payloads or chat
+transcripts. It verifies published file fingerprints with `stat`; manifest parsing
+is reused until metadata changes. Idle RAM
+residency remains visible using the live backend's tail heartbeat. A temporary
+disagreement between scheduler and worker handover counters hides uncertain
+residency without forgetting the last observed token counts. When the handover
+finishes, counts are retained for the same surviving cache banks, including an
+idle chat while another chat compacts. Confirmed eviction, a changed generation,
+backend restart, stale telemetry or missed bank lifetimes invalidate those counts.
+Missing, stale, invalid or mismatched-generation information is not treated as a cold
 cache; unknown amounts show `?`. No extra model request or snapshot write is made.
+The same probe publishes v1 and v2 samples in tmpfs so existing Pi windows keep
+receiving residency. Restart Pi to display the saved-token count as `Disk`; an older
+monitor cannot authenticate that field and it is shown as `?` until refreshed.
 
 Junction temperature, edge temperature and fan speed follow as `36°C · 34°C · 25%`,
 using AMD hwmon sensors on the backend host. All Pi windows for that host share

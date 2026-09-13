@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply and authenticate Pi's strict final tool-argument parsing patch."""
+"""Authenticate Pi's tool parsing, stream errors and uncapped Radiance output."""
 
 from __future__ import annotations
 
@@ -116,6 +116,32 @@ PATCHES = (
             b"chunk.choices[0] : undefined;\n"
         ),
     ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="b551e9b55e51916cbc0598b2c4420cd2b41ea456bc603644f0db29ba737bd340",
+        old=b"""            if (nextParams !== undefined) {
+                params = nextParams;
+            }
+            const requestOptions = {
+""",
+        new=b"""            if (nextParams !== undefined) {
+                params = nextParams;
+            }
+            if (model.provider === "qwen-r9700" && [
+                "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+                "qwen3.8-27b-uncensored-mxfp4-experimental",
+            ].includes(model.id)) {
+                // Radiance derives output space from the exact tokenized prompt.
+                // Apply after payload hooks so ordinary/tool continuations and
+                // native summaries cannot reintroduce fixed or estimated caps.
+                params = { ...params };
+                delete params.max_tokens;
+                delete params.max_completion_tokens;
+                delete params.thinking_token_budget;
+            }
+            const requestOptions = {
+""",
+    ),
 )
 
 
@@ -155,20 +181,23 @@ def classify(data: bytes, patch: FilePatch) -> str:
     raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
 
 
-def classify_chain(data: bytes, patches: tuple[FilePatch, ...]) -> int:
-    """Return how many ordered patches are present, authenticating the whole file."""
-
-    if not patches:
-        raise PatchError("empty patch chain")
+def canonical_adapter_bytes(data: bytes, relative_path: str) -> bytes:
     # npm publishes this generated adapter without a terminal newline.  A
     # source-preserving editor may add exactly one LF without changing the
     # JavaScript program; authenticate that one canonical text normalization
     # while retaining byte-exact checks for every other part of the file.
     is_generated_openai_adapter = (
-        patches[0].relative_path
-        == "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js"
+        relative_path == "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js"
     )
-    authenticated_data = data[:-1] if is_generated_openai_adapter and data.endswith(b"\n") else data
+    return data[:-1] if is_generated_openai_adapter and data.endswith(b"\n") else data
+
+
+def classify_chain(data: bytes, patches: tuple[FilePatch, ...]) -> int:
+    """Return how many ordered patches are present, authenticating the whole file."""
+
+    if not patches:
+        raise PatchError("empty patch chain")
+    authenticated_data = canonical_adapter_bytes(data, patches[0].relative_path)
     for applied in range(len(patches) + 1):
         base = authenticated_data
         reversible = True
@@ -240,13 +269,14 @@ def run(root: Path, *, apply: bool) -> None:
         applied = classify_chain(data, chain)
         if applied != len(chain):
             if not apply:
-                raise PatchError(f"strict final tool-argument patch is absent: {path}")
-            updated = data
+                raise PatchError(f"provider integrity/output patch is absent: {path}")
+            updated = canonical_adapter_bytes(data, relative_path)
+            suffix = data[len(updated) :]
             for patch in chain[applied:]:
                 if sha256(updated) != patch.preimage_sha256 or updated.count(patch.old) != 1:
                     raise PatchError(f"patch chain preimage changed unexpectedly: {relative_path}")
                 updated = updated.replace(patch.old, patch.new)
-            atomic_write(path, updated, details)
+            atomic_write(path, updated + suffix, details)
             data, _ = stable_read(path)
             if classify_chain(data, chain) != len(chain):
                 raise PatchError(f"failed to authenticate patched file: {path}")

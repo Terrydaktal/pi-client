@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import { createSchedulerTelemetry } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { createSchedulerTelemetry, toolGraceDescription } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const STAGES = [
   ["prepare", "Prepare checkpoint"],
-  ["tokenize", "Tokenize and verify prefix"],
+  ["tokenize", "Prepare prompt for cache reuse"],
   ["submit", "Submit checkpoint request"],
   ["wait", "Prepare model context"],
   ["generate", "Generate checkpoint"],
@@ -17,12 +17,12 @@ const WAIT_STAGES = [
   ["admission", "Scheduler admission"],
   ["queue", "GPU queue"],
   ["handover", "GPU cache-bank handover"],
-  ["restore", "Cache lookup and restore"],
+  ["restore", "Find and load cached context"],
   ["prefill", "Prompt prefill"],
-  ["first_token", "Generate first checkpoint token"],
+  ["first_token", "Await first checkpoint output"],
   ["unknown", "Unclassified backend wait"],
 ];
-const ALWAYS_VISIBLE_WAIT_STAGES = new Set(["queue", "restore", "prefill", "first_token"]);
+const ALWAYS_VISIBLE_WAIT_STAGES = new Set(["queue", "restore", "prefill"]);
 const KEY = "qwen-compaction";
 export const COMPACTION_TIMING_ENTRY = "qwen-radiance-compaction-timing-v1";
 // Pi loads the TS compactor and the JS cache extension separately. Share the
@@ -52,6 +52,9 @@ export function classifyCompactionWait(observation) {
     };
   }
   const request = observation.request;
+  if (observation.toolGrace && request?.state !== "running") {
+    return { id: "queue", detail: toolGraceDescription(observation.toolGrace) };
+  }
   const active = observation.activeChat;
   const otherRunning = observation.otherRunningChatId;
   const otherRequest = observation.otherRunningRequest;
@@ -76,7 +79,8 @@ export function classifyCompactionWait(observation) {
     };
   }
   if (request?.state === "queued" && blocker) {
-    return { id: otherRunning ? "queue" : "handover", detail: blockerDetail };
+    return { id: otherRunning ? "queue" : "handover", detail: blockerDetail +
+      (otherRunning && observation.policy === "response_boundary" ? "; waiting for its response to finish" : "") };
   }
   if (request?.state === "running" && differentPhysicalBank) {
     return { id: "handover", detail: `${blockerDetail}; the RAM/GPU bank transfer is still completing` };
@@ -85,7 +89,7 @@ export function classifyCompactionWait(observation) {
     if (observation.workerAvailable && sameIdentity(active, request)) {
       return {
         id: "restore",
-        detail: "this chat owns the GPU bank; the backend is locating or restoring cached KV blocks",
+        detail: "this chat has the GPU; finding and loading its cached context",
       };
     }
     return {
@@ -102,12 +106,15 @@ export function classifyCompactionWait(observation) {
         detail: `${count(request.computed_tokens)} / ${count(request.input_tokens)} prompt tokens prepared`,
       };
     }
-    return { id: "first_token", detail: "the prompt is ready and the GPU is generating the first checkpoint token" };
+    return { id: "first_token", detail: "the prompt is ready; checkpoint output has not reached Pi yet" };
   }
   if (otherRunning) {
     return {
       id: "queue",
-      detail: `another chat ${shortChat(otherRunning)} has the GPU; the compaction request is awaiting admission`,
+      detail: `another chat ${shortChat(otherRunning)} has the GPU; ` +
+        (observation.policy === "response_boundary"
+          ? "waiting for its response to finish"
+          : "the compaction request is awaiting admission"),
     };
   }
   return {
@@ -283,6 +290,9 @@ export function startCompactionProgress(ctx, {
       const timing = report.waitPhases[id];
       if (!ALWAYS_VISIBLE_WAIT_STAGES.has(id) && !timing.observed) continue;
       const current = state === "running" && phase === "wait" && id === activeWaitId && activeWaitStarted !== undefined;
+      // The prompt-ready sample and first stream output can arrive together.
+      // Keep a useful live wait, but omit an unmeasured or zero-duration row.
+      if (id === "first_token" && !current && timing.elapsedMs === 0) continue;
       const marker = current ? "›" : timing.observed ? "✓" : "·";
       const value = timing.observed
         ? duration(timing.elapsedMs)

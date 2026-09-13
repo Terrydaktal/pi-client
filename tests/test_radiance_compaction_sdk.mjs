@@ -55,6 +55,8 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
     }
     assert.equal(String(url), "http://fixture.invalid/v1/completions");
     assert.deepEqual(body.prompt, [1, 2, 3, 4, 6, 7]);
+    assert.equal(body.max_tokens, model.contextWindow - body.prompt.length);
+    assert.ok(body.max_tokens > model.maxTokens, "ordinary response limits must not cap the checkpoint");
     summaries++;
     const frames = [
       { choices: [{ index: 0, text: checkpoint + "\n- COMPACTION_SUMMARY_COMPLETE", finish_reason: "stop" }] },

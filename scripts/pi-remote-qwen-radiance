@@ -58,10 +58,10 @@ readonly PROGRAM=pi-remote-qwen-radiance
 readonly PI_VERSION=0.84.2
 readonly MODEL_ID=qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate
 readonly PI_MODEL="qwen-r9700/$MODEL_ID"
-readonly SNAPSHOT_ABI=8f0c583d0ee0b63354c412b55e71a63d7c87fa4203b55255de9c051981a60d85
+readonly SNAPSHOT_ABI=b34a3997455831069a0294a5cd55c3816f36cfb7a82251122d4d98ef0c05805c
 readonly SNAPSHOT_DATA_ABI=74aef30706ffab186ee2fb89d3827c9895496918bdfb3d61188196daeced5b94
 readonly SNAPSHOT_PATCH_SHA256=fe09c09b07c38a226be6c4947595cf6352f7cb62f856e20eb485853deb1a39e3
-readonly REMOTE_LAUNCHER_SHA256=078f1b6676974ae843fd5934425b856091638b133524db9eb54c0b26d09eef26
+readonly REMOTE_LAUNCHER_SHA256=450a1a21e1d6492bb6e177fb5fe7c6bdcf5897f6c13c74d520f9059327feac35
 readonly IMAGE_ID=bebc00145d7d7c908fa2755c727952f9ecaca7e0e56e8bf772ca506f8eaed4a8
 readonly DEFAULT_REMOTE=pi-user@backend.example.invalid
 readonly AUTO_LOCAL_PORT_FIRST=8012
@@ -111,7 +111,7 @@ OPTIONS
         Require the existing verified Pi 0.84.2 installation.
 
     --reuse-existing
-        Refuse to start a backend; attach only to the exact authenticated lane.
+        Refuse to start a backend; attach only to an authenticated compatible lane.
 
     --preflight-only
         Authenticate local and remote release inputs without starting the GPU.
@@ -431,6 +431,7 @@ readonly abi_source="$project_root/experiments/radiance-public/snapshot-abi-chat
 readonly launcher_source="$project_root/experiments/radiance-public/launch_public_clean_snapshot_server.sh"
 readonly patch_source="$project_root/experiments/radiance-public/patch_streaming_snapshot.py"
 readonly cache_module="$project_root/src/qwen_r9700_lab/radiance_cache.py"
+readonly memory_module="$project_root/src/qwen_r9700_lab/radiance_memory.py"
 readonly cache_tier_module="$project_root/experiments/radiance-public/radiance_chat_tier.py"
 readonly fair_scheduler_module="$project_root/experiments/radiance-public/radiance_fair_scheduler.py"
 readonly cache_patch_module="$project_root/experiments/radiance-public/patch_chat_snapshot.py"
@@ -449,6 +450,8 @@ readonly searchtool_extension=/home/example/projects/recovery-5/index.ts
 readonly searchtool_recovery_extension="$project_root/integrations/pi/qwen-searchtool-recovery.mjs"
 readonly compaction_extension="$project_root/integrations/pi/qwen-radiance-compaction.ts"
 readonly compaction_core="$project_root/integrations/pi/qwen-radiance-compaction.mjs"
+readonly backend_errors_module="$project_root/integrations/pi/qwen-radiance-errors.mjs"
+readonly backend_errors_probe="$project_root/src/qwen_r9700_lab/radiance_error_report.py"
 readonly compaction_progress="$project_root/integrations/pi/qwen-radiance-compaction-progress.mjs"
 readonly cache_extension="$project_root/integrations/pi/qwen-radiance-cache.mjs"
 readonly compaction_prompt="$project_root/integrations/pi/qwen-loss-sensitive-compact-prompt.md"
@@ -483,7 +486,7 @@ jq -e '.defaultTools | type == "array" and length > 0 and all(.[]; type == "stri
 [[ -f $searchtool_recovery_extension && ! -L $searchtool_recovery_extension &&
 	$(stat -c '%u:%h' -- "$searchtool_recovery_extension") == "$(id -u):1" ]] ||
 	die "recovery extension is missing or unsafe: $searchtool_recovery_extension"
-for compaction_file in "$compaction_extension" "$compaction_core" "$compaction_progress" "$compaction_prompt" "$cache_extension"; do
+for compaction_file in "$compaction_extension" "$compaction_core" "$compaction_progress" "$compaction_prompt" "$cache_extension" "$backend_errors_module" "$backend_errors_probe"; do
 	[[ -f $compaction_file && ! -L $compaction_file &&
 		$(stat -c '%u:%h' -- "$compaction_file") == "$(id -u):1" ]] ||
 		die "prefix compaction dependency is missing or unsafe: $compaction_file"
@@ -495,7 +498,7 @@ done
 [[ $(jq -r '.storage.data_abi' "$abi_source") == "$SNAPSHOT_DATA_ABI" ]] || die 'local snapshot data ABI mismatch'
 [[ $(sha256sum -- "$launcher_source" | awk '{print $1}') == "$REMOTE_LAUNCHER_SHA256" ]] || die 'local server launcher hash mismatch'
 [[ $(sha256sum -- "$patch_source" | awk '{print $1}') == "$SNAPSHOT_PATCH_SHA256" ]] || die 'local snapshot patch hash mismatch'
-for module in "$cache_module" "$cache_tier_module" "$fair_scheduler_module" "$cache_patch_module"; do
+for module in "$cache_module" "$memory_module" "$cache_tier_module" "$fair_scheduler_module" "$cache_patch_module"; do
 	[[ -f $module && ! -L $module ]] || die "missing chat storage module: $module"
 	expected=$(jq -r --arg name "${module##*/}" '.runtime.chat_storage.modules[$name]' "$abi_source")
 	[[ $(sha256sum "$module" | awk '{print $1}') == "$expected" ]] || die "chat storage module hash mismatch: $module"
@@ -504,7 +507,7 @@ jq -e --arg model "$MODEL_ID" '
   [.providers["qwen-r9700"].models[] | select(.id == $model)] as $models
   | ($models | length) == 1
   and $models[0].contextWindow == 253792
-  and $models[0].maxTokens == 32768
+  and $models[0].maxTokens == $models[0].contextWindow
 	  and $models[0].samplingParams == {temperature: 1, top_p: 0.95, top_k: 20}
 ' "$models_source" >/dev/null || die 'local Pi model contract is invalid'
 
@@ -520,6 +523,7 @@ if ((dry_run)); then
 	printf 'runtime ABI:  %s\n' "$SNAPSHOT_ABI"
 	printf 'snapshot ABI: %s\n' "$SNAPSHOT_DATA_ABI"
 	printf 'context:      253792\n'
+	printf 'generation:   all remaining context; no separate output or thinking cap\n'
 	printf 'sampling:     public stochastic 1/0.95/20\n'
 	printf 'default tools: %s\n' "$(jq -r '.defaultTools | join(", ")' "$settings_source")"
 	printf 'preferences:  %s\n' "$operating_prompt"
@@ -543,6 +547,7 @@ ssh -T "$remote_host" /usr/bin/bash -s -- \
 	"$remote_launcher" "$REMOTE_LAUNCHER_SHA256" \
 	"$remote_patch" "$SNAPSHOT_PATCH_SHA256" \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_cache.py" "$(jq -r '.runtime.chat_storage.modules["radiance_cache.py"]' "$abi_source")" \
+	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_memory.py" "$(jq -r '.runtime.chat_storage.modules["radiance_memory.py"]' "$abi_source")" \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_chat_tier.py" "$(jq -r '.runtime.chat_storage.modules["radiance_chat_tier.py"]' "$abi_source")" \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_fair_scheduler.py" "$(jq -r '.runtime.chat_storage.modules["radiance_fair_scheduler.py"]' "$abi_source")" \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/patch_chat_snapshot.py" "$(jq -r '.runtime.chat_storage.modules["patch_chat_snapshot.py"]' "$abi_source")" \
@@ -562,7 +567,8 @@ REMOTE_PREFLIGHT
 backend_log=$(
 	ssh -T "$remote_host" /usr/bin/bash -s -- \
 		"$CONTAINER" "$MODEL_ID" "$IMAGE_ID" "$REMOTE_PORT" \
-		"$remote_launcher" "$REMOTE_CACHE" "$SNAPSHOT_DATA_ABI" "$reuse_existing" "$SNAPSHOT_ABI" <<'REMOTE_BACKEND'
+		"$remote_launcher" "$REMOTE_CACHE" "$SNAPSHOT_DATA_ABI" "$reuse_existing" "$SNAPSHOT_ABI" \
+		"$(jq -r '.runtime.memory_report.compatible_runtime_abis | join(" ")' "$abi_source")" <<'REMOTE_BACKEND'
 set -euo pipefail
 container=$1
 model=$2
@@ -573,20 +579,31 @@ cache=$6
 abi=$7
 reuse=$8
 runtime_abi=$9
+compatible_runtime_abi=${10}
 
 validate_backend() {
-    local inspect models args
+    local inspect models args candidate runtime_matches=0
+    local -a compatible_runtime_abis=()
     inspect=$(podman inspect "$container") || return 1
 	jq -e --arg image "$image_id" --arg name "$container" '
       length == 1 and .[0].State.Running == true
       and .[0].Image == $image and .[0].Name == $name
     ' <<<"$inspect" >/dev/null || return 1
     args=$(jq -r '.[0].Args | join(" ")' <<<"$inspect") || return 1
+    # Diagnostic additions preserve the exact qualified predecessors while live.
+    read -r -a compatible_runtime_abis <<<"$compatible_runtime_abi"
+    for candidate in "$runtime_abi" "${compatible_runtime_abis[@]}"; do
+        [[ $candidate =~ ^[0-9a-f]{64}$ ]] || continue
+        if [[ $args == *"qwen-radiance-public-clean-${candidate:0:16}"* ]]; then
+            runtime_matches=1
+            break
+        fi
+    done
+    ((runtime_matches == 1)) || return 1
     [[ $args == *"--served-model-name $model"* \
         && $args == *'--max-model-len 253792'* \
 		        && $args == *"/cache/snapshots/$abi/data"* \
 			        && $args == *'qwen_chat_fs'* \
-        && $args == *"qwen-radiance-public-clean-${runtime_abi:0:16}"* \
         && $args == *'--kv-cache-dtype fp8'* \
         && $args == *'--speculative-config'* ]] || return 1
     models=$(curl -fsS --max-time 5 "http://127.0.0.1:$port/v1/models") || return 1
