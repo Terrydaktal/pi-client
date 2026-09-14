@@ -350,3 +350,18 @@ test("the exact final total is linked to the compaction without storing chat con
   assert.equal(appendCompactionTiming(pi, { compactionEntry }, ctx, progress), false, "duplicates are rejected");
   assert.doesNotMatch(JSON.stringify(entries.at(-1)), /summary|message|content/i);
 });
+
+test("backend timings preserve cache steps that finish between spinner samples", (t) => {
+  let observation = { available: true, request: { ...currentChat, state: "queued", input_tokens: 1000, computed_tokens: 0 },
+    phaseObservedAt: Date.now(), requestPhase: { phase: "prefill", phase_elapsed_ms: 10, cached_tokens: 900,
+      input_tokens: 1000, computed_tokens: 920, timings_ms: { admission: 1, cache_update: 237, cache_lookup: 3, cache_restore: 20, prefill: 10 } } };
+  const f = fixture(t, { observationAt: () => observation });
+  f.progress.update({ phase: "wait" });
+  const report = f.progress.snapshot();
+  assert.equal(report.waitPhases.cache_update.elapsedMs, 237);
+  assert.equal(report.waitPhases.cache_lookup.elapsedMs, 3);
+  assert.equal(report.waitPhases.restore.elapsedMs, 20);
+  assert.equal(report.waitPhases.queue.observed, false);
+  assert.match(f.messages.at(-1), /Finish previous cache update: 0.2s/);
+  assert.match(f.messages.at(-1), /Check reusable context: 0.0s/);
+});

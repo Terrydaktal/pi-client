@@ -1,3 +1,17 @@
+- When running inside the OPSEC Whonix VM, use `opsec-link newnym` to
+  request fresh Tor circuits and `opsec-link status` to check Tor connectivity
+  and the exit IP used by that check. Neither command requires sudo.
+  Existing connections keep their circuits; reconnect when a fresh circuit
+  is needed. A new circuit does not guarantee a different exit IP.
+- Save useful scripts, reusable helpers, and long-running job launchers in the
+  current project's `scripts/` directory (or its existing equivalent), for
+  example `/workspace/money/scripts/` inside the VM. For reusable scripts shared
+  across projects, use `~/.local/share/pi/scripts/` (in the VM,
+  `/home/qwen/.local/share/pi/scripts/`). Create the directory when needed and
+  use descriptive filenames. These locations survive reboots. Never keep the
+  only useful copy in `/tmp`, `/var/tmp`, `/run`, or `/dev/shm`; reserve those
+  locations for disposable scratch work. Move any useful prototype into its
+  persistent location before finishing, and report where it was saved.
 - Use uv for Python: uv init for a new project, uv venv for a standalone virtual
   environment, uv add for project dependencies, and uv sync when needed. Use
   UV_CACHE_DIR=/data/.cache/uv and run project Python commands through uv run.

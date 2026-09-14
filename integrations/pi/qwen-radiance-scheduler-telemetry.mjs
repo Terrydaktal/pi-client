@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	unlinkSync,
 	utimesSync,
+	watch,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,70 @@ const SAMPLE_REFRESH_MS = 500;
 const HEARTBEAT_MS = 5_000;
 const ENSURE_RETRY_MS = 10_000;
 const HEX_ID = /^[0-9a-f]{64}$/;
+export const REQUEST_PHASE_LABELS = {
+	admission: "Preparing next response",
+	gpu_queue: "Queued for GPU",
+	tool_grace: "Waiting for another chat's tool",
+	cache_lookup: "Checking reusable context",
+	cache_update: "Finishing previous cache update",
+	cache_restore: "Loading cached context into GPU",
+	ram_allocation: "Allocating RAM for chat handover",
+	handover: "Switching active GPU chat cache",
+	prefill: "Processing uncached prompt tokens",
+	generate: "Generating model output",
+	complete: "Response finished",
+};
+
+export function parseRequestPhases(text, pid, now = Date.now()) {
+	const value = JSON.parse(text);
+	const milliseconds = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+	const identity = (n) => n && hasExactKeys(n, ["chat_id", "generation"]) &&
+		HEX_ID.test(n.chat_id) && HEX_ID.test(n.generation);
+	const row = (r) => hasExactKeys(r, ["chat_id", "generation", "request_id", "phase", "blocker",
+		"input_tokens", "computed_tokens", "cached_tokens", "elapsed_ms", "phase_elapsed_ms", "first_token_ms", "timings_ms"]) &&
+		HEX_ID.test(r.chat_id) && HEX_ID.test(r.generation) && HEX_ID.test(r.request_id) &&
+		Object.hasOwn(REQUEST_PHASE_LABELS, r.phase) && (r.blocker === null || identity(r.blocker)) &&
+		validCount(r.input_tokens) && validCount(r.computed_tokens) && (r.cached_tokens === null || validCount(r.cached_tokens)) &&
+		milliseconds(r.elapsed_ms) && milliseconds(r.phase_elapsed_ms) &&
+		(r.first_token_ms === null || milliseconds(r.first_token_ms)) &&
+		r.timings_ms !== null && typeof r.timings_ms === "object" && !Array.isArray(r.timings_ms) &&
+		Object.entries(r.timings_ms).every(([key, ms]) => Object.hasOwn(REQUEST_PHASE_LABELS, key) && milliseconds(ms));
+	if (!hasExactKeys(value, ["schema", "pid", "updated_at", "requests", "recent"]) ||
+		value.schema !== "urn:qwen-r9700:request-phases:v1" || value.pid !== pid ||
+		!milliseconds(value.updated_at) || now - value.updated_at * 1000 > 30_000 || value.updated_at * 1000 - now > 5_000 ||
+		!Array.isArray(value.requests) || value.requests.length > 16 || !value.requests.every(row) ||
+		!Array.isArray(value.recent) || value.recent.length > 16 || !value.recent.every(row)) {
+		throw new Error("invalid or stale request phase telemetry");
+	}
+	return value;
+}
+
+export function requestPhaseStatus(observation) {
+	const row = observation?.requestPhase;
+	if (!row || row.phase === "complete") return undefined;
+	const seconds = Math.max(0, row.phase_elapsed_ms + (Date.now() - (observation.phaseObservedAt ?? Date.now()))) / 1000;
+	const blocker = row.blocker && (row.blocker.chat_id === row.chat_id
+		? "an earlier request in this chat" : `another chat ${row.blocker.chat_id.slice(0, 12)}`);
+	let detail = `${seconds.toFixed(1)}s`;
+	if (row.phase === "gpu_queue") {
+		const ownerPhase = observation.blockingRequestPhase?.phase;
+		const work = ownerPhase ? `is ${REQUEST_PHASE_LABELS[ownerPhase].toLowerCase()}` : "owns the GPU";
+		detail += ` · ${blocker ?? "another request"} ${work}; waiting for its response to finish`;
+	}
+	if (row.phase === "tool_grace") detail += ` · ${toolGraceDescription(observation.toolGrace ?? {
+		chat_id: row.blocker?.chat_id ?? row.chat_id, phase: "response_outcome",
+	})}`;
+	if (row.phase === "prefill" && row.cached_tokens !== null) {
+		const uncached = Math.max(0, row.input_tokens - row.cached_tokens);
+		const prepared = Math.min(uncached, Math.max(0, row.computed_tokens - row.cached_tokens));
+		detail += ` · ${prepared.toLocaleString("en-US")} / ${uncached.toLocaleString("en-US")} uncached tok processed` +
+			` · ${row.cached_tokens.toLocaleString("en-US")} reused`;
+	} else if (row.phase === "prefill") {
+		detail += ` · ${Math.min(row.computed_tokens, row.input_tokens).toLocaleString("en-US")} / ` +
+			`${row.input_tokens.toLocaleString("en-US")} prompt tok prepared · cached split pending`;
+	}
+	return { phase: REQUEST_PHASE_LABELS[row.phase].toLowerCase(), detail };
+}
 const DEFAULT_HELPER = resolve(
 	dirname(fileURLToPath(import.meta.url)),
 	"../../scripts/qwen-radiance-scheduler-status",
@@ -249,6 +314,13 @@ export class SchedulerTelemetry {
         this.lastEnsureAt = 0;
         this.lastReadAt = 0;
         this.cached = { available: false, configured: false };
+		this.listeners = new Set();
+		this.watcher = undefined;
+	}
+
+	subscribe(listener) {
+		this.listeners.add(listener);
+		return () => this.listeners.delete(listener);
 	}
 
 	ensure(now, force = false) {
@@ -296,8 +368,16 @@ export class SchedulerTelemetry {
 				0o600,
 			);
 			closeSync(descriptor);
-			this.config = config;
-			this.markerPath = markerPath;
+				this.config = config;
+				this.markerPath = markerPath;
+				try {
+					this.watcher = watch(config.stateDirectory, { persistent: false }, (_event, name) => {
+						if (!["request-phases.json", "scheduler-v2.json", "scheduler.json"].includes(String(name))) return;
+						this.lastReadAt = 0;
+						for (const listener of this.listeners) listener();
+					});
+					this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
+				} catch { /* The existing half-second reader remains the fallback. */ }
 			this.bind(ctx);
 			this.ensure(Date.now(), true);
 			this.heartbeatTimer = setInterval(() => this.heartbeat(), HEARTBEAT_MS);
@@ -337,7 +417,19 @@ export class SchedulerTelemetry {
 					const samplePath = join(this.config.stateDirectory, name);
 					validateSampleFile(samplePath);
 					const scheduler = parseSchedulerSample(readFileSync(samplePath, "utf8"), now);
-					this.cached = schedulerStatusForChat(scheduler, this.chat);
+						this.cached = schedulerStatusForChat(scheduler, this.chat);
+						try {
+							const path = join(this.config.stateDirectory, "request-phases.json");
+							validateSampleFile(path);
+							const phases = parseRequestPhases(readFileSync(path, "utf8"), scheduler.pid, now);
+							const matches = (r) => r.chat_id === this.chat.id && r.generation === this.chat.generation;
+							this.cached.requestPhase = phases.requests.find(matches);
+							const blocker = this.cached.requestPhase?.blocker;
+							this.cached.blockingRequestPhase = blocker && phases.requests.find((r) =>
+								r.chat_id === blocker.chat_id && r.generation === blocker.generation);
+							this.cached.lastRequestTiming = phases.recent.find(matches);
+							this.cached.phaseObservedAt = phases.updated_at * 1000;
+						} catch { /* Old backends have no detailed phase feed. */ }
 					return this.cached;
 				} catch {
 					// A running old monitor has only scheduler.json; malformed or stale
@@ -350,6 +442,8 @@ export class SchedulerTelemetry {
 		}
 
 	stop() {
+			this.watcher?.close();
+			this.watcher = undefined;
 		if (this.heartbeatTimer !== undefined) {
 			clearInterval(this.heartbeatTimer);
 			this.heartbeatTimer = undefined;

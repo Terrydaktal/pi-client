@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 
 export const BACKEND_ERROR_ENTRY = "qwen-radiance-backend-error-v1";
 const SCHEMA = "urn:qwen-r9700:backend-error:v1";
@@ -15,6 +16,14 @@ const safeText = (text) => text.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b
   .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 
 export async function fetchBackendError({ since, until, latest = false, host = process.env.QWEN_RADIANCE_CACHE_HOST }) {
+  if (radianceBridgeUrl()) {
+    const report = await radianceBridgeRequest({ operation: "error", since: Math.floor(since), until: Math.floor(until), latest }, { timeout: 12000 });
+    if (report?.schema !== SCHEMA || !["found", "unavailable"].includes(report.status) ||
+        (report.status === "found" && (typeof report.incident?.traceback !== "string" ||
+          report.incident.traceback.length > 66000 || typeof report.incident.summary !== "string" ||
+          !Number.isSafeInteger(report.incident.timestamp)))) throw new Error("invalid backend diagnostic");
+    return report;
+  }
   if (!host || !/^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/.test(host)) throw new Error("backend host unavailable");
   const source = await readFile(new URL("../../src/qwen_r9700_lab/radiance_error_report.py", import.meta.url), "utf8");
   const args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, "/usr/bin/python3", "-",
@@ -49,7 +58,7 @@ export function diagnosticLines(report, expanded) {
     if (report.latest) lines.push("Latest recorded backend failure; it may predate the current request.");
     lines.push("", incident.traceback);
   } else {
-    lines.push(report.status === "lookup_failed" ? "The SSH diagnostic lookup failed or timed out. Use /backend-error to retry." :
+    lines.push(report.status === "lookup_failed" ? "The backend diagnostic lookup failed or timed out. Use /backend-error to retry." :
       (report.latest ? "No EngineCore traceback was found in the backend journal from the last 24 hours." :
         "No EngineCore traceback matched this request in the retained backend journal.") +
       " A clean stop or forced kill may leave no Python traceback.");

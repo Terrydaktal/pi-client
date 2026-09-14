@@ -1,4 +1,4 @@
-import { createSchedulerTelemetry, toolGraceDescription } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const TICK_MS = 1000;
 const MIN_LIVE_RATE_SECONDS = 0.5;
@@ -96,6 +96,36 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	let excludedSchedulerWaitMs = 0;
 	let firstDataRateAt = 0;
 	let lastOutputRateAt = 0;
+	let requestTiming;
+	let lastTiming;
+	let nextRequestFromToolsAt;
+	const unsubscribe = scheduler.subscribe?.(() => render());
+
+	pi.registerCommand?.("qwen-timing", {
+		description: "Show numeric phase timings for the current or last model response",
+		handler: async (_args, ctx) => {
+			const report = requestTiming ?? lastTiming;
+			if (!report) { ctx.ui.notify("No response timing has been observed in this Pi window yet.", "info"); return; }
+			const ms = (value) => value === undefined ? "not observed" : `${value.toFixed(1)} ms`;
+			const lines = [
+				`Tool completion → request hook: ${ms(report.toolGapMs)}`,
+				`Request hook → HTTP response headers: ${ms(report.headersMs)}`,
+				`Request hook → first output: ${ms(report.firstDataMs)}`,
+			];
+			if (report.backend) {
+				for (const [phase, elapsed] of Object.entries(report.backend.timings_ms)) {
+					if (phase !== "complete") lines.push(`${REQUEST_PHASE_LABELS[phase]}: ${ms(elapsed)}`);
+				}
+				if (report.backend.first_token_ms !== null) {
+					lines.push(`Backend admission → first token: ${ms(report.backend.first_token_ms)}`);
+					if (report.firstDataMs !== undefined) lines.push(`Preparation, network and stream delivery combined: ${ms(Math.max(0, report.firstDataMs - report.backend.first_token_ms))}`);
+				}
+			} else lines.push("Detailed backend timings: not observed");
+			lines.push("These are elapsed times, not GPU kernel timings. Escape closes this view.");
+			if (ctx.ui.select) await ctx.ui.select("Qwen response timing", lines);
+			else ctx.ui.notify(lines.join("\n"), "info");
+		},
+	});
 
 	function resetSchedulerObservation() {
 		schedulerSignature = undefined;
@@ -112,7 +142,12 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		} catch {
 			observation = { available: false };
 		}
-		if (!observation.available) return observation;
+			if (!observation.available) return observation;
+			if (requestTiming && observation.requestPhase?.request_id === requestTiming.ignoreRequestId) {
+				observation = { ...observation, requestPhase: undefined };
+			}
+			const timing = observation.requestPhase ?? observation.lastRequestTiming;
+			if (requestTiming && timing && timing.request_id !== requestTiming.ignoreRequestId) requestTiming.backend = timing;
 		const request = observation.request;
 		const signature = request
 			? `${request.state}:${observation.otherRunningChatId ?? ""}`
@@ -195,8 +230,12 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			: ` · prompt/KV state through ${position} preserved`;
 	}
 
-		function blockedStatus(observation, beforeFirstToken) {
-			const request = observation.request;
+	function blockedStatus(observation, beforeFirstToken) {
+				const request = observation.request;
+				if (observation.requestPhase) {
+					return ["gpu_queue", "tool_grace", "handover", "ram_allocation"].includes(observation.requestPhase.phase)
+						? requestPhaseStatus(observation) : undefined;
+				}
 			if (observation.toolGrace && request?.state !== "running") {
 				return { phase: "queued for GPU", detail: toolGraceDescription(observation.toolGrace) };
 			}
@@ -207,23 +246,21 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 						promptProgress(observation),
 			};
 		}
-		if (request?.state === "queued") {
+			if (request?.state === "queued") {
 			const boundary = observation.policy === "response_boundary"
 				? "; waiting for its response to finish"
 				: "";
-			return {
-				phase: "queued for GPU",
-					detail: observation.otherRunningChatId
-						? `${otherChat(observation)} has the GPU${boundary} · queued ${observation.stateSeconds}s` +
-							promptProgress(observation)
-						: `waiting for scheduler/cache admission ${observation.stateSeconds}s` +
-							promptProgress(observation),
-			};
+				return observation.otherRunningChatId ? {
+					phase: "queued for GPU",
+					detail: `${otherChat(observation)} has the GPU${boundary} · queued ${observation.stateSeconds}s` + promptProgress(observation),
+				} : { phase: "preparing next response", detail: `cache preparation stage not reported by this backend · ${observation.stateSeconds}s` };
 		}
 		return undefined;
 	}
 
 	function firstTokenStatus(observation) {
+			const exact = requestPhaseStatus(observation);
+			if (exact) return `${exact.phase} · ${exact.detail}`;
 		const blocked = blockedStatus(observation, true);
 		if (blocked) return `${blocked.phase} · ${blocked.detail}`;
 		if (!observation.available) {
@@ -253,6 +290,8 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	}
 
 	function idleStatus(observation, idleSeconds) {
+			const exact = requestPhaseStatus(observation);
+			if (exact && observation.requestPhase.phase !== "generate") return exact;
 		const blocked = blockedStatus(observation, false);
 		if (blocked) return blocked;
 		const subject = argumentsStartedAt !== 0
@@ -416,7 +455,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 				exactOutputTokens === undefined
 					? "exact tokens pending"
 					: `${exactOutputTokens.toLocaleString("en-US")} tok${reasoning}`;
-			const blocked = blockedStatus(schedulerState, false);
+			const blocked = idle || schedulerStateSince > lastOutputAt ? blockedStatus(schedulerState, false) : undefined;
 			const idleSeconds = Math.floor((now - lastOutputAt) / 1000);
 			const waiting = blocked ?? (idle ? idleStatus(schedulerState, idleSeconds) : undefined);
 			const rateText = waiting?.detail ??
@@ -486,7 +525,9 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		firstDataRateAt = 0;
 		lastOutputRateAt = 0;
 		scheduler.clear?.();
-		resetSchedulerObservation();
+			resetSchedulerObservation();
+			if (requestTiming) lastTiming = requestTiming;
+			requestTiming = undefined;
 		if (activeMode === "tui") activeUi?.setWorkingMessage();
 		startedAt = 0;
 		activeMode = undefined;
@@ -511,8 +552,13 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		// tool execution.  Restart the rate/TTFT clock for every provider request so
 		// tool runtime and the next request's KV restore/prefill are never reported as
 		// decode time for the previous response.
-		begin(ctx);
-		if (startedAt === 0) return replacementPayload;
+			const ignoreRequestId = (requestTiming ?? lastTiming)?.backend?.request_id;
+			if (requestTiming) lastTiming = requestTiming;
+			requestTiming = undefined;
+			begin(ctx);
+			if (startedAt === 0) return replacementPayload;
+			requestTiming = { ignoreRequestId, toolGapMs: nextRequestFromToolsAt === undefined ? undefined : startedAt - nextRequestFromToolsAt };
+			nextRequestFromToolsAt = undefined;
 		contextTokens = ctx.getContextUsage()?.tokens ?? contextTokens;
 		phase = "KV lookup/prefill";
 		render();
@@ -521,7 +567,8 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 
 	pi.on("after_provider_response", () => {
 		if (startedAt === 0) return;
-		providerHeadersReceived = true;
+			providerHeadersReceived = true;
+			if (requestTiming) requestTiming.headersMs = monotonicNow() - startedAt;
 		phase = "backend response open; locating scheduler state";
 		render();
 	});
@@ -539,8 +586,9 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		const advanced = observeOutput(outputTokens, reasoningTokens, hasDelta, now);
 		// Usage can advance before the adapter releases buffered tool-call text.
 		// Duplicate counters, empty deltas and lifecycle events are not new output.
-		if (firstDataAt === 0 && advanced && !terminal) {
-			firstDataAt = lastOutputAt;
+			if (firstDataAt === 0 && advanced && !terminal) {
+				firstDataAt = lastOutputAt;
+				if (requestTiming) requestTiming.firstDataMs = firstDataAt - startedAt;
 			firstDataOutputTokens = exactOutputTokens ?? 0;
 			firstDataRateAt = rateClock(firstDataAt);
 			lastOutputRateAt = firstDataRateAt;
@@ -604,7 +652,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 
 	pi.on("tool_execution_end", (event) => {
 		if (startedAt === 0 || !runningTools.delete(event.toolCallId)) return;
-		if (runningTools.size === 0) toolsFinishedAt = monotonicNow();
+			if (runningTools.size === 0) nextRequestFromToolsAt = toolsFinishedAt = monotonicNow();
 		render();
 	});
 
@@ -612,7 +660,8 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	pi.on("agent_end", () => finish());
 	pi.on("agent_settled", () => finish());
 	pi.on("session_shutdown", () => {
-		finish();
+			finish();
+			unsubscribe?.();
 		scheduler.stop?.();
 	});
 }

@@ -58,17 +58,17 @@ readonly PROGRAM=pi-remote-qwen-radiance
 readonly PI_VERSION=0.84.2
 readonly MODEL_ID=qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate
 readonly PI_MODEL="qwen-r9700/$MODEL_ID"
-readonly SNAPSHOT_ABI=b34a3997455831069a0294a5cd55c3816f36cfb7a82251122d4d98ef0c05805c
-readonly SNAPSHOT_DATA_ABI=74aef30706ffab186ee2fb89d3827c9895496918bdfb3d61188196daeced5b94
-readonly SNAPSHOT_PATCH_SHA256=fe09c09b07c38a226be6c4947595cf6352f7cb62f856e20eb485853deb1a39e3
-readonly REMOTE_LAUNCHER_SHA256=450a1a21e1d6492bb6e177fb5fe7c6bdcf5897f6c13c74d520f9059327feac35
-readonly IMAGE_ID=bebc00145d7d7c908fa2755c727952f9ecaca7e0e56e8bf772ca506f8eaed4a8
+readonly SNAPSHOT_ABI=75ede1add8806a7a13d8a719eb7eb568425ead38ef7590123c4751d98884b1ba
+readonly SNAPSHOT_DATA_ABI=2ec52392be20945df93b37ee13dc2f605d29bb010b6e0e36d40f5b75d95ac560
+readonly SNAPSHOT_PATCH_SHA256=d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd
+readonly REMOTE_LAUNCHER_SHA256=e816050096fb1945e117b696704677722cfbfd91cacd7449eafc7599eb6be148
+readonly IMAGE_ID=4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf
 readonly DEFAULT_REMOTE=pi-user@backend.example.invalid
 readonly AUTO_LOCAL_PORT_FIRST=8012
 readonly AUTO_LOCAL_PORT_LAST=8099
 readonly DEFAULT_THINKING=xhigh
 readonly REMOTE_PORT=8080
-readonly REMOTE_ROOT=/home/example/projects/r9700-public-clean-20260906/qwen3.6-vllm-gfx1201-launchers
+readonly REMOTE_ROOT=/home/example/projects/r9700-radiance-1.0.16-20260913
 readonly REMOTE_CACHE=/home/example/.cache/qwen-radiance-public-clean-snapshot-v1
 readonly CONTAINER=qwen38-27b-uncensored-mxfp4-public-snapshot-candidate
 
@@ -503,6 +503,13 @@ for module in "$cache_module" "$memory_module" "$cache_tier_module" "$fair_sched
 	expected=$(jq -r --arg name "${module##*/}" '.runtime.chat_storage.modules[$name]' "$abi_source")
 	[[ $(sha256sum "$module" | awk '{print $1}') == "$expected" ]] || die "chat storage module hash mismatch: $module"
 done
+declare -a release_preflight=()
+while IFS=$'\t' read -r module expected; do
+	path="${launcher_source%/*}/$module"
+	[[ -f $path && ! -L $path && $(sha256sum "$path" | awk '{print $1}') == "$expected" ]] ||
+		die "release integration hash mismatch: $module"
+	release_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
+done < <(jq -r '.runtime.release_files | to_entries[] | [.key, .value] | @tsv' "$abi_source")
 jq -e --arg model "$MODEL_ID" '
   [.providers["qwen-r9700"].models[] | select(.id == $model)] as $models
   | ($models | length) == 1
@@ -551,7 +558,7 @@ ssh -T "$remote_host" /usr/bin/bash -s -- \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_chat_tier.py" "$(jq -r '.runtime.chat_storage.modules["radiance_chat_tier.py"]' "$abi_source")" \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/radiance_fair_scheduler.py" "$(jq -r '.runtime.chat_storage.modules["radiance_fair_scheduler.py"]' "$abi_source")" \
 	"$REMOTE_ROOT/radiance-vllm-mxfp4/patch_chat_snapshot.py" "$(jq -r '.runtime.chat_storage.modules["patch_chat_snapshot.py"]' "$abi_source")" \
-	"$remote_abi" "$SNAPSHOT_ABI" <<'REMOTE_PREFLIGHT'
+	"$remote_abi" "$SNAPSHOT_ABI" "${release_preflight[@]}" <<'REMOTE_PREFLIGHT'
 set -euo pipefail
 while (($#)); do
     path=$1
@@ -579,7 +586,8 @@ cache=$6
 abi=$7
 reuse=$8
 runtime_abi=$9
-compatible_runtime_abi=${10}
+# SSH's command string can omit the final empty compatibility argument.
+compatible_runtime_abi=${10-}
 
 validate_backend() {
     local inspect models args candidate runtime_matches=0

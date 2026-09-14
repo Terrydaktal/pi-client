@@ -338,6 +338,121 @@ def test_thinking_scrub_rejects_wrong_block_digest(tmp_path: Path) -> None:
     assert "thinking scrub call-entry digest mismatch" in result.stderr
 
 
+def test_thinking_only_recovery_preserves_all_entries_and_visible_answers(tmp_path: Path) -> None:
+    thinking = [{"type": "thinking", "thinking": "An authenticated failed scratchpad."}]
+    answer = assistant("answer", "u2", "The visible answer must remain exact.")
+    answer["message"]["content"] = thinking + answer["message"]["content"]
+    entries = session([
+        message("u0", None, "user", [{"type": "text", "text": "Inspect this example."}]),
+        assistant("aborted", "u0", "A stopped response.", stop_reason="aborted"),
+        message("resume", "aborted", "user", [{"type": "text", "text": "resume"}]),
+        message("u2", "resume", "user", [{"type": "text", "text": "Continue the inspection."}]),
+        answer,
+    ])
+    source = tmp_path / "source.jsonl"
+    original = write_source(source, entries)
+    authorization = tmp_path / "thinking.json"
+    digest = write_thinking_manifest(authorization, original, "answer", thinking)
+    result = invoke("--session", str(source), "--thinking-only",
+                    "--thinking-manifest", str(authorization), "--thinking-manifest-sha256", digest,
+                    "--output-root", str(tmp_path / "recovery"))
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["thinking_only"]
+    assert plan["dropped_entries"] == [] and plan["reparented_entries"] == []
+    derived_path = next((tmp_path / "recovery" / "session").glob("*.jsonl"))
+    derived = [json.loads(line) for line in derived_path.read_text().splitlines()]
+    assert derived[1:-1] == entries[1:-1]
+    expected_answer = dict(answer)
+    expected_answer["message"] = dict(answer["message"], content=answer["message"]["content"][1:])
+    assert derived[-1] == expected_answer
+    assert source.read_bytes() == original
+
+
+def test_thinking_only_recovery_rejects_drop_authorization(tmp_path: Path) -> None:
+    source = tmp_path / "source.jsonl"
+    original = write_source(source, session([
+        message("u0", None, "user", [{"type": "text", "text": "A request."}]),
+        assistant("a0", "u0", "A retained response."),
+    ]))
+    authorization = tmp_path / "drops.json"
+    digest = write_drop_manifest(authorization, original, ["a0"])
+    result = invoke("--session", str(source), "--thinking-only", "--analyze",
+                    "--drop-manifest", str(authorization), "--drop-manifest-sha256", digest)
+    assert result.returncode == 1
+    assert "cannot be combined with a drop manifest" in result.stderr
+    assert source.read_bytes() == original
+
+
+def test_thinking_only_preserves_an_archived_aborted_tool_transaction(tmp_path: Path) -> None:
+    aborted = tool_call("aborted-call", "u0")
+    aborted["message"]["stopReason"] = "aborted"
+    aborted["message"]["content"][1]["arguments"] = {
+        "zeta": {"last": 2, "first": 1}, "alpha": "preserve insertion order"
+    }
+    answer = assistant("answer", "aborted-call", "The completed answer remains.")
+    thinking = [{"type": "thinking", "thinking": "An authenticated failed scratchpad."}]
+    answer["message"]["content"] = thinking + answer["message"]["content"]
+    entries = session([
+        message("u0", None, "user", [{"type": "text", "text": "Inspect this example."}]),
+        aborted, answer,
+    ])
+    source = tmp_path / "source.jsonl"
+    original = write_source(source, entries)
+    authorization = tmp_path / "thinking.json"
+    digest = write_thinking_manifest(authorization, original, "answer", thinking)
+    result = invoke("--session", str(source), "--thinking-only",
+                    "--thinking-manifest", str(authorization),
+                    "--thinking-manifest-sha256", digest,
+                    "--output-root", str(tmp_path / "recovery"))
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    source_ledger = plan["provider_context_audit"]["source"]["tool_ledger"]
+    assert source_ledger == plan["provider_context_audit"]["derived"]["tool_ledger"]
+    assert source_ledger["validation"] == "exact_preservation_of_existing_history"
+    assert source_ledger["active_tool_call_ids"] == ["call-1"]
+    assert source_ledger["active_tool_result_ids"] == []
+    derived = read_jsonl(next((tmp_path / "recovery" / "session").glob("*.jsonl")))
+    assert derived[:3] == entries[:3]
+    before_arguments = aborted["message"]["content"][1]["arguments"]
+    after_arguments = derived[2]["message"]["content"][1]["arguments"]
+    assert json.dumps(after_arguments) == json.dumps(before_arguments)
+    assert source.read_bytes() == original
+
+
+def test_thinking_only_change_verifier_rejects_changes_to_tool_arguments() -> None:
+    import copy
+    import runpy
+
+    module = runpy.run_path(str(SANITIZER))
+    entries = session([tool_call("call-entry", "u0")])
+    altered = copy.deepcopy(entries)
+    altered[1]["message"]["content"] = altered[1]["message"]["content"][1:]
+    altered[1]["message"]["content"][0]["arguments"]["path"] = "changed"
+    try:
+        module["verify_thinking_only_changes"](entries, altered, {"call-entry": []})
+    except module["SanitizeError"] as error:
+        assert "unauthenticated content" in str(error)
+    else:
+        raise AssertionError("tool argument mutation was accepted")
+
+
+def test_thinking_only_recovery_cannot_create_an_empty_assistant_message(tmp_path: Path) -> None:
+    thinking = [{"type": "thinking", "thinking": "Only a scratchpad, no completed answer."}]
+    source = tmp_path / "source.jsonl"
+    original = write_source(source, session([
+        message("u0", None, "user", [{"type": "text", "text": "A request."}]),
+        message("a0", "u0", "assistant", thinking, stopReason="stop"),
+    ]))
+    authorization = tmp_path / "thinking.json"
+    digest = write_thinking_manifest(authorization, original, "a0", thinking)
+    result = invoke("--session", str(source), "--thinking-only", "--analyze",
+                    "--thinking-manifest", str(authorization), "--thinking-manifest-sha256", digest)
+    assert result.returncode == 1
+    assert "not an eligible completed assistant entry" in result.stderr
+    assert source.read_bytes() == original
+
+
 def test_normal_stop_is_not_inferred_from_action_announcement(tmp_path: Path) -> None:
     source = tmp_path / "source.jsonl"
     entries = session(

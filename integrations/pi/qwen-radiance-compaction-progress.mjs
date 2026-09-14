@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { createSchedulerTelemetry, toolGraceDescription } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const STAGES = [
   ["prepare", "Prepare checkpoint"],
@@ -17,6 +17,9 @@ const WAIT_STAGES = [
   ["admission", "Scheduler admission"],
   ["queue", "GPU queue"],
   ["handover", "GPU cache-bank handover"],
+  ["ram_allocation", "Allocate RAM for chat handover"],
+  ["cache_update", "Finish previous cache update"],
+  ["cache_lookup", "Check reusable context"],
   ["restore", "Find and load cached context"],
   ["prefill", "Prompt prefill"],
   ["first_token", "Await first checkpoint output"],
@@ -33,6 +36,11 @@ const duration = (ms) => ms < 60000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.flo
 const count = (value) => value.toLocaleString("en-GB");
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const RATE_WINDOW_MS = 3000;
+const BACKEND_WAIT_PHASES = {
+  admission: "admission", gpu_queue: "queue", tool_grace: "queue", handover: "handover",
+  ram_allocation: "ram_allocation", cache_update: "cache_update", cache_lookup: "cache_lookup",
+  cache_restore: "restore", prefill: "prefill",
+};
 
 const stageLabel = (id) => STAGES.find(([stage]) => stage === id)[1];
 const waitStageLabel = (id) => WAIT_STAGES.find(([stage]) => stage === id)[1];
@@ -52,6 +60,11 @@ export function classifyCompactionWait(observation) {
     };
   }
   const request = observation.request;
+  const exact = requestPhaseStatus(observation);
+  if (exact) return {
+    id: BACKEND_WAIT_PHASES[observation.requestPhase.phase] ?? "first_token",
+    detail: `${exact.phase} · ${exact.detail}`,
+  };
   if (observation.toolGrace && request?.state !== "running") {
     return { id: "queue", detail: toolGraceDescription(observation.toolGrace) };
   }
@@ -179,6 +192,7 @@ export function startCompactionProgress(ctx, {
   const rateSamples = [];
   let firstRateAt, ratePausedAt, excludedRateWaitMs = 0, generationWait;
   let removedBytes, finishReason;
+  let unsubscribe;
   stages.get(phase).state = "running";
   const identity = { schema: "urn:qwen-r9700:radiance-compaction-progress:v1", attemptId: randomUUID(), startedAt: new Date().toISOString() };
 
@@ -244,7 +258,8 @@ export function startCompactionProgress(ctx, {
 
   function observeWait(at) {
     if (state !== "running" || phase !== "wait") return;
-    const activity = classifyCompactionWait(readScheduler());
+    const observation = readScheduler();
+    const activity = classifyCompactionWait(observation);
     if (activity.id !== activeWaitId) {
       if (activeWaitId !== undefined && activeWaitStarted !== undefined) {
         waitPhases.get(activeWaitId).elapsedMs += at - activeWaitStarted;
@@ -254,6 +269,17 @@ export function startCompactionProgress(ctx, {
       waitPhases.get(activeWaitId).observed = true;
     }
     waitDetails.set(activity.id, activity.detail);
+    if (observation.requestPhase) {
+      const measured = new Map();
+      for (const [backend, elapsedMs] of Object.entries(observation.requestPhase.timings_ms)) {
+        const id = BACKEND_WAIT_PHASES[backend];
+        if (id) measured.set(id, (measured.get(id) ?? 0) + elapsedMs);
+      }
+      for (const [id, elapsedMs] of measured) {
+        Object.assign(waitPhases.get(id), { observed: true, elapsedMs });
+      }
+      if (measured.has(activeWaitId)) activeWaitStarted = at;
+    }
   }
 
   function closeWait(at) {
@@ -268,6 +294,7 @@ export function startCompactionProgress(ctx, {
   function stopScheduler() {
     if (schedulerStopped) return;
     schedulerStopped = true;
+    unsubscribe?.();
     try { scheduler.stop?.(); } catch { /* Compaction completion must not depend on diagnostics. */ }
   }
 
@@ -436,6 +463,7 @@ export function startCompactionProgress(ctx, {
     if (typeof scheduler.start === "function") scheduler.start(ctx);
     else scheduler.bind?.(ctx);
   } catch { /* The spinner reports unavailable telemetry while compaction continues. */ }
+  unsubscribe = scheduler.subscribe?.(() => { if (state === "running") render(true); });
   timer = schedule(() => render(), 1000);
   timer?.unref?.();
   signal?.addEventListener("abort", onAbort, { once: true });

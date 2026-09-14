@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { appendCompactionTiming, getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
+import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 
 const exec = promisify(execFile);
 const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
@@ -66,7 +67,8 @@ export function withRadianceChat(payload, ctx) {
   if (ctx.model?.id !== MODEL || !process.env.QWEN_RADIANCE_CACHE_ABI) return payload;
   const chat = radianceChatIdentity(ctx);
   return { ...payload, cache_salt: `qwen-chat-cache-v1:${chat.id}:${chat.generation}`,
-    kv_transfer_params: { ...payload.kv_transfer_params, qwen_chat: chat } };
+    kv_transfer_params: { ...payload.kv_transfer_params, qwen_chat: chat,
+      qwen_snapshot_abi: process.env.QWEN_RADIANCE_CACHE_ABI } };
 }
 
 async function processStartTicks() {
@@ -106,7 +108,17 @@ export async function removeActivity() {
   await rm(path, { force: true });
 }
 
-async function cacheCommand(args) {
+export async function cacheCommand(args, currentChat) {
+  if (radianceBridgeUrl()) {
+    if (args[0] === "list") {
+      if (!currentChat?.id) throw new Error("current VM chat identity unavailable");
+      return radianceBridgeRequest({ operation: "list", chat_ids: [currentChat.id] });
+    }
+    if (!["flush", "compact"].includes(args[0]) || args[1] !== "--identity-json" || args.length !== 3) {
+      throw new Error("unsupported VM cache operation");
+    }
+    return radianceBridgeRequest({ operation: args[0], chat: JSON.parse(args[2]) });
+  }
   const options = ["--host", process.env.QWEN_RADIANCE_CACHE_HOST ?? "ai",
     "--cache-root", process.env.QWEN_RADIANCE_CACHE_ROOT ?? "/home/example/.cache/qwen-radiance-public-clean-snapshot-v1"];
   // Inventory includes older ABIs so existing disk usage is not hidden.
@@ -119,11 +131,19 @@ export async function flushRadianceSnapshotTail(chat, run = cacheCommand) {
   return run(["flush", "--identity-json", JSON.stringify(chat)]);
 }
 
-async function flushTranscript(chat) {
-  const file = await open(chat.session_file, "r");
+async function flushTranscript(chat, { allowUnwritten = false } = {}) {
+  let file;
+  try { file = await open(chat.session_file, "r"); }
+  catch (error) {
+    // Pi reserves a new session's path before creating the file on its first
+    // assistant reply. Do not create an empty file: Pi uses exclusive creation.
+    if (allowUnwritten && error?.code === "ENOENT") return false;
+    throw error;
+  }
   try { await file.sync(); } finally { await file.close(); }
   const directory = await open(dirname(chat.session_file), "r");
   try { await directory.sync(); } finally { await directory.close(); }
+  return true;
 }
 
 export default function radianceCache(pi, {
@@ -148,8 +168,11 @@ export default function radianceCache(pi, {
       await refreshActivity(ctx);
       const chat = payload.kv_transfer_params.qwen_chat;
       if (durableGenerations.get(chat.id) !== chat.generation) {
-        await flushTranscript(chat);
-        durableGenerations.set(chat.id, chat.generation);
+        const allowUnwritten = !ctx.sessionManager.getEntries().some((entry) =>
+          entry.type === "compaction" || (entry.type === "message" && entry.message?.role === "assistant"));
+        // Retry after Pi persists the first reply; skipping is not a durable
+        // commit. Existing conversations and compaction remain strict.
+        if (await flushTranscript(chat, { allowUnwritten })) durableGenerations.set(chat.id, chat.generation);
       }
     }
     return payload;
@@ -204,7 +227,7 @@ export default function radianceCache(pi, {
           return;
         }
         if (args.trim()) throw new Error("usage: /cache [flush]");
-        const reports = await run(["list", "--json"]);
+        const reports = await run(["list", "--json"], radianceBridgeUrl() ? radianceChatIdentity(ctx) : undefined);
         const lines = reports.flatMap((report) => report.chats.map((chat) =>
           `${chat.id.slice(0, 12)}  ${(chat.file_bytes / 1024 ** 3).toFixed(2)} GiB  ${chat.tokens} tok  ${chat.status}  ${chat.title || chat.cwd}`));
         const legacyBytes = reports.reduce((sum, report) => sum + report.legacy_unassigned_bytes, 0);

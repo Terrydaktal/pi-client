@@ -55,6 +55,11 @@ OPTIONS
         IDs, order, and ancestry. Each item binds the exact thinking-block hash.
     --thinking-manifest-sha256 SHA256
         Required with --thinking-manifest; pins the exact authorization bytes.
+    --thinking-only
+        Derive a recovery copy that changes only the explicitly authenticated
+        thinking blocks. Keep every entry, user message, answer, tool call,
+        result and parent link. Also permits completed answers with retained
+        visible text. Cannot be combined with a drop manifest.
     --analyze
         Validate and print the derivation plan without writing anything.
     -h, --help
@@ -70,6 +75,10 @@ OPERATION
     revalidated after derivation. A separately pinned thinking manifest may
     remove only authenticated thinking blocks from completed tool-call entries.
     Children of removed entries are reparented to the nearest retained ancestor.
+    With --thinking-only, no entries are dropped or reparented. The command does
+    not detect loops automatically or change future request processing. Existing
+    incomplete tool transactions are preserved exactly, including archived
+    aborted calls; this mode verifies preservation, not historical validity.
 
 EXAMPLES
     scripts/qwen-pi-session-sanitize --session /abs/chat.jsonl --analyze
@@ -130,14 +139,14 @@ def is_sha256(value: str) -> bool:
     )
 
 
-def json_bytes(value: Any, *, pretty: bool = False) -> bytes:
+def json_bytes(value: Any, *, pretty: bool = False, sort_keys: bool = True) -> bytes:
     separators = None if pretty else (",", ":")
     rendered = json.dumps(
         value,
         ensure_ascii=False,
         indent=2 if pretty else None,
         separators=separators,
-        sort_keys=True,
+        sort_keys=sort_keys,
     )
     return f"{rendered}\n".encode()
 
@@ -397,10 +406,11 @@ def validate_tool_ledger(
     }
 
 
-def parse_transcript(data: bytes, source: Path) -> Transcript:
+def parse_transcript(data: bytes, source: Path, *, validate_tools: bool = True) -> Transcript:
     entries = parse_jsonl(data, source)
     id_to_index, active_indices = validate_graph(entries)
-    validate_tool_ledger(entries, active_indices)
+    if validate_tools:
+        validate_tool_ledger(entries, active_indices)
     return Transcript(entries=entries, active_indices=active_indices, id_to_index=id_to_index)
 
 
@@ -577,7 +587,7 @@ def load_thinking_authorization(
 
 
 def validate_thinking_scrubs(
-    transcript: Transcript, authorized: dict[str, str]
+    transcript: Transcript, authorized: dict[str, str], *, allow_completed_answers: bool = False
 ) -> dict[str, list[dict[str, Any]]]:
     active_ids = {transcript.entries[index]["id"] for index in transcript.active_indices}
     missing = set(authorized) - active_ids
@@ -588,15 +598,24 @@ def validate_thinking_scrubs(
         entry = transcript.entries[transcript.id_to_index[entry_id]]
         message = entry.get("message")
         thinking = [block for block in content_blocks(entry) if block.get("type") == "thinking"]
+        completed = isinstance(message, dict) and (
+            (message.get("stopReason") == "toolUse" and bool(tool_calls(entry)))
+            or (
+                allow_completed_answers
+                and message.get("stopReason") == "stop"
+                and not tool_calls(entry)
+                and any(block.get("type") == "text" and isinstance(block.get("text"), str)
+                        and block["text"].strip() for block in content_blocks(entry))
+            )
+        )
         if (
             not isinstance(message, dict)
             or message.get("role") != "assistant"
-            or message.get("stopReason") != "toolUse"
-            or not tool_calls(entry)
+            or not completed
             or not thinking
         ):
             raise SanitizeError(
-                f"thinking scrub {entry_id} is not a completed assistant tool-call entry"
+                f"thinking scrub {entry_id} is not an eligible completed assistant entry"
             )
         observed_digest = sha256_bytes(json_bytes(thinking))
         if observed_digest != expected_digest:
@@ -707,8 +726,56 @@ def transform(
     return output, reparents, scrubbed
 
 
-def provider_context_record(
+def preserved_tool_ledger(
     entries: list[dict[str, Any]], active_indices: list[int]
+) -> dict[str, Any]:
+    """Fingerprint existing transactions without declaring broken history valid."""
+    active_set = set(active_indices)
+    transactions = []
+    active_calls, active_results = [], []
+    all_calls = all_results = 0
+    for index, entry in enumerate(entries[1:], start=1):
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        calls = tool_calls(entry)
+        result = message.get("role") == "toolResult"
+        if not calls and not result:
+            continue
+        transaction = {"entry_id": entry["id"], "parent_id": entry.get("parentId"),
+                       "role": message.get("role"), "stop_reason": message.get("stopReason"),
+                       "calls": calls, "result": message if result else None}
+        transactions.append(transaction)
+        all_calls += len(calls)
+        all_results += int(result)
+        if index in active_set:
+            active_calls.extend(block.get("id") for block in calls)
+            if result:
+                active_results.append(message.get("toolCallId"))
+    return {"active_tool_call_ids": active_calls, "active_tool_result_ids": active_results,
+            "all_tool_calls": all_calls, "all_tool_results": all_results,
+            "transaction_sha256": sha256_bytes(json_bytes(transactions, sort_keys=False)),
+            "validation": "exact_preservation_of_existing_history"}
+
+
+def verify_thinking_only_changes(
+    original: list[dict[str, Any]], transformed: list[dict[str, Any]], authorized: dict
+) -> None:
+    if len(original) != len(transformed):
+        raise SanitizeError("thinking-only recovery changed the number of entries")
+    for before, after in zip(original, transformed, strict=True):
+        expected = before
+        if before.get("id") in authorized:
+            expected = {**before, "message": {**before["message"], "content": [
+                block for block in before["message"]["content"]
+                if block.get("type") != "thinking"
+            ]}}
+        if json_bytes(after, sort_keys=False) != json_bytes(expected, sort_keys=False):
+            raise SanitizeError("thinking-only recovery changed unauthenticated content")
+
+
+def provider_context_record(
+    entries: list[dict[str, Any]], active_indices: list[int], *, preserve_ledger: bool = False
 ) -> dict[str, Any]:
     active_entries = [entries[index] for index in active_indices]
     messages = [
@@ -725,7 +792,9 @@ def provider_context_record(
             and item["message"].get("stopReason") in AUTO_STOP_REASONS
         )
     ]
-    ledger = validate_tool_ledger(entries, active_indices)
+    ledger = (preserved_tool_ledger if preserve_ledger else validate_tool_ledger)(
+        entries, active_indices
+    )
     return {
         "active_entry_ids": [entry["id"] for entry in active_entries],
         "active_leaf_id": active_entries[-1]["id"] if active_entries else None,
@@ -744,16 +813,31 @@ def build_derivation(
     authorization: dict[str, Any] | None,
     thinking_ids: dict[str, str],
     thinking_authorization: dict[str, Any] | None,
+    *,
+    thinking_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    selected, reason_counts = select_drops(transcript, explicit_ids)
-    thinking_scrubs = validate_thinking_scrubs(transcript, thinking_ids)
+    if thinking_only:
+        if explicit_ids or authorization is not None:
+            raise SanitizeError("--thinking-only cannot be combined with a drop manifest")
+        selected, reason_counts = {}, Counter()
+    else:
+        selected, reason_counts = select_drops(transcript, explicit_ids)
+    thinking_scrubs = validate_thinking_scrubs(
+        transcript, thinking_ids, allow_completed_answers=thinking_only
+    )
     if set(selected) & set(thinking_scrubs):
         raise SanitizeError("an entry cannot be both dropped and thinking-scrubbed")
     transformed, reparents, scrubbed = transform(transcript, selected, thinking_scrubs)
+    if thinking_only:
+        verify_thinking_only_changes(transcript.entries, transformed, thinking_scrubs)
     if not selected and not scrubbed:
         raise SanitizeError("no entries are eligible or authorized for sanitation")
-    transformed_data = b"".join(json_bytes(entry) for entry in transformed)
-    reparsed = parse_transcript(transformed_data, Path("<derived-transcript>"))
+    transformed_data = b"".join(
+        json_bytes(entry, sort_keys=not thinking_only) for entry in transformed
+    )
+    reparsed = parse_transcript(
+        transformed_data, Path("<derived-transcript>"), validate_tools=not thinking_only
+    )
     original_ids = [entry["id"] for entry in transcript.entries[1:]]
     output_ids = [entry["id"] for entry in transformed[1:]]
     expected_ids = [entry_id for entry_id in original_ids if entry_id not in selected]
@@ -768,8 +852,14 @@ def build_derivation(
         raise SanitizeError(
             "removal would make a different physical branch the active transcript branch"
         )
-    source_audit = provider_context_record(transcript.entries, transcript.active_indices)
-    output_audit = provider_context_record(reparsed.entries, reparsed.active_indices)
+    source_audit = provider_context_record(
+        transcript.entries, transcript.active_indices, preserve_ledger=thinking_only
+    )
+    output_audit = provider_context_record(
+        reparsed.entries, reparsed.active_indices, preserve_ledger=thinking_only
+    )
+    if thinking_only and source_audit["tool_ledger"] != output_audit["tool_ledger"]:
+        raise SanitizeError("thinking-only recovery changed an existing tool transaction")
     if (
         source_audit["tool_ledger"]["active_tool_call_ids"]
         != output_audit["tool_ledger"]["active_tool_call_ids"]
@@ -807,6 +897,7 @@ def build_derivation(
         "source": file_identity(source),
         "thinking_authorization": thinking_authorization,
         "thinking_scrubbed_entries": scrubbed,
+        "thinking_only": thinking_only,
     }
     return transformed, plan
 
@@ -876,7 +967,7 @@ def source_is_unchanged(source: StableFile) -> bool:
 def execute(arguments: argparse.Namespace) -> dict[str, Any]:
     source_path = safe_absolute_path(arguments.session, must_exist=True)
     source = read_stable_owned_file(source_path, maximum_bytes=MAX_SOURCE_BYTES)
-    transcript = parse_transcript(source.data, source.path)
+    transcript = parse_transcript(source.data, source.path, validate_tools=not arguments.thinking_only)
     explicit_ids, authorization = load_drop_authorization(
         arguments.drop_manifest, arguments.drop_manifest_sha256, source
     )
@@ -890,6 +981,7 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
         authorization,
         thinking_ids,
         thinking_authorization,
+        thinking_only=arguments.thinking_only,
     )
     if arguments.analyze:
         return {**plan, "publication": "analysis_only"}
@@ -906,7 +998,12 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
     timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
     session_id = transcript.entries[0]["id"]
     output_path = session_directory / f"{timestamp}_{session_id}.jsonl"
-    transcript_data = b"".join(json_bytes(entry) for entry in transformed)
+    # Pi serializes argument objects into model-visible strings on replay. Their
+    # insertion order must survive a thinking-only recovery, including nested
+    # keys, or unrelated prompt tokens change despite semantic JSON equality.
+    transcript_data = b"".join(
+        json_bytes(entry, sort_keys=not arguments.thinking_only) for entry in transformed
+    )
     publish_create_only(output_path, transcript_data, 0o600)
     manifest = {
         **plan,
@@ -940,6 +1037,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--drop-manifest-sha256")
     result.add_argument("--thinking-manifest")
     result.add_argument("--thinking-manifest-sha256")
+    result.add_argument("--thinking-only", action="store_true")
     result.add_argument("--analyze", action="store_true")
     result.add_argument("-h", "--help", action="store_true")
     return result

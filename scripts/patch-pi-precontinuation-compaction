@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Apply and authenticate Pi's compaction scheduling and spinner patches."""
+"""Apply and authenticate Pi's compaction scheduling, editor and spinner patches."""
 
 from __future__ import annotations
 
@@ -260,6 +260,124 @@ PATCHES = (
         this.chatContainer.addChild(component);
     }
 """,),
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""            case "compaction_end": {
+                if (this.settingsManager.getShowTerminalProgress()) {
+""",
+        new=b"""            case "compaction_end": {
+                this.protectCompactionDraft();
+                if (this.settingsManager.getShowTerminalProgress()) {
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""    // UI helpers
+    // =========================================================================
+    clearEditor() {
+        this.editor.setText("");
+        this.ui.requestRender();
+    }
+""",
+        new=b"""    // UI helpers
+    // =========================================================================
+    protectCompactionDraft() {
+        this.releaseCompactionDraftGuard?.();
+        const editor = this.editor;
+        if (!editor?.getText() || !this.ui.addInputListener) {
+            return;
+        }
+        // Keep the current editor itself, including its cursor, undo history and
+        // paste buffers. Completion redraws and deferred cleanup may not clear
+        // unsent input, including when typing continues after compaction. Clears
+        // during keyboard handling remain intentional; async completion callbacks
+        // run after that scope closes. Emptying the draft releases protection.
+        // Nothing is copied to session history, diagnostics or the filesystem.
+        const ownSetText = Object.getOwnPropertyDescriptor(editor, "setText");
+        const setText = editor.setText;
+        let handlingInput = false;
+        let active = true;
+        const guardedSetText = function (text) {
+            if (text === "" && this.getText() !== "" && !handlingInput) {
+                return;
+            }
+            return setText.call(this, text);
+        };
+        editor.setText = guardedSetText;
+        let unsubscribe;
+        const release = () => {
+            if (!active) return;
+            active = false;
+            unsubscribe?.();
+            if (editor.setText === guardedSetText) {
+                if (ownSetText) Object.defineProperty(editor, "setText", ownSetText);
+                else delete editor.setText;
+            }
+            if (this.releaseCompactionDraftGuard === release) {
+                this.releaseCompactionDraftGuard = undefined;
+            }
+        };
+        this.releaseCompactionDraftGuard = release;
+        unsubscribe = this.ui.addInputListener(() => {
+            handlingInput = true;
+            queueMicrotask(() => {
+                handlingInput = false;
+                if (active && editor.getText() === "") release();
+            });
+        });
+    }
+    clearEditor() {
+        this.editor.setText("");
+        this.ui.requestRender();
+    }
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""    resetExtensionUI() {
+        if (this.extensionSelector) {
+""",
+        new=b"""    resetExtensionUI() {
+        this.releaseCompactionDraftGuard?.();
+        if (this.extensionSelector) {
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""    setCustomEditorComponent(factory) {
+        this.editorComponentFactory = factory;
+""",
+        new=b"""    setCustomEditorComponent(factory) {
+        this.releaseCompactionDraftGuard?.();
+        this.editorComponentFactory = factory;
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""    async handleOpenExternalEditor() {
+        const editorCmd = this.settingsManager.getExternalEditorCommand();
+""",
+        new=b"""    async handleOpenExternalEditor() {
+        this.releaseCompactionDraftGuard?.();
+        const editorCmd = this.settingsManager.getExternalEditorCommand();
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""    stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()) {
+        this.disposeActiveSelector();
+""",
+        new=b"""    stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()) {
+        this.releaseCompactionDraftGuard?.();
+        this.disposeActiveSelector();
+""",
     ),
     FilePatch(
         relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/compaction-summary-message.js",
