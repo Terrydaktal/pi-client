@@ -37,7 +37,7 @@ const count = (value) => value.toLocaleString("en-GB");
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const RATE_WINDOW_MS = 3000;
 const BACKEND_WAIT_PHASES = {
-  admission: "admission", gpu_queue: "queue", tool_grace: "queue", handover: "handover",
+  admission: "admission", gpu_queue: "queue", priority_wait: "queue", priority_preempt: "queue", tool_grace: "queue", handover: "handover",
   ram_allocation: "ram_allocation", cache_update: "cache_update", cache_lookup: "cache_lookup",
   cache_restore: "restore", prefill: "prefill",
 };

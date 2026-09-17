@@ -204,7 +204,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		const request = observation.request;
 		const physicalOtherChat = observation.workerAvailable === true &&
 			observation.activeChat != null && observation.cacheResidency !== "gpu";
-		const waitingForOtherChat = physicalOtherChat || (
+		const waitingForOtherChat = physicalOtherChat || observation.priorityHold !== undefined || (
 			observation.otherRunningChatId !== undefined && request?.state !== "running"
 		);
 		if (waitingForOtherChat) {
@@ -233,10 +233,13 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	function blockedStatus(observation, beforeFirstToken) {
 				const request = observation.request;
 				if (observation.requestPhase) {
-					return ["gpu_queue", "tool_grace", "handover", "ram_allocation"].includes(observation.requestPhase.phase)
+						return ["gpu_queue", "priority_wait", "priority_preempt", "tool_grace", "handover", "ram_allocation"].includes(observation.requestPhase.phase)
 						? requestPhaseStatus(observation) : undefined;
 				}
-			if (observation.toolGrace && request?.state !== "running") {
+				if (observation.priorityHold && request?.state !== "running") {
+					return { phase: "waiting for higher-priority chat", detail: `chat ${observation.priorityHold.chat_id.slice(0, 12)} keeps the GPU through tools until its answer finishes` };
+				}
+				if (observation.toolGrace && request?.state !== "running") {
 				return { phase: "queued for GPU", detail: toolGraceDescription(observation.toolGrace) };
 			}
 		if (request?.state === "paused") {

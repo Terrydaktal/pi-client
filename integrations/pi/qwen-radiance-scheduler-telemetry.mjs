@@ -26,6 +26,8 @@ const HEX_ID = /^[0-9a-f]{64}$/;
 export const REQUEST_PHASE_LABELS = {
 	admission: "Preparing next response",
 	gpu_queue: "Queued for GPU",
+	priority_wait: "Waiting for higher-priority chat",
+	priority_preempt: "Priority takeover requested",
 	tool_grace: "Waiting for another chat's tool",
 	cache_lookup: "Checking reusable context",
 	cache_update: "Finishing previous cache update",
@@ -73,6 +75,8 @@ export function requestPhaseStatus(observation) {
 		const work = ownerPhase ? `is ${REQUEST_PHASE_LABELS[ownerPhase].toLowerCase()}` : "owns the GPU";
 		detail += ` · ${blocker ?? "another request"} ${work}; waiting for its response to finish`;
 	}
+	if (row.phase === "priority_wait") detail += ` · ${blocker ?? "another chat"} keeps the GPU through tools until its answer finishes`;
+	if (row.phase === "priority_preempt") detail += ` · waiting for a safe GPU/cache handover from ${blocker ?? "the current owner"}`;
 	if (row.phase === "tool_grace") detail += ` · ${toolGraceDescription(observation.toolGrace ?? {
 		chat_id: row.blocker?.chat_id ?? row.chat_id, phase: "response_outcome",
 	})}`;
@@ -168,6 +172,7 @@ export function parseSchedulerSample(text, now = Date.now()) {
 			"pid", "updated_at", "quantum_seconds", "switches", "cached_chats",
 				"max_cached_chats", "requests",
 				...(Object.hasOwn(scheduler ?? {}, "tool_grace") ? ["tool_grace"] : []),
+				...(Object.hasOwn(scheduler ?? {}, "priority_hold") ? ["priority_hold"] : []),
 		]) ||
 		!Number.isSafeInteger(scheduler?.pid) ||
 		scheduler.pid <= 0 ||
@@ -203,7 +208,11 @@ export function parseSchedulerSample(text, now = Date.now()) {
 		!["tool_grace", "response_outcome"].includes(grace.phase) ||
 		typeof grace.remaining_seconds !== "number" || !Number.isFinite(grace.remaining_seconds) ||
 		grace.remaining_seconds < 0 || grace.remaining_seconds > 5
-	)) throw new Error("invalid tool handover grace telemetry");
+		)) throw new Error("invalid tool handover grace telemetry");
+		const hold = scheduler.priority_hold;
+		if (hold !== undefined && (!hasExactKeys(hold, ["chat_id", "generation", "priority"]) ||
+			!HEX_ID.test(hold.chat_id ?? "") || !HEX_ID.test(hold.generation ?? "") ||
+			![1, 2].includes(hold.priority))) throw new Error("invalid priority hold telemetry");
 	const backendAge = now - scheduler.updated_at * 1_000;
 	if (backendAge < -5_000 || backendAge > Math.max(5_000, (quantum || 15) * 2_000)) {
 		throw new Error("stale scheduler telemetry payload");
@@ -279,6 +288,8 @@ export function schedulerStatusForChat(scheduler, chat) {
 		policy: scheduler.quantum_seconds === 0 ? "response_boundary" : "time_slice",
 		...(scheduler.tool_grace && !matchesChat(scheduler.tool_grace)
 			? { toolGrace: scheduler.tool_grace } : {}),
+		...(scheduler.priority_hold && !matchesChat(scheduler.priority_hold)
+			? { priorityHold: scheduler.priority_hold } : {}),
 	};
 }
 

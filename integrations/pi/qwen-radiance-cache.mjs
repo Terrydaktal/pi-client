@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { appendCompactionTiming, getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
+import installPriority from "./qwen-radiance-priority.mjs";
 
 const exec = promisify(execFile);
 const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
@@ -150,6 +151,7 @@ export default function radianceCache(pi, {
   run = cacheCommand,
   activity = { publish: publishActivity, remove: removeActivity },
 } = {}) {
+  installPriority(pi, { identity: radianceChatIdentity });
   const applies = (ctx) => ctx.model?.id === MODEL && process.env.QWEN_RADIANCE_CACHE_ABI;
   const durableGenerations = new Map();
   const refreshActivity = async (ctx) => {

@@ -1,8 +1,47 @@
-- When running inside the OPSEC Whonix VM, use `opsec-link newnym` to
-  request fresh Tor circuits and `opsec-link status` to check Tor connectivity
-  and the exit IP used by that check. Neither command requires sudo.
-  Existing connections keep their circuits; reconnect when a fresh circuit
-  is needed. A new circuit does not guarantee a different exit IP.
+## OPSEC Whonix VM
+
+These networking instructions apply when running inside the OPSEC Whonix VM:
+
+- Use `opsec-link status` to check Tor connectivity and the exit IP used by that
+  check. Use `opsec-link newnym` to request fresh Tor circuits. Neither requires
+  sudo. Existing connections keep their circuits; close and reconnect them when
+  a fresh circuit is needed. A new circuit does not guarantee a different exit IP.
+- For external HTTP(S), use all curl options in the example below for single
+  requests as well as batches. The 30-second limit is per transfer; use longer
+  explicit timeouts for downloads when needed. Inspect failures and retain error
+  output. Keep approved VM-local inference and search APIs on their existing
+  local routes.
+- Generate a fresh SOCKS isolation token for each related batch as shown below.
+  Explicit proxy options bypass the Whonix curl wrapper's automatic token
+  generation. Keep the token stable within the batch; use separate tokens and
+  clients for unrelated tasks or identities.
+- Batch related URLs for the same provider into one curl invocation with a
+  separate output file for each response. Curl automatically attempts connection
+  reuse; separate curl processes cannot. For pagination with response-dependent
+  URLs, keep one HTTP client/session alive through `socks5h://127.0.0.1:9050`, supplying
+  the same SOCKS credentials throughout that batch. Start sequentially, bound
+  concurrency when needed, and respect provider limits and `Retry-After`.
+- If using `--next`, repeat proxy, proxy-user, noproxy, timeout, and
+  `--fail-with-body` options after each separator because these options reset.
+  No `Connection: keep-alive` header is needed, and TCP keepalive options cannot
+  preserve connections after the client exits. Finish each response so its
+  connection can be reused.
+
+Example related batch (Bash; substitute the actual URLs and output paths):
+
+```bash
+IFS= read -r tor_batch_id </proc/sys/kernel/random/uuid
+mkdir -p results
+curl -sS -m 30 --connect-timeout 10 \
+  --fail-with-body --fail-early \
+  --socks5-hostname 127.0.0.1:9050 --noproxy '' \
+  --proxy-user "<torS0X>0:$tor_batch_id" \
+  'https://api.example.com/items?page=1' -o results/page-1.json \
+  'https://api.example.com/items?page=2' -o results/page-2.json
+```
+
+## General operating instructions
+
 - Save useful scripts, reusable helpers, and long-running job launchers in the
   current project's `scripts/` directory (or its existing equivalent), for
   example `/workspace/money/scripts/` inside the VM. For reusable scripts shared
