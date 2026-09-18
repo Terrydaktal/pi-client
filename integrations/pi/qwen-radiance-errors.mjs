@@ -29,7 +29,8 @@ export async function fetchBackendError({ since, until, latest = false, host = p
   const args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, "/usr/bin/python3", "-",
     String(Math.floor(since)), String(Math.floor(until)), ...(latest ? ["--latest"] : [])];
   return await new Promise((resolve, reject) => {
-    const child = execFile("ssh", args, { timeout: 8000, maxBuffer: 256 * 1024, encoding: "utf8" }, (error, stdout) => {
+    const local = host === "local";
+    const child = execFile(local ? "python3" : "ssh", local ? ["-", String(Math.floor(since)), String(Math.floor(until)), ...(latest ? ["--latest"] : [])] : args, { timeout: 8000, maxBuffer: 256 * 1024, encoding: "utf8" }, (error, stdout) => {
       if (error) return reject(new Error("backend diagnostic lookup failed"));
       try {
         const report = JSON.parse(stdout);
