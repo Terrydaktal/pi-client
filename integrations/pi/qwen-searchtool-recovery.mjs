@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 
 export const SESSION_ID = "01940001-0000-7000-8000-000000000001";
-export const PROJECT = "/home/example/projects/recovery-5";
+export const PROJECT = "/home/example/projects/recovery-2";
 export const CONTROL = "qwen-searchtool-recovery-v1";
 export const MAX_RECOVERIES = 2;
 export const RADIANCE_MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
@@ -11,7 +11,7 @@ export const AUTHORIZED_CHATS = new Map([
   ["01940001-0000-7000-8000-000000000001", {
     name: "searchtool",
     label: "Searchtool",
-    project: "/home/example/projects/recovery-5",
+    project: PROJECT,
     statusKey: "searchtool-recovery",
   }],
   ["01940003-0000-7000-8000-000000000003", {
@@ -67,7 +67,8 @@ export function getAuthorizedChat(ctx) {
   try {
     const cwd = realpathSync(ctx.cwd);
     const sessionCwd = realpathSync(ctx.sessionManager.getCwd());
-    if (cwd === chat.project && sessionCwd === chat.project) {
+    const project = realpathSync(chat.project);
+    if (cwd === project && sessionCwd === project) {
       return chat;
     }
   } catch {
