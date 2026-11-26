@@ -344,9 +344,8 @@ consumed request bodies are not replayed; cancellation also stops the retry.
 If both connections fail, the report retains both attempts. Restart Pi
 after installing the provider patch; `/reload` alone does not reload that module.
 
-Start `tools/coherence serve` on the GPU host if its API is unavailable. Retain
-failing artifacts when verification fails; prepare into a fresh `--state` rather
-than bypassing checks.
+Use `/backend status` to inspect the authenticated backend. If it is stopped,
+use `/backend start` and retry once it is ready.
 
 A new Coherence installation uses its own snapshot namespace. It does not
 automatically import another backend's KV files. State/arithmetic compatibility
