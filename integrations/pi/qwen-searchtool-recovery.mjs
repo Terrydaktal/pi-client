@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 
 export const SESSION_ID = "01940001-0000-7000-8000-000000000001";
-export const PROJECT = "/home/example/projects/recovery-2";
+export const PROJECT = "/home/example/projects/recovery-1";
 export const CONTROL = "qwen-searchtool-recovery-v1";
 export const MAX_RECOVERIES = 2;
 export const RADIANCE_MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
