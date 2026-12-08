@@ -2,13 +2,65 @@ import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { BACKEND_GPU_STATUS_EVENT } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 export const CONNECTION_SCHEMA = "coherence.pi.backend-connection.v1";
 export const CONNECTION_STATUS_KEY = "qwen-backend-connection";
+export const BACKEND_OPERATION_EVENT = "qwen-backend-operation-stage";
 const MAX_STATE_BYTES = 8192;
 const MAX_STATE_AGE_MS = 3000;
+export const WAITING_FOR_API = "Waiting for backend API";
 const OFFLINE = "Backend offline. Check /backend status or use /backend start, then retry. Your saved chat remains available.";
+const STAGE_LABELS = new Map([
+  ["Starting backend", "Starting backend"],
+  ["Switching to Qwen3.8", "Switching to Qwen3.8"],
+  ["Stopping backend", "Stopping backend"],
+  ["Backend start failed", "Backend start failed"],
+  ["Backend stop failed", "Backend stop failed"],
+  ["Authenticate deployed backend", "Verifying backend release"],
+  ["Verifying pinned release", "Verifying backend release"],
+  ["Check backend readiness", WAITING_FOR_API],
+  ["Waiting for backend readiness", WAITING_FOR_API],
+  ["Connect local SSH tunnel", "Opening SSH tunnel"],
+  ["Warm backend kernels", "Warming GPU kernels"],
+  ["Warming backend", "Warming GPU kernels"],
+  ["Loading model and preparing GPU", "Loading model and preparing GPU"],
+  ["Waiting for active requests to finish before flushing caches", "Waiting for active requests"],
+  ["Graceful shutdown; draining cache writes", "Draining cache writes"],
+]);
+const FAILURE_LABELS = new Map([
+  ["health_failed", "Backend health check failed"],
+  ["host_unreachable", "Backend host unreachable"],
+  ["backend_stopped", "Backend stopped"],
+  ["backend_start_failed", "Backend start failed"],
+  ["other_model_active", "Another model is active · use /model to switch"],
+  ["gpu_busy", "GPU busy · startup deferred"],
+  ["backend_stop_failed", "Backend stop failed"],
+  ["release_mismatch", "Backend release mismatch"],
+  ["lane_mismatch", "Backend configuration mismatch"],
+  ["authentication_failed", "SSH authentication failed"],
+  ["tunnel_failed", "SSH tunnel failed"],
+  ["warmup_failed", "Backend warmup failed"],
+]);
+
+function backendStageLabel(stage) {
+  const flush = typeof stage === "string" && /^Flushing snapshot tails \(([1-9]\d*\/[1-9]\d*)\)$/.exec(stage);
+  return flush ? `Flushing snapshots (${flush[1]})` : STAGE_LABELS.get(stage);
+}
+
+export function formatUnavailableStatus(record, lastReadyAt, now) {
+  const status = FAILURE_LABELS.get(record?.failure_kind) ??
+    (lastReadyAt === undefined ? "Backend status unavailable"
+      : `Backend status stale · last verified ${Math.max(0, Math.floor((now - lastReadyAt) / 1000))}s ago`);
+  const retryAt = record?.next_retry_at_unix_ms;
+  return Number.isSafeInteger(retryAt) && retryAt > now
+    ? `${status} · retry in ${Math.ceil((retryAt - now) / 1000)}s`
+    : status;
+}
+
 const statePath = () => process.env.QWEN_RADIANCE_CONNECTION_STATE;
+export const managedBackendKey = Symbol.for("coherence.pi.managed-backend");
+export const managedBackend = () => globalThis[managedBackendKey];
 let cachePreviewConnection;
 let cachePreviewConnectionRevision = 0;
 
@@ -89,7 +141,10 @@ export async function readRadianceConnection({ path = statePath(), now = Date.no
 }
 
 async function boundedModels(response) {
-  if (!response.ok || !response.body) throw unavailable("models_unavailable", "model identity probe failed", response.status >= 500 || response.status === 429);
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    throw unavailable("models_unavailable", "model identity probe failed", response.status >= 500 || response.status === 429);
+  }
   const reader = response.body.getReader();
   let length = 0;
   const chunks = [];
@@ -117,6 +172,12 @@ const sameSupervisor = (left, right) => left.local_port === right.local_port && 
 function requireReady(record) {
   if (record.state === "ready") return;
   if (record.state === "offline" && record.failure_kind === "backend_stopped") throw offline();
+  if (record.state === "offline" && record.failure_kind === "other_model_active") {
+    throw unavailable("other_model_active", "another model is active on the GPU");
+  }
+  if (record.state === "offline" && record.failure_kind === "backend_start_failed") {
+    throw unavailable("backend_start_failed", "backend startup failed");
+  }
   if (record.state === "checking" || record.failure_kind === "health_failed") {
     throw unavailable("readiness_pending", "waiting for the connection worker to verify readiness", true);
   }
@@ -124,7 +185,8 @@ function requireReady(record) {
 }
 
 export async function requireRadianceConnection(model, { signal, fetcher = fetch, path = statePath(), now = Date.now,
-  maxWaitMs = 6000, retryDelayMs = 150, sleepFn = sleep, readConnection = readRadianceConnection } = {}) {
+  maxWaitMs = 6000, retryDelayMs = 150, sleepFn = sleep, readConnection = readRadianceConnection,
+  waitForStartup = false, waitForHandover = false } = {}) {
   signal?.throwIfAborted();
   if (!path) return;
   const budget = AbortSignal.timeout(Math.max(1, Math.ceil(maxWaitMs)));
@@ -143,6 +205,12 @@ export async function requireRadianceConnection(model, { signal, fetcher = fetch
       if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || Number(url.port) !== record.local_port ||
         !/^\/v1\/?$/.test(url.pathname) || url.username || url.password || url.search || url.hash || !model.id) {
         throw unavailable("mismatched_endpoint", "model endpoint does not match the authenticated local tunnel");
+      }
+      if (waitForStartup && record.state === "offline" && !record.failure_kind) {
+        throw unavailable("readiness_pending", "waiting for backend startup", true);
+      }
+      if (waitForHandover && record.failure_kind === "other_model_active") {
+        throw unavailable("readiness_pending", "waiting for the supervisor to attach after handover", true);
       }
       requireReady(record);
       const requestSignal = AbortSignal.any([waitSignal, AbortSignal.timeout(2000)]);
@@ -201,23 +269,56 @@ export function guardRadianceStream(streamSimple, gate = requireRadianceConnecti
 
 export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
   read = readRadianceConnection, setIntervalFn = setInterval, clearIntervalFn = clearInterval, now = Date.now } = {}) {
-  if (!statePath()) return;
-  pi.registerProvider("qwen-r9700", { api: "openai-completions", streamSimple: guardRadianceStream(streamSimpleOpenAICompletions) });
-  let timer, revision = 0, lastReadyAt, lastStatus = Symbol("unobserved");
-  const show = (ctx, value) => {
-    if (value !== lastStatus) ctx.ui?.setStatus?.(CONNECTION_STATUS_KEY, value);
-    lastStatus = value;
+  const managed = Boolean(statePath());
+  if (!managed && !pi.events?.on) return;
+  if (managed) pi.registerProvider("qwen-r9700", { api: "openai-completions", streamSimple: guardRadianceStream(streamSimpleOpenAICompletions) });
+  const services = JSON.parse(process.env.QWEN_PI_SERVICE_PROFILES ?? "{}");
+  for (const { provider } of Object.values(services)) {
+    pi.registerProvider(provider, { api: "openai-completions", streamSimple: guardRadianceStream(
+      streamSimpleOpenAICompletions, (model, options) => {
+        const backend = managedBackend();
+        if (!backend) throw new Error("The managed backend is unavailable");
+        return backend.requireNative(model, options);
+      },
+    ) });
+  }
+  let timer, revision = 0, lastReadyAt, ctx, operationStage, gpuStatus, lastStatus;
+  let connectionStatus = managed ? WAITING_FOR_API : undefined;
+  const show = () => {
+    const value = operationStage ?? connectionStatus ?? gpuStatus;
+    if (ctx && value !== lastStatus) {
+      ctx.ui?.setStatus?.(CONNECTION_STATUS_KEY, value);
+      lastStatus = value;
+    }
   };
+  pi.events?.on(BACKEND_OPERATION_EVENT, (stage) => {
+    operationStage = backendStageLabel(stage);
+    show();
+  });
+  pi.events?.on(BACKEND_GPU_STATUS_EVENT, (value) => {
+    gpuStatus = value;
+    show();
+  });
   const stop = () => {
     revision++;
-    observeCachePreviewConnection(undefined);
+    if (managed) observeCachePreviewConnection(undefined);
     if (timer !== undefined) clearIntervalFn(timer);
     timer = undefined;
+    ctx = undefined;
   };
-  const start = (_event, ctx) => {
+  const start = (event, context) => {
+    const model = event?.model ?? context.model;
+    if (model && model.provider !== "qwen-r9700") {
+      ctx?.ui?.setStatus?.(CONNECTION_STATUS_KEY, undefined);
+      lastStatus = undefined;
+      stop();
+      return;
+    }
     stop();
+    ctx = context;
+    show();
+    if (!managed) return;
     const active = revision;
-    if (typeof lastStatus === "symbol") show(ctx, "Checking backend connection");
     let inFlight = false;
     const refresh = async () => {
       if (inFlight) return;
@@ -226,11 +327,25 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
         let record;
         try { record = await read(); } catch { /* Unknown status is not evidence of a stopped backend. */ }
         if (active !== revision) return;
-        if (record || lastReadyAt === undefined || now() - lastReadyAt >= 1500) observeCachePreviewConnection(record);
-        if (record?.state === "ready") { lastReadyAt = now(); show(ctx, undefined); }
-        else if (record?.state === "offline" && record.failure_kind === "backend_stopped") show(ctx, "Backend offline");
-        else if (lastReadyAt !== undefined && now() - lastReadyAt < 1500) { /* Ignore one short observation gap. */ }
-        else show(ctx, record?.state === "checking" || record?.failure_kind === "health_failed" ? "Checking backend connection" : "Backend status unavailable");
+        const observedAt = now();
+        if (!record && lastReadyAt !== undefined && observedAt - lastReadyAt < 1500) return;
+        observeCachePreviewConnection(record);
+        const verifiedAt = record?.last_ready_at_unix_ms;
+        if (Number.isSafeInteger(verifiedAt) && verifiedAt > 0 && verifiedAt <= observedAt) {
+          lastReadyAt = Math.max(lastReadyAt ?? 0, verifiedAt);
+        } else if (record?.state === "ready") {
+          lastReadyAt = observedAt;
+        }
+        if (record?.state === "ready") {
+          if (connectionStatus !== undefined && operationStage === "Backend start failed") operationStage = undefined;
+          connectionStatus = undefined;
+        } else if (record?.state === "checking") {
+          connectionStatus = backendStageLabel(record.stage) ?? WAITING_FOR_API;
+        } else {
+          if (record?.failure_kind === "backend_stopped" && operationStage === "Backend stop failed") operationStage = undefined;
+          connectionStatus = formatUnavailableStatus(record, lastReadyAt, observedAt);
+        }
+        show();
       } finally { inFlight = false; }
     };
     void refresh();
@@ -239,5 +354,6 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
   };
   pi.on("session_start", start);
   pi.on("session_switch", start);
+  pi.on("model_select", start);
   pi.on("session_shutdown", stop);
 }

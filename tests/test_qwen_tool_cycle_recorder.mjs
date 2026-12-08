@@ -4,7 +4,7 @@ import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symli
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
-import { createToolCycleRecorder, TOOL_CYCLE_SCHEMA } from "../integrations/pi/qwen-tool-cycle-recorder.mjs";
+import { createPiDiagnosticRecorder, createToolCycleRecorder, TOOL_CYCLE_SCHEMA } from "../integrations/pi/qwen-tool-cycle-recorder.mjs";
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "qwen-tool-cycle-recorder-"));
@@ -12,6 +12,23 @@ async function fixture(t) {
   return directory;
 }
 const records = async (path) => (await readFile(path, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+
+test("cache preview uses a private, independent diagnostic schema and retention group", async (t) => {
+  const directory = await fixture(t);
+  const tools = join(directory, "pi-tool-cycle-999-aabbccddeeff00112233445566778899.jsonl");
+  await writeFile(tools, "retained", { mode: 0o600 });
+  const recorder = createPiDiagnosticRecorder("cache-preview", { directory, retainInactive: 0,
+    isProcessAlive: () => false, schedule() {} });
+  assert.equal(recorder.record({ client_ms: { roundtrip: 17 } }), true);
+  await recorder.flush();
+  assert.match(basename(recorder.path), new RegExp(`^pi-cache-preview-${process.pid}-[0-9a-f]{32}\\.jsonl$`));
+  const [written] = await records(recorder.path);
+  assert.equal(written.schema, "urn:coherence:pi-cache-preview:v1");
+  assert.equal(written.client_ms.roundtrip, 17);
+  assert.equal((await stat(recorder.path)).mode & 0o777, 0o600);
+  assert.equal(await readFile(tools, "utf8"), "retained");
+  assert.throws(() => createPiDiagnosticRecorder("../invalid", { directory }), /Invalid diagnostic kind/);
+});
 
 test("enqueue is filesystem-free and persisted rows are private immutable snapshots", async (t) => {
   const root = await fixture(t), directory = join(root, "diagnostics");

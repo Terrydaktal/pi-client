@@ -9,7 +9,10 @@ import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import { stripVTControlCharacters } from "node:util";
 import { TRANSPORT_ERROR } from "../integrations/pi/qwen-transport-diagnostics.mjs";
+import { readResponsePhaseDurations } from "../integrations/pi/qwen-response-receipts.mjs";
 import { TRANSPORT_ERROR_ENTRY } from "../integrations/pi/qwen-radiance-errors.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
@@ -59,6 +62,52 @@ test("response-stream socket failure preserves partial content and headers timin
   assert.equal(message[TRANSPORT_ERROR].phase, "stream");
   assert.equal(message[TRANSPORT_ERROR].http_status, 200);
   assert.ok(message[TRANSPORT_ERROR].headers_ms >= 0);
+});
+
+test("provider terminal usage verifies a whole response count for a stopped turn", installed, async () => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const terminalOutput = Symbol.for("qwen-r9700:terminal-output-tokens:v1");
+  const id = "chatcmpl-terminal-usage";
+  const usage = (completion_tokens) => ({ prompt_tokens: 20, completion_tokens, total_tokens: 20 + completion_tokens });
+  const partial = { id, choices: [{ index: 0, delta: { content: "Partial" }, finish_reason: null }], usage: usage(7) };
+  const terminal = { id, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] };
+  const final = { id, choices: [], usage: usage(11) };
+  const cases = [
+    { frames: [{ ...terminal, usage: usage(11) }], count: 11 },
+    { frames: [terminal, final], count: 11 },
+    { frames: [terminal, { ...final, id: "other" }] },
+    { frames: [{ ...terminal, id: "other" }, final] },
+    { frames: [{ ...terminal, usage: usage(-1) }] },
+  ];
+  for (const { frames, count } of cases) {
+    const sse = [partial, ...frames].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+    const message = await stream(model, context, { apiKey: "synthetic", maxRetries: 0,
+      fetch: async () => new Response(sse, { headers: { "Content-Type": "text/event-stream" } }),
+    }).result();
+    assert.equal(message.stopReason, "stop");
+    assert.equal(message[terminalOutput], count);
+  }
+});
+
+test("a new provider can supply exact block timing through the common adapter", installed, async () => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const id = "chatcmpl-new-provider";
+  const frames = [
+    { id, choices: [{ index: 0, delta: { content: "Synthetic answer" }, finish_reason: null }] },
+    { id, choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      timings: { prompt_n: 7, cache_n: 3, prompt_ms: 21.75, predicted_n: 4, predicted_ms: 151, preempted_ms: 11 } },
+    { id, choices: [], usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14,
+      qwen_generated_blocks: [{ kind: "text", tokens: 3, elapsed_ms: 128.5 }] } },
+  ];
+  const sse = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+  const message = await stream({ ...model, provider: "new-local-provider" }, context, {
+    apiKey: "synthetic", maxRetries: 0,
+    fetch: async () => new Response(sse, { headers: { "Content-Type": "text/event-stream" } }),
+  }).result();
+  assert.equal(message.stopReason, "stop");
+  assert.equal(message[Symbol.for("qwen-r9700:terminal-output-tokens:v1")], 4);
+  assert.deepEqual(readResponsePhaseDurations(message), { prefillMs: 21.75, generationMs: 140 });
+  assert.deepEqual(message[Symbol.for("qwen-r9700:generated-block-tokens:v1")], { text: 3, elapsedMs: { text: 128.5 } });
 });
 
 test("installed provider reconnects before submission without duplicating the model request", installed, async (t) => {
@@ -175,40 +224,178 @@ test("buffered tool arguments update the live preview without changing the final
   }
 });
 
-test("the installed SDK reads per-tool prefill from final SSE usage", installed, async () => {
+test("the installed SDK measures a tool batch across two response streams", installed, async () => {
   const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
   const ids = ["fixture-first", "fixture-second"];
   const name = "fixture_tool";
-  const messages = [...context.messages, {
-    role: "assistant", api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse",
-    content: ids.map((id) => ({ type: "toolCall", id, name, arguments: {} })), timestamp: 2,
-  }, ...ids.map((toolCallId) => ({ role: "toolResult", toolCallId, toolName: name, isError: false,
+  const clock_id = "3".repeat(32);
+  const respond = (frames) => new Response(
+    frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+  const id = "chatcmpl-tool-calls";
+  const tools = ids.map((id, index) => ({ index, id, type: "function", function: { name, arguments: "{}" } }));
+  const first = await stream(model, context, { apiKey: "synthetic", maxRetries: 0, fetch: async () => respond([
+    { id, choices: [{ index: 0, delta: { tool_calls: tools }, finish_reason: "tool_calls" }] },
+    { id, choices: [], usage: { completion_tokens: 10, prompt_tokens: 1000, total_tokens: 1010,
+      qwen_tool_batch_start: { clock_id, started_ms: 5000.25, call_count: 2 } } },
+  ]) }).result();
+  assert.equal(first.stopReason, "toolUse");
+  assert.doesNotMatch(JSON.stringify(first), /qwen_tool_batch_start|clockId|startedMs/);
+  const messages = [...context.messages, { ...first }, ...ids.map((toolCallId) => ({ role: "toolResult", toolCallId, toolName: name, isError: false,
     content: [{ type: "text", text: "synthetic result" }], timestamp: 3 }))];
-  const fetch = async (_url, init) => {
+  const continuation = async (timing) => stream(model, { ...context, messages }, { apiKey: "synthetic", maxRetries: 0, fetch: async (_url, init) => {
     assert.deepEqual(JSON.parse(init.body).messages.slice(-2).map((m) => m.tool_call_id), ids);
+    assert.doesNotMatch(init.body, /clock_id|clockId|startedMs|qwen_tool_batch_start/);
     const id = "chatcmpl-tool-prefill";
-    const frames = [
+    return respond([
       { id, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
-      { id, choices: [], usage: { prompt_tokens: 1030, completion_tokens: 1, total_tokens: 1031,
-        prompt_tokens_details: { cached_tokens: 1000 }, qwen_tool_prefill: { total_tokens: 30, shared_tokens: 3,
-          tools: [{ tool_call_id: ids[1], tokens: 7 }, { tool_call_id: ids[0], tokens: 20 }] } } },
-    ];
-    return new Response(frames.map((frame) => "data: " + JSON.stringify(frame) + "\n\n").join("") + "data: [DONE]\n\n",
-      { headers: { "Content-Type": "text/event-stream" } });
-  };
-  const result = await stream(model, { ...context, messages }, { apiKey: "synthetic", fetch, maxRetries: 0 }).result();
+      { id, choices: [], usage: { prompt_tokens: 81030, completion_tokens: 1, total_tokens: 81031,
+        prompt_tokens_details: { cached_tokens: 1000 }, qwen_tool_prefill: { total_tokens: 80030, prefix_tokens: 80000, shared_tokens: 3,
+          tools: [{ tool_call_id: ids[1], tokens: 7 }, { tool_call_id: ids[0], tokens: 20 }], ...timing } } },
+    ]);
+  } }).result();
+  const key = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const base = { toolCallIds: ids, tokens: 30, sharedTokens: 3,
+    toolTokens: [{ toolCallId: ids[0], tokens: 20 }, { toolCallId: ids[1], tokens: 7 }] };
+  const timing = { clock_id, prefill_started_ms: 6830.75, prefill_ms: 2600 };
+  const result = await continuation(timing);
   assert.equal(result.stopReason, "stop");
-  assert.deepEqual(result[Symbol.for("qwen-r9700:tool-prefill:v1")], { toolCallIds: ids, tokens: 30,
-    sharedTokens: 3, toolTokens: [{ toolCallId: ids[0], tokens: 20 }, { toolCallId: ids[1], tokens: 7 }] });
-  assert.doesNotMatch(JSON.stringify(result), /qwen_tool_prefill|toolTokens|sharedTokens/);
+  assert.deepEqual(result[key], { ...base, prefillMs: 2600, prefillScope: "prompt", batchElapsedMs: 1830.5 });
+  assert.doesNotMatch(JSON.stringify(result), /qwen_tool_prefill|toolTokens|sharedTokens|batchElapsedMs/);
+  for (const stale of [{ ...timing, clock_id: "4".repeat(32) }, { ...timing, prefill_started_ms: 4900 }]) {
+    assert.deepEqual((await continuation(stale))[key], { ...base, prefillMs: 2600, prefillScope: "prompt" });
+  }
+  assert.deepEqual((await continuation())[key], base);
+
+  const imageSidecarModel = { ...model, input: ["text", "image"] };
+  const imageMessages = messages.map((msg, index) => index !== messages.length - 1 ? msg : ({
+    ...msg, content: [...msg.content, { type: "image", mimeType: "image/png", data: "AA==" }],
+  }));
+  const imageContinuation = async ({ detail, onPayload, submitted = imageMessages }) => stream(imageSidecarModel,
+    { ...context, messages: submitted }, { apiKey: "synthetic", maxRetries: 0, onPayload, fetch: async (_url, init) => {
+      const wire = JSON.parse(init.body).messages;
+      assert.deepEqual(wire.slice(-3).map((m) => m.role), ["tool", "tool", "user"]);
+      assert.deepEqual(wire.at(-1).content.map((part) => part.type), ["text", "image_url"]);
+      assert.doesNotMatch(init.body, /clock_id|clockId|startedMs|qwen_tool_batch_start/);
+      const id = "chatcmpl-image-tool-prefill";
+      const usage = { prompt_tokens: 81130, completion_tokens: 1, total_tokens: 81131,
+        prompt_tokens_details: { cached_tokens: 1000 } };
+      const prefill = { total_tokens: 80130, prefix_tokens: 80000, shared_tokens: 103,
+        tools: [{ tool_call_id: ids[0], tokens: 20 }, { tool_call_id: ids[1], tokens: 7 }], ...timing };
+      return respond([
+        { id, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+          ...(detail && { usage: { ...usage, completion_tokens: 0, total_tokens: 81130, qwen_tool_prefill: prefill } }) },
+        { id, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+        { id, choices: [], usage },
+      ]);
+    } }).result();
+  const withImage = await imageContinuation({ detail: true, onPayload: (payload) => structuredClone(payload) });
+  assert.equal(withImage.stopReason, "stop");
+  assert.deepEqual(withImage[key], { ...base, tokens: 130, sharedTokens: 103,
+    prefillMs: 2600, prefillScope: "prompt", batchElapsedMs: 1830.5 });
+  // A legacy worker supplies whole-prompt usage. A user image and a sidecar
+  // rewritten by an extension also lack exact attribution to the tool batch.
+  assert.equal((await imageContinuation({ detail: false }))[key], undefined);
+  const image = { type: "image", mimeType: "image/png", data: "AA==" };
+  const submitted = [...messages, { role: "user", timestamp: 4,
+    content: [{ type: "text", text: "Attached image(s) from tool result:" }, image] }];
+  assert.equal((await imageContinuation({ detail: true, submitted }))[key], undefined);
+  assert.equal((await imageContinuation({ detail: true, onPayload: (payload) => {
+    payload.messages.at(-1).content[1].image_url.url = "data:image/png;base64,AQ==";
+    return payload;
+  } }))[key], undefined);
 });
 
-test("Pi updates tool cards and reasoning footers while streaming and persists final timings", installed, async (t) => {
+test("the installed SDK exposes actual query prefill before the first answer text", installed, async () => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const key = Symbol.for("qwen-r9700:query-prefill:v1");
+  const fetch = async (_url, init) => {
+    const messages = JSON.parse(init.body).messages;
+    assert.equal(messages.at(-1).content, context.messages[0].content);
+    const id = "chatcmpl-query-prefill";
+    const frames = [
+      { id, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }], usage: {
+        prompt_tokens: 300, completion_tokens: 0, total_tokens: 300,
+        prompt_tokens_details: { cached_tokens: 100 },
+        qwen_query_prefill: { messages: [{ message_index: messages.length - 1, tokens: 7 }] },
+      } },
+      { id, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+      { id, choices: [], usage: { prompt_tokens: 300, completion_tokens: 1, total_tokens: 301 } },
+    ];
+    return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const response = stream(model, context, { apiKey: "synthetic", fetch, maxRetries: 0 });
+  let early = false;
+  for await (const event of response) {
+    if (event.type === "usage_update" && !event.partial.content.length) {
+      assert.equal(event.partial[key]?.[0]?.message, context.messages[0]);
+      assert.equal(event.partial[key]?.[0]?.tokens, 7);
+      early = true;
+    }
+    if (event.type === "text_delta") assert.equal(early, true);
+  }
+  assert.equal(early, true);
+  assert.equal((await response.result())[key]?.[0]?.tokens, 7);
+});
+
+test("the installed SDK emits opted-in Qwen4 prompt progress before output", installed, async () => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const qwen4 = { ...model, id: "qwen4-35b-a3b-uncensored", provider: "qwen4-r9700" };
+  const key = Symbol.for("qwen-r9700:prompt-progress:v1");
+  const header = { id: "chatcmpl-legacy-prefill", object: "chat.completion.chunk", created: 100,
+    model: qwen4.id, system_fingerprint: "radiance-2.6.0" };
+  const role = { index: 0, delta: { role: "assistant", content: "" }, finish_reason: null };
+  const sample = { total: 1024, cache: 512, processed: 640, time_ms: 250 };
+  const frames = [
+    { ...header, choices: [role] },
+    { ...header, choices: [role], prompt_progress: sample },
+    { ...header, choices: [role], prompt_progress: { ...sample, cache: 800 } },
+    { ...header, choices: [{ index: 0, delta: { content: "Synthetic answer" }, finish_reason: null }] },
+    { ...header, choices: [role], prompt_progress: { ...sample, processed: 1024, time_ms: 500 } },
+    { ...header, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    { ...header, choices: [], usage: { prompt_tokens: 1024, completion_tokens: 2, total_tokens: 1026 } },
+  ];
+  const body = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+
+  for (const optedIn of [true, false]) {
+    const response = stream(qwen4, context, {
+      apiKey: "synthetic", maxRetries: 0,
+      onPayload: optedIn ? (payload) => ({ ...payload, return_progress: true }) : undefined,
+      fetch: async (_url, init) => {
+        assert.equal(JSON.parse(init.body).return_progress, optedIn ? true : undefined);
+        return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    const events = [];
+    for await (const event of response) {
+      if (Object.hasOwn(event, key)) {
+        assert.equal(event.type, "usage_update");
+        assert.equal(Object.hasOwn(event.partial, key), false);
+        events.push(event[key]);
+      }
+      if (event.type === "text_delta") events.push(event.type);
+    }
+    assert.deepEqual(events, optedIn ? [sample, "text_delta"] : ["text_delta"]);
+    const message = await response.result();
+    assert.equal(message.stopReason, "stop");
+    assert.equal(Object.hasOwn(message, key), false);
+    assert.doesNotMatch(JSON.stringify(message), /prompt_progress/);
+    assert.equal(message.usage.output, 2);
+  }
+});
+
+test("Pi updates message and tool receipts while streaming and persists final timings", installed, async (t) => {
   const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
   const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");
   const { SessionManager } = await mod("pi-coding-agent/dist/core/session-manager.js");
   const { DefaultResourceLoader } = await mod("pi-coding-agent/dist/core/resource-loader.js");
   const { InteractiveMode } = await mod("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { AssistantMessageComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/assistant-message.js");
+  const { UserMessageComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/user-message.js");
+  const { initTheme, getMarkdownTheme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { Text, TuiMainScreen } = await mod("pi-tui/dist/index.js");
   const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
   const directory = await mkdtemp(join(tmpdir(), "tool-cycle-sdk-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -236,27 +423,48 @@ test("Pi updates tool cards and reasoning footers while streaming and persists f
   const localModel = { ...model, baseUrl: "http://127.0.0.1:1/v1" };
   const nonces = [];
   const ids = ["synthetic-tool-call-0", "synthetic-tool-call-1"];
+  const clockId = "5".repeat(32);
+  const startupTiming = { version: 1, body_to_sink_ms: 2, sink_to_admit_ms: 5,
+    admit_to_prompt_ready_ms: 3, sink_to_first_token_ms: 8, disk_wait_ms: 4 };
+  const longReasoning = Array.from({ length: 60 }, (_, i) => `SYNTHETIC_PRIVATE_PRE_TOOL_REASONING ${i}.`).join("\n\n");
   const fetch = async (_url, init) => {
-    assert.doesNotMatch(init.body, /qwenResponseMetrics|qwen_generated_blocks/);
+    assert.doesNotMatch(init.body, /qwenResponseMetrics|qwen_generated_blocks|qwen-query-prefill|qwen_query_prefill|overheadMs|clockId|clock_id|qwen_tool_batch_start/);
+    const wire = JSON.parse(init.body).messages;
     nonces.push(new Headers(init.headers).get("x-qwen-timing-id"));
+    const firstRequest = nonces.length === 1;
+    if (firstRequest) await delay(20);
     const id = "chatcmpl-synthetic-" + nonces.length;
     const chunk = (delta, finish_reason = null) => ({ id, choices: [{ index: 0, delta, finish_reason }] });
-    const frames = nonces.length === 1 ? [chunk({ reasoning_content: "SYNTHETIC_PRIVATE_PRE_TOOL_REASONING" }),
-      { ...chunk({ tool_calls: ids.map((id, index) => ({ index, id, type: "function",
-        function: { name: "fixture_tool", arguments: '{"query":"SYNTHETIC_PRIVATE_TOOL_ARGUMENT"}' } })) }, "tool_calls"),
-        usage: { prompt_tokens: 100000, completion_tokens: 43, total_tokens: 100043,
-          qwen_generated_blocks: [{ kind: "reasoning", tokens: 12 }] } }] : [
+    const call = (index) => ({ index, id: ids[index], type: "function", function: {
+      name: "fixture_tool", arguments: '{"query":"SYNTHETIC_PRIVATE_TOOL_ARGUMENT"}',
+    } });
+    const frames = firstRequest ? [{ ...chunk({ role: "assistant" }), usage: {
+      prompt_tokens: 100000, completion_tokens: 0, total_tokens: 100000,
+      prompt_tokens_details: { cached_tokens: 99900 },
+      qwen_query_prefill: { messages: [{ message_index: wire.length - 1, tokens: 42 }], prefill_ms: 3 },
+    } }, { id, choices: [], usage: { prompt_tokens: 100000, completion_tokens: 1, total_tokens: 100001,
+      qwen_request_timing: startupTiming } }, chunk({ reasoning_content: longReasoning }),
+      { ...chunk({ tool_calls: [call(0)] }), usage: { prompt_tokens: 100000, completion_tokens: 27, total_tokens: 100027,
+        qwen_generated_blocks: [{ kind: "reasoning", tokens: 12 }, { kind: "tool", index: 0, tokens: 11 }] } },
+      chunk({ tool_calls: [call(1)] }, "tool_calls"),
+      { id, choices: [], usage: { prompt_tokens: 100000, completion_tokens: 43, total_tokens: 100043,
+        qwen_tool_batch_start: { clock_id: clockId, started_ms: 1500, call_count: 2 },
+        qwen_request_timing: { ...startupTiming, last_token_to_final_usage_ms: 2 },
+        qwen_generated_blocks: [{ kind: "reasoning", tokens: 12 },
+          { kind: "tool", index: 0, tokens: 11, elapsed_ms: 89 }, { kind: "tool", index: 1, tokens: 15, elapsed_ms: 106 }] } }] : [
       { ...chunk({ role: "assistant", content: "" }), usage: {
-        prompt_tokens: 100600, completion_tokens: 0, total_tokens: 100600,
-        prompt_tokens_details: { cached_tokens: 100000 }, qwen_tool_prefill: { total_tokens: 600, shared_tokens: 25,
+        prompt_tokens: 100800, completion_tokens: 0, total_tokens: 100800,
+        prompt_tokens_details: { cached_tokens: 100000 }, qwen_tool_prefill: {
+          total_tokens: 800, prefix_tokens: 200, shared_tokens: 25, prefill_ms: 2599.593,
+          clock_id: clockId, prefill_started_ms: 2375,
           tools: [{ tool_call_id: ids[0], tokens: 100 }, { tool_call_id: ids[1], tokens: 475 }] },
       } },
       chunk({ reasoning_content: "SYNTHETIC_PRIVATE_REASONING" }),
       { ...chunk({ content: "SYNTHETIC_PRIVATE_ANSWER" }),
-        usage: { prompt_tokens: 100600, completion_tokens: 32, total_tokens: 100632,
+        usage: { prompt_tokens: 100800, completion_tokens: 32, total_tokens: 100832,
           qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }] } },
       { ...chunk({}, "stop"),
-        usage: { prompt_tokens: 100600, completion_tokens: 61, total_tokens: 100661,
+        usage: { prompt_tokens: 100800, completion_tokens: 61, total_tokens: 100861,
           qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }, { kind: "text", tokens: 24 }] } },
     ];
     return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
@@ -271,13 +479,43 @@ test("Pi updates tool cards and reasoning footers while streaming and persists f
   t.after(() => session.dispose());
   await session.bindExtensions({ uiContext: { notify: () => {} } });
   const updatedCards = [];
+  const batchSummaries = [];
   const generatedToolCalls = [];
   let cardsAtReasoningStart;
+  let batchAtReasoningStart;
+  let queryAtFirstReasoningStart;
+  let archivedMessageFooter;
+  let queryReceiptsAtFirstAssistantEnd;
   let metricsAtAnswerStart;
   let reasoningMetricsWhileAnswerStreams;
-  const live = { sessionManager, observedToolPrefills: new WeakSet(), toolResultCards: new WeakMap() };
+  const live = { sessionManager, observedToolPrefills: new WeakSet(), toolResultCards: new WeakMap(),
+    userQueryCards: new WeakMap() };
+  initTheme("dark", false);
+  const writes = [];
+  const ui = new TuiMainScreen({ columns: 105, rows: 24, write: (bytes) => writes.push(bytes), hideCursor() {}, showCursor() {} });
+  const assistantCard = new AssistantMessageComponent(undefined, false, getMarkdownTheme());
+  const prompt = "SYNTHETIC_PRIVATE_PROMPT";
+  const messagePrefix = "Message · 42 tok prefilled in 3ms (prompt)";
   session.subscribe((event) => {
     const update = event.assistantMessageEvent;
+    if (event.type === "message_start" && event.message.role === "user") {
+      const card = new UserMessageComponent(prompt);
+      live.userQueryCards.set(event.message, card);
+      ui.addChild(card);
+      ui.addChild(assistantCard);
+      ui.addChild(new Text("Editor", 0, 0));
+      ui.renderNow();
+    }
+    if (event.type === "entry_appended" && event.entry.customType === "qwen-query-prefill-v1") {
+      InteractiveMode.prototype.applyQueryPrefill.call(live, event.entry.data);
+      ui.renderNow();
+    }
+    if (update?.type === "thinking_delta" && nonces.length === 1) {
+      assistantCard.updateContent(update.partial ?? event.message, true);
+      ui.renderNow();
+      const archive = ui.previousLines.slice(0, ui.previousViewportTop).map(row => stripVTControlCharacters(row).trim());
+      archivedMessageFooter = archive.find(row => row.startsWith(messagePrefix));
+    }
     if (update?.type === "toolcall_end") {
       const id = event.message.content[update.contentIndex].id;
       generatedToolCalls.push(event.message.qwenResponseMetrics?.toolCalls?.find(call => call.id === id));
@@ -285,10 +523,23 @@ test("Pi updates tool cards and reasoning footers while streaming and persists f
     if (event.type === "message_end" && event.message.role === "toolResult") {
       const id = event.message.toolCallId;
       live.toolResultCards.set(event.message, {
-        setPrefilledTokens: (tokens, batchSize, sharedTokens) => { updatedCards.push({ id, tokens, batchSize, sharedTokens }); },
+        setPrefilledTokens: (tokens, batchSize, sharedTokens, prefillMs) => {
+          assert.equal(prefillMs, undefined, "batch timing belongs to the summary");
+          updatedCards.push({ id, tokens, batchSize, sharedTokens });
+        },
+        setBatchPrefill: (summary) => { if (summary) batchSummaries.push({ id, ...summary }); },
       });
     }
-    if (event.assistantMessageEvent?.type === "thinking_start") cardsAtReasoningStart = updatedCards.slice();
+    if (event.type === "message_end" && event.message.role === "assistant" && nonces.length === 1) {
+      queryReceiptsAtFirstAssistantEnd = sessionManager.getBranch().filter(entry => entry.customType === "qwen-query-prefill-v1");
+    }
+    if (event.assistantMessageEvent?.type === "thinking_start") {
+      cardsAtReasoningStart = updatedCards.slice();
+      batchAtReasoningStart = batchSummaries.slice();
+      if (nonces.length === 1) {
+        queryAtFirstReasoningStart = sessionManager.getBranch().findLast(entry => entry.customType === "qwen-query-prefill-v1");
+      }
+    }
     if (event.assistantMessageEvent?.type === "text_start") metricsAtAnswerStart = event.message.qwenResponseMetrics;
     const blockCounts = update?.[Symbol.for("qwen-r9700:generated-block-tokens:v1")];
     if (metricsAtAnswerStart && blockCounts?.reasoning === 15 && blockCounts.text === undefined) {
@@ -298,8 +549,9 @@ test("Pi updates tool cards and reasoning footers while streaming and persists f
       InteractiveMode.prototype.applyToolPrefill.call(live, event.assistantMessageEvent?.partial ?? event.message);
     }
   });
-  await session.prompt("SYNTHETIC_PRIVATE_PROMPT");
+  await session.prompt(prompt);
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.equal(session.agent.state.errorMessage, undefined);
   assert.equal(nonces.length, 2);
   const [file] = await readdir(logs);
   const persisted = await readFile(join(logs, file), "utf8");
@@ -315,19 +567,44 @@ test("Pi updates tool cards and reasoning footers while streaming and persists f
   assert.equal(continuation.cycle_id, toolTurn.cycle_id);
   assert.equal(continuation.previous_response, toolTurn.response);
   assert.equal(continuation.continuation.firstOutputObserved, true);
+  assert.equal(toolTurn.provider.serverPhases.cacheRestoreMs, 4);
+  assert.ok(toolTurn.clientTimeline.submissionMs >= 0);
+  assert.equal(continuation.clientTimeline.startMs, toolTurn.clientTimeline.endMs);
+  const timeline = continuation.clientTimeline;
+  assert.ok(Math.abs(Object.values(timeline.cyclePhaseMs).reduce((sum, ms) => sum + ms, 0) - timeline.cycleElapsedMs) < 0.01);
   assert.equal(continuation.provider.attempts[0].idSha256, createHash("sha256").update(nonces[1]).digest("hex"));
   assert.doesNotMatch(persisted, /SYNTHETIC_PRIVATE|synthetic-tool-call|chatcmpl-synthetic/);
   const reopened = SessionManager.open(sessionManager.getSessionFile());
   const entries = reopened.getBranch();
   const toolResults = entries.filter((entry) => entry.type === "message" && entry.message.role === "toolResult");
   const assistant = entries.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+  const user = entries.find((entry) => entry.type === "message" && entry.message.role === "user");
+  const queryReceipts = entries.filter(entry => entry.customType === "qwen-query-prefill-v1");
+  assert.equal(queryReceipts.length, 2);
+  const query = { entryId: user.id, tokens: 42, prefillMs: 3, prefillScope: "prompt" };
+  assert.deepEqual(queryReceipts[0].data, { version: 1, queries: [query] });
+  const { overheadMs } = queryReceipts[1].data.queries[0];
+  assert.deepEqual(queryReceipts[1].data, { version: 1, queries: [{ ...query, overheadMs }] });
+  const formattedOverhead = overheadMs < 1000 ? `${Math.round(overheadMs)}ms` : `${(overheadMs / 1000).toFixed(1)}s`;
+  assert.equal(archivedMessageFooter, `${messagePrefix} · ${formattedOverhead} overhead`);
+  assert.ok(!writes.join("").includes("\x1b[3J"), "the Message timing update must preserve terminal scrollback");
+  assert.equal(queryReceipts[1].id, queryAtFirstReasoningStart?.id);
+  const { startMs, points, preparation, serverPhases } = toolTurn.provider;
+  const elapsedToFirstOutput = startMs + points.firstOutput - preparation.startMs;
+  const expectedOverhead = toolTurn.clientTimeline.submissionMs + elapsedToFirstOutput -
+    serverPhases.prefillMs - serverPhases.cacheRestoreMs;
+  // The diagnostic rounds each boundary to tenths of a millisecond and observes agent_start in a separate extension.
+  assert.ok(overheadMs > 0 && Math.abs(overheadMs - expectedOverhead) <= 0.3,
+    `message overhead ${overheadMs}ms must match ${expectedOverhead}ms after measured prefill and cache restore`);
+  assert.equal(serverPhases.lastTokenToUsageMs, 2, "final accounting still enriches the completed request");
+  assert.deepEqual(queryReceipts, queryReceiptsAtFirstAssistantEnd, "the tool continuation leaves the message receipt intact");
   assert.equal(assistant.length, 2);
   assert.deepEqual(assistant[0].message.qwenResponseMetrics.blocks.map(row => row.index), [0]);
   assert.equal(assistant[0].message.qwenResponseMetrics.total, undefined);
   const toolCalls = assistant[0].message.qwenResponseMetrics.toolCalls;
   assert.deepEqual(toolCalls, generatedToolCalls, "tool call generation metrics are available at the live boundary and survive reload");
-  assert.deepEqual(toolCalls.map(call => call.id), ids);
-  assert.ok(toolCalls.every(call => call.elapsedMs >= 0 && Number.isSafeInteger(call.tokens) && call.tokens > 0));
+  assert.deepEqual(toolCalls.map(call => [call.id, call.tokens, call.exact]), [[ids[0], 11, true], [ids[1], 15, true]]);
+  assert.ok(toolCalls.every(call => Number.isFinite(call.elapsedMs) && call.elapsedMs >= 0));
   assert.equal(metricsAtAnswerStart?.blocks.length, 1);
   assert.equal(metricsAtAnswerStart.blocks[0].index, 0);
   assert.equal(reasoningMetricsWhileAnswerStreams?.tokens, 15);
@@ -340,31 +617,45 @@ test("Pi updates tool cards and reasoning footers while streaming and persists f
   ]);
   assert.equal(final.total.tokens, 104);
   assert.equal(final.total.estimated, undefined);
-  assert.equal(final.total.prefilledTokens, 600, "saved turn includes both results and their shared tokens once");
+  assert.equal(final.total.prefilledTokens, 900, "saved turn counts 100 and 800 uncached prompt tokens across its requests");
+  assert.equal(Object.hasOwn(final.total, "messagePrefilledTokens"), false);
   assert.equal(final.total.prefillEstimated, undefined);
   assert.ok(final.total.elapsedMs >= final.blocks[0].elapsedMs + final.blocks[1].elapsedMs);
-  assert.equal(toolResults.length, 2);
-  assert.equal(toolResults.at(-1).message.toolCallId, ids[1]);
+  assert.deepEqual(toolResults.map(({ message }) => [message.toolCallId, message.isError, message.content]),
+    ids.map(id => [id, false, [{ type: "text", text: "SYNTHETIC_PRIVATE_TOOL_RESULT" }]]));
   assert.deepEqual(updatedCards, [
     { id: ids[0], tokens: 100, batchSize: 1, sharedTokens: undefined },
     { id: ids[1], tokens: 475, batchSize: 1, sharedTokens: 25 },
   ]);
   assert.deepEqual(cardsAtReasoningStart, updatedCards);
+  const toolsMs = toolResults.at(-1).message.qwenToolBatchExecutionMs;
+  assert.ok(Number.isFinite(toolsMs) && toolsMs >= 0);
+  assert.equal(assistant[0].message.qwenResponseMetrics.toolWritingMs, 195);
+  const summary = { elapsedMs: 2599.593, toolTokens: 600, batchElapsedMs: 875, toolsMs, writingMs: 195 };
+  assert.deepEqual(batchSummaries, [{ id: ids[1], ...summary }]);
+  assert.deepEqual(batchAtReasoningStart, batchSummaries);
   assert.deepEqual(entries.filter((entry) => entry.qwenToolPrefill).map((entry) => entry.qwenToolPrefill), [
-    { toolResultEntryId: toolResults.at(-1).id, tokens: 600, batchSize: 2, sharedTokens: 25, toolTokens: [
+    { toolResultEntryId: toolResults.at(-1).id, tokens: 600, batchSize: 2, sharedTokens: 25,
+      prefillMs: summary.elapsedMs, prefillScope: "prompt", batchElapsedMs: 875, toolsMs, writingMs: 195, toolTokens: [
       { toolCallId: ids[0], tokens: 100, toolResultEntryId: toolResults[0].id },
       { toolCallId: ids[1], tokens: 475, toolResultEntryId: toolResults[1].id },
     ] },
   ]);
-  assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages), /qwenToolPrefill|toolResultEntryId/);
-  InteractiveMode.prototype.renderSessionEntries.call({
-    sessionManager: reopened,
+  assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages), /qwenToolPrefill|toolResultEntryId|overheadMs|clockId|clock_id|startedMs/);
+  const replay = Object.assign(Object.create(InteractiveMode.prototype), {
+    runtimeHost: { session: { sessionManager: reopened } },
+    chatContainer: { children: [] },
     renderSessionItems(_messages, _options, prefillByResult) {
-      assert.equal(prefillByResult.get(toolResults[0].message)?.tokens, 100);
-      assert.equal(prefillByResult.get(toolResults[1].message)?.tokens, 475);
-      assert.equal(prefillByResult.get(toolResults[1].message)?.sharedTokens, 25);
+      const first = prefillByResult.get(toolResults[0].message);
+      const last = prefillByResult.get(toolResults[1].message);
+      assert.equal(first?.tokens, 100);
+      assert.equal(first?.batchPrefill, undefined);
+      assert.equal(last?.tokens, 475);
+      assert.equal(last?.sharedTokens, 25);
+      assert.deepEqual(last?.batchPrefill, summary);
     },
-  }, reopened.buildContextEntries());
+  });
+  replay.renderSessionEntries(reopened.buildContextEntries());
 });
 
 test("transport report survives session persistence and expands outside model context", installed, async (t) => {

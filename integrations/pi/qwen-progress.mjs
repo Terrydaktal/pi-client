@@ -1,17 +1,18 @@
-import { createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus, formatGenerationStats, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { cacheLoadProgress, cacheLoadStatus, createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus, formatGenerationStats, formatPrefillRate, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { createToolCycleTiming, toolCycleLines } from "./qwen-tool-cycle-timing.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
+import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
 
 // The combined telemetry reader is cheap and shared across extensions. Keep
 // the spinner cadence aligned with it so round/acceptance values do not sit
 // stale behind a slower UI timer.
 const TICK_MS = 100;
 const MIN_LIVE_RATE_SECONDS = 0.5;
-const OUTPUT_IDLE_MS = 2000;
+export const OUTPUT_IDLE_MS = 2000;
 const ROLLING_RATE_MS = 3000;
 const STATUS_KEY = "qwen-output-rate";
-const TARGET_API = "openai-completions";
-const TARGET_PROVIDER = "qwen-r9700";
-const isRadiance = (ctx) => ctx?.model?.provider === TARGET_PROVIDER && ctx.model.api === TARGET_API;
+const isRadiance = (ctx) => piBackendFor(ctx?.model)?.telemetry === "radiance-phase-feed";
+const formatTokens = (tokens) => tokens.toLocaleString("en-US");
 
 function formatContextTokens(tokens) {
 	if (!Number.isFinite(tokens) || tokens < 0) return undefined;
@@ -23,6 +24,123 @@ function formatContextTokens(tokens) {
 function formatFirstData(milliseconds) {
 	const seconds = milliseconds / 1000;
 	return seconds < 10 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
+}
+
+export function formatGenerationProgress({ phase, outputTokens, recentRate, averageRate, stats, firstDataMs,
+	elapsedSeconds, waitingDetail, label = "Qwen" }) {
+	const output = outputTokens === undefined ? "exact tokens pending" : `${formatTokens(outputTokens)} tok`;
+	const throughput = recentRate === undefined || averageRate === undefined
+		? "measuring t/s"
+		: `${recentRate.toFixed(1)} t/s, ${averageRate.toFixed(1)} t/s avg`;
+	return [`${label} ${phase}: ${output}`, waitingDetail ?? throughput, stats,
+		firstDataMs === undefined ? undefined : `first data ${formatFirstData(firstDataMs)}`,
+		`${elapsedSeconds}s`].filter(Boolean).join(" • ");
+}
+
+export function formatRequestProgress({ phase, contextTokens, elapsedSeconds, label = "Qwen" }) {
+	const formattedContext = formatContextTokens(contextTokens);
+	const context = formattedContext === undefined ? "" : ` (~${formattedContext} ctx)`;
+	return `${label} ${phase}${context} • ${elapsedSeconds}s`;
+}
+
+export function formatRunningTools(tools, now, label = "Qwen") {
+	const descriptions = tools.slice(0, 3).map((tool) =>
+		`${["edit", "edit_file"].includes(tool.name) ? "applying edit" : `running ${tool.name}`} ` +
+		`${Math.max(0, Math.floor((now - tool.startedAt) / 1000))}s`);
+	if (tools.length > 3) descriptions.push(`+${tools.length - 3} more`);
+	return `${label} ${descriptions.join(", ")} • model output ended`;
+}
+
+export function formatFinishedProgress({ finishedAt, toolsFinishedAt, now, label = "Qwen" }) {
+	const waitingSince = toolsFinishedAt ?? finishedAt;
+	const seconds = Math.max(0, Math.floor((now - waitingSince) / 1000));
+	return toolsFinishedAt !== undefined
+		? `${label} preparing tool continuation • tools finished · ${seconds}s`
+		: `${label} model response ended • waiting for next step ${seconds}s`;
+}
+
+export function createGenerationMeter({ rateFromStream = false } = {}) {
+	const samples = [];
+	let firstDataAt, lastOutputAt, outputTokens;
+	let firstCountAt, firstCount, lastOutputRateAt;
+	let pausedAt, excludedWaitMs = 0;
+
+	function rateClock(now) {
+		return now - excludedWaitMs - (pausedAt === undefined ? 0 : Math.max(0, now - pausedAt));
+	}
+
+	function setWaiting(waiting, now) {
+		if (firstDataAt === undefined) return;
+		if (waiting) {
+			pausedAt ??= now;
+		} else if (pausedAt !== undefined) {
+			excludedWaitMs += Math.max(0, now - pausedAt);
+			pausedAt = undefined;
+		}
+	}
+
+	function trimSamples(cutoff) {
+		// Retain one count at/before the window boundary for interpolation.
+		let discard = 0;
+		while (discard + 1 < samples.length && samples[discard + 1].at <= cutoff) discard++;
+		if (discard) samples.splice(0, discard);
+	}
+
+	function observe(tokens, hasDelta, now, { terminal = false } = {}) {
+		const advanced = tokens !== undefined && tokens > (outputTokens ?? 0);
+		if (tokens !== undefined && (outputTokens === undefined || tokens >= outputTokens)) outputTokens = tokens;
+		const active = advanced || hasDelta;
+		if (active) {
+			// Fresh output can arrive before the scheduler publishes a hand-back.
+			setWaiting(false, now);
+			lastOutputAt = now;
+			if (firstDataAt !== undefined && (advanced || rateFromStream)) lastOutputRateAt = rateClock(now);
+		}
+		if (firstDataAt === undefined && !terminal && active) firstDataAt = now;
+		if (firstDataAt === undefined || (!advanced && !rateFromStream)) return active;
+
+		const at = rateClock(now);
+		const sampleTokens = outputTokens ?? 0;
+		if (firstCountAt === undefined) {
+			firstCount = sampleTokens;
+			firstCountAt = lastOutputRateAt = at;
+		} else if (!advanced) {
+			return active;
+		}
+		const previous = samples.at(-1);
+		if (previous?.at === at) previous.tokens = sampleTokens;
+		else samples.push({ at, tokens: sampleTokens });
+		trimSamples(at - ROLLING_RATE_MS);
+		return active;
+	}
+
+	function recentRate(now) {
+		if (firstCountAt === undefined || outputTokens === undefined) return undefined;
+		const activeNow = rateClock(now);
+		const start = Math.max(firstCountAt, activeNow - ROLLING_RATE_MS);
+		const seconds = (activeNow - start) / 1000;
+		if (seconds < MIN_LIVE_RATE_SECONDS) return undefined;
+		trimSamples(start);
+		const [before, after] = samples;
+		let tokensAtStart = before.tokens;
+		if (after && before.at < start) {
+			// A cumulative counter only locates output between two reports.
+			tokensAtStart += (after.tokens - before.tokens) * (start - before.at) / (after.at - before.at);
+		}
+		return Math.max(0, outputTokens - tokensAtStart) / seconds;
+	}
+
+	function averageRate() {
+		if (firstCountAt === undefined || outputTokens === undefined || outputTokens <= firstCount) return undefined;
+		const seconds = (lastOutputRateAt - firstCountAt) / 1000;
+		return seconds < MIN_LIVE_RATE_SECONDS ? undefined : (outputTokens - firstCount) / seconds;
+	}
+
+	return { observe, setWaiting, recentRate, averageRate,
+		get firstDataAt() { return firstDataAt; },
+		get lastOutputAt() { return lastOutputAt; },
+		get outputTokens() { return outputTokens; },
+	};
 }
 
 function monotonicNow() {
@@ -58,8 +176,10 @@ function describeSampling(values) {
 
 function enableContinuousUsage(event, ctx) {
 	if (!isRadiance(ctx)) return undefined;
+	return withContinuousUsage(event?.payload);
+}
 
-	const payload = event?.payload;
+export function withContinuousUsage(payload) {
 	if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
 	if (payload.stream !== true) return undefined;
 
@@ -78,7 +198,7 @@ function enableContinuousUsage(event, ctx) {
 	};
 }
 
-function reportedOutputTokens(update) {
+export function reportedOutputTokens(update) {
 	const message =
 		update?.type === "done"
 			? update.message
@@ -94,30 +214,23 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 }) } = {}) {
 	let timer;
 	let startedAt = 0;
-	let firstDataAt = 0;
+	let generation = createGenerationMeter({ rateFromStream: true });
 	let contextTokens;
 	let phase = "preparing request";
-	let exactOutputTokens;
-	let firstDataOutputTokens;
 	let finishedAt = 0;
-	let lastOutputAt = 0;
 	let toolsFinishedAt = 0;
 	let argumentsStartedAt = 0;
 	let generatingToolName;
 	const runningTools = new Map();
-	const rateSamples = [];
 	let activeMode;
 	let activeUi;
+	let progressLabel;
 	let providerHeadersReceived = false;
 	let schedulerSignature;
 	let schedulerStateSince = 0;
 	let schedulerComputedTokens;
 	let schedulerProgressAt = 0;
 	let schedulerProgressObserved = false;
-	let schedulerRatePauseAt = 0;
-	let excludedSchedulerWaitMs = 0;
-	let firstDataRateAt = 0;
-	let lastOutputRateAt = 0;
 	let requestTiming;
 	let lastTiming;
 	let nextRequestFromToolsAt;
@@ -128,7 +241,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	const contextController = { getContextTokens() {
 		// Prompt size is known before its KV state has finished prefilling. This
 		// display override ends when normal streamed usage can take over.
-		return startedAt !== 0 && finishedAt === 0 && firstDataAt === 0
+		return startedAt !== 0 && finishedAt === 0 && generation.firstDataAt === undefined
 			? measuredPromptTokens : undefined;
 	} };
 	function clearRequestContext() {
@@ -142,7 +255,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	}
 	function observePromptContext(observation) {
 		const row = observation.available ? observation.requestPhase : undefined;
-		if (!requestTiming || firstDataAt !== 0 || !row || row.phase === "complete" ||
+		if (!requestTiming || generation.firstDataAt !== undefined || !row || row.phase === "complete" ||
 			row.first_token_ms !== null || !Number.isSafeInteger(row.input_tokens) || row.input_tokens <= 0 ||
 			row.request_id === requestTiming.contextBaselineRequestId ||
 			row.request_id === requestTiming.ignoreRequestId) return;
@@ -172,6 +285,12 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 					lines.push("Backend admission → first token: " + ms(report.backend.first_token_ms));
 				}
 			} else lines.push("Detailed backend timings: not observed");
+			const diskLoad = report?.snapshotRestore?.load;
+			if (diskLoad) {
+				const loadStatus = cacheLoadStatus({ requestPhase: { ...diskLoad, cache_load_progress: diskLoad } },
+					diskLoad.updated_at_ms);
+				if (loadStatus) lines.push(...loadStatus.lines);
+			}
 			lines.push(...cycleLines, "Escape closes this view.");
 			if (ctx.ui.select) await ctx.ui.select("Qwen response timing", lines);
 			else ctx.ui.notify(lines.join("\n"), "info");
@@ -203,6 +322,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	}
 
 	function schedulerObservation(now) {
+		if (!activeUi) return { available: false };
 		let observation;
 		try {
 			observation = scheduler.read?.(Date.now()) ?? { available: false };
@@ -259,30 +379,15 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			: "another chat";
 	}
 
-	function rateClock(now) {
-		const currentWait = schedulerRatePauseAt === 0 ? 0 : Math.max(0, now - schedulerRatePauseAt);
-		return now - excludedSchedulerWaitMs - currentWait;
-	}
-
-	function resumeRateClock(now) {
-		if (schedulerRatePauseAt === 0) return;
-		excludedSchedulerWaitMs += Math.max(0, now - schedulerRatePauseAt);
-		schedulerRatePauseAt = 0;
-	}
-
 	function syncRateClock(observation, now) {
-		if (firstDataAt === 0 || !observation.available) return;
+		if (!observation.available) return;
 		const request = observation.request;
 		const physicalOtherChat = observation.workerAvailable === true &&
 			observation.activeChat != null && observation.cacheResidency !== "gpu";
 		const waitingForOtherChat = physicalOtherChat || observation.priorityHold !== undefined || (
 			observation.otherRunningChatId !== undefined && request?.state !== "running"
 		);
-		if (waitingForOtherChat) {
-			schedulerRatePauseAt ||= now;
-			return;
-		}
-		resumeRateClock(now);
+		generation.setWaiting(waitingForOtherChat, now);
 	}
 
 	function promptProgress(observation) {
@@ -366,6 +471,71 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		return providerHeadersReceived ? "backend response open · scheduler admission pending" : undefined;
 	}
 
+	function snapshotRestoreStatus(observation) {
+		if (!requestTiming) return undefined;
+		const row = observation.available ? observation.requestPhase : undefined;
+		if (row && (row.request_id === requestTiming.contextBaselineRequestId ||
+			row.request_id === requestTiming.ignoreRequestId)) return undefined;
+		let restore = requestTiming.snapshotRestore;
+		if (row && restore && (row.request_id !== restore.load.request_id ||
+			row.chat_id !== restore.load.chat_id || row.generation !== restore.load.generation)) {
+			restore = requestTiming.snapshotRestore = undefined;
+		}
+		const load = cacheLoadProgress(observation);
+		const inCachePhase = row?.phase === "cache_lookup" || row?.phase === "cache_restore";
+		// A fresh disk job can start after a handover, including after streaming
+		// has already started. A previous job's completed sample cannot reopen it.
+		if (load?.workers > 0 && (!restore || (load.job_id > restore.load.job_id &&
+			load.updated_at_ms >= restore.load.updated_at_ms && inCachePhase))) {
+			if (generation.firstDataAt === undefined || (inCachePhase && load.status === "loading")) {
+				restore = requestTiming.snapshotRestore = { load: { ...load }, uploading: false, restored: false };
+			}
+		}
+		if (!restore || restore.done) return undefined;
+		if (load?.workers > 0 && load.job_id === restore.load.job_id && load.updated_at_ms >= restore.load.updated_at_ms &&
+			restore.load.status === "loading" && load.completed_blocks >= restore.load.completed_blocks &&
+			load.completed_bytes >= restore.load.completed_bytes) {
+			restore.load = { ...load };
+		}
+		const observedAt = observation.phaseObservedAt ?? 0;
+		const phase = observedAt >= (restore.phaseObservedAt ?? 0) ? row?.phase : undefined;
+		if (phase) restore.phaseObservedAt = observedAt;
+		const pastRestore = phase === "prefill" || phase === "generate";
+		if (phase === "complete" || (phase === "generate" && generation.firstDataAt !== undefined) ||
+			(pastRestore && (restore.load.status !== "complete" || row.cached_tokens === 0))) {
+			restore.done = true;
+			return undefined;
+		}
+		if (phase === "generate") {
+			restore.restored = true;
+			restore.promptReady = true;
+		} else if (phase === "prefill") {
+			restore.restored = true;
+			if (row.cached_tokens !== null && row.computed_tokens >= (restore.prefill?.computed_tokens ?? 0)) {
+				restore.prefill = { input_tokens: row.input_tokens, cached_tokens: row.cached_tokens,
+					computed_tokens: row.computed_tokens, elapsedMs: row.timings_ms?.prefill };
+			}
+		}
+		const prefix = `${progressLabel} snapshot restore · `;
+		if (restore.promptReady) return prefix + "2/2 steps · Waiting for first model output";
+		if (restore.restored) {
+			const prefill = restore.prefill;
+			if (!prefill) return prefix + "2/2 steps · Prefill";
+			const uncached = Math.max(0, prefill.input_tokens - prefill.cached_tokens);
+			const prepared = Math.min(uncached, Math.max(0, prefill.computed_tokens - prefill.cached_tokens));
+			const details = [`2/2 steps · Prefill · ${formatTokens(prepared)}/${formatTokens(uncached)} uncached tok`,
+				`${formatTokens(prefill.cached_tokens)} reused`, formatPrefillRate(prepared, prefill.elapsedMs)];
+			return prefix + details.filter(Boolean).join(" · ");
+		}
+		if (restore.load.status === "failed") return prefix + "0/2 steps · Disk snapshot load failed";
+		if (restore.load.status === "complete") {
+			restore.uploading ||= phase === "cache_restore";
+			return prefix + "1/2 steps · " + (restore.uploading ? "Restoring to VRAM" : "Waiting to restore to VRAM");
+		}
+		const blocks = `${formatTokens(restore.load.completed_blocks)}/${formatTokens(restore.load.total_blocks)} blocks`;
+		return prefix + `0/2 steps · Loading and verifying disk snapshot · ${blocks}`;
+	}
+
 	function idleStatus(observation, idleSeconds) {
 			const exact = requestPhaseStatus(observation);
 			if (exact && observation.requestPhase.phase !== "generate") return exact;
@@ -421,69 +591,6 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		};
 	}
 
-	function postFirstRate(minimumSeconds = MIN_LIVE_RATE_SECONDS) {
-		if (
-			firstDataAt === 0 ||
-			exactOutputTokens === undefined ||
-			firstDataOutputTokens === undefined ||
-			exactOutputTokens <= firstDataOutputTokens ||
-			lastOutputRateAt === 0
-		) {
-			return undefined;
-		}
-		const elapsedSeconds = (lastOutputRateAt - firstDataRateAt) / 1000;
-		if (elapsedSeconds <= 0 || elapsedSeconds < minimumSeconds) return undefined;
-		return (exactOutputTokens - firstDataOutputTokens) / elapsedSeconds;
-	}
-
-	function trimRateSamples(cutoff) {
-		// Retain one count at/before the window boundary for interpolation.
-		let discard = 0;
-		while (discard + 1 < rateSamples.length && rateSamples[discard + 1].at <= cutoff) discard++;
-		if (discard) rateSamples.splice(0, discard);
-	}
-
-	function recordRateSample(at, tokens) {
-		const previous = rateSamples.at(-1);
-		if (previous?.at === at) previous.tokens = tokens;
-		else rateSamples.push({ at, tokens });
-		trimRateSamples(at - ROLLING_RATE_MS);
-	}
-
-	function rollingRate(now) {
-		if (firstDataAt === 0 || exactOutputTokens === undefined || rateSamples.length === 0) return undefined;
-		const activeNow = rateClock(now);
-		const start = Math.max(firstDataRateAt, activeNow - ROLLING_RATE_MS);
-		const seconds = (activeNow - start) / 1000;
-		if (seconds < MIN_LIVE_RATE_SECONDS) return undefined;
-		trimRateSamples(start);
-		const [before, after] = rateSamples;
-		let tokensAtStart = before.tokens;
-		if (after && before.at < start) {
-			// Sparse counters only locate output between two reports. Interpolate
-			// the boundary instead of assigning a whole delayed batch to this window.
-			tokensAtStart += (after.tokens - before.tokens) * (start - before.at) / (after.at - before.at);
-		}
-		return Math.max(0, exactOutputTokens - tokensAtStart) / seconds;
-	}
-
-	function observeOutput(outputTokens, hasDelta = false, now = monotonicNow()) {
-		const advanced = outputTokens !== undefined && outputTokens > (exactOutputTokens ?? 0);
-		if (outputTokens !== undefined && (exactOutputTokens === undefined || outputTokens >= exactOutputTokens)) {
-			exactOutputTokens = outputTokens;
-		}
-		const active = advanced || hasDelta;
-		if (active) {
-			// Streamed output proves that this chat is running even if the shared
-			// scheduler sample has not yet published the hand-back transition.
-			resumeRateClock(now);
-			lastOutputAt = now;
-			if (firstDataAt !== 0) lastOutputRateAt = rateClock(now);
-		}
-		if (advanced && firstDataAt !== 0) recordRateSample(rateClock(now), exactOutputTokens);
-		return active;
-	}
-
 	function stopTimer() {
 		if (timer !== undefined) {
 			clearInterval(timer);
@@ -492,73 +599,70 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	}
 
 	function render() {
-		if (activeMode !== "tui" || startedAt === 0) return;
+		if (!activeUi || startedAt === 0) return;
 
 		const now = monotonicNow();
 		const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
 		if (runningTools.size > 0) {
-			const tools = [...runningTools.values()];
-			const descriptions = tools.slice(0, 3).map((tool) =>
-				`${["edit", "edit_file"].includes(tool.name) ? "applying edit" : `running ${tool.name}`} ` +
-				`${Math.max(0, Math.floor((now - tool.startedAt) / 1000))}s`);
-			if (tools.length > 3) descriptions.push(`+${tools.length - 3} more`);
-			activeUi.setWorkingMessage(`Qwen ${descriptions.join(", ")} \u2022 model output ended`);
+			activeUi.setWorkingMessage(formatRunningTools([...runningTools.values()], now, progressLabel));
 			return;
 		}
 		if (finishedAt !== 0) {
-			const waitingSince = toolsFinishedAt || finishedAt;
-			activeUi.setWorkingMessage(toolsFinishedAt
-				? `Qwen preparing tool continuation \u2022 tools finished · ${Math.max(0, Math.floor((now - waitingSince) / 1000))}s`
-				: `Qwen model response ended \u2022 waiting for next step ${Math.max(0, Math.floor((now - waitingSince) / 1000))}s`);
+			activeUi.setWorkingMessage(formatFinishedProgress({ finishedAt, toolsFinishedAt: toolsFinishedAt || undefined, now,
+				label: progressLabel }));
 			return;
 		}
 		const schedulerState = schedulerObservation(now);
 		observePromptContext(schedulerState);
 		syncRateClock(schedulerState, now);
-		if (firstDataAt !== 0) {
-			const firstData = formatFirstData(firstDataAt - startedAt);
+		const restore = snapshotRestoreStatus(schedulerState);
+		if (restore) {
+			activeUi.setWorkingMessage(`${restore} \u2022 ${elapsedSeconds}s`);
+			return;
+		}
+		// Output can resume before scheduler telemetry catches up. The old disk
+		// job must not reappear through the generic waiting labels during that gap.
+		const snapshot = requestTiming?.snapshotRestore;
+		const phaseRow = schedulerState.requestPhase;
+		const finishedSnapshotPhase = snapshot?.done && phaseRow?.request_id === snapshot.load.request_id &&
+			(phaseRow.phase === "cache_lookup" || phaseRow.phase === "cache_restore") &&
+			!(phaseRow.cache_load_progress?.job_id > snapshot.load.job_id);
+		const waits = finishedSnapshotPhase ? { ...schedulerState, requestPhase: undefined } : schedulerState;
+		const { firstDataAt, lastOutputAt } = generation;
+		if (waits.requestPhase?.phase === "prefill" && waits.requestPhase.cached_tokens === 0 &&
+			(firstDataAt === undefined || now - lastOutputAt >= OUTPUT_IDLE_MS)) {
+			const prefill = requestPhaseStatus(waits);
+			activeUi.setWorkingMessage(`${progressLabel} ${prefill.phase} · ${prefill.detail}`);
+			return;
+		}
+		if (firstDataAt !== undefined) {
 			const idle = now - lastOutputAt >= OUTPUT_IDLE_MS;
-			const rate = postFirstRate();
-			const recentRate = rollingRate(now);
-			const output =
-				exactOutputTokens === undefined
-					? "exact tokens pending"
-					: `${exactOutputTokens.toLocaleString("en-US")} tok`;
-			const blocked = idle || schedulerStateSince > lastOutputAt ? blockedStatus(schedulerState, false) : undefined;
+			const blocked = idle || schedulerStateSince > lastOutputAt ? blockedStatus(waits, false) : undefined;
 			const idleSeconds = Math.floor((now - lastOutputAt) / 1000);
-			const waiting = blocked ?? (idle ? idleStatus(schedulerState, idleSeconds) : undefined);
-			const throughput = rate === undefined || recentRate === undefined
-				? "measuring t/s"
-				: `${recentRate.toFixed(1)} t/s, ${rate.toFixed(1)} t/s avg`;
-			const stats = formatGenerationStats(schedulerState);
+			const waiting = blocked ?? (idle ? idleStatus(waits, idleSeconds) : undefined);
 			// Keep the round and rolling acceptance telemetry visible while a request
 			// is briefly classified as waiting (for example during a handover).
-			// The waiting explanation must not hide these current-window values.
-			const rateText = waiting
-				? [waiting.detail, stats].filter(Boolean).join(" \u2022 ")
-				: [throughput, stats].filter(Boolean).join(" \u2022 ");
-			activeUi.setWorkingMessage(
-				`Qwen ${waiting?.phase ?? phase}: ${output} \u2022 ${rateText} ` +
-					`\u2022 first data ${firstData} \u2022 ${elapsedSeconds}s`,
-			);
+			activeUi.setWorkingMessage(formatGenerationProgress({ phase: waiting?.phase ?? phase,
+				outputTokens: generation.outputTokens, recentRate: generation.recentRate(now), averageRate: generation.averageRate(),
+				stats: formatGenerationStats(schedulerState), firstDataMs: firstDataAt - startedAt,
+				elapsedSeconds, waitingDetail: waiting?.detail, label: progressLabel }));
 			return;
 		}
 
-		const formattedContext = formatContextTokens(contextTokens);
-		const context = formattedContext === undefined ? "" : ` (~${formattedContext} ctx)`;
-		const schedulerPhase = firstTokenStatus(schedulerState);
-		activeUi.setWorkingMessage(`Qwen ${schedulerPhase ?? phase}${context} \u2022 ${elapsedSeconds}s`);
+		const schedulerPhase = firstTokenStatus(waits);
+		const request = waits.request;
+		const prefilling = waits.requestPhase
+			? waits.requestPhase.phase === "prefill"
+			: request?.state === "running" && request.computed_tokens < request.input_tokens;
+		activeUi.setWorkingMessage(formatRequestProgress({ phase: schedulerPhase ?? phase,
+			contextTokens: prefilling ? undefined : contextTokens, elapsedSeconds, label: progressLabel }));
 	}
 
 	function begin(ctx) {
 		stopTimer();
 		clearRequestContext();
 		runningTools.clear();
-		rateSamples.length = 0;
-		schedulerRatePauseAt = 0;
-		excludedSchedulerWaitMs = 0;
-		firstDataRateAt = 0;
-		lastOutputRateAt = 0;
+		generation = createGenerationMeter({ rateFromStream: true });
 		const mode = ctx.mode;
 		if (mode !== "tui") {
 			startedAt = 0;
@@ -570,14 +674,13 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		// or shutdown. Retain only the already-resolved UI object and scalar mode; a
 		// timer or late lifecycle event must never dereference a stale ctx proxy.
 		activeMode = mode;
-		activeUi = ctx.ui;
-		scheduler.bind?.(ctx);
+		// The native stats adapter owns its working message. Keep observing the shared request clock.
+		const backend = piBackendFor(ctx.model);
+		progressLabel = backend?.progressLabel ?? "Pi";
+		activeUi = nativeTelemetryOrigin(ctx.model) ? undefined : ctx.ui;
+		if (activeUi) scheduler.bind?.(ctx);
 		startedAt = monotonicNow();
-		firstDataAt = 0;
-		exactOutputTokens = undefined;
-		firstDataOutputTokens = undefined;
 		finishedAt = 0;
-		lastOutputAt = 0;
 		providerHeadersReceived = false;
 		resetSchedulerObservation();
 		toolsFinishedAt = 0;
@@ -585,6 +688,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		generatingToolName = undefined;
 		phase = "preparing request";
 		contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
+		if (!activeUi) return;
 		activeUi.setStatus?.(STATUS_KEY, undefined);
 		render();
 		timer = setInterval(render, TICK_MS);
@@ -595,11 +699,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		stopTimer();
 		clearRequestContext();
 		runningTools.clear();
-		rateSamples.length = 0;
-		schedulerRatePauseAt = 0;
-		excludedSchedulerWaitMs = 0;
-		firstDataRateAt = 0;
-		lastOutputRateAt = 0;
+		generation = createGenerationMeter({ rateFromStream: true });
 		scheduler.clear?.();
 			resetSchedulerObservation();
 		if (requestTiming) lastTiming = requestTiming;
@@ -628,12 +728,15 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		scheduler.start?.(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => {
-		if (isRadiance(ctx)) cycleTiming.agentStart();
+		cycleTiming.agentStart();
 		begin(ctx);
+	});
+	pi.on("message_start", ({ message }) => {
+		if (message?.role === "user") cycleTiming.submitted?.(message[Symbol.for("qwen-r9700:prompt-start:v1")]);
 	});
 
 		pi.on("before_provider_request", (event, ctx) => {
-			if (isRadiance(ctx) && event.payload?.stream === true) cycleTiming.request(event.payload);
+				if (event.payload?.stream === true) cycleTiming.request(event.payload);
 			const replacementPayload = enableContinuousUsage(event, ctx);
 			const observedSampling = samplingValues(replacementPayload ?? event?.payload);
 			activeSampling = observedSampling;
@@ -651,7 +754,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			requestTiming = { ignoreRequestId, contextBaselineRequestId };
 			begin(ctx);
 			if (startedAt === 0) { requestTiming = undefined; return replacementPayload; }
-			bindRequestContext(ctx);
+			if (activeUi) bindRequestContext(ctx);
 			requestTiming.toolGapMs = nextRequestFromToolsAt === undefined ? undefined : startedAt - nextRequestFromToolsAt;
 			nextRequestFromToolsAt = undefined;
 		contextTokens = ctx.getContextUsage()?.tokens ?? contextTokens;
@@ -679,16 +782,13 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		const terminal = update.type === "done" || update.type === "error";
 		const hasDelta = ["thinking_delta", "text_delta", "toolcall_delta"].includes(update.type) &&
 			typeof update.delta === "string" && update.delta.length > 0;
-		const advanced = observeOutput(outputTokens, hasDelta, now);
+		const hadFirstData = generation.firstDataAt !== undefined;
+		const active = generation.observe(outputTokens, hasDelta, now, { terminal });
+		if (active && requestTiming?.snapshotRestore) requestTiming.snapshotRestore.done = true;
 		// Usage can advance before the adapter releases buffered tool-call text.
 		// Duplicate counters, empty deltas and lifecycle events are not new output.
-			if (firstDataAt === 0 && advanced && !terminal) {
-				firstDataAt = lastOutputAt;
-				if (requestTiming) requestTiming.firstDataMs = firstDataAt - startedAt;
-			firstDataOutputTokens = exactOutputTokens ?? 0;
-			firstDataRateAt = rateClock(firstDataAt);
-			lastOutputRateAt = firstDataRateAt;
-			recordRateSample(firstDataRateAt, firstDataOutputTokens);
+		if (!hadFirstData && generation.firstDataAt !== undefined) {
+			if (requestTiming) requestTiming.firstDataMs = generation.firstDataAt - startedAt;
 			if (argumentsStartedAt === 0) phase = "generating (buffered output)";
 		}
 		if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
@@ -732,9 +832,12 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		cycleTiming.messageEnd(event.message);
 		if (startedAt === 0 || event.message?.role !== "assistant") return;
 		clearRequestContext();
+		const now = monotonicNow();
 		const outputTokens = event.message?.usage?.output;
-		observeOutput(Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? outputTokens : undefined);
-		finishedAt ||= monotonicNow();
+		const active = generation.observe(Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? outputTokens : undefined,
+			false, now, { terminal: true });
+		if (active && requestTiming?.snapshotRestore) requestTiming.snapshotRestore.done = true;
+		finishedAt ||= now;
 		render();
 	});
 
@@ -766,7 +869,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		}
 		finish();
 	});
-	pi.on("agent_end", () => { cycleTiming.agentEnd(); finish(); });
+	pi.on("agent_end", (event) => { cycleTiming.agentEnd(event); finish(); });
 	pi.on("agent_settled", () => {
 		cycleTiming.finish("agent_settled");
 		nextRequestFromToolsAt = undefined;

@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 export const TOOL_CYCLE_SCHEMA = "urn:coherence:pi-tool-cycle:v1";
 const MIB = 1024 * 1024;
-const FILE_NAME = /^pi-tool-cycle-([1-9]\d*)-([0-9a-f]{32})\.jsonl(?:\.1)?$/;
+const SCHEMAS = { "tool-cycle": TOOL_CYCLE_SCHEMA, "cache-preview": "urn:coherence:pi-cache-preview:v1" };
 
 function processAlive(pid) {
   try { process.kill(pid, 0); return true; }
@@ -15,17 +15,19 @@ function processAlive(pid) {
 
 // The consumer supplies an allowlisted numeric summary. No transcript, request,
 // tool argument/output or exception object should be passed to this recorder.
-export function createToolCycleRecorder({
+export function createPiDiagnosticRecorder(kind, {
   directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "qwen-r9700/diagnostics"),
   maxBytes = 2 * MIB, maxPending = 128, maxRecordBytes = 64 * 1024,
   retainInactive = 8, now = () => Date.now(), isProcessAlive = processAlive,
   schedule = (callback) => setImmediate(callback),
 } = {}) {
+  if (!Object.hasOwn(SCHEMAS, kind)) throw new TypeError("Invalid diagnostic kind");
   if (![maxBytes, maxPending, maxRecordBytes].every((value) => Number.isSafeInteger(value) && value > 0) ||
       !Number.isSafeInteger(retainInactive) || retainInactive < 0) throw new TypeError("Invalid recorder bounds");
   const pid = process.pid, uid = process.getuid();
   const trace = randomBytes(16).toString("hex");
-  const name = `pi-tool-cycle-${pid}-${trace}.jsonl`, path = join(directory, name);
+  const fileName = new RegExp(`^pi-${kind}-([1-9]\\d*)-([0-9a-f]{32})\\.jsonl(?:\\.1)?$`);
+  const name = `pi-${kind}-${pid}-${trace}.jsonl`, path = join(directory, name);
   const counts = { enqueued: 0, written: 0, dropped: 0, errors: 0, rotations: 0, retired: 0, retention_errors: 0 };
   const pending = [];
   let sequence = 0, scheduled = false, writing, retained = false;
@@ -44,7 +46,7 @@ export function createToolCycleRecorder({
     // files whose PID is alive or whose identity/ownership cannot be validated.
     const groups = new Map();
     for (const entry of await readdir(anchor)) {
-      const match = FILE_NAME.exec(entry);
+      const match = fileName.exec(entry);
       if (!match || isProcessAlive(Number(match[1]))) continue;
       let file;
       try {
@@ -134,7 +136,7 @@ export function createToolCycleRecorder({
       try {
         // Serialize a bounded snapshot before returning: later mutation cannot
         // alter accepted evidence. Disk work starts in a later event-loop turn.
-        const text = JSON.stringify({ ...record, schema: TOOL_CYCLE_SCHEMA, pid, trace_id: trace,
+        const text = JSON.stringify({ ...record, schema: SCHEMAS[kind], pid, trace_id: trace,
           sequence, timestamp_ms: now(), recorder: health() }) + "\n";
         const bytes = Buffer.byteLength(text);
         if (bytes > Math.min(maxBytes, maxRecordBytes)) { counts.dropped++; return false; }
@@ -149,4 +151,8 @@ export function createToolCycleRecorder({
       return health();
     },
   };
+}
+
+export function createToolCycleRecorder(options) {
+  return createPiDiagnosticRecorder("tool-cycle", options);
 }

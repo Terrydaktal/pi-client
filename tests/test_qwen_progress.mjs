@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import install from "../integrations/pi/qwen-progress.mjs";
+import install, { createGenerationMeter } from "../integrations/pi/qwen-progress.mjs";
 import { createToolCycleTiming } from "../integrations/pi/qwen-tool-cycle-timing.mjs";
 import { REQUEST_PHASE_LABELS } from "../integrations/pi/qwen-radiance-scheduler-telemetry.mjs";
 
-function fixture(t, schedulerOverride) {
+function fixture(t, schedulerOverride, provider = "qwen-r9700") {
   let now = 1000, tick, intervalMs, stopped = false;
   t.mock.method(globalThis.performance, "now", () => now);
   t.mock.method(globalThis, "setInterval", (callback, milliseconds) => {
@@ -12,7 +12,8 @@ function fixture(t, schedulerOverride) {
   });
   t.mock.method(globalThis, "clearInterval", () => { stopped = true; });
   const handlers = new Map(), commands = new Map(), working = [], statuses = [], notices = [];
-  const ctx = { mode: "tui", model: { provider: "qwen-r9700", api: "openai-completions",
+  const ctx = { mode: "tui", model: { provider, api: "openai-completions",
+      ...(provider === "qwen4-r9700" ? { id: "qwen4-35b-a3b-uncensored", baseUrl: "http://127.0.0.1:18084/v1" } : {}),
       samplingParams: { temperature: 1.0, top_p: 0.95, top_k: 40 } },
     getContextUsage: () => ({ tokens: 60000 }), ui: {
       setWorkingMessage: (value) => working.push(value), setStatus: (_key, value) => statuses.push(value),
@@ -71,6 +72,56 @@ test("progress redraws telemetry at 100 ms", (t) => {
   assert.equal(f.intervalMs(), 100);
 });
 
+test("Qwen4's native telemetry keeps ownership of the working message", (t) => {
+  const f = fixture(t, undefined, "qwen4-r9700");
+  f.emit("agent_start");
+  f.emit("before_provider_request", { payload: { stream: true } });
+  f.emit("after_provider_response");
+  f.update("thinking_delta", 0, "synthetic reasoning");
+  f.end(32);
+  f.emit("agent_end");
+  assert.deepEqual(f.working, []);
+  assert.equal(f.intervalMs(), undefined);
+
+  f.ctx.model.provider = "qwen-r9700";
+  f.emit("agent_start");
+  assert.match(f.working.at(-1), /Qwen preparing request/);
+  assert.equal(f.intervalMs(), 100);
+});
+
+test("first streamed data can precede exact counters without adding it to the rate interval", () => {
+  const meter = createGenerationMeter();
+  meter.observe(undefined, true, 0);
+  assert.equal(meter.firstDataAt, 0);
+  assert.equal(meter.outputTokens, undefined);
+  assert.equal(meter.averageRate(), undefined);
+
+  meter.observe(3, false, 1000);
+  meter.observe(53, false, 2000);
+  meter.setWaiting(true, 2000);
+  assert.equal(meter.recentRate(12000), 50);
+  assert.equal(meter.averageRate(), 50);
+
+  meter.setWaiting(false, 12000);
+  meter.observe(103, false, 13000);
+  meter.observe(99, false, 13100);
+  assert.equal(meter.outputTokens, 103);
+  assert.equal(meter.lastOutputAt, 13000);
+  assert.equal(meter.recentRate(13000), 50);
+  meter.observe(undefined, true, 13200);
+  assert.equal(meter.averageRate(), 50);
+});
+
+test("Qwen3.8 starts its continuous usage rate at the first streamed delta", (t) => {
+  const f = fixture(t);
+  f.advance(1000);
+  f.update("text_delta", undefined, "x");
+  assert.match(f.working.at(-1), /exact tokens pending.*first data 1\.0s/);
+  f.advance(1000);
+  f.update("usage_update", 40);
+  assert.match(f.working.at(-1), /40 tok.*40\.0 t\/s, 40\.0 t\/s avg.*first data 1\.0s/);
+});
+
 test("a priority reservation names its owner while that owner runs tools", (t) => {
   const observation = { available: true, priorityHold: { chat_id: "b".repeat(64), priority: 2 },
     request: { state: "paused", computed_tokens: 60050, input_tokens: 60000 } };
@@ -121,6 +172,8 @@ test("silence hides live throughput; duplicate counters and empty deltas do not 
   f.update("text_delta", 601);
   f.emit("message_update", { assistantMessageEvent: { type: "usage_update", partial: { usage: { output: 601, reasoning: 50 } } } });
   assert.match(f.working.at(-1), /client stream unchanged 2s/, "a late reasoning breakdown does not imply new tokens");
+  assert.match(f.working.at(-1), /601 tok\b/);
+  assert.doesNotMatch(f.working.at(-1), /\(50 reasoning\)/);
   f.advance(8000);
   assert.match(f.working.at(-1), /client stream unchanged 10s/);
   f.update("usage_update", 661);
@@ -558,6 +611,7 @@ test("single-line waits follow every backend stage before returning to generatio
   row.computed_tokens = 60048;
   f.advance(100);
   assert.match(f.working.at(-1), /48 \/ 96 uncached tok processed.*60,000 reused/);
+  assert.doesNotMatch(f.working.at(-1), / ctx\)/);
   f.update("text_delta", 1, "synthetic output");
   assert.match(f.working.at(-1), /Qwen answer:/);
   assert.equal(f.working.at(-1).split("\n").length, 1);
@@ -594,48 +648,182 @@ test("ordinary single-line waits yield to compaction and stop on session switche
   assert.equal(f.working.at(-1), undefined);
 });
 
-test("ordinary cache waits show the actual parallel stages and GPU restore on one line", (t) => {
-  const wallNow = Date.now();
-  t.mock.method(Date, "now", () => wallNow);
-  const row = { chat_id: "a".repeat(64), generation: "b".repeat(64), request_id: "c".repeat(64),
-    phase: "cache_lookup", blocker: null, input_tokens: 10000, computed_tokens: 0,
-    cached_tokens: null, elapsed_ms: 2500, phase_elapsed_ms: 2400, first_token_ms: null,
-    timings_ms: { admission: 100 } };
-  const progress = row.cache_load_progress = { request_id: row.request_id, chat_id: row.chat_id,
+function diskLoadSample(row, wallNow) {
+  return { request_id: row.request_id, chat_id: row.chat_id,
     generation: row.generation, job_id: 4, updated_at_ms: wallNow, status: "loading",
     total_blocks: 4, completed_blocks: 2, total_bytes: 64 * 1024 ** 2, completed_bytes: 32 * 1024 ** 2,
     workers: 4, elapsed_ms: 2400,
     stage_ms: { disk_read: 2800, decompression: 1900, checksum: 600, restore_buffer_copy: 900 },
     stage_wall_ms: { disk_read: 1400, decompression: 1200, checksum: 400, restore_buffer_copy: 600 },
     active_stages: { disk_read: 2, decompression: 1, checksum: 1, restore_buffer_copy: 0 } };
-  const observation = { available: true, requestPhase: row, phaseObservedAt: wallNow };
-  const f = fixture(t, { read: () => observation });
-  assert.match(f.working.at(-1), /loading cached context from disk/);
-  assert.match(f.working.at(-1), /read \(2 active\) \+ decompress \(1 active\) \+ SHA-256 verify \(1 active\)/);
-  assert.match(f.working.at(-1), /2 \/ 4 blocks · 32\.0 MiB \/ 64\.0 MiB/);
-  assert.match(f.working.at(-1), /read 1\.4s · decompress 1\.2s · SHA-256 verify 0\.4s · RAM copy 0\.6s · stages overlap/);
-  assert.doesNotMatch(f.working.at(-1), /checking reusable context|6\.2s wall|\n/);
+}
 
-  Object.assign(progress, { status: "complete", updated_at_ms: wallNow - 10_000,
+test("snapshot restore keeps one line and never regresses as scheduler samples come and go", async (t) => {
+  let wallNow = Date.now();
+  t.mock.method(Date, "now", () => wallNow);
+  const row = { chat_id: "a".repeat(64), generation: "b".repeat(64), request_id: "c".repeat(64),
+    phase: "cache_lookup", blocker: null, input_tokens: 10000, computed_tokens: 0,
+    cached_tokens: null, elapsed_ms: 2500, phase_elapsed_ms: 2400, first_token_ms: null,
+    timings_ms: { admission: 100 } };
+  const progress = row.cache_load_progress = diskLoadSample(row, wallNow);
+  const observation = { available: true, requestPhase: undefined, phaseObservedAt: wallNow };
+  let onTelemetry;
+  const f = fixture(t, { read: () => observation, subscribe(callback) { onTelemetry = callback; } });
+  const step = (milliseconds = 100) => {
+    wallNow += milliseconds;
+    f.advance(milliseconds);
+  };
+  const working = () => f.working.at(-1);
+  const assertDisk = (blocks) => {
+    assert.match(working(), new RegExp(`^Qwen snapshot restore · 0/2 steps · Loading and verifying disk snapshot · ${blocks}/4 blocks`));
+    assert.doesNotMatch(working(), /\bactive\b|\bworkers\b|\n/);
+  };
+  observation.requestPhase = row;
+  onTelemetry();
+  assertDisk(2);
+
+  // Worker stages run concurrently and their active counts are transient.
+  Object.assign(progress, { updated_at_ms: wallNow + 10, completed_blocks: 3, completed_bytes: 48 * 1024 ** 2,
+    active_stages: { disk_read: 0, decompression: 0, checksum: 0, restore_buffer_copy: 3 } });
+  wallNow += 10;
+  onTelemetry();
+  assertDisk(3);
+
+  const timings = [];
+  f.ctx.ui.select = async (_title, lines) => { timings.push(...lines); };
+  await f.commands.get("qwen-timing").handler("", f.ctx);
+  assert.match(timings.join("\n"), /disk read[^\n]+1\.4s wall[^\n]+2\.8s worker time/i);
+
+  // The coarse snapshot can arrive first, followed by a delayed detailed sample.
+  row.cache_load_progress = null;
+  f.emit("after_provider_response");
+  assertDisk(3);
+  row.cache_load_progress = { ...progress, updated_at_ms: wallNow - 10,
+    completed_blocks: 2, completed_bytes: 32 * 1024 ** 2 };
+  step();
+  assertDisk(3);
+
+  observation.available = false;
+  observation.requestPhase = undefined;
+  onTelemetry();
+  assertDisk(3);
+  Object.assign(observation, { available: true, requestPhase: row });
+
+  Object.assign(progress, { status: "complete", updated_at_ms: wallNow,
     completed_blocks: 4, completed_bytes: progress.total_bytes,
     active_stages: { disk_read: 0, decompression: 0, checksum: 0, restore_buffer_copy: 0 } });
+  row.cache_load_progress = progress;
+  observation.phaseObservedAt = wallNow;
+  step();
+  assert.match(working(), /^Qwen snapshot restore · 1\/2 steps · Waiting to restore to VRAM/);
+
   Object.assign(row, { phase: "cache_restore", phase_elapsed_ms: 1300 });
-  f.advance(100);
-  assert.match(f.working.at(-1), /loading cached context into gpu · 1\.3s GPU restore · cache load 2\.4s wall/);
-  assert.doesNotMatch(f.working.at(-1), /active/);
+  row.cache_load_progress = null;
+  step();
+  assert.match(working(), /^Qwen snapshot restore · 1\/2 steps · Restoring to VRAM/);
+
+  // A delayed cache-lookup row cannot put a completed disk step back in progress.
+  row.phase = "cache_lookup";
+  row.cache_load_progress = { ...progress, status: "loading", completed_blocks: 3, completed_bytes: 48 * 1024 ** 2 };
+  onTelemetry();
+  assert.match(working(), /^Qwen snapshot restore · 1\/2 steps · Restoring to VRAM/);
 
   Object.assign(row, { phase: "prefill", phase_elapsed_ms: 800, cached_tokens: 8000, computed_tokens: 8500 });
   row.timings_ms.cache_restore = 1800;
-  f.advance(100);
-  assert.match(f.working.at(-1), /500 \/ 2,000 uncached tok processed.*8,000 reused/);
-  assert.match(f.working.at(-1), /cache load 2\.4s wall.*GPU restore 1\.8s/);
+  row.timings_ms.prefill = 800;
+  step();
+  assert.match(working(), /^Qwen snapshot restore · 2\/2 steps · Prefill · 500\/2,000 uncached tok · 8,000 reused · 625 t\/s/);
 
   Object.assign(row, { phase: "generate", phase_elapsed_ms: 100, computed_tokens: row.input_tokens });
-  f.advance(100);
-  assert.match(f.working.at(-1), /awaiting first model output · 0\.1s/);
-  assert.doesNotMatch(f.working.at(-1), /cache load|disk|decompress|SHA|RAM copy/);
+  step();
+  assert.match(working(), /^Qwen snapshot restore · 2\/2 steps · Waiting for first model output.* • \d+s$/);
   f.update("text_delta", 1, "synthetic output");
-  assert.match(f.working.at(-1), /Qwen answer: 1 tok/);
-  assert.doesNotMatch(f.working.at(-1), /cache load|disk|decompress|SHA|RAM copy/);
+  assert.match(working(), /^Qwen answer: 1 tok/);
+  assert.doesNotMatch(working(), /snapshot restore/);
+
+  f.end(1);
+  f.emit("before_provider_request", { payload: { stream: true } });
+  assert.doesNotMatch(working(), /snapshot restore/);
+
+  const failed = observation.requestPhase = { ...row, request_id: "d".repeat(64),
+    phase: "cache_lookup", cached_tokens: null, computed_tokens: 0, timings_ms: {} };
+  failed.cache_load_progress = { ...progress, request_id: failed.request_id, updated_at_ms: wallNow,
+    status: "loading", completed_blocks: 1, completed_bytes: 16 * 1024 ** 2 };
+  step();
+  assertDisk(1);
+  Object.assign(failed.cache_load_progress, { status: "failed", updated_at_ms: wallNow });
+  step();
+  assert.match(working(), /^Qwen snapshot restore · 0\/2 steps · Disk snapshot load failed/);
+
+  Object.assign(failed, { phase: "prefill", cached_tokens: 0, computed_tokens: 500, cache_load_progress: null });
+  failed.timings_ms.prefill = 500;
+  step();
+  assert.match(working(), /^Qwen cold prefill · 500 \/ 10,000 tok · 1,000 t\/s · \d+\.\ds$/);
+  assert.doesNotMatch(working(), /snapshot restore/);
+
+  f.end(0);
+  f.emit("before_provider_request", { payload: { stream: true } });
+  const cold = observation.requestPhase = { ...failed, request_id: "e".repeat(64),
+    phase: "cache_lookup", cached_tokens: null, computed_tokens: 0 };
+  cold.cache_load_progress = diskLoadSample(cold, wallNow);
+  step();
+  assertDisk(2);
+
+  // Prefill can start before a terminal disk sample arrives. No reused tokens
+  // means the status must not treat the lookup as a successful restore.
+  Object.assign(cold, { phase: "prefill", cached_tokens: 0, computed_tokens: 500 });
+  step();
+  assert.match(working(), /^Qwen cold prefill · 500 \/ 10,000 tok · 1,000 t\/s · \d+\.\ds · Cache load attempt · 0 tokens reused · 2\.4s wall$/);
+  assert.doesNotMatch(working(), /snapshot restore/);
+
+  f.emit("session_switch");
+  Object.assign(cold, { phase: "cache_lookup", cache_load_progress: diskLoadSample(cold, wallNow) });
+  f.emit("before_provider_request", { payload: { stream: true } });
+  assert.doesNotMatch(working(), /snapshot restore/, "a row present before dispatch belongs to an earlier request");
   assert.ok(f.working.filter((line) => typeof line === "string").every((line) => !line.includes("\n")));
+});
+
+test("snapshot restore during a response ends on new output and ignores the old job", (t) => {
+  let wallNow = Date.now();
+  t.mock.method(Date, "now", () => wallNow);
+  const observation = { available: true, requestPhase: undefined, phaseObservedAt: wallNow };
+  const f = fixture(t, { read: () => observation });
+  const step = (milliseconds = 100) => {
+    wallNow += milliseconds;
+    observation.phaseObservedAt = wallNow;
+    f.advance(milliseconds);
+  };
+  const row = observation.requestPhase = {
+    chat_id: "a".repeat(64), generation: "b".repeat(64), request_id: "c".repeat(64),
+    phase: "generate", blocker: null, input_tokens: 10000, computed_tokens: 10010, cached_tokens: 8000,
+    elapsed_ms: 3000, phase_elapsed_ms: 1000, first_token_ms: 2000, timings_ms: { admission: 100 },
+  };
+  f.update("text_delta", 10, "before the handover");
+  assert.match(f.working.at(-1), /^Qwen answer: 10 tok/);
+
+  row.phase = "cache_lookup";
+  const load = row.cache_load_progress = diskLoadSample(row, wallNow);
+  step();
+  assert.match(f.working.at(-1), /^Qwen snapshot restore · 0\/2 steps · Loading and verifying disk snapshot · 2\/4 blocks/);
+
+  row.phase = "cache_restore";
+  row.cache_load_progress = { ...load, status: "complete", updated_at_ms: wallNow,
+    completed_blocks: load.total_blocks, completed_bytes: load.total_bytes,
+    active_stages: { disk_read: 0, decompression: 0, checksum: 0, restore_buffer_copy: 0 } };
+  step();
+  assert.match(f.working.at(-1), /^Qwen snapshot restore · 1\/2 steps · Restoring to VRAM/);
+
+  f.update("text_delta", 20, "after the handover");
+  assert.match(f.working.at(-1), /^Qwen answer: 20 tok/);
+
+  row.phase = "cache_lookup";
+  row.cache_load_progress = { ...load, updated_at_ms: wallNow };
+  step();
+  assert.doesNotMatch(f.working.at(-1), /snapshot restore/);
+  step(2100);
+  assert.doesNotMatch(f.working.at(-1), /snapshot restore|loading cached context from disk/);
+
+  row.cache_load_progress = { ...diskLoadSample(row, wallNow), job_id: load.job_id + 1 };
+  step();
+  assert.match(f.working.at(-1), /^Qwen snapshot restore · 0\/2 steps · Loading and verifying disk snapshot · 2\/4 blocks/);
 });

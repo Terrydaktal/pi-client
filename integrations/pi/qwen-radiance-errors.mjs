@@ -86,7 +86,9 @@ export async function fetchBackendError({ since, until, latest = false, host = p
   // An already-open legacy Pi has no container variable when extensions reload.
   const container = process.env.QWEN_RADIANCE_CONTAINER || "qwen38-27b-uncensored-mxfp4-public-snapshot-candidate";
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)) throw new Error("invalid backend container");
-  const source = await readFile(new URL("../../src/qwen_r9700_lab/radiance_error_report.py", import.meta.url), "utf8");
+  const helper = process.env.QWEN_RADIANCE_ERROR_REPORT_HELPER ||
+    new URL("../../src/qwen_r9700_lab/radiance_error_report.py", import.meta.url);
+  const source = await readFile(helper, "utf8");
   const probeArgs = ["-", String(Math.floor(since)), String(Math.floor(until)),
     "--container", container, ...(latest ? ["--latest"] : [])];
   const args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, "/usr/bin/python3", "-",
@@ -208,6 +210,7 @@ export function installRadianceErrors(pi, { Text, probe = fetchBackendError, con
       pending.push(start(ctx, { since: transport.timestamp, transport }));
       return;
     }
+    if (message.errorMessage?.startsWith("Provider tool-call integrity server error:")) return;
     pending.push(start(ctx, { since: message.timestamp }));
     return { message: { ...message, errorMessage: backendErrorMessage(message.errorMessage) } };
   });

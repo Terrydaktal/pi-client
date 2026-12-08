@@ -1,6 +1,178 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createTransportDiagnostics, transportCauses, transportDiagnosticLines } from "../integrations/pi/qwen-transport-diagnostics.mjs";
+import { readRequestTiming, readResponsePhaseDurations } from "../integrations/pi/qwen-response-receipts.mjs";
+import { createToolCycleTiming, toolCycleLines } from "../integrations/pi/qwen-tool-cycle-timing.mjs";
+
+test("response timings exclude queue and stream teardown and prefer the matching native sample", () => {
+  let clock = 0;
+  const provider = createTransportDiagnostics({ now: () => clock });
+  const output = { responseId: "response" };
+  provider.instrumentProvider(output, { messages: [] });
+  const send = (at, frame) => {
+    clock = at;
+    provider.chunk(frame.choices[0], output, { id: output.responseId, ...frame });
+  };
+  send(800, { choices: [{ index: 0, delta: { role: "assistant" } }] });
+  send(820, { choices: [], usage: { completion_tokens: 2 } });
+  send(847, { choices: [{ index: 0, delta: { tool_calls: [{}] } }] });
+  send(892, { choices: [], usage: { completion_tokens: 10 } });
+  send(1000, { choices: [], usage: { completion_tokens: 10 } });
+  send(1100, { choices: [{ index: 0, finish_reason: "tool_calls" }] });
+  const timings = { prompt_n: 4, cache_n: 12, prompt_ms: 100, predicted_n: 11, predicted_ms: 80, preempted_ms: 10 };
+  send(1150, { choices: [], timings: { ...timings, prompt_ms: -1, preempted_ms: 85 } });
+  send(1160, { id: "other", choices: [], timings });
+  send(1170, { choices: [{ index: 1 }], timings });
+  send(1180, { choices: [], timings, usage: { completion_tokens: 10, prompt_tokens: 20 } });
+  assert.deepEqual(readResponsePhaseDurations(output), { generationMs: 72, generationEstimated: true });
+  send(1400, { choices: [], usage: { prompt_tokens: 16, completion_tokens: 11 }, timings });
+  assert.deepEqual(readResponsePhaseDurations(output), { generationMs: 70, prefillMs: 100 });
+  assert.equal(JSON.stringify(output), '{"responseId":"response"}');
+});
+
+test("one generated token can have an exact zero decode interval", () => {
+  const provider = createTransportDiagnostics();
+  const output = { responseId: "single" };
+  provider.instrumentProvider(output, { messages: [] });
+  const choice = { index: 0, finish_reason: "stop" };
+  provider.chunk(choice, output, { id: "single", choices: [choice],
+    timings: { prompt_n: 1, cache_n: 0, prompt_ms: 37.4, predicted_n: 1, predicted_ms: 0 } });
+  assert.deepEqual(readResponsePhaseDurations(output), { generationMs: 0, prefillMs: 37.4 });
+});
+
+test("request timing reports nested disk I/O separately and rejects impossible phase boundaries", () => {
+  const provider = createTransportDiagnostics();
+  const output = { responseId: "native" };
+  provider.instrumentProvider(output, { messages: [] });
+  const write = (receipt, id = "native") => provider.chunk(undefined, output,
+    { id, choices: [], usage: { qwen_request_timing: receipt } });
+  const receipt = {
+    version: 1, body_to_sink_ms: 80, sink_to_admit_ms: 660, admit_to_prompt_ready_ms: 50,
+    sink_to_first_token_ms: 713, disk_wait_ms: 620, disk_fetch_ms: 610, template_render_ms: 10, tokenize_ms: 50,
+    gpu_image_encode_ms: 31, gpu_image_encoded_items: 1, gpu_image_cache_hit_items: 2,
+  };
+  write(receipt, "different request");
+  write({ ...receipt, sink_to_first_token_ms: 500 });
+  assert.deepEqual(readRequestTiming(output).phases, {});
+  write(receipt);
+  assert.deepEqual(readRequestTiming(output).phases, {
+    prefillMs: 50, serverSetupMs: 80, admissionMs: 40, cacheRestoreMs: 620,
+    diskFetchMs: 610, templateRenderMs: 10, tokenizeMs: 50,
+    gpuImageEncodeMs: 31, gpuImageEncodedItems: 1, gpuImageCacheHitItems: 2,
+  });
+});
+
+test("generated history diagnostics report only allowlisted decisions and valid counts for the same response", () => {
+  const records = [];
+  const recorder = { record: (record) => records.push(record), path: "timing.jsonl",
+    health: () => ({ written: records.length, pending: 0, dropped: 0, errors: 0 }) };
+  const timing = createToolCycleTiming({ now: () => 0, recorder });
+  const responseTimings = { version: 1, body_to_sink_ms: 3, sink_to_admit_ms: 2,
+    admit_to_prompt_ready_ms: 4, sink_to_first_token_ms: 6 };
+  const run = (receipt, id = "actual-response") => {
+    const provider = createTransportDiagnostics({ now: () => 0 });
+    const output = { role: "assistant", stopReason: "stop", responseId: "actual-response" };
+    provider.instrumentProvider(output, { messages: [] });
+    provider.chunk(undefined, output, { id, choices: [], usage: { qwen_request_timing: { ...responseTimings, ...receipt } } });
+    timing.request();
+    timing.messageEnd(output);
+    timing.finish("agent_settled");
+    return { output, phases: records.at(-1).provider.serverPhases, lines: toolCycleLines(timing.getReport()).join("\n") };
+  };
+  const accepted = { generated_history: "sampled_prefix_preserved", generated_history_tokens: 1234,
+    generated_history_raw: "PRIVATE_HISTORY" };
+  const { output, phases, lines } = run(accepted);
+  assert.equal(phases.generatedHistory, "sampled_prefix_preserved");
+  assert.equal(phases.generatedHistoryTokens, 1234);
+  assert.match(lines, /Generated history · sampled prefix preserved · 1,234 tokens/);
+  assert.doesNotMatch(JSON.stringify(output), /generated_history|sampled_prefix_preserved/);
+  assert.doesNotMatch(JSON.stringify(records) + lines, /PRIVATE_HISTORY/);
+
+  for (const invalid of ["PRIVATE_HISTORY", "constructor", ["sampled_prefix_preserved"]]) {
+    const result = run({ ...accepted, generated_history: invalid });
+    assert.equal(result.phases.generatedHistory, undefined);
+    assert.equal(result.phases.generatedHistoryTokens, undefined);
+    assert.doesNotMatch(result.lines, /Generated history|PRIVATE_HISTORY/);
+  }
+  for (const invalid of [-1, 0.5, "1234", Number.MAX_SAFE_INTEGER + 1]) {
+    const result = run({ ...accepted, generated_history_tokens: invalid });
+    assert.equal(result.phases.generatedHistory, "sampled_prefix_preserved");
+    assert.equal(result.phases.generatedHistoryTokens, undefined);
+    assert.match(result.lines, /Generated history · sampled prefix preserved\n/);
+  }
+  assert.equal(run({ generated_history: "no_completed_history", generated_history_tokens: 0 }).phases.generatedHistoryTokens, 0);
+  assert.doesNotMatch(run(accepted, "different-response").lines, /Generated history/);
+  assert.doesNotMatch(run({ ...accepted, version: 2 }).lines, /Generated history/);
+});
+
+test("whole-prompt time survives when only the unattributed prefix was prefilled", () => {
+  const query = { role: "user", content: "question" };
+  const tool = { role: "tool", tool_call_id: "call" };
+  for (const messages of [[query], [tool]]) {
+    const capture = createTransportDiagnostics();
+    const output = { responseId: "prefix" };
+    capture.instrumentProvider(output, { messages });
+    capture.bindPayload({ messages });
+    const usage = { prompt_tokens: 18, prompt_tokens_details: { cached_tokens: 10 } };
+    if (messages[0] === query) {
+      capture.trackQueryPrefill({ messages });
+      usage.qwen_query_prefill = { messages: [{ message_index: 0, tokens: 0 }], prefill_ms: 6 };
+      capture.observeQueryPrefill(output, { id: "prefix", choices: [], usage });
+    } else {
+      capture.trackToolPrefill({ messages });
+      usage.qwen_tool_prefill = { prefix_tokens: 8, total_tokens: 8, shared_tokens: 0,
+        tools: [{ tool_call_id: "call", tokens: 0 }], prefill_ms: 6 };
+      capture.observeToolPrefill(output, { id: "prefix", choices: [], usage });
+    }
+    assert.deepEqual(readResponsePhaseDurations(output), { prefillMs: 6 });
+  }
+});
+
+test("query prefill receipts bind to the submitted users after payload hooks", () => {
+  const key = Symbol.for("qwen-r9700:query-prefill:v1");
+  const capture = createTransportDiagnostics();
+  const output = { responseId: "response-one" };
+  const older = { role: "user", content: "earlier question" };
+  const first = { role: "user", content: "same question" };
+  const second = { role: "user", content: [{ type: "text", text: "same question" }] };
+  const rewritten = { role: "user", content: "modified by a hook" };
+  const answer = { role: "assistant", content: "previous answer" };
+  const wire = [older, answer, first, second, rewritten].map(message => structuredClone(message));
+  capture.instrumentProvider(output, { messages: [older, answer, first, second, rewritten] });
+  capture.bindPayload({ messages: wire });
+  wire[4].content = "replacement";
+  capture.trackQueryPrefill({ messages: [{ role: "system", content: "system" }, ...wire] });
+  const rows = [{ message_index: 3, tokens: 0 }, { message_index: 4, tokens: 9 }, { message_index: 5, tokens: 3 }];
+  const frame = (messages, extra = {}) => ({ id: output.responseId,
+    choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+    usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 }, qwen_query_prefill: { messages, prefill_ms: 145.5 } },
+    ...extra });
+  for (const invalid of [
+    frame(rows, { id: "wrong-response" }),
+    frame(rows, { choices: [{ index: 0, delta: { content: "text" } }] }),
+    frame([{ message_index: 1, tokens: 1 }]),
+    frame([{ message_index: 6, tokens: 1 }]),
+    frame([rows[0], rows[0]]),
+    frame([{ message_index: 4, tokens: 21 }]),
+    frame([rows[0], { message_index: 4, tokens: -1 }]),
+    frame([rows[0], { message_index: 4, tokens: 1.5 }]),
+    frame(rows, { usage: { ...frame(rows).usage, prompt_tokens_details: undefined } }),
+  ]) {
+    capture.observeQueryPrefill(output, invalid);
+    assert.equal(output[key], undefined);
+  }
+  capture.observeQueryPrefill(output, frame(rows));
+  assert.deepEqual(output[key].map(receipt => receipt.tokens), [0, 9]);
+  assert.equal(output[key][0].message, first);
+  assert.equal(output[key][1].message, second);
+  assert.equal(output[key][0].prefillMs, undefined);
+  assert.equal(output[key][1].prefillMs, 145.5);
+  assert.equal(output[key][1].prefillScope, "prompt");
+  assert.deepEqual(readResponsePhaseDurations(output), { prefillMs: 145.5 });
+  capture.observeQueryPrefill(output, frame([{ message_index: 4, tokens: 1 }], { choices: [] }));
+  assert.deepEqual(output[key].map(receipt => receipt.tokens), [0, 9]);
+  assert.doesNotMatch(JSON.stringify(output), /question|query.prefill/);
+});
 
 test("large tool argument previews are bounded independently for each tool", () => {
   const capture = createTransportDiagnostics();
@@ -46,6 +218,26 @@ test("buffered argument previews are bounded, safe and scoped to announced calls
   assert.equal(expanded.length, 512);
   assert.ok(expanded.endsWith("…"));
   assert.doesNotMatch(expanded, /[\u0000-\u001f]/);
+});
+
+test("generated tool counts map stream indexes to calls and reject ambiguous or inflated receipts", () => {
+  const capture = createTransportDiagnostics();
+  const key = Symbol.for("qwen-r9700:generated-block-tokens:v1");
+  const output = { responseId: "response" };
+  const indexes = new Map([[0, { id: "first" }], [2, { id: "third" }]]);
+  const usage = (blocks, total = 40, id = "response") => capture.generatedBlockUsageUpdate(output, {
+    id, choices: [], usage: { qwen_generated_blocks: blocks, completion_tokens: total },
+  }, indexes);
+  const reasoning = { kind: "reasoning", tokens: 9 };
+  const first = { kind: "tool", index: 0, tokens: 11 };
+  const third = { kind: "tool", index: 2, tokens: 13 };
+  const blocks = [reasoning, first, third];
+  assert.equal(usage(blocks, 40, "another-response"), undefined);
+  assert.deepEqual(usage(blocks)[key], { reasoning: 9, tools: [{ id: "first", tokens: 11 }, { id: "third", tokens: 13 }] });
+  assert.equal(usage(structuredClone(blocks)), undefined, "final repeat does not emit a duplicate update");
+  assert.deepEqual(usage([...blocks, first])[key], {}, "duplicate stream index withdraws the receipt");
+  assert.equal(usage(blocks, 32), undefined, "the sum exceeds generated usage");
+  assert.deepEqual(usage([reasoning, { ...first, index: 1 }, { ...third, tokens: null }])[key], { reasoning: 9 });
 });
 
 const timeout = () => Object.assign(new Error("private URL, authorization or request content"),
@@ -200,15 +392,65 @@ test("exact tool prefill is scoped to the wire batch and conserved against final
     { toolCallId: ids[0], tokens: 7 }, { toolCallId: ids[1], tokens: 0 },
   ] });
   assert.ok(Object.isFrozen(receipt.toolTokens) && receipt.toolTokens.every(Object.isFrozen));
+  assert.deepEqual(capture({ ...detail, prefill_ms: 44.25 }), { ...receipt, prefillMs: 44.25, prefillScope: "batch" });
+  assert.deepEqual(capture({ ...detail, total_tokens: 80009, prefix_tokens: 80000, prefill_ms: 1400 }, 80009),
+    { ...receipt, prefillMs: 1400, prefillScope: "prompt" });
+  for (const prefill_ms of [-1, "44.25", Infinity, null, 86_400_001]) {
+    assert.deepEqual(capture({ ...detail, prefill_ms }), receipt);
+  }
   assert.deepEqual(capture({ total_tokens: 0, shared_tokens: 0, tools: ids.map((id) => tool(id, 0)) }, 0).toolTokens,
     ids.map((toolCallId) => ({ toolCallId, tokens: 0 })));
-  for (const invalid of [undefined, null, {}, { ...detail, total_tokens: 8 }, { ...detail, shared_tokens: -1 },
+  assert.deepEqual(capture({ ...detail, total_tokens: 80009, prefix_tokens: 80000 }, 80009), receipt);
+  assert.deepEqual(capture({ total_tokens: 9, prefix_tokens: 9, shared_tokens: 0, tools: ids.map((id) => tool(id, 0)) }),
+    { toolCallIds: ids, tokens: 0, sharedTokens: 0, toolTokens: ids.map((toolCallId) => ({ toolCallId, tokens: 0 })) });
+  assert.deepEqual(capture(undefined), { toolCallIds: ids, tokens: 9 });
+  for (const invalid of [null, {}, { ...detail, total_tokens: 8 }, { ...detail, shared_tokens: -1 },
     { ...detail, shared_tokens: 10 }, { ...detail, shared_tokens: "2" }, { ...detail, tools: [] },
     { ...detail, tools: [null, tool(ids[1], 7)] }, { ...detail, tools: [tool("another-call", 7), tool(ids[1], 0)] },
     { ...detail, tools: [tool(ids[0], 0), tool(ids[0], 7)] },
+    ...[null, -1, 1, 1.5, 9, 10, "0", Number.MAX_SAFE_INTEGER + 1].map((prefix_tokens) => ({ ...detail, prefix_tokens })),
     ...[-1, 6, 7.5, "7", Number.MAX_SAFE_INTEGER + 1].map((n) => ({ ...detail, tools: [tool(ids[0], n), tool(ids[1], 0)] })),
   ]) {
-    assert.deepEqual(capture(invalid), { toolCallIds: ids, tokens: 9 });
+    assert.equal(capture(invalid), undefined);
+  }
+});
+
+test("a provider without per-tool measurements cannot report the whole prompt as tool prefill", () => {
+  const capture = createTransportDiagnostics({ allowWholePromptToolPrefill: false });
+  const key = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const output = { responseId: "ordinary-usage-only" };
+  capture.trackToolPrefill({ messages: [{ role: "tool", tool_call_id: "call" }] });
+  const usage = { prompt_tokens: 1006, prompt_tokens_details: { cached_tokens: 0 } };
+  capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage });
+  assert.equal(output[key], undefined);
+  capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage: {
+    ...usage, qwen_tool_prefill: { total_tokens: 1006, prefix_tokens: 1000, shared_tokens: 1,
+      tools: [{ tool_call_id: "call", tokens: 5 }], prefill_ms: 42 },
+  } });
+  assert.deepEqual(output[key], { toolCallIds: ["call"], tokens: 6, sharedTokens: 1,
+    toolTokens: [{ toolCallId: "call", tokens: 5 }], prefillMs: 42, prefillScope: "prompt" });
+});
+
+test("tool batch finalization preserves a receipt on repeated calls and protected messages", () => {
+  const key = Symbol.for("qwen-r9700:tool-batch-start:v1");
+  const clockId = "c".repeat(32);
+  const ids = ["first", "second"];
+  const existing = Object.freeze({ clockId, startedMs: 100, toolCallIds: Object.freeze(ids) });
+  for (const protectedReceipt of [false, true]) {
+    const capture = createTransportDiagnostics();
+    const output = { responseId: "batch", stopReason: "toolUse", content: ids.map(id => ({ type: "toolCall", id })) };
+    capture.instrumentProvider(output, { messages: [] });
+    if (protectedReceipt) Object.defineProperty(output, key, { value: existing, enumerable: true });
+    capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage: {
+      qwen_tool_batch_start: { clock_id: clockId, started_ms: 150, call_count: ids.length },
+    } });
+    capture.finishProvider(output);
+    const receipt = output[key];
+    if (protectedReceipt) assert.equal(receipt, existing);
+    else assert.deepEqual(receipt, { clockId, startedMs: 150, toolCallIds: ids });
+    capture.finishProvider(output);
+    assert.equal(output[key], receipt);
+    assert.ok(Object.isFrozen(receipt) && Object.isFrozen(receipt.toolCallIds));
   }
 });
 
@@ -217,9 +459,9 @@ test("early tool prefill requires an authoritative breakdown on the matching ass
   const output = { responseId: "chatcmpl-tool-continuation" };
   const capture = createTransportDiagnostics();
   capture.trackToolPrefill({ messages: [{ role: "tool", tool_call_id: "call-one" }] });
-  const usage = { prompt_tokens: 106, prompt_tokens_details: { cached_tokens: 100 } };
+  const usage = { prompt_tokens: 106, prompt_tokens_details: { cached_tokens: 0 } };
   const choices = [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }];
-  const breakdown = { total_tokens: 6, shared_tokens: 1, tools: [{ tool_call_id: "call-one", tokens: 5 }] };
+  const breakdown = { total_tokens: 106, prefix_tokens: 100, shared_tokens: 1, prefill_ms: 2600, tools: [{ tool_call_id: "call-one", tokens: 5 }] };
   const early = { id: output.responseId, choices, usage: { ...usage, qwen_tool_prefill: breakdown } };
   for (const frame of [
     { ...early, usage },
@@ -228,14 +470,17 @@ test("early tool prefill requires an authoritative breakdown on the matching ass
     { ...early, choices: [{ ...choices[0], finish_reason: "stop" }] },
     { ...early, usage: { prompt_tokens: 106, qwen_tool_prefill: breakdown } },
     { ...early, usage: { ...usage, qwen_tool_prefill: { ...breakdown, shared_tokens: 2 } } },
+    { ...early, usage: { ...usage, qwen_tool_prefill: { ...breakdown, prefix_tokens: 0 } } },
   ]) {
     capture.observeToolPrefill(output, frame);
     assert.equal(output[key], undefined);
   }
+  capture.observeToolPrefill(output, { ...early, choices: [], usage });
+  assert.equal(output[key], undefined);
   capture.observeToolPrefill(output, early);
   const receipt = output[key];
   assert.deepEqual(receipt, { toolCallIds: ["call-one"], tokens: 6, sharedTokens: 1,
-    toolTokens: [{ toolCallId: "call-one", tokens: 5 }] });
+    toolTokens: [{ toolCallId: "call-one", tokens: 5 }], prefillMs: 2600, prefillScope: "prompt" });
   capture.observeToolPrefill(output, { ...early, choices: [], usage });
   assert.equal(output[key], receipt);
 });

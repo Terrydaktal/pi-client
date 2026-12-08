@@ -13,9 +13,9 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { piBackendFor } from "./pi-backends.mjs";
 import { radianceChatIdentity } from "./qwen-radiance-identity.mjs";
 
-const TARGET_PROVIDER = "qwen-r9700";
 const SAMPLE_SCHEMA_V1 = "urn:qwen-r9700:scheduler-telemetry:v1";
 const SAMPLE_SCHEMA_V2 = "urn:qwen-r9700:scheduler-telemetry:v2";
 export const COMBINED_TELEMETRY_SCHEMA = "urn:qwen-r9700:telemetry:v1";
@@ -34,6 +34,11 @@ const CACHE_LOAD_STAGES = [
 	["restore_buffer_copy", "RAM copy", "RAM restore-buffer copy"],
 ];
 const CACHE_LOAD_STAGE_KEYS = CACHE_LOAD_STAGES.map(([key]) => key);
+export const BACKEND_GPU_STATUS_EVENT = "qwen-backend-gpu-status";
+
+export function formatGpuBusy(queued) {
+	return Number.isSafeInteger(queued) && queued > 0 ? `GPU busy · ${queued} queued` : "GPU busy";
+}
 // All Pi extensions share this short-lived immutable read. Nested payloads
 // retain their own timestamps, so a 100 ms consumer cadence never implies
 // that a 1 Hz hardware probe or 0.5 Hz cache probe became fresher.
@@ -130,8 +135,10 @@ function validCacheLoadProgress(progress, owner, now) {
 		(progress.status === "loading" || progress.active_stages[key] === 0));
 }
 
-function cacheLoadStageSummary(progress) {
-	return CACHE_LOAD_STAGES.map(([key, label]) => `${label} ${(progress.stage_wall_ms[key] / 1000).toFixed(1)}s`).join(" · ") + " · stages overlap";
+function cacheLoadStageSummary(progress, stages = CACHE_LOAD_STAGES) {
+	const durations = stages.map(([key, label]) => `${label} ${(progress.stage_wall_ms[key] / 1000).toFixed(1)}s`);
+	if (stages.length > 1) durations.push("stages overlap");
+	return durations.join(" · ");
 }
 
 function cacheLoadBytes(bytes) {
@@ -141,29 +148,43 @@ function cacheLoadBytes(bytes) {
 	return `${(bytes / scale).toFixed(1)} ${unit}`;
 }
 
-export function cacheLoadStatus(observation, now = Date.now()) {
+export function cacheLoadProgress(observation, now = Date.now()) {
 	const row = observation?.requestPhase;
 	const value = row?.cache_load_progress;
 	if (observation?.available === false || !value || !validCacheLoadProgress(value, row, now) ||
 		(observation.phaseObservedAt !== undefined && (!Number.isFinite(observation.phaseObservedAt) ||
 			now - observation.phaseObservedAt > SAMPLE_STALE_MS || observation.phaseObservedAt - now > SAMPLE_STALE_MS)) ||
 		(observation.request && (observation.request.chat_id !== row.chat_id || observation.request.generation !== row.generation))) return undefined;
+	return value;
+}
+
+export function cacheLoadStatus(observation, now = Date.now()) {
+	const value = cacheLoadProgress(observation, now);
+	if (!value) return undefined;
 	// Never expose the mutable source row to a renderer that retains recorded
 	// timings. These worker sums are independent of the overlapping wall times.
 	const progress = { ...value, stage_ms: { ...value.stage_ms }, stage_wall_ms: { ...value.stage_wall_ms }, active_stages: { ...value.active_stages } };
-	const counts = `${progress.completed_blocks.toLocaleString("en-US")} / ${progress.total_blocks.toLocaleString("en-US")} blocks`;
+	return formatCacheLoadStatus(progress);
+}
+
+export function formatCacheLoadStatus(progress, { stages = CACHE_LOAD_STAGES, copyingToRam = progress.workers === 0 } = {}) {
+	const counts = progress.total_blocks > 0
+		? `${progress.completed_blocks.toLocaleString("en-US")} / ${progress.total_blocks.toLocaleString("en-US")} blocks` : "";
 	const bytes = `${cacheLoadBytes(progress.completed_bytes)} / ${cacheLoadBytes(progress.total_bytes)}`;
 	const wall = `${(progress.elapsed_ms / 1000).toFixed(1)}s wall`;
-	const active = CACHE_LOAD_STAGES.filter(([key]) => progress.active_stages[key] > 0)
+	const active = stages.filter(([key]) => progress.active_stages[key] > 0)
 		.map(([key, label]) => `${label} (${progress.active_stages[key]} active)`).join(" + ");
-	const phase = progress.status === "loading" ? (progress.workers === 0
+	const phase = progress.status === "loading" ? (copyingToRam
 		? "copying cached context into RAM" : "loading cached context from disk")
-		: progress.status === "complete" ? "cached context loaded into RAM" : "cached context load failed";
-	const detail = [wall, ...(active ? [active] : []), counts, bytes, `${progress.workers} workers`, cacheLoadStageSummary(progress)].join(" · ");
-	const lines = [`Cache load: ${wall} · ${counts} · ${bytes} · ${progress.workers} workers · stages overlap`,
-		...CACHE_LOAD_STAGES.map(([key, , label]) => `${label}: ${(progress.stage_wall_ms[key] / 1000).toFixed(1)}s wall (${(progress.stage_ms[key] / 1000).toFixed(1)}s worker time)`),
+		: progress.status === "complete" ? "cached context loaded into RAM"
+			: progress.status === "partial" ? "cached context partially loaded" : "cached context load failed";
+	const summary = [wall, counts, bytes, `${progress.workers} workers`].filter(Boolean);
+	const stageSummary = cacheLoadStageSummary(progress, stages);
+	const detail = [wall, active, ...summary.slice(1), stageSummary].filter(Boolean).join(" · ");
+	const lines = [`Cache load: ${[...summary, stages.length > 1 && "stages overlap"].filter(Boolean).join(" · ")}`,
+		...stages.map(([key, , label]) => `${label}: ${(progress.stage_wall_ms[key] / 1000).toFixed(1)}s wall (${(progress.stage_ms[key] / 1000).toFixed(1)}s worker time)`),
 	];
-	return { phase, detail, lines, progress };
+	return { phase, detail, lines, progress, stageSummary };
 }
 
 export function formatGenerationStats(observation) {
@@ -181,17 +202,39 @@ export function formatGenerationStats(observation) {
 	return values.join(" \u2022 ");
 }
 
-export function requestPhaseStatus(observation, now = Date.now(), { includeTimings = true } = {}) {
+export function formatPrefillRate(tokens, elapsedMs) {
+	const rate = tokens * 1000 / elapsedMs;
+	if (tokens > 0 && elapsedMs > 0 && Number.isFinite(rate)) {
+		return `${Math.round(rate).toLocaleString("en-US")} t/s`;
+	}
+}
+
+export function requestPhaseStatus(observation, now = Date.now(), { includeTimings = true, diskLoad, prefillRate } = {}) {
 	const row = observation?.requestPhase;
 	if (!row || row.phase === "complete") return undefined;
-	const load = includeTimings ? cacheLoadStatus(observation, now) : undefined;
+	const elapsed = includeTimings
+		? `${(Math.max(0, row.phase_elapsed_ms + (now - (observation.phaseObservedAt ?? now))) / 1000).toFixed(1)}s`
+		: undefined;
+	if (elapsed !== undefined && row.phase === "prefill" && row.cached_tokens === 0) {
+		const prepared = Math.min(row.input_tokens, Math.max(0, row.computed_tokens));
+		const progress = diskLoad?.progress ?? cacheLoadProgress(observation, now);
+		const detail = [
+			`${prepared.toLocaleString("en-US")} / ${row.input_tokens.toLocaleString("en-US")} tok`,
+			prefillRate ?? formatPrefillRate(prepared, row.timings_ms?.prefill),
+			elapsed,
+		].filter(Boolean);
+		if (progress) {
+			detail.push(`Cache load attempt · 0 tokens reused · ${(progress.elapsed_ms / 1000).toFixed(1)}s wall`);
+		}
+		return { phase: "cold prefill", detail: detail.join(" · ") };
+	}
+	const load = includeTimings ? diskLoad ?? cacheLoadStatus(observation, now) : undefined;
 	if (row.phase === "cache_lookup" && load) return { phase: load.phase, detail: load.detail };
 	const blocker = row.blocker && (row.blocker.chat_id === row.chat_id
 		? "an earlier request in this chat" : `another chat ${row.blocker.chat_id.slice(0, 12)}`);
 	const detail = [];
-	if (includeTimings) {
-		const seconds = Math.max(0, row.phase_elapsed_ms + (now - (observation.phaseObservedAt ?? now))) / 1000;
-		detail.push(`${seconds.toFixed(1)}s` + (load && row.phase === "cache_restore" ? " GPU restore" : ""));
+	if (elapsed !== undefined) {
+		detail.push(elapsed + (load && row.phase === "cache_restore" ? " GPU restore" : ""));
 	}
 	if (row.phase === "gpu_queue") {
 		const ownerPhase = observation.blockingRequestPhase?.phase;
@@ -208,12 +251,15 @@ export function requestPhaseStatus(observation, now = Date.now(), { includeTimin
 		const prepared = Math.min(uncached, Math.max(0, row.computed_tokens - row.cached_tokens));
 		detail.push(`${prepared.toLocaleString("en-US")} / ${uncached.toLocaleString("en-US")} uncached tok processed`,
 			`${row.cached_tokens.toLocaleString("en-US")} reused`);
+		const rate = includeTimings && (prefillRate ?? formatPrefillRate(prepared, row.timings_ms?.prefill));
+		if (rate) detail.push(rate);
 	} else if (row.phase === "prefill") {
 		detail.push(`${Math.min(row.computed_tokens, row.input_tokens).toLocaleString("en-US")} / ` +
 			`${row.input_tokens.toLocaleString("en-US")} prompt tok prepared`, "cached split pending");
 	}
 	if (load && row.phase !== "generate") {
-		detail.push(`cache load ${(load.progress.elapsed_ms / 1000).toFixed(1)}s wall`, cacheLoadStageSummary(load.progress));
+		detail.push(`cache load ${(load.progress.elapsed_ms / 1000).toFixed(1)}s wall`);
+		if (load.stageSummary) detail.push(load.stageSummary);
 		if (row.phase !== "cache_restore" && typeof row.timings_ms?.cache_restore === "number") {
 			detail.push(`GPU restore ${(row.timings_ms.cache_restore / 1000).toFixed(1)}s`);
 		}
@@ -316,6 +362,7 @@ export function parseSchedulerSample(text, now = Date.now()) {
 				"max_cached_chats", "requests",
 				...(Object.hasOwn(scheduler ?? {}, "tool_grace") ? ["tool_grace"] : []),
 				...(Object.hasOwn(scheduler ?? {}, "priority_hold") ? ["priority_hold"] : []),
+				...(Object.hasOwn(scheduler ?? {}, "answer_lease_until") ? ["answer_lease_until"] : []),
 				...(Object.hasOwn(scheduler ?? {}, "cache_preview_instance") ? ["cache_preview_instance", "cache_preview_admissions"] : []),
 		]) ||
 		!Number.isSafeInteger(scheduler?.pid) ||
@@ -327,6 +374,9 @@ export function parseSchedulerSample(text, now = Date.now()) {
 		(quantum !== 0 && quantum < 0.1) ||
 		quantum > 120 ||
 		!validCount(scheduler.switches) ||
+		(Object.hasOwn(scheduler, "answer_lease_until") &&
+			(!Number.isFinite(scheduler.answer_lease_until) || scheduler.answer_lease_until < scheduler.updated_at ||
+			 scheduler.answer_lease_until > scheduler.updated_at + 61)) ||
 		(Object.hasOwn(scheduler, "cache_preview_instance") &&
 			(!/^[0-9a-f]{32}$/.test(scheduler.cache_preview_instance ?? "") ||
 			 !validCount(scheduler.cache_preview_admissions))) ||
@@ -431,7 +481,7 @@ export function parseCombinedTelemetry(text, now = Date.now()) {
 	return sample;
 }
 
-export function schedulerStatusForChat(scheduler, chat) {
+export function schedulerStatusForChat(scheduler, chat, { phases, now = Date.now() } = {}) {
 	const request = scheduler.requests.find(
 		(row) => row.chat_id === chat.id && row.generation === chat.generation,
 	);
@@ -441,9 +491,22 @@ export function schedulerStatusForChat(scheduler, chat) {
 	const matchesChat = (value) => value?.chat_id === chat.id && value?.generation === chat.generation;
 	const activeChat = scheduler.worker?.residency.active;
 	const ramImage = scheduler.worker?.residency.images.find(matchesChat);
+	const schedulerAge = now - scheduler.updated_at * 1_000;
+	const phaseAge = now - (phases?.updated_at ?? 0) * 1_000;
+	const phaseRows = phases && phaseAge >= -1_000 && phaseAge <= SAMPLE_STALE_MS ? phases.requests : [];
+	let gpuBusy;
+	if (!request && schedulerAge >= -1_000 && schedulerAge <= SAMPLE_STALE_MS && scheduler.requests.some((row) => {
+		if (row.state !== "running" || row.chat_id === chat.id) return false;
+		const phase = phaseRows.find((item) => item.chat_id === row.chat_id && item.generation === row.generation);
+		return phase ? phase.phase === "generate" : row.computed_tokens > row.input_tokens;
+	})) {
+		const queued = scheduler.requests.filter((row) => row.state === "queued").length;
+		gpuBusy = formatGpuBusy(queued);
+	}
 	return {
 		available: true,
 		request,
+		gpuBusy,
 		otherRunningChatId: otherRunning?.chat_id,
 		otherRunningRequest: otherRunning,
 		activeChat,
@@ -505,7 +568,8 @@ function configuration() {
 }
 
 export class SchedulerTelemetry {
-	constructor() {
+	constructor({ includeDetailedPhases = true } = {}) {
+		this.includeDetailedPhases = includeDetailedPhases;
 		this.config = undefined;
 		this.markerPath = undefined;
 		this.heartbeatTimer = undefined;
@@ -548,10 +612,14 @@ export class SchedulerTelemetry {
 		}
 	}
 
+	supportsModel(model) {
+		return piBackendFor(model)?.telemetry === "radiance-phase-feed";
+	}
+
 	start(ctx) {
 		this.stop();
 		const config = configuration();
-		if (!config || ctx.mode !== "tui" || ctx.model?.provider !== TARGET_PROVIDER) return;
+		if (!config || ctx.mode !== "tui" || !this.supportsModel(ctx.model)) return;
 		try {
 			validateDirectory(config.stateDirectory);
 			const clients = join(config.stateDirectory, "clients");
@@ -595,6 +663,10 @@ export class SchedulerTelemetry {
             this.start(ctx);
             return;
         }
+		if (ctx.mode !== "tui" || !this.supportsModel(ctx.model)) {
+			this.stop();
+			return;
+		}
 		try {
 			this.chat = this.config ? radianceChatIdentity(ctx) : undefined;
 		} catch {
@@ -630,8 +702,8 @@ export class SchedulerTelemetry {
 						phases = parseRequestPhases(JSON.stringify(combined.phases), scheduler.pid, now);
 					} catch { /* The scheduler sample remains useful without a phase row. */ }
 				}
-					this.cached = attachRequestPhases(schedulerStatusForChat(scheduler, this.chat), phases, this.chat,
-						this.readDetailedRequestPhases(scheduler.pid, now));
+					this.cached = attachRequestPhases(schedulerStatusForChat(scheduler, this.chat, { phases, now }), phases, this.chat,
+						this.includeDetailedPhases ? this.readDetailedRequestPhases(scheduler.pid, now) : undefined);
 				return this.cached;
 			} catch {
 				// Fall through to the individually authenticated legacy files.
@@ -649,8 +721,8 @@ export class SchedulerTelemetry {
 					validateSampleFile(path);
 					phases = parseRequestPhases(readFileSync(path, "utf8"), scheduler.pid, now);
 				} catch { /* Old backends have no detailed phase feed. */ }
-					this.cached = attachRequestPhases(schedulerStatusForChat(scheduler, this.chat), phases, this.chat,
-						this.readDetailedRequestPhases(scheduler.pid, now));
+					this.cached = attachRequestPhases(schedulerStatusForChat(scheduler, this.chat, { phases, now }), phases, this.chat,
+						this.includeDetailedPhases ? this.readDetailedRequestPhases(scheduler.pid, now) : undefined);
 				return this.cached;
 			} catch {
 				// A running old monitor has only scheduler.json; malformed or stale
