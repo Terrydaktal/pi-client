@@ -32,12 +32,13 @@ export const COMPACTION_TIMING_ENTRY = "qwen-radiance-compaction-timing-v1";
 // Pi loads the TS compactor and the JS cache extension separately. Share the
 // controller even when their loaders instantiate this module more than once.
 const registry = globalThis[Symbol.for("qwen.radiance.compaction.progress")] ??= new Map();
-const sessionKey = (ctx) => ctx.sessionManager.getSessionFile() ?? ctx.sessionManager.getSessionId();
+const sessionKey = (ctx) => ctx?.sessionManager?.getSessionFile?.() ?? ctx?.sessionManager?.getSessionId?.();
 const duration = (ms) => ms < 60000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.floor(ms / 60000)}m ${Math.floor((ms % 60000) / 1000)}s`;
 const count = (value) => value.toLocaleString("en-GB");
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const RATE_WINDOW_MS = 3000;
 const TICK_MS = 100;
+const CACHE_SAMPLE_MAX_AGE_MS = 5000;
 const BACKEND_WAIT_PHASES = {
   admission: "admission", gpu_queue: "queue", priority_wait: "queue", priority_preempt: "queue", tool_grace: "queue", handover: "handover",
   ram_allocation: "ram_allocation", cache_update: "cache_update", cache_lookup: "cache_lookup",
@@ -181,6 +182,7 @@ export function startCompactionProgress(ctx, {
   scheduler = createSchedulerTelemetry(), schedulerNow = () => Date.now(),
 } = {}) {
   const started = now(), key = sessionKey(ctx);
+  if (key === undefined) throw new Error("Compaction progress requires a session identity");
   // Remove the panel/footer left by an earlier extension version or attempt.
   ctx.ui.setWidget?.(KEY, undefined);
   ctx.ui.setStatus?.(KEY, undefined);
@@ -190,6 +192,7 @@ export function startCompactionProgress(ctx, {
   let phase = "prepare", phaseStarted = started, state = "running", lastRender = -Infinity, timer, saving, finishedAt;
   let activeWaitId, activeWaitStarted, lastWaitSample, schedulerStopped = false;
   let cacheLoad;
+  let checkpointSubmission, checkpointCache;
   let transcriptAppended = false, durableCommit = false, reusedCheckpoint = false, finishRequested = false, forcedCheckpoint = false;
   let finishAvailable;
   const tokens = {};
@@ -206,6 +209,39 @@ export function startCompactionProgress(ctx, {
     } catch {
       return { available: false, configured: true };
     }
+  }
+
+  function observeCheckpointCache(observation) {
+    if (state !== "running" || reusedCheckpoint || transcriptAppended) return;
+    const wallNow = schedulerNow();
+    const { requestPhase: row, phaseObservedAt } = observation;
+    if (phase === "submit") {
+      checkpointSubmission ??= { at: wallNow,
+        priorRequestId: (row ?? observation.lastRequestTiming)?.request_id };
+      return;
+    }
+    if (!checkpointSubmission || !["wait", "generate", "finalize"].includes(phase) ||
+        !observation.available || !row || row.input_tokens !== tokens.inputTokens ||
+        !/^[0-9a-f]{64}$/.test(row.request_id ?? "") || row.request_id === checkpointSubmission.priorRequestId ||
+        !Number.isFinite(phaseObservedAt) || Math.abs(wallNow - phaseObservedAt) > CACHE_SAMPLE_MAX_AGE_MS ||
+        !Number.isFinite(row.elapsed_ms) || row.elapsed_ms < 0 ||
+        (observation.request && !sameIdentity(observation.request, row))) return;
+    if (checkpointCache) {
+      if (row.request_id !== checkpointCache.row.request_id || !sameIdentity(checkpointCache.row, row) ||
+          phaseObservedAt < checkpointCache.observedAt) return;
+    } else if (phaseObservedAt - row.elapsed_ms < checkpointSubmission.at) {
+      // Scheduler feeds are scoped to the chat and generation. A matching
+      // prompt length alone can still describe a request from before submission.
+      return;
+    }
+    const cachedTokens = ["prefill", "generate"].includes(row.phase) &&
+        validCount(row.cached_tokens) && row.cached_tokens <= row.input_tokens
+      ? row.cached_tokens : checkpointCache?.cachedTokens;
+    const resident = observation.cacheResidency;
+    if (checkpointCache?.row === row && checkpointCache.observedAt === phaseObservedAt &&
+        checkpointCache.resident === resident) return;
+    checkpointCache = { row, observedAt: phaseObservedAt, cachedTokens,
+      resident: resident === "gpu" || resident === "ram" ? resident : undefined };
   }
 
   function rateClock(at) {
@@ -384,6 +420,7 @@ export function startCompactionProgress(ctx, {
     // redraws local counters; it does not add backend/GPU probes.
     const at = now();
     const observation = readScheduler();
+    observeCheckpointCache(observation);
     const wasPaused = Boolean(generationWait);
     observeGeneration(at, outputAdvanced, observation);
     force ||= wasPaused !== Boolean(generationWait);
@@ -432,8 +469,9 @@ export function startCompactionProgress(ctx, {
       pushCacheLoadLines(lines);
     }
     if (validCount(tokens.inputTokens)) {
-      lines.push(validCount(tokens.cacheRead) ?
-        `Input: ${count(tokens.inputTokens)} tok · cached ${count(tokens.cacheRead)} (${(100 * tokens.cacheRead / Math.max(1, tokens.inputTokens)).toFixed(1)}%) · uncached ${count(tokens.inputTokens - tokens.cacheRead)}` :
+      const cacheRead = tokens.cacheRead ?? checkpointCache?.cachedTokens;
+      lines.push(validCount(cacheRead) ?
+        `Input: ${count(tokens.inputTokens)} tok · cached ${count(cacheRead)} (${(100 * cacheRead / Math.max(1, tokens.inputTokens)).toFixed(1)}%) · uncached ${count(tokens.inputTokens - cacheRead)}` :
         `Input: ${count(tokens.inputTokens)} tok · cached/uncached split pending`);
     }
     if (reusedCheckpoint) lines.push("Saved checkpoint reused; no new generation" +
@@ -537,7 +575,28 @@ export function startCompactionProgress(ctx, {
     return Number.isSafeInteger(total) ? total : undefined;
   }
 
-  const controller = { update, snapshot, finish, getContextTokens, markAppended() {
+  function getCacheProgress() {
+    if (state !== "running" || transcriptAppended) return undefined;
+    if (reusedCheckpoint) return { phase, reusedCheckpoint: true };
+    const inputTokens = tokens.inputTokens;
+    if (!validCount(inputTokens) || inputTokens === 0) return { phase };
+    const current = checkpointCache &&
+      Math.abs(schedulerNow() - checkpointCache.observedAt) <= CACHE_SAMPLE_MAX_AGE_MS ? checkpointCache : undefined;
+    const cachedTokens = tokens.cacheRead ?? checkpointCache?.cachedTokens;
+    if (tokens.outputTokens > 0 || tokens.characters > 0 ||
+        ["generate", "finalize"].includes(phase) || current?.row.phase === "generate") {
+      return { phase: "generate", inputTokens, cachedTokens, computedTokens: inputTokens,
+        resident: current?.resident };
+    }
+    if (!current) return { phase, inputTokens, ...(tokens.cacheRead !== undefined ? { cachedTokens: tokens.cacheRead } : {}) };
+    const computed = current.row.computed_tokens;
+    return { phase: current.row.phase, inputTokens, cachedTokens,
+      computedTokens: validCount(computed) ? Math.min(computed, inputTokens) : undefined,
+      resident: current.resident };
+  }
+
+  const controller = { get running() { return state === "running"; },
+    update, snapshot, finish, getContextTokens, getCacheProgress, markAppended() {
     transcriptAppended = true;
     // Escape can no longer undo an entry that Pi has already appended.
     signal?.removeEventListener("abort", onAbort);

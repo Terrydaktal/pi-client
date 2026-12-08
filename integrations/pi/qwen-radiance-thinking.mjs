@@ -1,9 +1,9 @@
 import { getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
+import { getStockCompactionProgress } from "./qwen-stock-compaction.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
 import { THINKING_PURGE_ENTRY, contextPolicy, filteredRequestContext, assertContextReady } from "./qwen-context-policy.mjs";
 
 export { THINKING_PURGE_ENTRY };
-const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
-const applies = (ctx) => ctx.model?.id === MODEL;
 const thinkingBlocks = (message) => message?.role === "assistant" && Array.isArray(message.content)
   ? message.content.filter((block) => block?.type === "thinking") : [];
 
@@ -18,13 +18,9 @@ export function purgeContextThinking(messages, ctx) {
   return filteredRequestContext(messages, ctx);
 }
 
-export function withFutureThinking(payload, ctx) {
-  if (!applies(ctx) || !thinkingPurgePolicy(ctx).active) return payload;
-  return { ...payload, chat_template_kwargs: {
-    ...payload.chat_template_kwargs, preserve_thinking: true,
-    // Qwen's alias takes precedence if it was explicitly configured.
-    ...(Object.hasOwn(payload.chat_template_kwargs ?? {}, "preserve_reasoning") ? { preserve_reasoning: true } : {}),
-  } };
+export function withFutureThinking(payload, ctx, preserve = thinkingPurgePolicy(ctx).active) {
+  if (!preserve) return payload;
+  return piBackendFor(ctx.model)?.preserveThinking?.(payload) ?? payload;
 }
 
 export function preserveFutureThinking(payload, ctx) {
@@ -40,10 +36,6 @@ export function installThinkingPurge(pi, { Text } = {}) {
   pi.registerCommand("purge-thinking", {
     description: "Exclude existing thinking from this chat's context; retain future thinking. /purge-thinking status shows the saved policy.",
     handler: async (args, ctx) => {
-      if (!applies(ctx)) {
-        ctx.ui.notify("/purge-thinking is available on the Radiance backend.", "warning");
-        return;
-      }
       if (!["", "status"].includes(args.trim())) {
         ctx.ui.notify("Usage: /purge-thinking [status]", "warning");
         return;
@@ -55,7 +47,7 @@ export function installThinkingPurge(pi, { Text } = {}) {
           : "No thinking purge is saved for this branch; the provider's preserve_thinking setting applies.", "info");
         return;
       }
-      if (!ctx.isIdle() || getCompactionProgress(ctx)?.snapshot().state === "running") {
+      if (!ctx.isIdle() || getCompactionProgress(ctx)?.snapshot().state === "running" || getStockCompactionProgress(ctx)?.running) {
         ctx.ui.notify("Stop generation or compaction with Escape before /purge-thinking.", "warning");
         return;
       }

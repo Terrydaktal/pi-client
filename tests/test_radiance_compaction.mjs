@@ -64,7 +64,8 @@ test("session resume backfills the latest exact compaction total from safe timin
   const handlers = new Map(), notices = [];
   const pi = { on: (name, handler) => handlers.set(name, handler), getActiveTools: () => [], getAllTools: () => [],
     getThinkingLevel: () => "off", appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }) };
-  const ctx = { model: { id: MODEL }, sessionManager: { getSessionFile: () => sessionFile,
+  const ctx = { model: { id: MODEL, provider: "qwen-r9700", api: "openai-completions" },
+    sessionManager: { getSessionFile: () => sessionFile,
     getSessionId: () => "session", getEntries: () => entries, getBranch: () => entries },
     ui: { notify: (message) => notices.push(message), setWidget() {}, setStatus() {}, setWorkingMessage() {} } };
   const key = createHash("sha256").update(JSON.stringify({ sessionFile })).digest("hex") + ".progress";
@@ -487,7 +488,7 @@ test("Pi hook commits through Pi only; capture cannot hit network and errors can
   const handlers = new Map(), notices = [], messages = [], active = ["read"];
   const pi = { on: (name, handler) => handlers.set(name, handler), getActiveTools: () => active,
     getAllTools: () => [{ name: "read", parameters: {}, description: "read" }], getThinkingLevel: () => "xhigh" };
-  const ctx = { model: { ...good.input.model, id: MODEL },
+  const ctx = { model: { ...good.input.model, id: MODEL, provider: "qwen-r9700", api: "openai-completions" },
     modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "local" }) },
     getSystemPrompt: () => "exact system",
     sessionManager: { getLeafId: () => "leaf", getSessionFile: () => "one-session",

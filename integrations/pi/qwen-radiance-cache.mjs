@@ -4,24 +4,26 @@ import { lstat, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/pro
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { piBackendFor } from "./pi-backends.mjs";
 import { appendCompactionTiming, getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
-import installPriority from "./qwen-radiance-priority.mjs";
+import installPriority, { radianceRequestOwnership } from "./qwen-radiance-priority.mjs";
 import installBackend from "./qwen-radiance-backend.mjs";
 import { radianceChatIdentity, radiancePreCompactionIdentity } from "./qwen-radiance-identity.mjs";
 export { radianceIdentityPath, radianceChatIdentity, radiancePreCompactionIdentity } from "./qwen-radiance-identity.mjs";
 
 const exec = promisify(execFile);
-const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
-const program = resolve(dirname(fileURLToPath(import.meta.url)), "../../scripts/qwen-radiance-cache");
+const program = process.env.QWEN_RADIANCE_CACHE_HELPER ||
+  resolve(dirname(fileURLToPath(import.meta.url)), "../../scripts/qwen-radiance-cache");
 const ACTIVITY_SCHEMA = "urn:qwen-r9700:radiance-active-pi:v1";
 let activityFile;
 
-export function withRadianceChat(payload, ctx) {
-  if (ctx.model?.id !== MODEL || !process.env.QWEN_RADIANCE_CACHE_ABI) return payload;
+export function withRadianceChat(payload, ctx, { inference = false } = {}) {
+  if (piBackendFor(ctx.model)?.cachePreview !== "legacy-chat-cache" || !process.env.QWEN_RADIANCE_CACHE_ABI) return payload;
   const chat = radianceChatIdentity(ctx);
   return { ...payload, cache_salt: `qwen-chat-cache-v1:${chat.id}:${chat.generation}`,
     kv_transfer_params: { ...payload.kv_transfer_params, qwen_chat: chat,
+      ...(inference && radianceRequestOwnership(ctx, chat)),
       qwen_snapshot_abi: process.env.QWEN_RADIANCE_CACHE_ABI } };
 }
 
@@ -106,7 +108,7 @@ export default function radianceCache(pi, {
 } = {}) {
   installPriority(pi, { identity: radianceChatIdentity });
   installBackend(pi);
-  const applies = (ctx) => ctx.model?.id === MODEL && process.env.QWEN_RADIANCE_CACHE_ABI;
+  const applies = (ctx) => piBackendFor(ctx.model)?.cachePreview === "legacy-chat-cache" && process.env.QWEN_RADIANCE_CACHE_ABI;
   const durableGenerations = new Map();
   const refreshActivity = async (ctx) => {
     if (!applies(ctx)) return;
@@ -119,7 +121,7 @@ export default function radianceCache(pi, {
   pi.on("session_start", onSession);
   pi.on("session_switch", onSession);
   pi.on("before_provider_request", async (event, ctx) => {
-    const payload = withRadianceChat(event.payload, ctx);
+    const payload = withRadianceChat(event.payload, ctx, { inference: true });
     if (applies(ctx)) {
       await refreshActivity(ctx);
       const chat = payload.kv_transfer_params.qwen_chat;

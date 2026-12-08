@@ -3,12 +3,17 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 import { backendStatusDetails, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
+import { BACKEND_OPERATION_EVENT, managedBackend } from "./qwen-radiance-connection.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
+import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
+import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
 
 const exec = promisify(execFile);
 export const BACKEND_SCHEMA = "urn:coherence:backend-control:v1";
 const ACTIONS = new Set(["status", "start", "stop"]);
 const STATES = new Set(["stopped", "starting", "stopping", "idle", "generating", "running", "unavailable"]);
-const helper = fileURLToPath(new URL("../../src/qwen_r9700_lab/radiance_backend.py", import.meta.url));
+const helper = process.env.QWEN_RADIANCE_BACKEND_HELPER ||
+  fileURLToPath(new URL("../../src/qwen_r9700_lab/radiance_backend.py", import.meta.url));
 export const BACKEND_PROGRESS_KEY = "qwen-radiance-backend-progress";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -94,6 +99,25 @@ export function backendStatusText(report) {
   return statusLabel(`Backend: ${report.state}${details.length ? ` · ${details.join(" · ")}` : ""}`, 700);
 }
 
+async function nativeStatus(ctx) {
+  const { model } = ctx;
+  const status = managedBackend()?.nativeStatus?.(model);
+  if (status) return status;
+  const origin = nativeTelemetryOrigin(model);
+  if (origin) {
+    try {
+      const url = new URL("/health", origin);
+      url.searchParams.set("model", model.id);
+      const response = await fetch(url, { signal: AbortSignal.timeout(2000), redirect: "error" });
+      const state = await readCacheReusePreviewResult(response, { includeErrors: true });
+      if (response.ok) return "API ready";
+      if (response.status === 503 && state?.model === model.id &&
+          ["cold", "parked", "loading", "closing", "failed"].includes(state.status)) return `Model ${state.status}`;
+    } catch { /* Fall back to the local connection status. */ }
+  }
+  return "Backend unavailable";
+}
+
 export default function installBackend(pi, {
   run = backendCommand,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -112,6 +136,7 @@ export default function installBackend(pi, {
     monitor.disposed = true;
     if (monitor.timer !== undefined) clearIntervalFn(monitor.timer);
     monitor.ctx.signal?.removeEventListener?.("abort", monitor.cancel);
+    if (pending === monitor && !monitor.failed) pi.events?.emit(BACKEND_OPERATION_EVENT, undefined);
     if (visible === monitor) {
       monitor.ctx.ui.setWidget?.(BACKEND_PROGRESS_KEY, undefined);
       visible = undefined;
@@ -122,20 +147,42 @@ export default function installBackend(pi, {
     pending = undefined;
   });
   pi.registerCommand("backend", {
-    description: "Backend, connection, resources and this chat’s cache/request status; start or gracefully stop the pinned model",
+    description: "Show the selected backend’s status. Qwen3.8 supports start and stop.",
     getArgumentCompletions: (prefix) => [...ACTIONS].filter((value) => value.startsWith(prefix))
       .map((value) => ({ value, label: value })),
     handler: async (args, ctx) => {
       const action = args.trim() || "status";
       if (!ACTIONS.has(action)) return ctx.ui.notify("usage: /backend [status|start|stop]", "error");
+      const profile = piBackendFor(ctx.model);
+      if (profile?.managedConnection === "systemd-fleet") {
+        const label = profile.managedLabel;
+        if (action !== "status") return ctx.ui.notify(`/backend status reports ${label}. Use /model to switch backends.`, "warning");
+        return ctx.ui.notify(`${label} · ${await nativeStatus(ctx)}`, "info");
+      }
       if (pending && action !== "status") return ctx.ui.notify("A backend operation is already pending. Use /backend status.", "warning");
       const mutation = action !== "status";
+      const startingStage = action === "start" ? "Starting backend" : "Stopping backend";
       const monitor = { ctx, disposed: false, timer: undefined };
       monitors.add(monitor);
       if (mutation) pending = monitor;
       const panel = progressLine(action, now);
       const redraw = () => {
         if (!monitor.disposed && visible === monitor) ctx.ui.setWidget?.(BACKEND_PROGRESS_KEY, panel.lines());
+      };
+      const update = (report) => {
+        panel.update(report);
+        if (mutation && report.operation?.action === action) {
+          if (report.operation.status === "failed") {
+            monitor.failed = true;
+            pi.events?.emit(BACKEND_OPERATION_EVENT, `Backend ${action} failed`);
+            throw new Error(report.operation.error || "backend operation failed");
+          }
+          if (report.busy) {
+            const stage = report.operation.stage;
+            pi.events?.emit(BACKEND_OPERATION_EVENT, stage === "Starting operation" ? startingStage : stage);
+          }
+        }
+        redraw();
       };
       monitor.cancel = () => dispose(monitor);
       ctx.signal?.addEventListener?.("abort", monitor.cancel, { once: true });
@@ -150,6 +197,7 @@ export default function installBackend(pi, {
       let local;
       try {
         if (monitor.disposed) return;
+        if (mutation) pi.events?.emit(BACKEND_OPERATION_EVENT, startingStage);
         let report;
         if (mutation) report = validateBackendReport(await run(action));
         else {
@@ -160,8 +208,7 @@ export default function installBackend(pi, {
         }
         if (report.host_control?.reachable !== false && typeof report.running === "boolean") lastKnown = { report, observed_at_ms: wall() };
         if (monitor.disposed) return;
-        panel.update(report);
-        redraw();
+        update(report);
         if (!mutation || !report.busy) {
           ctx.ui.notify(mutation ? backendStatusText(report) : backendStatusDetails({ report, local, lastKnown, now: wall(), theme: ctx.ui.theme }),
             report.host_control?.reachable === false ? "error" : report.pinned ? "info" : "warning");
@@ -176,10 +223,8 @@ export default function installBackend(pi, {
           report = validateBackendReport(await run("status"));
           if (monitor.disposed) return;
           if (report.operation?.id !== operation) throw new Error("backend operation changed; use /backend status");
-          panel.update(report);
-          redraw();
+          update(report);
           if (!report.busy) {
-            if (report.operation.status === "failed") throw new Error(report.operation.error || "backend operation failed");
             if (report.operation.status !== "complete" || (action === "start" ? !report.ready : report.running)) {
               throw new Error("backend operation interrupted; use /backend status");
             }

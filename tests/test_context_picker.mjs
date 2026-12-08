@@ -21,7 +21,8 @@ const edit = (entryId, part, excluded) => ({ entryId, part, excluded });
 function fixture(entries) {
   let branch = entries, active = entries, idle = true, editor = "unfinished input";
   const notices = [], commands = new Map();
-  const ctx = { mode: "tui", contextFilterErrorsPropagate: true, model: { id: assistant("x").message.model }, isIdle: () => idle,
+  const ctx = { mode: "tui", contextFilterErrorsPropagate: true, model: { id: assistant("x").message.model,
+    provider: "qwen-r9700", api: "openai-completions" }, isIdle: () => idle,
     ui: { notify: (...v) => notices.push(v), getEditorText: () => editor, setEditorText: () => { throw new Error("editor must not be cleared"); } },
     sessionManager: { getBranch: () => branch, buildContextEntries: () => active, getSessionId: () => "synthetic-context-picker",
       getSessionFile: () => undefined, getLeafId: () => branch.at(-1)?.id,
@@ -108,6 +109,31 @@ test("failed tool attempts have no tool dependency ownership or tool-identity re
   const completed = changeSelection(contextRows(f.ctx), contextPolicy(f.ctx), ["executed"], "message", true);
   assert.deepEqual([...completed.excluded].sort(), ["complete", "executed"]);
   assert.deepEqual(filterContext(f.messages(), f.ctx, completed), [interrupted.message]);
+});
+
+test("resume repairs a journaled toolUse batch without inventing results", () => {
+  const incomplete = call("interrupted", "result-not-saved");
+  incomplete.message.stopReason = "toolUse";
+  incomplete.message.rawStopReason = "tool_calls";
+  incomplete.message.content.push({ type: "toolCall", id: "finished", name: "lookup", arguments: {} });
+  const entries = [user("u"), incomplete, result("r", "finished"), user("resume")];
+  const original = structuredClone(entries);
+  const f = fixture(entries);
+  const policy = contextPolicy(f.ctx);
+  for (const selection of [policy, changeSelection(contextRows(f.ctx), policy, ["interrupted"], "thinking", true)]) {
+    const projected = filterContext(f.messages(), f.ctx, selection);
+    assert.deepEqual(projected[1].content.filter((block) => block.type === "toolCall").map((block) => block.id), ["finished"]);
+    assert.match(projected[1].content.at(-1).text, /execution status is unknown/);
+    assert.deepEqual(projected.filter((m) => m.role === "toolResult"), [entries[2].message]);
+    assert.deepEqual(filterContext(projected, f.ctx, selection), projected);
+  }
+  assert.deepEqual(entries, original);
+  // If the original transcript contains a result, its loss in a projection is
+  // still an error. A real late result closes its recorded call.
+  const late = result("late", "result-not-saved");
+  f.select([entries[0], incomplete, entries[2], late, entries[3], marker("active", [])]);
+  assert.throws(() => filterContext(f.messages().filter((m) => m.toolCallId !== "result-not-saved"), f.ctx), /missing results/);
+  assert.deepEqual(filterContext(f.messages(), f.ctx), f.messages());
 });
 
 test("an aborted attempt cannot authorize an otherwise orphaned result", () => {
@@ -233,7 +259,7 @@ test("picker handles thinking-only changes, terminal controls and narrow/short t
   const lines = p.render(25);
   assert.ok(lines.every((line) => line.length <= 25 && !line.includes("\x1b")));
   p.handleInput("p"); await new Promise(setImmediate);
-  assert.match(p.render(120).join("\n"), /Exact prompt: 100 → 20/);
+  assert.match(p.render(120).join("\n"), /Base prompt: 100 → 20/);
   p.dispose();
 });
 
@@ -303,6 +329,34 @@ test("exact preview tokenizes complete before/after prompts and cannot contact t
   assert.match(JSON.stringify(bodies[1].messages), /Fixture system prompt/);
   assert.ok(bodies.every((body) => body.add_generation_prompt && !body.add_special_tokens));
   assert.equal(entries.length, 2, "preview cannot persist decisions");
+});
+
+test("Qwen4 exact context preview uses the native read-only prompt projection", async () => {
+  const f = fixture([user("old", "Synthetic excluded request"), assistant("a")]);
+  f.ctx.model = { provider: "qwen4-r9700", id: "qwen4-35b-a3b-uncensored", api: "openai-completions",
+    baseUrl: "http://127.0.0.1:18084/v1", contextWindow: 1_048_576 };
+  f.ctx.getSystemPrompt = () => "Fixture system prompt";
+  f.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: true }) };
+  Object.assign(f.pi, { getAllTools: () => [], getActiveTools: () => [], getThinkingLevel: () => "high" });
+  const policy = changeSelection(contextRows(f.ctx), contextPolicy(f.ctx), ["old"], "message", true);
+  policy.preserveFutureThinking = true;
+  const bodies = [];
+  const counts = await previewContextTokens(f.pi, f.ctx, policy, {
+    convertToLlm: (messages) => messages,
+    streamSimpleOpenAICompletions: (model, context, options) => ({ result: async () => {
+      try { options.onPayload({ model: model.id, messages: context.messages, tools: context.tools }); }
+      catch (error) { return { errorMessage: error.message }; }
+      throw new Error("preview tried to generate");
+    } }),
+    fetcher: async (url, options) => {
+      assert.equal(url, "http://127.0.0.1:18084/v1/chat/completions/cache-preview");
+      bodies.push(JSON.parse(options.body));
+      return Response.json({ input_tokens: bodies.length === 1 ? 60 : 40 });
+    },
+  }, AbortSignal.timeout(1000));
+  assert.deepEqual(counts, { before: 60, after: 40, capacity: 1_048_576 });
+  assert.equal(bodies[1].chat_template_kwargs.preserve_thinking, true);
+  assert.doesNotMatch(JSON.stringify(bodies[1].messages), /Synthetic excluded request/);
 });
 
 test("bounded combinations of message selections always preserve valid tool/result pairs", () => {

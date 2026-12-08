@@ -436,6 +436,74 @@ test("a partial cache hit reports physical prefill separately from the cached-to
   assert.match(f.messages.at(-1), /cached 235,664 \(98.5%\) · uncached 3,601/);
 });
 
+test("compaction cache progress follows its fresh checkpoint request and its actual cached split", (t) => {
+  const baseTime = Date.now();
+  const input = 237_851;
+  const previousId = "1".repeat(64);
+  const checkpointId = "2".repeat(64);
+  let observation;
+  const f = fixture(t, { observationAt: () => observation, schedulerNow: (clock) => baseTime + clock });
+  const publish = (at, { requestId = checkpointId, phase = "prefill", cached = 0,
+    computed = 40_000, elapsed = 25, promptTokens = input, chat = currentChat } = {}) => {
+    observation = { available: true, cacheResidency: "gpu", phaseObservedAt: baseTime + at,
+      request: { ...currentChat, state: "running", input_tokens: input, computed_tokens: computed },
+      requestPhase: { ...chat, request_id: requestId, phase, cached_tokens: cached,
+        computed_tokens: computed, input_tokens: promptTokens, elapsed_ms: elapsed, phase_elapsed_ms: elapsed,
+        timings_ms: {} } };
+  };
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "prepare" });
+  f.progress.update({ phase: "tokenize" });
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "tokenize" });
+  publish(0, { requestId: previousId });
+  f.progress.update({ phase: "submit", inputTokens: input });
+  f.progress.update({ phase: "wait" });
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "wait", inputTokens: input });
+  assert.match(f.messages.at(-1), /cached\/uncached split pending/);
+
+  publish(100, { requestId: previousId });
+  f.advance(100);
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "wait", inputTokens: input });
+  publish(200, { elapsed: 400 });
+  f.advance(100);
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "wait", inputTokens: input });
+  publish(300, { promptTokens: input + 1 });
+  f.advance(100);
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "wait", inputTokens: input });
+
+  publish(400, { phase: "cache_lookup", cached: 120_000, computed: 0 });
+  f.advance(100);
+  assert.deepEqual(f.progress.getCacheProgress(), {
+    phase: "cache_lookup", inputTokens: input, cachedTokens: undefined, computedTokens: 0, resident: "gpu",
+  });
+  publish(500);
+  f.advance(100);
+  assert.deepEqual(f.progress.getCacheProgress(), {
+    phase: "prefill", inputTokens: input, cachedTokens: 0, computedTokens: 40_000, resident: "gpu",
+  });
+  assert.match(f.messages.at(-1), /Input: 237,851 tok · cached 0 \(0.0%\) · uncached 237,851/);
+
+  publish(600, { chat: otherChat, computed: 200_000 });
+  f.advance(100);
+  assert.equal(f.progress.getCacheProgress().computedTokens, 40_000, "another chat cannot replace this sample");
+  publish(700, { requestId: "3".repeat(64), computed: 200_000 });
+  f.advance(100);
+  assert.equal(f.progress.getCacheProgress().computedTokens, 40_000, "another request in the same chat cannot replace it");
+  f.advance(5000);
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "wait", inputTokens: input });
+
+  f.progress.update({ phase: "generate", outputTokens: 1, cacheRead: 5_000 });
+  assert.deepEqual(f.progress.getCacheProgress(), {
+    phase: "generate", inputTokens: input, cachedTokens: 5_000, computedTokens: input, resident: undefined,
+  });
+  assert.match(f.messages.at(-1), /cached 5,000/, "explicit usage from the checkpoint takes precedence");
+  f.progress.update({ phase: "validate" });
+  assert.equal(f.progress.getCacheProgress().computedTokens, input);
+  f.progress.update({ phase: "commit" });
+  assert.equal(f.progress.getCacheProgress().phase, "generate");
+  f.progress.markAppended();
+  assert.equal(f.progress.getCacheProgress(), undefined);
+});
+
 test("a fully prepared prompt waits for first output without claiming isolated GPU generation time", async (t) => {
   const f = fixture(t, { observationAt: () => ({ available: true,
     request: { ...currentChat, state: "running", computed_tokens: 239_265, input_tokens: 239_265 },
@@ -464,6 +532,7 @@ test("first-output waits missed between samples do not leave an unobserved or ze
 test("actual cached/uncached breakdown and saved-checkpoint recovery are explicit", async (t) => {
   const f = fixture(t);
   f.progress.update({ phase: "validate", reusedCheckpoint: true, inputTokens: 241594, cacheRead: 237312, outputTokens: 3626 });
+  assert.deepEqual(f.progress.getCacheProgress(), { phase: "validate", reusedCheckpoint: true });
   assert.match(f.messages.at(-1), /cached 237,312 \(98.2%\) · uncached 4,282/);
   assert.match(f.messages.at(-1), /Saved checkpoint reused; no new generation/);
   assert.match(f.messages.at(-1), /Generate checkpoint: skipped/);

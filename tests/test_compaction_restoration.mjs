@@ -81,6 +81,7 @@ test("large persisted plans prioritize pending files and bound their receipt met
   assert.equal(report.plan.entryId, "plan-snapshot");
   assert.equal(report.plan.recovery, "manage_task_plan show");
   assert.equal(report.plan.plan, undefined, "full canonical state remains in the session instead of every receipt");
+  assert.doesNotMatch(report.text, /Preserve the current task|Check pending repair/);
   assert.ok(Buffer.byteLength(JSON.stringify(report)) < 50_000);
   assert.equal(state.plan.steps.length, 30);
 });

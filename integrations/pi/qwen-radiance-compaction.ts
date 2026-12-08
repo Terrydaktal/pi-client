@@ -3,7 +3,8 @@
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import * as piCompat from "@earendil-works/pi-ai/compat";
 import { Text, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import { installRadianceCompaction } from "./qwen-radiance-compaction.mjs";
+import { installRadianceCompaction, usesCheckpointCompaction } from "./qwen-radiance-compaction.mjs";
+import { installStockCompaction } from "./qwen-stock-compaction.mjs";
 import { installRadianceErrors } from "./qwen-radiance-errors.mjs";
 import { installThinkingPurge } from "./qwen-radiance-thinking.mjs";
 import { installContextPicker } from "./qwen-context.mjs";
@@ -24,4 +25,5 @@ export default function radianceCompaction(pi) {
   installThinkingPurge(pi, { Text });
   installContextPicker(pi, { Text, matchesKey, truncateToWidth, convertToLlm, streamSimpleOpenAICompletions });
   installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions });
+  installStockCompaction(pi, { customCompaction: usesCheckpointCompaction });
 }

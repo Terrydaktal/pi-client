@@ -4,6 +4,7 @@ import { lstat, mkdir, open, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { piBackendFor } from "./pi-backends.mjs";
 import {
   flushRadianceSnapshotTail,
   radianceIdentityPath,
@@ -12,9 +13,8 @@ import {
 import { appendCompactionTiming, startCompactionProgress, getCompactionProgress, clearCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
 import { BACKEND_ERROR_ENTRY, backendErrorMessage, reportBackendFailure } from "./qwen-radiance-errors.mjs";
 import { preserveFutureThinking } from "./qwen-radiance-thinking.mjs";
-import { canonicalizeToolMessages } from "./qwen-tool-names.mjs";
-import { filterTaskPlanMessages } from "./qwen-task-plan.mjs";
-import { filteredRequestContext, contextPolicy, effectiveExclusions } from "./qwen-context-policy.mjs";
+import { canonicalizeToolMessages, canonicalToolName } from "./qwen-tool-names.mjs";
+import { filteredRequestContext, contextPolicy, sessionEntryProjection } from "./qwen-context-policy.mjs";
 import { buildContinuityPacket, selectProtectedTail } from "./qwen-compaction-memory.mjs";
 import { workspaceMemoryText } from "./qwen-compaction-workspace.mjs";
 import { captureContinuityRestoration } from "./qwen-compaction-restoration.mjs";
@@ -23,7 +23,8 @@ import { requireRadianceConnection } from "./qwen-radiance-connection.mjs";
 // This is a Pi-only adapter. It does not change the serving/snapshot ABI, model
 // sampling in ordinary turns, or the old fixed-slot compaction implementation.
 export const CONTRACT = "radiance-prefix-compaction-v1";
-export const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
+export { checkpointModel as MODEL } from "./pi-backends.mjs";
+export const usesCheckpointCompaction = model => piBackendFor(model)?.compaction === "checkpoint";
 const CAPTURE = "RADIANCE_COMPACTION_CAPTURE_BEFORE_NETWORK";
 const OPEN = "<|im_start|>assistant\n<think>\n";
 const CLOSED = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -114,6 +115,7 @@ export function summaryInstruction(policy, marker, customInstructions = "", cont
     `Do not call tools, answer the previous user request, or produce a reasoning preamble. ` +
     `Aim for 2500–3000 tokens; be shorter when the state is simple. Put the immediate objective, latest correction, unfinished action and next safe action first, within the opening 300 tokens. ` +
     `Update the previous checkpoint as a working-state ledger: preserve still-active constraints and decisions, append consequential observations, and mark superseded items with the newer evidence. ` +
+    (continuity?.restoration?.version === 2 ? `The harness supplies the structured task plan separately. Do not copy its rendered rows or plan source tags into the checkpoint. ` : "") +
     `Keep facts, assistant claims, plans and hypotheses distinct. Retain failed approaches and why they failed. Never infer that a command succeeded just because it was proposed or that a successful tool result proves the whole task correct. ` +
     `Include every required ### heading (use None when empty). Finish with this exact line: ${marker}` +
     (customInstructions ? `\n\nAdditional user compaction focus:\n${customInstructions}` : "") +
@@ -127,23 +129,11 @@ export function summaryInstruction(policy, marker, customInstructions = "", cont
 export function selectedContinuityEntries(ctx) {
   if (typeof ctx.sessionManager.buildContextEntries !== "function") return undefined;
   const active = ctx.sessionManager.buildContextEntries();
-  const selection = contextPolicy(ctx);
-  const messages = active.filter((entry) => entry.type === "message");
-  const excluded = effectiveExclusions(messages, selection);
-  const allowed = [];
-  for (const entry of active) {
-    if (entry.type === "compaction") { allowed.push(entry); continue; }
-    if (entry.type !== "message" || excluded.has(entry.id) || entry.message?.excludeFromContext === true) continue;
-    if (entry.message?.role === "assistant" && entry.message.stopReason === "error") continue;
-    // These are persisted entries, so apply the policy by entry ID directly.
-    // Filtering a preselected message list again by content would confuse two
-    // byte-identical messages if only their earlier occurrence was excluded.
-    const message = selection.thinking.has(entry.id) && Array.isArray(entry.message.content)
-      ? { ...entry.message, content: entry.message.content.filter((block) => block?.type !== "thinking") }
-      : entry.message;
-    allowed.push({ ...entry, message });
-  }
-  return allowed;
+  const project = sessionEntryProjection(ctx, active);
+  // The memory packet uses checkpoints only as recovery pointers. Hash the
+  // stored summary so the pointer can be verified against the original record.
+  return active.filter(entry => entry.type === "message" || entry.type === "compaction")
+    .map(entry => entry.type === "compaction" ? entry : project(entry)).filter(Boolean);
 }
 
 export function prepareContinuity(event, ctx) {
@@ -185,7 +175,7 @@ export function compactionRequestMessages(messages, ctx) {
   // Apply the ordinary request projections before provider conversion. In
   // particular, legacy tool names cannot silently return during compaction.
   // Match selected-entry identities before producing request-only copies.
-  return canonicalizeToolMessages(filterTaskPlanMessages(filteredRequestContext(messages, ctx), ctx));
+  return canonicalizeToolMessages(filteredRequestContext(messages, ctx));
 }
 
 export function assertTokens(tokens) {
@@ -286,6 +276,21 @@ export function fileOperations(fileOps) {
   const suffix = [["read-files", readFiles], ["modified-files", modifiedFiles]]
     .filter(([, paths]) => paths.length).map(([tag, paths]) => `\n\n<${tag}>\n${paths.join("\n")}\n</${tag}>`).join("");
   return { readFiles, modifiedFiles, suffix };
+}
+
+function selectedFileOperations(ctx, fileOps) {
+  const actions = { read_file: "read", write_file: "written", edit_file: "edited" };
+  const selected = { read: new Set(), written: new Set(), edited: new Set() };
+  for (const entry of selectedContinuityEntries(ctx) ?? []) {
+    if (entry.message?.role !== "assistant" || !Array.isArray(entry.message.content)) continue;
+    for (const block of entry.message.content) {
+      if (block?.type !== "toolCall") continue;
+      const action = actions[canonicalToolName(block.name)];
+      const path = block.arguments?.path;
+      if (action && typeof path === "string" && fileOps[action]?.has(path)) selected[action].add(path);
+    }
+  }
+  return selected;
 }
 
 const SAFE_ENDPOINT_ERRORS = new Map([
@@ -642,13 +647,13 @@ export function installRadianceCompaction(pi, {
   streamSimpleOpenAICompletions,
   flushSnapshotTail = flushRadianceSnapshotTail,
 }) {
-  const policy = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "qwen-loss-sensitive-compact-prompt.md"), "utf8");
+  const policy = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "prompts", "qwen-loss-sensitive-compact-prompt.md"), "utf8");
   let activeFinish;
   pi.registerShortcut?.("alt+c", {
     description: "Finish compaction now",
     handler(ctx) {
       const active = activeFinish;
-      if (!active || ctx.model?.id !== MODEL
+      if (!active || !usesCheckpointCompaction(ctx.model)
         || ctx.sessionManager.getSessionFile() !== active.sessionFile
         || ctx.sessionManager.getLeafId() !== active.leaf) return;
       if (active.control.requestFinish()) active.progress?.update({ finishRequested: true });
@@ -656,7 +661,7 @@ export function installRadianceCompaction(pi, {
   });
   pi.on("session_start", async (_event, ctx) => {
     await clearCompactionProgress(ctx);
-    if (ctx.model?.id !== MODEL) return;
+    if (!usesCheckpointCompaction(ctx.model)) return;
     try {
       const sessionFile = ctx.sessionManager.getSessionFile();
       if (!sessionFile) return;
@@ -688,7 +693,7 @@ export function installRadianceCompaction(pi, {
     }
   });
   pi.on("session_before_compact", async (event, ctx) => {
-    if (ctx.model?.id !== MODEL) return;
+    if (!usesCheckpointCompaction(ctx.model)) return;
     const attemptStarted = Date.now();
     let progress;
     const finishControl = createCompactionFinishControl();
@@ -729,10 +734,12 @@ export function installRadianceCompaction(pi, {
         fetch: () => { throw new Error("unexpected provider network call during compaction payload capture"); },
       }).result();
       if (!payload || captured.errorMessage !== CAPTURE) throw new Error("could not capture Pi's canonical provider prompt");
-      payload = withRadianceChat(preserveFutureThinking(payload, ctx), ctx);
+      payload = withRadianceChat(preserveFutureThinking(payload, ctx), ctx, { inference: true });
       const headers = { "Content-Type": "application/json", ...(auth.apiKey ? { Authorization: `Bearer ${auth.apiKey}` } : {}),
         ...Object.fromEntries(Object.entries(auth.headers ?? {}).filter(([, value]) => value != null)) };
-      const compaction = await compactFromPayload({ payload, preparation: event.preparation, policy, continuity,
+      const preparation = contextPolicy(ctx).active ? { ...event.preparation,
+        fileOps: selectedFileOperations(ctx, event.preparation.fileOps) } : event.preparation;
+      const compaction = await compactFromPayload({ payload, preparation, policy, continuity,
         customInstructions: event.customInstructions, model, headers, signal: event.signal, finishControl,
         receiptDirectory: directory, sourceIdentity: { sessionFile: receiptSessionFile, leaf },
         retryIdentities: compactionRetryIdentities(event.branchEntries ?? [], { sessionFile: receiptSessionFile, leaf }),

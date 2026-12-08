@@ -111,7 +111,7 @@ export function captureCompactionTasks({ entries, maxChars = 4000, maxRecords = 
     if (namespaces.has(canonical) && namespaces.get(canonical) !== namespace) throw new Error("Conflicting execution handle namespaces");
     namespaces.set(canonical, namespace);
   }
-  const pending = new Map(), handles = new Map(), seenCalls = new Set();
+  const pending = new Map(), handles = new Map();
   let ignoredAbortedCalls = 0, unsupportedHandles = 0, orphanResults = 0, sequence = 0;
   for (const entry of entries) {
     if (entry.type !== "message") continue;
@@ -120,8 +120,7 @@ export function captureCompactionTasks({ entries, maxChars = 4000, maxRecords = 
       const calls = (Array.isArray(message.content) ? message.content : []).filter((block) => block?.type === "toolCall");
       if (["aborted", "error"].includes(message.stopReason)) { ignoredAbortedCalls += calls.length; continue; }
       for (const call of calls) {
-        if (!validId(call.id) || !validId(call.name) || seenCalls.has(call.id)) throw new Error("Ambiguous tool-call identity in allowed task context");
-        seenCalls.add(call.id);
+        if (!validId(call.id) || !validId(call.name) || pending.has(call.id)) throw new Error("Ambiguous tool-call identity in allowed task context");
         pending.set(call.id, { call, entryId: entry.id, order: sequence++ });
       }
     } else if (message.role === "toolResult") {

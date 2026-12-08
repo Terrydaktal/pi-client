@@ -1,33 +1,45 @@
 import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
 import { filterContext } from "./qwen-context-policy.mjs";
-import { withRadianceChat } from "./qwen-radiance-cache.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
-import { filterTaskPlanMessages, taskPlanStartMessage } from "./qwen-task-plan.mjs";
+import { taskPlanStartMessage } from "./qwen-task-plan.mjs";
 import { canonicalizeToolMessages } from "./qwen-tool-names.mjs";
 import { batchGuidanceMessage, toolOutputGuidedPrompt } from "./qwen-tool-output-condense.mjs";
 
-const MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
 const contextTransforms = {
-  "qwen-task-plan.ts": filterTaskPlanMessages,
   "qwen-radiance-compaction.ts": filterContext,
   "qwen-tool-names.ts": canonicalizeToolMessages,
 };
-const payloadTransforms = {
+const sharedPayloadTransforms = {
   "qwen-radiance-compaction.ts": withFutureThinking,
-  "qwen-radiance-cache.mjs": withRadianceChat,
 };
+const hookNames = {
+  input: ["qwen-searchtool-recovery.mjs"],
+  before_agent_start: ["qwen-tool-output-condense.mjs", "qwen-task-plan.ts"],
+  context: Object.keys(contextTransforms),
+  before_provider_request: [
+    "qwen-progress.mjs", "qwen-gpu-temperature.mjs", "qwen-radiance-compaction.ts",
+    "qwen-radiance-cache.mjs", "qwen-latency-audit.mjs", "qwen4-telemetry.ts", "qwen4-telemetry.mjs",
+  ],
+};
+const allowedHooks = Object.fromEntries(Object.entries(hookNames).map(([event, names]) =>
+  [event, names.map(name => fileURLToPath(new URL(name, import.meta.url)))]));
 const unchecked = Object.freeze({ state: "unchecked" });
 const checking = Object.freeze({ state: "checking" });
+const unavailable = Object.freeze({ state: "unavailable" });
+export const CACHE_PREVIEW_MEDIA_UNAVAILABLE = "cache_preview_media_unavailable";
+const unavailableMedia = Object.freeze({ state: "unavailable", reason: CACHE_PREVIEW_MEDIA_UNAVAILABLE });
 const revision = (value) => typeof value === "string" && value.length > 0;
 const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0;
 
+export function readCacheReusePreviewState(ctx, validate) {
+  return ctx.getCacheReusePreviewState?.(allowedHooks, validate);
+}
+
 /** Project the existing context with a fixed user-message boundary. */
-export async function prepareCacheReusePreviewRequest(pi, ctx, dependencies, signal, state) {
-  const { convertToLlm, projectSimpleOpenAICompletions, auth: suppliedAuth } = dependencies;
-  if (ctx.model?.id !== MODEL || ctx.model.provider !== "qwen-r9700" ||
-      ctx.model.api !== "openai-completions" || !process.env.QWEN_RADIANCE_CACHE_ABI ||
-      process.env.QWEN_PI_FIXED_SLOT_RESUME === "1") return undefined;
-  if (typeof projectSimpleOpenAICompletions !== "function" || !state?.hooks ||
+export async function projectCacheReusePreviewRequest(pi, ctx, dependencies, signal, state) {
+  const { convertToLlm, projectSimpleOpenAICompletions, auth: suppliedAuth, payloadTransforms } = dependencies;
+  if (ctx.model?.api !== "openai-completions" || typeof projectSimpleOpenAICompletions !== "function" || !state?.hooks ||
       !Array.isArray(state.messages) || !Array.isArray(state.tools) ||
       typeof state.systemPrompt !== "string") return undefined;
 
@@ -65,15 +77,32 @@ export async function prepareCacheReusePreviewRequest(pi, ctx, dependencies, sig
   if (!payload || signal?.aborted) return undefined;
 
   for (const path of state.hooks.before_provider_request ?? []) {
-    const transform = payloadTransforms[basename(path)];
+    const hook = basename(path);
+    const transform = payloadTransforms?.[hook] ?? sharedPayloadTransforms[hook];
     if (transform) payload = transform(payload, ctx);
   }
-  if (!payload.kv_transfer_params?.qwen_chat) return undefined;
-  // The patched real provider removes fixed output budgets after payload hooks.
-  delete payload.max_tokens;
-  delete payload.max_completion_tokens;
-  delete payload.thinking_token_budget;
   return payload;
+}
+
+export async function readCacheReusePreviewResult(response, { includeErrors = false, maxBytes = 4096 } = {}) {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  try {
+    if (!response.ok && !includeErrors) return undefined;
+    const chunks = [];
+    let size = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) return undefined;
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 /** Keep one preview for the current request and cache revisions. */
@@ -82,9 +111,12 @@ export class CacheReusePreview {
   #value = unchecked;
   #check;
   #onChange;
-  constructor({ check, onChange = () => {} }) {
+  #retryDelays;
+  #lastMatch;
+  constructor({ check, onChange = () => {}, retryDelays = [] }) {
     this.#check = check;
     this.#onChange = onChange;
+    this.#retryDelays = retryDelays;
   }
 
   read() {
@@ -101,10 +133,12 @@ export class CacheReusePreview {
     const current = this.#current;
     this.#current = undefined;
     current?.controller.abort();
+    clearTimeout(current?.retryTimer);
   }
 
-  reset() {
+  reset({ preserveMatch = false } = {}) {
     this.#cancel();
+    if (!preserveMatch) this.#lastMatch = undefined;
     this.#publish(unchecked);
   }
 
@@ -119,8 +153,9 @@ export class CacheReusePreview {
 
     this.#cancel();
     const controller = new AbortController();
-    const current = { cacheRevision, requestRevision, controller };
+    const current = { cacheRevision, requestRevision, controller, attempts: 0 };
     this.#current = current;
+    if (this.#lastMatch?.requestRevision !== requestRevision) this.#lastMatch = undefined;
     this.#publish(checking);
     queueMicrotask(() => this.#run(current, request));
     return this.read();
@@ -133,19 +168,34 @@ export class CacheReusePreview {
     try {
       result = await this.#check(request, controller.signal, { cacheRevision, requestRevision });
     } catch {
-      // Leave this revision unchecked. The next relevant change can try again.
+      // A failed check leaves the current input revision intact.
     }
     if (this.#current !== current) return;
-    const { matchedTokens, totalTokens, diskRestorePending } = result ?? {};
+    const { matchedTokens, totalTokens, memoryMatchedTokens, diskRestorePending,
+      vramTokens, ramTokens, diskSavedTokens } = result ?? {};
     if (!tokenCount(matchedTokens) || !tokenCount(totalTokens) || totalTokens === 0 || matchedTokens > totalTokens) {
-      this.#publish(unchecked);
+      if (result?.reason === CACHE_PREVIEW_MEDIA_UNAVAILABLE) this.#publish(unavailableMedia);
+      else if (result?.reason === "unsupported") this.#publish({ state: "unavailable", reason: "unsupported" });
+      else if (result?.reason === "invalid") this.#publish(unavailable);
+      else if (this.#retryDelays.length) {
+        this.#publish({ state: "recovering", lastMatch: this.#lastMatch?.value });
+        const wait = this.#retryDelays[Math.min(current.attempts++, this.#retryDelays.length - 1)];
+        current.retryTimer = setTimeout(() => this.#run(current, request), wait);
+        current.retryTimer.unref?.();
+      } else this.#publish(unavailable);
       return;
     }
     this.#publish({
       state: matchedTokens === 0 ? "cold" : "matched",
       matchedTokens,
       totalTokens,
+      ...(this.#retryDelays.length ? { observedAt: Date.now() } : {}),
       diskRestorePending: matchedTokens !== 0 && diskRestorePending === true,
+      ...(tokenCount(memoryMatchedTokens) && memoryMatchedTokens <= matchedTokens ? { memoryMatchedTokens } : {}),
+      ...(tokenCount(vramTokens) && vramTokens <= memoryMatchedTokens &&
+          tokenCount(ramTokens) && ramTokens === memoryMatchedTokens - vramTokens ? { vramTokens, ramTokens } : {}),
+      ...(tokenCount(diskSavedTokens) && diskSavedTokens <= matchedTokens ? { diskSavedTokens } : {}),
     });
+    if (this.#retryDelays.length) this.#lastMatch = { requestRevision, value: this.#value };
   }
 }

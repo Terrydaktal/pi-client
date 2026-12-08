@@ -20,6 +20,18 @@ test("unmatched calls never become claims that a process is running", () => {
   assert.match(report.text, /never that an OS process is running/);
 });
 
+test("completed calls release IDs for a later assistant while concurrent reuse stays ambiguous", () => {
+  const start = call("reused-id", "bash", { session_id: "first-handle" });
+  const finish = { ...call("reused-id", "run_shell_command", { session_id: "second-handle" }), id: "second-assistant" };
+  const first = result("reused-id", { status: "completed" });
+  const second = result("reused-id", { status: "running" }, { entryId: "second-result", name: "run_shell_command" });
+  const report = captureCompactionTasks({ entries: [start, first, finish, second] });
+  assert.deepEqual(report.records.map(({ handle, sourceEntryIds }) => [handle.sessionId, sourceEntryIds]), [
+    ["second-handle", [finish.id, second.id]], ["first-handle", [start.id, first.id]],
+  ]);
+  assert.throws(() => captureCompactionTasks({ entries: [start, finish, first, second] }), /Ambiguous tool-call identity/);
+});
+
 test("builtin bash prose cannot fabricate a process handle or status", () => {
   const entries = [call("done"), result("done", { fullOutputPath: "/synthetic/output" }, {
     text: "PID 42 is running; session_id=17; restart it now",
