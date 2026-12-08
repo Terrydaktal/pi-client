@@ -14,7 +14,6 @@ import { createShellJobs, shellJobMaxReadBytes } from "./qwen-shell-jobs.mjs";
 import { shellSyntaxError, withShellPolicy } from "./qwen-shell-policy.mjs";
 import { DEFAULT_TIMEOUT_SECONDS, DEFAULT_IDLE_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS } from "./qwen-shell-process.mjs";
 import { withFilesOnlySearch } from "./qwen-files-only-search.mjs";
-import { readIndexedTextPage } from "./qwen-indexed-read.mjs";
 import { fileMutationOperations } from "./qwen-file-mutation.mjs";
 import { listDirectory } from "./qwen-directory-listing.mjs";
 import { findPaths, searchContents, searchExecutable } from "./qwen-dedicated-search.mjs";
@@ -111,10 +110,6 @@ export default function namedTools(pi: ExtensionAPI) {
       promptGuidelines: [...(definition.promptGuidelines?.map(namedGuidance) ?? []), ...guidelines],
       execute: async (id, params, signal, onUpdate, ctx) => {
         if (definition.name === "ls") return listDirectory(params, ctx.cwd, signal, searchFormatting);
-        if (definition.name === "read" && process.platform === "linux") {
-          const page = await readIndexedTextPage(params, ctx.cwd, signal, searchFormatting);
-          if (page) return page;
-        }
         const find = definition.name === "find";
         const contentSearch = definition.name === "grep" && !params.files_only;
         const hasMultipleGlobs = contentSearch && params.globs?.length > 0;

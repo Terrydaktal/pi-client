@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,6 @@ import test from "node:test";
 import { findPaths, searchContents, searchExecutable } from "../integrations/pi/qwen-dedicated-search.mjs";
 import { listDirectory } from "../integrations/pi/qwen-directory-listing.mjs";
 import { searchFilenames } from "../integrations/pi/qwen-files-only-search.mjs";
-import { readIndexedTextPage } from "../integrations/pi/qwen-indexed-read.mjs";
 
 const sdkRoot = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 const sdkAvailable = fs.existsSync(join(sdkRoot, "pi-coding-agent/dist/core/tools/index.js"));
@@ -204,16 +203,32 @@ test("fd and rg choose workers without an extra executable invocation, keep Pi n
 });
 
 
-test("large text pages match the installed SDK through changes and unsupported cases", linuxSdk, async t => {
+test("SDK and managed large text reads preserve streaming output through changes and fallbacks", linuxSdk, async t => {
   const root = await fixture(t), formatting = await sdk();
   const native = formatting.createReadToolDefinition(root), path = "transcript.txt", file = join(root, path);
+  const { detectSupportedImageMimeTypeFromFile } = await import(pathToFileURL(join(sdkRoot, "pi-coding-agent/dist/utils/mime.js")));
+  const streaming = formatting.createReadToolDefinition(root, { operations: {
+    access: fs.promises.access, readFile: fs.promises.readFile,
+    createReadStream: name => fs.createReadStream(name), detectImageMimeType: detectSupportedImageMimeTypeFromFile,
+  } });
+  const { DefaultResourceLoader } = await import(pathToFileURL(join(sdkRoot, "pi-coding-agent/dist/core/resource-loader.js")));
+  const { SettingsManager } = await import(pathToFileURL(join(sdkRoot, "pi-coding-agent/dist/core/settings-manager.js")));
+  const loader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager: SettingsManager.inMemory(),
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    additionalExtensionPaths: [fileURLToPath(new URL("../integrations/pi/qwen-tool-names.ts", import.meta.url))] });
+  await loader.reload();
+  const loaded = loader.getExtensions();
+  assert.deepEqual(loaded.errors, []);
+  const managed = loaded.extensions[0].tools.get("read_file").definition;
+  const managedContext = { cwd: root, getQwenToolSettings: () => ({ autoResizeImages: true }) };
   const good = "✓" + "word ".repeat(12) + "\r\n";
   const base = good.repeat(25000) + "trailing row\n";
   await writeFile(file, base);
   const params = { path, offset: 23002, limit: 50 };
-  const oracle = args => native.execute("sdk", args);
-  const read = (args, signal) => readIndexedTextPage(args, root, signal, formatting);
-  assert.deepEqual(await read(params), await oracle(params), "first read returns a streaming page");
+  const oracle = args => streaming.execute("oracle", args);
+  const read = (args, signal) => native.execute("sdk", args, signal);
+  assert.deepEqual(await read(params), await oracle(params), "first SDK read returns a streaming page");
+  assert.deepEqual(await managed.execute("managed", params, undefined, undefined, managedContext), await oracle(params));
   for (const [offset, limit] of [[1,2], [128,2000], [8385,1], [23002,50], [25000,4], [25002,1]]) {
     const args = { path, offset, limit };
     assert.deepEqual(await read(args), await oracle(args));
@@ -223,8 +238,9 @@ test("large text pages match the installed SDK through changes and unsupported c
   for (const args of [{ path }, { path }, { path, offset: 512 }, { path, offset:25001 }, { path, offset:25002 }]) {
     assert.deepEqual(await read(args), await oracle(args), "default and offset-only reads match the native content and counts");
   }
-  for (const illegal of [{ offset:0 }, { limit:0 }, { limit:2.5 }, { path:"@"+path }]) {
-    assert.equal(await read({ ...params, ...illegal }), undefined);
+  for (const unusual of [{ offset:0 }, { limit:0 }, { limit:2.5 }, { path:"@"+path }]) {
+    const args = { ...params, ...unusual };
+    assert.deepEqual(await read(args), await oracle(args));
   }
   await assert.rejects(read({ ...params, offset:99999 }), /Offset 99999 is beyond end of file \(25002 lines total\)/);
   const changed = base.replaceAll("word", "TERM");
@@ -246,9 +262,67 @@ test("large text pages match the installed SDK through changes and unsupported c
   await writeFile(file, "a".repeat(formatting.DEFAULT_MAX_BYTES) + "\nend\n" + base);
   const exact = { path, offset: 1, limit: 2 };
   assert.deepEqual(await read(exact), await oracle(exact), "a line ending at the byte cap preserves the truncation reason");
-  await writeFile(file, Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(2*1024*1024)]));
-  assert.equal(await read(params), undefined);
-  assert.equal(await read(params), undefined, "magic, independent of extension, delegates to Pi's image processing");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==", "base64");
+  await writeFile(file, Buffer.concat([png, Buffer.alloc(2 * 1024 * 1024)]));
+  const expectedImage = await oracle(params);
+  assert.match(expectedImage.content[0].text, /Read image file \[image\/png\]/);
+  assert.deepEqual(await read(params), expectedImage);
+  assert.deepEqual(await managed.execute("managed", params, undefined, undefined, managedContext), expectedImage);
+});
+
+test("concurrent SDK pages share a full file scan and can be aborted independently", { ...linuxSdk, timeout: 10000 }, async t => {
+  const root = await fixture(t), formatting = await sdk();
+  const file = join(root, "large.txt"), alias = join(root, "alias.txt");
+  const rows = Array.from({ length: 80000 }, (_, index) => `row ${index} ${"a".repeat(60)}\n`);
+  await writeFile(file, rows.join(""));
+  await link(file, alias);
+  const tool = formatting.createReadToolDefinition(root);
+  const initial = Promise.withResolvers(), gate = Promise.withResolvers();
+  const read = fs.promises.open;
+  const fullScans = [], seeks = [];
+  const mock = t.mock.method(fs.promises, "open", async (path, ...args) => {
+    const handle = await read(path, ...args);
+    if (path === file || path === alias) {
+      const readChunk = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length, position) => {
+        if (length >= 256 * 1024 && position === 0) {
+          fullScans.push(path);
+          initial.resolve();
+          await gate.promise;
+        }
+        if (length <= 32 * 1024 && position > 0) seeks.push(position);
+        return readChunk(buffer, offset, length, position);
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { gate.resolve(); mock.mock.restore(); syncBuiltinESMExports(); });
+
+  const first = new AbortController();
+  const firstPage = tool.execute("first", { path: file, offset: 1000, limit: 4 }, first.signal);
+  const aborted = assert.rejects(firstPage, /Operation aborted/);
+  await initial.promise;
+
+  const follower = new AbortController(), joined = Promise.withResolvers();
+  const listen = follower.signal.addEventListener.bind(follower.signal);
+  let abortListeners = 0;
+  t.mock.method(follower.signal, "addEventListener", (event, callback, options) => {
+    listen(event, callback, options);
+    if (event === "abort" && ++abortListeners === 2) joined.resolve();
+  });
+  const parallel = tool.execute("follower", { path: alias, offset: 70000, limit: 2 }, follower.signal);
+  await joined.promise;
+  first.abort();
+  await aborted;
+  gate.resolve();
+
+  const expected = rows[69999] + rows[70000].trimEnd() + "\n\n[10000 more lines in file. Use offset=70002 to continue.]";
+  assert.equal((await parallel).structuredContent, expected);
+  assert.deepEqual(fullScans, [file]);
+  assert.ok(seeks.length > 0, "the follower seeks from a shared anchor");
+  assert.equal((await tool.execute("repeat", { path: file, offset: 70000, limit: 2 })).structuredContent, expected);
+  assert.deepEqual(fullScans, [file]);
 });
 
 test("directory and search tools preserve invalid UTF-8 filename bytes", linuxSdk, async t => {

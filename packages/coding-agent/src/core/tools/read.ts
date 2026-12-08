@@ -7,6 +7,7 @@ import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
+import { readIndexedLines } from "./read-index.ts";
 import { readRenderers } from "./renderers/read.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
@@ -108,7 +109,7 @@ function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 }
 
 /** The lines a read shows, with the file's line count; line counts follow `text.split("\n")`. */
-interface SelectedLines {
+export interface SelectedLines {
 	totalFileLines: number;
 	truncation: TruncationResult;
 	/** Bytes of the first selected line, for the notice when it alone exceeds the byte limit. */
@@ -269,7 +270,15 @@ export function createReadToolDefinition(
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);
 							if (aborted) return;
-							const mimeType = ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
+							// Convert from a 1-indexed input to 0-indexed line access.
+							const startLine = offset ? Math.max(0, offset - 1) : 0;
+							const indexed =
+								ops === defaultReadOperations && process.platform === "linux"
+									? await readIndexedLines(absolutePath, startLine + 1, limit, signal)
+									: undefined;
+							if (aborted) return;
+							const mimeType =
+								!indexed && ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
 							let content: (TextContent | ImageContent)[];
 							let details: ReadToolDetails | undefined;
 							if (mimeType) {
@@ -294,18 +303,17 @@ export function createReadToolDefinition(
 									}
 								}
 							} else {
-								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
-								const startLine = offset ? Math.max(0, offset - 1) : 0;
 								const startLineDisplay = startLine + 1;
 								const { totalFileLines, truncation, firstLineBytes } =
-									ops.createReadStream && isStreamableRange(offset, limit)
+									indexed ??
+									(ops.createReadStream && isStreamableRange(offset, limit)
 										? await selectLinesFromStream(
 												ops.createReadStream(absolutePath, { signal }),
 												startLine,
 												limit,
 												signal,
 											)
-										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
+										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit));
 								if (aborted) return;
 								// Check if offset is out of bounds.
 								if (startLine >= totalFileLines) {
