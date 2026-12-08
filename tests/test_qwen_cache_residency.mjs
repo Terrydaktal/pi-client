@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CacheResidencyTelemetry, cacheBreakdown, cacheReuseRevision, formatCacheBreakdown, parseResidencySample } from "../integrations/pi/qwen-cache-residency.mjs";
+import { CacheResidencyTelemetry, cacheBreakdown, cacheReuseRevision, formatCacheBreakdown,
+  formatCompactionCacheBreakdown, parseResidencySample } from "../integrations/pi/qwen-cache-residency.mjs";
 
 const abi = "a".repeat(64), chat = { id: "b".repeat(64), generation: "c".repeat(64) };
 const sample = (row = {}) => ({
@@ -27,17 +28,43 @@ test("only a fresh idle revision for this generation can verify reuse", () => {
 });
 
 test("idle footer distinguishes stored disk coverage from checked prompt reuse", () => {
+  const theme = { fg: (color, text) => `[${color}]${text}[/${color}]` };
   const coverage = { gpu: 0, ram: 0, diskSaved: 37_464, cold: 0 };
-  assert.match(formatCacheBreakdown(coverage, { state: "unchecked" }), /Disk 37,464 · Reuse unchecked$/);
-  assert.match(formatCacheBreakdown(coverage, { state: "checking" }), /Disk 37,464 · Checking reuse$/);
+  for (const state of ["unchecked", "checking", "deferred"]) {
+    assert.equal(formatCacheBreakdown(coverage, { state }, undefined, theme),
+      "VRAM 0 · RAM 0 · Disk [warning]37,464[/warning][dim] · Cold …[/dim]");
+  }
+  assert.match(formatCacheBreakdown({ ...coverage, diskSaved: 0 }, { state: "unchecked" }, undefined, theme),
+    /Disk 0\[dim\] · Cold …\[\/dim\]$/);
+  assert.equal(formatCacheBreakdown({ ...coverage, disk: 0, cold: 37_464 },
+    { state: "unavailable" }, 37_464, theme), "VRAM 0 · RAM 0 · Disk 37,464 · Cold ?");
   const miss = { state: "cold", totalTokens: 37_500, matchedTokens: 0 };
   assert.equal(formatCacheBreakdown(coverage, miss, 37_464),
     "VRAM 0 · RAM 0 · Disk 0 · Cold 37,464");
   assert.match(formatCacheBreakdown(coverage, miss), /Disk 0 · Cold 37,500$/);
   assert.match(formatCacheBreakdown(coverage, miss, 40_000), /Disk 0 · Cold 37,500$/);
   assert.match(formatCacheBreakdown(coverage, { state: "matched", totalTokens: 37_500,
-    matchedTokens: 37_464, diskRestorePending: true }, 37_464), /Cold\s+0 · disk restore pending$/);
-  assert.match(formatCacheBreakdown(coverage), /Cold\s+0$/);
+    matchedTokens: 37_464, diskRestorePending: true }, 37_464), /Cold 0$/);
+  assert.match(formatCacheBreakdown(coverage), /Cold 0$/);
+});
+
+test("active checkpoint cache counts use its measured progress instead of saved transcript coverage", () => {
+  const theme = { fg: (color, text) => `[${color}]${text}[/${color}]` };
+  const format = (progress) => formatCompactionCacheBreakdown(progress, theme);
+  assert.equal(format({ phase: "wait", inputTokens: 237_851 }), "VRAM ? · RAM ? · Disk ? · Cold \u00a0\u00a0\u00a0\u00a0?");
+  assert.equal(format({ phase: "cache_lookup", inputTokens: 237_851, computedTokens: 0 }),
+    "VRAM 0 · RAM 0 · Disk ? · Cold \u00a0\u00a0\u00a0\u00a0?");
+  const miss = { phase: "prefill", inputTokens: 237_851, cachedTokens: 0, resident: "gpu" };
+  assert.equal(format({ ...miss, computedTokens: 0 }), "VRAM 0 · RAM 0 · Disk 0 · Cold [error]237,851[/error]");
+  assert.equal(format({ ...miss, computedTokens: 69_216 }), "VRAM 69,216 · RAM 0 · Disk 0 · Cold [warning]168,635[/warning]");
+  assert.equal(format({ ...miss, computedTokens: 69_216, resident: undefined }), "VRAM ? · RAM ? · Disk 0 · Cold [warning]168,635[/warning]");
+  assert.equal(format({ ...miss, cachedTokens: 26_000, computedTokens: 230_000, resident: "ram" }),
+    "VRAM 0 · RAM 230,000 · Disk ? · Cold 7,851");
+  assert.equal(format({ ...miss, phase: "cache_restore", cachedTokens: 230_000, computedTokens: 26_000 }),
+    "VRAM 26,000 · RAM 0 · Disk ? · Cold 7,851");
+  assert.equal(format({ ...miss, phase: "generate", computedTokens: 237_851 }), "VRAM 237,851 · RAM 0 · Disk 0 · Cold \u00a0\u00a0\u00a0\u00a00");
+  assert.equal(format({ ...miss, phase: "generate", computedTokens: 237_851, cachedTokens: undefined }),
+    "VRAM 237,851 · RAM 0 · Disk ? · Cold \u00a0\u00a0\u00a0\u00a00");
 });
 
 test("Cold colors prioritize a full miss and color partial misses only above 10,000", () => {
@@ -48,14 +75,14 @@ test("Cold colors prioritize a full miss and color partial misses only above 10,
   const miss = { state: "cold", totalTokens: 30_010, matchedTokens: 0 };
   const partial = { state: "matched", totalTokens: 30_010, matchedTokens: 20_000 };
   assert.match(format(miss, 30_000), /Disk 0 · Cold \[error\]30,000\[\/error\]$/);
-  assert.match(format(miss, 8), /Cold\s+\[error\]8\[\/error\]$/);
+  assert.match(format(miss, 8), /Cold \[error\]8\[\/error\]$/);
   assert.match(format(partial, 30_000), /Cold 10,000$/);
   assert.match(format(partial, 30_001), /Cold \[warning\]10,001\[\/warning\]$/);
   assert.match(format(undefined, 30_000, { ...coverage, cold: 30_000 }),
     /Disk 0 · Cold \[error\]30,000\[\/error\]$/);
   assert.match(format(undefined, 30_001, { ...coverage, gpu: 20_000, cold: 10_001 }),
     /Cold \[warning\]10,001\[\/warning\]$/);
-  assert.match(format(undefined, undefined, { ...coverage, cold: null }), /Cold\s+\?$/);
+  assert.match(format(undefined, undefined, { ...coverage, cold: null }), /Cold \?$/);
 });
 
 test("cache tiers count each token once, in order of fastest available restore", () => {
@@ -120,7 +147,7 @@ test("missing, stale or incomplete telemetry never becomes a false cold-fill cla
 test("retained idle RAM coverage resolves Cold while an unverified disk backup remains unknown", () => {
   const value = sample({ gpu_tokens: 0, ram_tokens: 35_207, disk_tokens: null, disk_saved_tokens: null, input_tokens: null });
   assert.equal(formatCacheBreakdown(cacheBreakdown(value, chat, 35_207)),
-    "VRAM 0 · RAM 35,207 · Disk ? · Cold \u00a0\u00a0\u00a0\u00a00");
+    "VRAM 0 · RAM 35,207 · Disk ? · Cold 0");
   assert.deepEqual(cacheBreakdown({ ...value, live: false }, chat, 35_207),
     { gpu: null, ram: null, disk: null, cold: null, diskSaved: null });
 });
@@ -192,5 +219,7 @@ test("cache residency consumes the combined telemetry snapshot without another f
 	combined.cache = sample({ gpu_tokens: 60_000 });
 	combined.observed_at_ms = observed + 150;
 	writeFileSync(join(stateDirectory, "telemetry-v1.json"), JSON.stringify(combined), { mode: 0o600 });
-	assert.match(telemetry.readBreakdown(60_000, observed + 150), /VRAM 60,000 .*Cold \u00a0\u00a0\u00a0\u00a00$/);
+	assert.match(telemetry.readBreakdown(60_000, observed + 150), /VRAM 60,000 .*Cold 0$/);
+	assert.match(telemetry.readBreakdown(60_000, observed + 150, undefined, undefined, true),
+		/VRAM 60,000 .*Cold \u00a0\u00a0\u00a0\u00a00$/);
 });

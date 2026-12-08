@@ -10,13 +10,15 @@ import {
 	utimesSync,
 } from "node:fs";
 import { join } from "node:path";
-import { CacheResidencyTelemetry } from "./qwen-cache-residency.mjs";
+import { CacheResidencyTelemetry, formatCompactionCacheBreakdown,
+	usesLegacyCacheResidency } from "./qwen-cache-residency.mjs";
 import { createCacheReuseStatus } from "./qwen-cache-preview-status.mjs";
+import { getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
+import { BACKEND_GPU_STATUS_EVENT } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const STATUS_KEY = "qwen-gpu-temperature";
-const TARGET_PROVIDER = "qwen-r9700";
 const REFRESH_MS = 1_000;
-const RESIDENCY_REFRESH_MS = 100;
+const FOOTER_REFRESH_MS = 100;
 const SAMPLE_STALE_MS = 15_000;
 const ENSURE_RETRY_MS = 10_000;
 const SAMPLE_SCHEMA_V1 = "urn:qwen-r9700:gpu-temperature:v1";
@@ -83,8 +85,8 @@ function formatMilliCelsius(value, theme, minDigits = 1) {
 	return `${color}${text}${theme.getFgAnsi("dim")}`;
 }
 
-export function formatTemperatureStatus(sample, theme) {
-	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius, theme, 3)} · ` +
+export function formatTemperatureStatus(sample, theme, working = false) {
+	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius, theme, working ? 3 : 1)} · ` +
 		formatMilliCelsius(sample.edge_millicelsius, theme);
 	const parts = [temperatures];
 	if (Number.isSafeInteger(sample.fan_percent)) parts.push(`${sample.fan_percent}%`);
@@ -111,25 +113,52 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	let lastStatus = UNKNOWN_STATUS;
 	let lastEnsureAt = 0;
 	let activeContext;
+	let cacheStatusKey;
 	let lastResidency;
+	let lastGpuStatus;
 	let lastTemperatureRefreshAt;
+	let lastTemperatureSample;
+	let lastTemperatureWorking;
 	const cacheReuse = createCacheReuseStatus(pi, () => queueMicrotask(() => {
-		if (activeContext) refreshResidency();
+		if (cacheStatusKey) refreshResidency();
 	}));
 
-	function refreshResidency() {
-		const value = residency.readBreakdown(activeContext?.getContextUsage?.()?.tokens, Date.now(),
-			revision => cacheReuse.read(activeContext, revision), activeUi?.theme);
+	function setGpuStatus(value) {
+		if (value === lastGpuStatus) return;
+		lastGpuStatus = value;
+		pi.events?.emit?.(BACKEND_GPU_STATUS_EVENT, value);
+	}
+
+	function refreshResidency(suppressGpuStatus = false) {
+		const compactionProgress = getCompactionProgress(activeContext);
+		const compaction = compactionProgress?.getCacheProgress?.();
+		const idle = activeContext?.isIdle?.();
+		const working = idle === false || compactionProgress?.running === true;
+		const now = Date.now();
+		const gpuStatus = !suppressGpuStatus && idle === true && !working && pi.events?.emit
+			? residency.read?.(now)?.gpuBusy : undefined;
+		setGpuStatus(gpuStatus);
+		if (compaction) cacheReuse.reset();
+		const value = compaction ? formatCompactionCacheBreakdown(compaction, activeUi?.theme)
+			: residency.readBreakdown(activeContext?.getContextUsage?.()?.tokens, now,
+				(revision, supportsPreview) => cacheReuse.read(activeContext, revision, supportsPreview), activeUi?.theme, working);
 		if (activeUi && value !== lastResidency) {
-			activeUi.setStatus?.("qwen-cache-residency", value);
+			activeUi.setStatus?.(cacheStatusKey, value);
 			lastResidency = value;
 		}
+		return working;
 	}
 
 	function setStatus(value) {
 		if (!activeUi || value === lastStatus) return;
 		activeUi.setStatus?.(STATUS_KEY, value);
 		lastStatus = value;
+	}
+
+	function showTemperature(sample, working) {
+		lastTemperatureSample = sample;
+		lastTemperatureWorking = working;
+		setStatus(sample && formatTemperatureStatus(sample, activeUi?.theme, working));
 	}
 
 	function ensureMonitor(config, now, force = false) {
@@ -149,20 +178,23 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 
 	function refresh(config) {
 		const now = Date.now();
-		refreshResidency();
+		const working = cacheStatusKey ? refreshResidency() : activeContext?.isIdle?.() === false;
 		if (lastTemperatureRefreshAt !== undefined && now >= lastTemperatureRefreshAt &&
-			now - lastTemperatureRefreshAt < REFRESH_MS) return;
+			now - lastTemperatureRefreshAt < REFRESH_MS) {
+			if (working !== lastTemperatureWorking) showTemperature(lastTemperatureSample, working);
+			return;
+		}
 		lastTemperatureRefreshAt = now;
 		try {
 			utimesSync(markerPath, now / 1_000, now / 1_000);
 		}
 		catch {
-			setStatus(undefined);
+			showTemperature(undefined, working);
 			return;
 		}
 		try {
 			let sample;
-			const combined = residency.readCombinedSnapshot?.(now);
+			const combined = cacheStatusKey ? residency.readCombinedSnapshot?.(now) : undefined;
 			if (combined?.temperature !== null && combined?.temperature !== undefined) {
 				try {
 					sample = parseTemperatureSample(JSON.stringify(combined.temperature), now);
@@ -175,20 +207,24 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 				validateSampleFile(samplePath);
 				sample = parseTemperatureSample(readFileSync(samplePath, "utf8"), now);
 			}
-			setStatus(formatTemperatureStatus(sample, activeUi?.theme));
+			showTemperature(sample, working);
 		}
 		catch {
-			setStatus(undefined);
+			showTemperature(undefined, working);
 			ensureMonitor(config, now);
 		}
 	}
 
 	function stop() {
-		cacheReuse.reset();
-		residency.stop();
-		if (lastResidency !== undefined) activeUi?.setStatus?.("qwen-cache-residency", undefined);
-		lastResidency = undefined;
+		if (cacheStatusKey) {
+			setGpuStatus(undefined);
+			cacheReuse.reset();
+			residency.stop();
+			if (lastResidency !== undefined) activeUi?.setStatus?.(cacheStatusKey, undefined);
+			lastResidency = undefined;
+		}
 		activeContext = undefined;
+		cacheStatusKey = undefined;
 		if (timer !== undefined) {
 			clearInterval(timer);
 			timer = undefined;
@@ -209,12 +245,15 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		lastStatus = UNKNOWN_STATUS;
 		lastEnsureAt = 0;
 		lastTemperatureRefreshAt = undefined;
+		lastTemperatureSample = undefined;
+		lastTemperatureWorking = undefined;
 	}
 
 	function start(ctx) {
 		stop();
 		const config = configuration();
-		if (!config || ctx.mode !== "tui" || ctx.model?.provider !== TARGET_PROVIDER) return;
+		const provider = ctx.model?.provider;
+		if (!config || ctx.mode !== "tui" || !provider) return;
 		try {
 			validateDirectory(config.stateDirectory);
 			const clients = join(config.stateDirectory, "clients");
@@ -234,10 +273,13 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		}
 		activeUi = ctx.ui;
 		activeContext = ctx;
-		residency.start(ctx);
+		if (usesLegacyCacheResidency(ctx.model)) {
+			cacheStatusKey = provider === "qwen-r9700" ? "qwen-cache-residency" : `${provider}-cache-residency`;
+			residency.start(ctx);
+		}
 		ensureMonitor(config, Date.now(), true);
 		refresh(config);
-		timer = setInterval(() => refresh(config), RESIDENCY_REFRESH_MS);
+		timer = setInterval(() => refresh(config), FOOTER_REFRESH_MS);
 		timer.unref?.();
 	}
 
@@ -245,10 +287,16 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	pi.on("session_switch", (_event, ctx) => start(ctx));
 	for (const event of ["session_compact", "session_tree", "before_provider_request"]) {
 		pi.on(event, (_event, ctx) => {
+			const model = activeContext?.model;
+			if (!model || ctx.model?.provider !== model.provider || ctx.model?.id !== model.id) return;
 			activeContext = ctx;
+			if (!cacheStatusKey) return;
 			residency.bind(ctx);
-			refreshResidency();
+			refreshResidency(event === "before_provider_request");
 		});
+	}
+	for (const event of ["agent_start", "session_before_compact"]) {
+		pi.on(event, () => setGpuStatus(undefined));
 	}
 	pi.on("model_select", (_event, ctx) => start(ctx));
 	pi.on("session_shutdown", () => stop());

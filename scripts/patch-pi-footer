@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Apply and authenticate Pi's full, wrapping Radiance footer."""
-# ruff: noqa: E501 -- pinned JavaScript bytes must retain their exact line breaks.
+"""Apply and authenticate the patched Pi footer."""
+
 
 from __future__ import annotations
 
@@ -8,9 +8,27 @@ import argparse
 import hashlib
 import os
 import stat
+import sys
 import tempfile
 from contextlib import suppress
 from pathlib import Path
+
+# Direct execution puts the script directory on sys.path; runpy does not.
+if __name__ != "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import pi_radiance_footer_patch as radiance_footer
+finally:
+    if __name__ != "__main__":
+        sys.path.pop(0)
+
+LIVE_CONTEXT_OLD = radiance_footer.LIVE_CONTEXT_OLD
+LIVE_CONTEXT_NEW = radiance_footer.LIVE_CONTEXT_NEW
+PREFILL_CONTEXT_OLD = radiance_footer.PREFILL_CONTEXT_OLD
+PREFILL_CONTEXT_NEW = radiance_footer.PREFILL_CONTEXT_NEW
+TELEMETRY_SEPARATOR_REPLACEMENTS = radiance_footer.TELEMETRY_SEPARATOR_REPLACEMENTS
+SHARED_RADIANCE_FOOTER_REPLACEMENTS = radiance_footer.SHARED_RADIANCE_FOOTER_REPLACEMENTS
+SHARED_FOOTER_LAYOUT_REPLACEMENTS = radiance_footer.SHARED_FOOTER_LAYOUT_REPLACEMENTS
 
 
 class PatchError(RuntimeError):
@@ -36,7 +54,11 @@ COMPACTION_COUNT_SHA256 = "513dfdbf480de6e18fcb96c06a8812ea33f8721970e1490987cde
 USAGE_AND_REASONING_SEPARATOR_SHA256 = "4192fce9690550ad7c01adc0c0c333d5a446932f340b1b6cd0aa99e79de3724d"
 AUTO_INDICATOR_SHA256 = "9346972133ef2dc7ba102e24931b1e3817339879e54462c96b7fa80f6a398346"
 RADIANCE_ROWS_SHA256 = "dec2a94cdac03ca028a3816579c91bd9d99a9a2a29138cbcf118db701fbac689"
-PATCHED_SHA256 = "2b76f27c82e874bbc7327eb558bcdce45f960b2e9aac9ad9a0327e9fded3c11b"
+FLOWING_SHA256 = "2b76f27c82e874bbc7327eb558bcdce45f960b2e9aac9ad9a0327e9fded3c11b"
+MODEL_LABEL_SHA256 = "0aec4cc6a8482c421e8f69dbf07ea2cfb52de68c8ce93bf84fcd27f57a25cba7"
+RADIANCE_ONLY_SHA256 = "623c63d1112ff8876fecdceb7309a2e9bbf8bcd1e28ea043329a50ad66a79c93"
+SHARED_RADIANCE_SHA256 = "8520eab40251e5638d2d4991c1100379ca047ef1e6b874ee41e2c9b479f360c7"
+PATCHED_SHA256 = "54bbbeeb0328dd52bf62f15ccc58e47d5cc24f2c8598b7239f49be57efa147c9"
 PREVIOUS_PATCHED_SHA256 = "35ae96eed317a4245cccb6d33c14896c3b39cbca73bdf31c6f756b516264caf0"
 
 CONTEXT_OLD = b"""        const contextPercentDisplay = contextPercent === "?"
@@ -52,39 +74,6 @@ CONTEXT_NEW = b"""        // Show the full counter and limit with thousands sepa
         const percentDisplay = contextCount === "?" || contextLimit === "?" ? "?" : contextPercent;
         const contextPercentDisplay =
             `${contextCount} / ${contextLimit} (${percentDisplay}%)${autoIndicator}`;
-"""
-
-LIVE_CONTEXT_OLD = b"""        const contextUsage = this.session.getContextUsage();
-"""
-LIVE_CONTEXT_NEW = b"""        // Compaction has its own stream, outside the ordinary assistant message.
-        // Its measured request usage is display-only and scoped to this session.
-        const sessionKey = this.session.sessionManager.getSessionFile?.() ??
-            this.session.sessionManager.getSessionId?.();
-        const compaction = globalThis[Symbol.for("qwen.radiance.compaction.progress")]?.get(sessionKey);
-        const compactionTokens = compaction?.getContextTokens?.();
-        const modelContextWindow = state.model?.contextWindow;
-        const contextUsage = Number.isSafeInteger(compactionTokens) && compactionTokens >= 0 &&
-            Number.isSafeInteger(modelContextWindow) && modelContextWindow > 0
-            ? { tokens: compactionTokens, contextWindow: modelContextWindow,
-                percent: compactionTokens / modelContextWindow * 100 }
-            : this.session.getContextUsage();
-"""
-
-PREFILL_CONTEXT_OLD = LIVE_CONTEXT_NEW
-PREFILL_CONTEXT_NEW = b"""        // Measured live request usage is display-only and scoped to this session.
-        // A prompt's size is known before its KV state has finished prefilling.
-        const sessionKey = this.session.sessionManager.getSessionFile?.() ??
-            this.session.sessionManager.getSessionId?.();
-        const compaction = globalThis[Symbol.for("qwen.radiance.compaction.progress")]?.get(sessionKey);
-        const compactionTokens = compaction?.getContextTokens?.();
-        const requestContext = globalThis[Symbol.for("qwen.radiance.request.context")]?.get(sessionKey);
-        const liveTokens = compactionTokens ?? requestContext?.getContextTokens?.();
-        const modelContextWindow = state.model?.contextWindow;
-        const contextUsage = Number.isSafeInteger(liveTokens) && liveTokens >= 0 &&
-            Number.isSafeInteger(modelContextWindow) && modelContextWindow > 0
-            ? { tokens: liveTokens, contextWindow: modelContextWindow,
-                percent: liveTokens / modelContextWindow * 100 }
-            : this.session.getContextUsage();
 """
 
 SPACING_REPLACEMENTS = (
@@ -105,14 +94,7 @@ SPACING_REPLACEMENTS = (
 }
 """,
     ),
-    (
-        b'sanitizeStatusText(cacheResidencyStatus)',
-        b'sanitizeStatusText(cacheResidencyStatus, true)',
-    ),
-    (
-        b'sanitizeStatusText(gpuTemperatureStatus)',
-        b'sanitizeStatusText(gpuTemperatureStatus, true)',
-    ),
+    *radiance_footer.TELEMETRY_SPACING_REPLACEMENTS,
 )
 
 REPLACEMENTS = (
@@ -120,29 +102,7 @@ REPLACEMENTS = (
         b'import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";',
         b'import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";',
     ),
-    (
-        b"""        // Build stats line
-        const statsParts = [];
-""",
-        b"""        // Build stats line. The GPU monitor is an inline status: extensions
-        // publish it through the ordinary status API while the footer keeps it
-        // alongside the counters instead of allocating a permanent extra row.
-        const extensionStatuses = this.footerData.getExtensionStatuses();
-        const gpuTemperatureStatus = extensionStatuses.get("qwen-gpu-temperature");
-        const statsParts = [];
-""",
-    ),
-    (
-        b"""        statsParts.push(contextPercentStr);
-        if (areExperimentalFeaturesEnabled()) {
-""",
-        b"""        statsParts.push(contextPercentStr);
-        if (typeof gpuTemperatureStatus === "string" && gpuTemperatureStatus.trim().length > 0) {
-            statsParts.push(sanitizeStatusText(gpuTemperatureStatus));
-        }
-        if (areExperimentalFeaturesEnabled()) {
-""",
-    ),
+    *radiance_footer.INLINE_TEMPERATURE_REPLACEMENTS,
     (
         b"""        let statsLeft = statsParts.join(" ");
         // Add model name on the right side, plus thinking level if model supports it
@@ -253,10 +213,9 @@ REPLACEMENTS = (
         const pwdLine = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
         const lines = [pwdLine, ...statsLines];
         // Add ordinary extension statuses on a single line, sorted by key alphabetically.
-        // qwen-gpu-temperature was consumed inline above.
-        const sortedStatuses = Array.from(extensionStatuses.entries())
-            .filter(([key]) => key !== "qwen-gpu-temperature")
-            .sort(([a], [b]) => a.localeCompare(b))
+"""
+        + radiance_footer.HIDE_INLINE_TEMPERATURE
+        + b"""            .sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => sanitizeStatusText(text));
         if (sortedStatuses.length > 0) {
             const statusLine = sortedStatuses.join(" ");
@@ -277,37 +236,13 @@ USAGE_ORDER_REPLACEMENTS = (
             b"        // Colorize context percentage based on usage\n"
         ),
     ),
-    (
-        b"""        if (typeof gpuTemperatureStatus === "string" && gpuTemperatureStatus.trim().length > 0) {
-            statsParts.push(sanitizeStatusText(gpuTemperatureStatus));
-        }
-""",
-        b"""        if (typeof gpuTemperatureStatus === "string" && gpuTemperatureStatus.trim().length > 0) {
-            statsParts.push(sanitizeStatusText(gpuTemperatureStatus));
-        }
-        statsParts.push(...usageParts);
-""",
-    ),
+    radiance_footer.RESTORE_USAGE_AFTER_TEMPERATURE,
 )
 
 
 UNIFIED_REPLACEMENTS = (
     *USAGE_ORDER_REPLACEMENTS,
-    (
-        b'        const gpuTemperatureStatus = extensionStatuses.get("qwen-gpu-temperature");\n',
-        (
-            b'        const gpuTemperatureStatus = extensionStatuses.get("qwen-gpu-temperature");\n'
-            b'        const cacheResidencyStatus = extensionStatuses.get("qwen-cache-residency");\n'
-        ),
-    ),
-    (
-        b"        statsParts.push(contextPercentStr);\n",
-        b"""        statsParts.push(contextPercentStr);
-        if (typeof cacheResidencyStatus === "string" && cacheResidencyStatus.trim().length > 0) {
-            statsParts.push(sanitizeStatusText(cacheResidencyStatus));
-        }
-""",
-    ),
+    *radiance_footer.INLINE_CACHE_REPLACEMENTS,
     (
         REPLACEMENTS[-1][1],
         b"""        const styledStats = statsParts.map((part) => theme.fg("dim", part)).join(" ");
@@ -321,8 +256,9 @@ UNIFIED_REPLACEMENTS = (
             model = `(${state.model.provider}) ${model}`;
         }
         const statuses = Array.from(extensionStatuses.entries())
-            .filter(([key]) => key !== "qwen-gpu-temperature" && key !== "qwen-cache-residency")
-            .sort(([a], [b]) => a.localeCompare(b))
+"""
+        + radiance_footer.HIDE_INLINE_TELEMETRY
+        + b"""            .sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => theme.fg("dim", sanitizeStatusText(text)));
         // One continuous footer. Only terminal width creates a new physical row.
         const footer = [theme.fg("dim", sanitizeStatusText(pwd)), styledStats,
@@ -335,10 +271,7 @@ UNIFIED_REPLACEMENTS = (
 
 
 SEPARATOR_REPLACEMENTS = (
-    (
-        b"            statsParts.push(sanitizeStatusText(cacheResidencyStatus));\n",
-        b'            statsParts.push("\xc2\xb7", sanitizeStatusText(cacheResidencyStatus));\n',
-    ),
+    radiance_footer.CACHE_SEPARATOR_REPLACEMENT,
     (
         b"        statsParts.push(...usageParts);\n",
         b"""        if (usageParts.length > 0) {
@@ -350,29 +283,10 @@ SEPARATOR_REPLACEMENTS = (
 
 
 GROUP_SEPARATOR_REPLACEMENTS = (
-    (
-        b'            statsParts.push("\xc2\xb7", sanitizeStatusText(cacheResidencyStatus));\n',
-        b'            statsParts.push("\xe2\x80\xa2", sanitizeStatusText(cacheResidencyStatus));\n',
-    ),
-    (
-        b"            statsParts.push(sanitizeStatusText(gpuTemperatureStatus));\n",
-        b'            statsParts.push("\xe2\x80\xa2", sanitizeStatusText(gpuTemperatureStatus));\n',
-    ),
+    *radiance_footer.TELEMETRY_GROUP_SEPARATOR_REPLACEMENTS,
     (
         b'            statsParts.push("\xc2\xb7", ...usageParts);\n',
         b'            statsParts.push("\xe2\x80\xa2", ...usageParts);\n',
-    ),
-)
-
-
-TELEMETRY_SEPARATOR_REPLACEMENTS = (
-    (
-        b'            statsParts.push("\xe2\x80\xa2", sanitizeStatusText(cacheResidencyStatus, true));\n',
-        b'            statsParts.push("\xc2\xb7", sanitizeStatusText(cacheResidencyStatus, true));\n',
-    ),
-    (
-        b'            statsParts.push("\xe2\x80\xa2", sanitizeStatusText(gpuTemperatureStatus, true));\n',
-        b'            statsParts.push("\xc2\xb7", sanitizeStatusText(gpuTemperatureStatus, true));\n',
     ),
 )
 
@@ -512,27 +426,7 @@ AUTO_INDICATOR_REPLACEMENTS = (
 
 
 RADIANCE_ROW_REPLACEMENTS = (
-    (
-        b"""        if (typeof cacheResidencyStatus === \"string\" && cacheResidencyStatus.trim().length > 0) {
-            statsParts.push(\"\xc2\xb7\", sanitizeStatusText(cacheResidencyStatus, true));
-        }
-        if (typeof gpuTemperatureStatus === \"string\" && gpuTemperatureStatus.trim().length > 0) {
-            statsParts.push(\"\xc2\xb7\", sanitizeStatusText(gpuTemperatureStatus, true));
-        }
-""",
-        b"""        const radiance = state.model?.provider === \"qwen-r9700\";
-        const telemetryParts = [];
-        if (typeof cacheResidencyStatus === \"string\" && cacheResidencyStatus.trim().length > 0) {
-            telemetryParts.push(sanitizeStatusText(cacheResidencyStatus, true));
-        }
-        if (typeof gpuTemperatureStatus === \"string\" && gpuTemperatureStatus.trim().length > 0) {
-            telemetryParts.push(sanitizeStatusText(gpuTemperatureStatus, true));
-        }
-        if (!radiance) {
-            for (const status of telemetryParts) statsParts.push(\"\xc2\xb7\", status);
-        }
-""",
-    ),
+    radiance_footer.COLLECT_TELEMETRY_REPLACEMENT,
     (
         b"""        // One continuous footer. Only terminal width creates a new physical row.
         const modelStatus = sanitizeStatusText(model) + (thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : \"\");
@@ -545,12 +439,9 @@ RADIANCE_ROW_REPLACEMENTS = (
         const workspace = theme.fg(\"dim\", sanitizeStatusText(pwd));
         const modelParts = [theme.fg(\"dim\", modelStatus), ...statuses];
         const footerWidth = Math.max(1, width);
-        if (radiance) {
-            const telemetry = telemetryParts.map((part) => theme.fg(\"dim\", part)).join(\" \xc2\xb7 \");
-            const rows = [[workspace, styledStats].join(\" \xc2\xb7 \"), telemetry, modelParts.join(\" \xc2\xb7 \")];
-            return rows.flatMap((row) => wrapTextWithAnsi(row, footerWidth));
-        }
-        const footer = [workspace, styledStats, ...modelParts]
+"""
+        + radiance_footer.RADIANCE_TELEMETRY_ROWS
+        + b"""        const footer = [workspace, styledStats, ...modelParts]
             .filter((part) => part.length > 0).join(\" \xc2\xb7 \");
         return wrapTextWithAnsi(footer, footerWidth);
 """,
@@ -583,34 +474,33 @@ FLOWING_RADIANCE_REPLACEMENTS = (
         const workspace = theme.fg(\"dim\", sanitizeStatusText(pwd));
         const modelParts = [theme.fg(\"dim\", modelStatus), ...statuses];
         const footerWidth = Math.max(1, width);
-        if (radiance) {
-            const telemetry = telemetryParts.map((part) => theme.fg(\"dim\", part)).join(\" \xc2\xb7 \");
-            const rows = [[workspace, styledStats].join(\" \xc2\xb7 \"), telemetry, modelParts.join(\" \xc2\xb7 \")];
-            return rows.flatMap((row) => wrapTextWithAnsi(row, footerWidth));
-        }
-""",
+"""
+        + radiance_footer.RADIANCE_TELEMETRY_ROWS,
         b"""        const thinkingStatus = thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : \"\";
         const workspace = theme.fg(\"dim\", sanitizeStatusText(pwd));
         const footerWidth = Math.max(1, width);
-        if (radiance) {
-            const telemetry = telemetryParts.map((part) => theme.fg(\"dim\", part));
-            const prefix = [workspace, styledStats, ...telemetry]
-                .filter((part) => part.length > 0).join(\" \xc2\xb7 \") + \" \xc2\xb7\";
-            const beforeName = providerTag ? `${prefix} ${theme.fg(\"dim\", sanitizeStatusText(providerTag))}` : prefix;
-            const rows = wrapTextWithAnsi(beforeName, footerWidth);
-            const last = rows.pop();
-            const name = sanitizeStatusText(modelName);
-            const remaining = footerWidth - visibleWidth(last) - 1;
-            // The model can use the rest of the current row even when its whole name would fit on a new row.
-            const head = remaining > 0 && visibleWidth(name) > remaining ? sliceByColumn(name, 0, remaining, true) : \"\";
-            if (head) rows.push(`${last} ${theme.fg(\"dim\", head)}`);
-            const ending = [theme.fg(\"dim\", name.slice(head.length) + thinkingStatus), ...statuses].join(\" \xc2\xb7 \");
-            return rows.concat(wrapTextWithAnsi(head ? ending : `${last} ${ending}`, footerWidth));
-        }
-        const modelParts = [theme.fg(\"dim\", sanitizeStatusText(model) + thinkingStatus), ...statuses];
+"""
+        + radiance_footer.RADIANCE_FLOWING_ROWS
+        + b"""        const modelParts = [theme.fg(\"dim\", sanitizeStatusText(model) + thinkingStatus), ...statuses];
 """,
     ),
 )
+
+
+MODEL_LABEL_REPLACEMENTS = (
+    (
+        b'import { theme } from "../theme/theme.js";\n',
+        (b'import { getModelDisplayId } from "../model-search.js";\n'
+        b'import { theme } from "../theme/theme.js";\n'),
+    ),
+    (
+        b'        const modelName = state.model?.id || "no-model";\n',
+        b'        const modelName = getModelDisplayId(state.model) || "no-model";\n',
+    ),
+)
+
+CONTEXT_WARNING_OLD = b"        else if (contextPercentValue > 70) {\n"
+CONTEXT_WARNING_NEW = b"        else if (contextPercentValue > 75) {\n"
 
 
 def sha256(data: bytes) -> str:
@@ -627,12 +517,35 @@ def patched_bytes(data: bytes) -> bytes:
     digest = sha256(data)
     if digest == PATCHED_SHA256:
         return data
+    if digest == SHARED_RADIANCE_SHA256:
+        for old, new in SHARED_FOOTER_LAYOUT_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != PATCHED_SHA256:
+            raise PatchError("shared footer layout postimage hash differs from the pinned ABI")
+        return data
+    if digest == RADIANCE_ONLY_SHA256:
+        for old, new in SHARED_RADIANCE_FOOTER_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != SHARED_RADIANCE_SHA256:
+            raise PatchError("shared Radiance footer postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
+    if digest == MODEL_LABEL_SHA256:
+        data = replace_once(data, CONTEXT_WARNING_OLD, CONTEXT_WARNING_NEW)
+        if sha256(data) != RADIANCE_ONLY_SHA256:
+            raise PatchError("context warning footer postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
+    if digest == FLOWING_SHA256:
+        for old, new in MODEL_LABEL_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != MODEL_LABEL_SHA256:
+            raise PatchError("Radiance model label postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
     if digest == RADIANCE_ROWS_SHA256:
         for old, new in FLOWING_RADIANCE_REPLACEMENTS:
             data = replace_once(data, old, new)
-        if sha256(data) != PATCHED_SHA256:
+        if sha256(data) != FLOWING_SHA256:
             raise PatchError("flowing Radiance footer postimage hash differs from the pinned ABI")
-        return data
+        return patched_bytes(data)
     if digest == AUTO_INDICATOR_SHA256:
         for old, new in RADIANCE_ROW_REPLACEMENTS:
             data = replace_once(data, old, new)

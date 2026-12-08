@@ -22,17 +22,23 @@ function foregroundAt(text, offset, stripTerminalSequences) {
   return foreground;
 }
 
-test("installed Radiance footer flows from workspace through telemetry to model", {
+test("installed footer uses the same layout and provider-scoped cache readings for every model", {
   skip: !existsSync(join(root, "pi-coding-agent/dist/modes/interactive/components/footer.js")),
-}, async () => {
+}, async (t) => {
   const mod = path => import(pathToFileURL(join(root, path)));
   const { FooterComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/footer.js");
   const { initTheme, theme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
   const { stripTerminalSequences, visibleWidth } = await mod("pi-tui/dist/index.js");
   initTheme("dark", false);
+  const temperature = "40°C · 38°C · 25% · 28.5 / 31.9 GiB";
+  const qwen38Cache = "VRAM 60,000 · RAM 0 · Disk 58,000 · Cold 160";
+  const qwen4Cache = "VRAM ? · RAM 1,000 · Disk 800 · Cold 248";
+  const futureCache = "VRAM 700 · RAM 200 · Disk 300 · Cold 400";
   const statuses = new Map([
-    ["qwen-gpu-temperature", "40°C · 38°C · 25% · 28.5 / 31.9 GiB"],
-    ["qwen-cache-residency", "VRAM 60,000 · RAM 0 · Disk 58,000 · Cold 160"],
+    ["qwen-gpu-temperature", temperature],
+    ["qwen-cache-residency", qwen38Cache],
+    ["qwen4-cache-residency", qwen4Cache],
+    ["future-cache-residency", futureCache],
     ["other", "another extension status"],
   ]);
   const session = {
@@ -50,61 +56,81 @@ test("installed Radiance footer flows from workspace through telemetry to model"
   footer.setAutoCompactEnabled(true);
   const workspace = "/synthetic/project (main) • Synthetic session · 66,160 / 253,792 (26.1%) auto (0)";
   const usage = "c109M u4.8M o845k";
-  const telemetry = "VRAM 60,000 · RAM 0 · Disk 58,000 · Cold 160 · 40°C · 38°C · 25% · 28.5 / 31.9 GiB";
-  const modelName = session.state.model.id;
-  const model = "(qwen-r9700) " + modelName;
-  const expected = [workspace, usage, telemetry, model, "xhigh", "another extension status"].join(" · ");
-  const rendered = footer.render(1000);
-  assert.deepEqual(rendered.map(stripTerminalSequences), [expected]);
-  const separatorForeground = (text) => {
-    const start = expected.indexOf(text);
-    assert.notEqual(start, -1, `footer contains ${text}`);
-    return foregroundAt(rendered[0], start + text.indexOf("·"), stripTerminalSequences);
-  };
-  const normalForeground = separatorForeground("Synthetic session · 66,160");
-  assert.equal(normalForeground, "", "workspace separator uses the default foreground");
-  for (const text of ["auto (0) · c109M", "o845k · VRAM", "Cold 160 · 40°C",
-    "31.9 GiB · (qwen-r9700)", "xhigh · another extension status"]) {
-    assert.equal(separatorForeground(text), normalForeground, `${text} uses the workspace separator foreground`);
+  const qwen38Name = session.state.model.id;
+  for (const [provider, modelName, cache] of [
+    ["qwen-r9700", qwen38Name, qwen38Cache],
+    ["qwen4-r9700", "qwen4-35b-a3b-uncensored", qwen4Cache],
+    ["future", "new-provider-model-with-a-long-name", futureCache],
+  ]) {
+    await t.test(provider, () => {
+      session.state.model.provider = provider;
+      session.state.model.id = modelName;
+      const expected = [workspace, usage, cache, temperature, modelName, "xhigh", "another extension status"].join(" · ");
+      const rendered = footer.render(1000);
+      assert.deepEqual(rendered.map(stripTerminalSequences), [expected]);
+      const separatorForeground = (text) => {
+        const start = expected.indexOf(text);
+        assert.notEqual(start, -1, `footer contains ${text}`);
+        return foregroundAt(rendered[0], start + text.indexOf("·"), stripTerminalSequences);
+      };
+      const normalForeground = separatorForeground("Synthetic session · 66,160");
+      assert.equal(normalForeground, "", "workspace separator uses the default foreground");
+      const [vram, , , cold] = cache.split(" · ");
+      for (const text of ["auto (0) · c109M", "o845k · VRAM", `${cold} · 40°C`,
+        `31.9 GiB · ${modelName}`, "xhigh · another extension status"]) {
+        assert.equal(separatorForeground(text), normalForeground, `${text} uses the workspace separator foreground`);
+      }
+      const dimForeground = foregroundAt(theme.fg("dim", "·"), 0, stripTerminalSequences);
+      for (const text of [`${vram} · RAM`, "40°C · 38°C", `${modelName} · xhigh`]) {
+        assert.equal(separatorForeground(text), dimForeground, `${text} stays dim`);
+      }
+      for (const width of [40, 80, 110, 180]) {
+        const lines = footer.render(width);
+        assert.ok(lines.every(line => visibleWidth(line) <= width));
+        const joined = lines.map(stripTerminalSequences).reduce((text, row) => {
+          // A word separator may be represented by the line break itself.
+          const space = expected[text.length] === " " && !row.startsWith(" ") ? " " : "";
+          return text + space + row;
+        }, "");
+        assert.equal(joined, expected, `text and spacing survive wrapping at width ${width}`);
+      }
+      const modelStart = expected.indexOf(modelName);
+      const splitAt = modelStart + 7;
+      const splitWidth = visibleWidth(expected.slice(0, splitAt));
+      assert.ok(visibleWidth(modelName) < splitWidth, "the entire model name could fit on the next row");
+      const splitModel = footer.render(splitWidth);
+      assert.equal(visibleWidth(splitModel[0]), splitWidth, "the model uses the space available on the first row");
+      assert.deepEqual(splitModel.map(stripTerminalSequences), [expected.slice(0, splitAt), expected.slice(splitAt)],
+        "breaking inside the model preserves its exact name and the surrounding spacing");
+      assert.equal(foregroundAt(splitModel[1], 0, stripTerminalSequences), dimForeground);
+    });
   }
-  const dimForeground = foregroundAt(theme.fg("dim", "·"), 0, stripTerminalSequences);
-  for (const text of ["60,000 · RAM", "40°C · 38°C", "radiance-model-with-a-long-name · xhigh"]) {
-    assert.equal(separatorForeground(text), dimForeground, `${text} stays dim`);
-  }
-  for (const width of [40, 80, 110, 180]) {
-    const lines = footer.render(width);
-    assert.ok(lines.every(line => visibleWidth(line) <= width));
-    const joined = lines.map(stripTerminalSequences).reduce((text, row) => {
-      // A word separator may be represented by the line break itself.
-      const space = expected[text.length] === " " && !row.startsWith(" ") ? " " : "";
-      return text + space + row;
-    }, "");
-    assert.equal(joined, expected, `text and spacing survive wrapping at width ${width}`);
-  }
-  const modelStart = expected.indexOf(modelName);
-  const splitAt = modelStart + 7;
-  const splitWidth = visibleWidth(expected.slice(0, splitAt));
-  assert.ok(visibleWidth(modelName) < splitWidth, "the entire model name could fit on the next row");
-  const splitModel = footer.render(splitWidth);
-  assert.equal(visibleWidth(splitModel[0]), splitWidth, "the model uses the space available on the first row");
-  assert.deepEqual(splitModel.map(stripTerminalSequences), [expected.slice(0, splitAt), expected.slice(splitAt)],
-    "breaking inside the model preserves its exact name and the surrounding spacing");
-  assert.equal(foregroundAt(splitModel[1], 0, stripTerminalSequences), dimForeground);
 
+  session.state.model.provider = "qwen-r9700";
+  session.state.model.id = qwen38Name;
   session.state.thinkingLevel = "off";
   assert.match(stripTerminalSequences(footer.render(1000)[0]), /radiance-model-with-a-long-name · thinking off/);
   statuses.delete("qwen-gpu-temperature");
   statuses.delete("qwen-cache-residency");
+  statuses.delete("qwen4-cache-residency");
   assert.deepEqual(footer.render(1000).map(stripTerminalSequences),
-    [[workspace, usage, model, "thinking off", "another extension status"].join(" · ")]);
+    [[workspace, usage, qwen38Name, "thinking off", "another extension status"].join(" · ")]);
   session.state.model.reasoning = false;
   session.sessionManager.getEntries = () => [];
   assert.deepEqual(footer.render(1000).map(stripTerminalSequences),
-    [[workspace, model, "another extension status"].join(" · ")]);
+    [[workspace, qwen38Name, "another extension status"].join(" · ")]);
   session.state.model.provider = "openai";
   assert.deepEqual(footer.render(1000).map(stripTerminalSequences), [
-    "/synthetic/project (main) • Synthetic session · 66,160 / 253,792 (26.1%) auto (0) · (openai) radiance-model-with-a-long-name · another extension status",
+    "/synthetic/project (main) • Synthetic session · 66,160 / 253,792 (26.1%) auto (0) · radiance-model-with-a-long-name · another extension status",
   ]);
+  const originalModelId = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
+  session.state.model.id = originalModelId;
+  assert.match(stripTerminalSequences(footer.render(1000)[0]), new RegExp(originalModelId));
+  session.state.model.provider = "qwen-r9700";
+  const renamed = stripTerminalSequences(footer.render(1000)[0]);
+  assert.ok(renamed.includes(" · qwen3.8-27b-uncensored-mxfp4 ·"));
+  assert.ok(!renamed.includes("public-snapshot-candidate"));
+  assert.equal(session.state.model.id, originalModelId);
 });
 
 async function compactionFooterFixture(t, { inMemory = false, postCompaction = false } = {}) {
@@ -149,7 +175,7 @@ async function compactionFooterFixture(t, { inMemory = false, postCompaction = f
 
 const installedFooterAvailable = existsSync(join(root, "pi-coding-agent/dist/modes/interactive/components/footer.js"));
 
-test("installed footer preserves Cold and junction padding through wrapping", {
+test("installed footer preserves working Cold and junction padding through wrapping", {
   skip: !installedFooterAvailable,
 }, async () => {
   const mod = path => import(pathToFileURL(join(root, path)));
@@ -188,11 +214,11 @@ test("installed footer preserves Cold and junction padding through wrapping", {
       for (const fan_percent of [9, 74, 100]) {
         for (const usedGiB of [9.9, 10, 31.8]) {
           const label = `Cold ${cold}, ${junction_millicelsius / 1000}°C, fan ${fan_percent}%, ${usedGiB} GiB`;
-          const cacheStatus = formatCacheBreakdown({ gpu: 60_000, ram: 0, diskSaved: 58_000, cold });
+          const cacheStatus = formatCacheBreakdown({ gpu: 60_000, ram: 0, diskSaved: 58_000, cold }, undefined, undefined, undefined, true);
           const temperatureStatus = formatTemperatureStatus({ junction_millicelsius,
             edge_millicelsius: 60_000, fan_percent,
             vram_used_bytes: Math.round(usedGiB * 1024 ** 3), vram_total_bytes: 32 * 1024 ** 3,
-          });
+          }, undefined, true);
           statuses.set("qwen-cache-residency", cacheStatus);
           statuses.set("qwen-gpu-temperature", temperatureStatus);
           const wideLines = footer.render(1000).map(stripTerminalSequences);
@@ -218,11 +244,13 @@ test("installed footer preserves Cold and junction padding through wrapping", {
       }
     }
   }
-  const example = formatTemperatureStatus({ junction_millicelsius: 91_000,
+  const temperature = { junction_millicelsius: 91_000,
     edge_millicelsius: 8_000, fan_percent: 29,
-    vram_used_bytes: Math.round(31.8 * 1024 ** 3), vram_total_bytes: Math.round(31.9 * 1024 ** 3) });
+    vram_used_bytes: Math.round(31.8 * 1024 ** 3), vram_total_bytes: Math.round(31.9 * 1024 ** 3) };
+  const cache = { gpu: 60_000, ram: 0, diskSaved: 58_000, cold: 68 };
+  const example = formatTemperatureStatus(temperature, undefined, true);
   assert.equal(example, "\u00a091°C · 8°C · 29% · 31.8 / 31.9 GiB");
-  statuses.set("qwen-cache-residency", formatCacheBreakdown({ gpu: 60_000, ram: 0, diskSaved: 58_000, cold: 68 }));
+  statuses.set("qwen-cache-residency", formatCacheBreakdown(cache, undefined, undefined, undefined, true));
   statuses.set("qwen-gpu-temperature", example);
   const exampleLine = footer.render(1000).map(stripTerminalSequences).join("");
   assert.ok(exampleLine.includes(`Cold \u00a0\u00a0\u00a068 · ${example}`), "Cold and junction are padded, and edge stays compact");
@@ -231,6 +259,12 @@ test("installed footer preserves Cold and junction padding through wrapping", {
     assert.ok(lines.every(line => visibleWidth(line) <= width));
     assert.equal(lines.map(stripTerminalSequences).join("").replace(/ /g, ""), exampleLine.replace(/ /g, ""));
   }
+
+  statuses.set("qwen-cache-residency", formatCacheBreakdown(cache));
+  statuses.set("qwen-gpu-temperature", formatTemperatureStatus(temperature));
+  const idleLine = footer.render(1000).map(stripTerminalSequences).join("");
+  assert.ok(idleLine.includes("Cold 68 · 91°C · 8°C · 29% · 31.8 / 31.9 GiB"));
+  assert.doesNotMatch(idleLine, /\u00a0/, "the entire idle footer stays compact");
 
   const dim = theme.getFgAnsi("dim").slice(2, -1);
   for (const [junction_millicelsius, label, color] of [
@@ -254,15 +288,31 @@ test("installed footer preserves Cold and junction padding through wrapping", {
     }
   }
 
-  for (const [color, checked, padding, cold] of [
-    ["error", { state: "cold", totalTokens: 8, matchedTokens: 0 }, "\u00a0\u00a0\u00a0\u00a0", "8"],
-    ["error", { state: "cold", totalTokens: 42_100, matchedTokens: 0 }, "", "42,000"],
-    ["warning", { state: "matched", totalTokens: 42_100, matchedTokens: 29_999 }, "", "12,001"],
+  for (const [preview, yellowTier, suffix] of [
+    [{ state: "checking" }, "Disk", " · Cold …"],
+    [{ state: "matched", totalTokens: 42_100, matchedTokens: 41_000, diskRestorePending: true }, "VRAM", " · Cold 1,000"],
+  ]) {
+    statuses.set("qwen-cache-residency", formatCacheBreakdown({ gpu: 0, ram: 0, diskSaved: 41_000 }, preview, 42_000, theme));
+    const [line] = footer.render(1000);
+    const plain = stripTerminalSequences(line);
+    assert.ok(plain.includes(`VRAM 0 · RAM 0 · Disk 41,000${suffix} · `));
+    for (const tier of ["VRAM", "RAM", "Disk"]) {
+      const start = plain.search(new RegExp(`\\b${tier} `));
+      assert.equal(foregroundAt(line, start, stripTerminalSequences), dim, tier);
+      assert.equal(foregroundAt(line, start + tier.length + 1, stripTerminalSequences),
+        tier === yellowTier ? theme.getFgAnsi("warning").slice(2, -1) : dim, `${tier} count`);
+    }
+  }
+
+  for (const [color, checked, cold] of [
+    ["error", { state: "cold", totalTokens: 8, matchedTokens: 0 }, "8"],
+    ["error", { state: "cold", totalTokens: 42_100, matchedTokens: 0 }, "42,000"],
+    ["warning", { state: "matched", totalTokens: 42_100, matchedTokens: 29_999 }, "12,001"],
   ]) {
     statuses.set("qwen-cache-residency", formatCacheBreakdown({ gpu: 0, ram: 0, diskSaved: 41_000 },
       checked, 42_000, theme));
     const [line] = footer.render(1000);
-    assert.ok(line.includes(`Cold ${padding}${theme.fg(color, cold)}`), `only the Cold count receives ${color}`);
+    assert.ok(line.includes(`Cold ${theme.fg(color, cold)}`), `only the compact Cold count receives ${color}`);
     const wrapped = footer.render(76);
     assert.ok(wrapped.every(row => visibleWidth(row) <= 76), "the colored count fits after wrapping");
     assert.equal(wrapped.map(stripTerminalSequences).join("").replace(/ /g, ""),
@@ -400,15 +450,15 @@ test("the auto indicator uses the saved session-wide compaction count", { skip: 
   assert.doesNotMatch(rendered(), /\bauto\b/);
 });
 
-test("the auto compaction count stays dim at warning and error context levels", { skip: !installedFooterAvailable }, async (t) => {
+test("context turns yellow above 75% and red above 90%, and the auto compaction count stays dim", { skip: !installedFooterAvailable }, async (t) => {
   const { entries, contextUsage, footer, theme, stripTerminalSequences } = await compactionFooterFixture(t);
   entries.push({ type: "compaction", id: "saved-compaction" });
-  for (const [percent, color] of [[71.3, "warning"], [96.5, "error"]]) {
+  for (const [percent, color] of [[71.3, "dim"], [75, "dim"], [75.1, "warning"], [90, "warning"], [90.1, "error"]]) {
     contextUsage.percent = percent;
     contextUsage.tokens = Math.round(contextUsage.contextWindow * percent / 100);
     const [line] = footer.render(1000);
     const plain = stripTerminalSequences(line);
-    const context = `${contextUsage.tokens.toLocaleString("en-GB")} / 253,792 (${percent}%)`;
+    const context = `${contextUsage.tokens.toLocaleString("en-GB")} / 253,792 (${percent.toFixed(1)}%)`;
     assert.ok(plain.includes(`${context} auto (1)`));
     const foreground = (text) => foregroundAt(line, plain.indexOf(text), stripTerminalSequences);
     assert.equal(foreground(context), foregroundAt(theme.fg(color, context), 0, stripTerminalSequences));

@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { piBackendFor } from "./pi-backends.mjs";
 import { SchedulerTelemetry } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const SCHEMA = "urn:qwen-r9700:cache-residency:v2";
@@ -69,20 +70,21 @@ export function cacheBreakdown(sample, chat, contextTokens) {
   return { gpu, ram, disk, cold, diskSaved };
 }
 
-export function formatCacheBreakdown(value, preview, contextTokens, theme) {
-  const number = value => count(value) ? value.toLocaleString("en-GB") : "?";
-  // Nonbreaking padding survives Pi's status sanitization and stays attached to
-  // the count when the footer wraps. Reserve the common live 0–999 range.
-  const coldCount = (tokens, fullyCold) => {
-    const text = number(tokens);
-    const padding = "\u00a0".repeat(Math.max(0, 5 - text.length));
+export function formatCacheBreakdown(value, preview, contextTokens, theme, working = false) {
+  const number = (value, placeholder = "?") => count(value) ? value.toLocaleString("en-GB") : placeholder;
+  // While working, keep room for 9,999 with its comma. Nonbreaking padding
+  // survives status sanitization and stays attached to the count on wrapping.
+  const coldCount = (tokens, fullyCold, placeholder) => {
+    const text = number(tokens, placeholder);
+    const padding = working ? "\u00a0".repeat(Math.max(0, 5 - text.length)) : "";
     const color = fullyCold && tokens > 0 ? "error" : tokens > 10_000 ? "warning" : undefined;
     return padding + (color ? theme?.fg(color, text) ?? text : text);
   };
   const fullMiss = tokens => `VRAM 0 · RAM 0 · Disk 0 · Cold ${coldCount(tokens, true)}`;
-  const tiers = `VRAM ${number(value?.gpu)} · RAM ${number(value?.ram)} · Disk ${number(value?.diskSaved)}`;
-  if (preview?.state === "checking") return `${tiers} · Checking reuse`;
-  if (preview?.state === "unchecked") return `${tiers} · Reuse unchecked`;
+  const vram = number(value?.gpu);
+  const disk = number(value?.diskSaved);
+  const storageLabel = ` · RAM ${number(value?.ram)} · Disk `;
+  const tiers = `VRAM ${vram}${storageLabel}${disk}`;
   if (preview?.state === "matched" || preview?.state === "cold") {
     // Prefer the current context count over counting the probe's suffix.
     const total = count(contextTokens) && contextTokens > 0
@@ -90,11 +92,22 @@ export function formatCacheBreakdown(value, preview, contextTokens, theme) {
     if (preview.state === "cold") {
       return fullMiss(total);
     }
-    const cold = Math.max(0, total - preview.matchedTokens);
-    const pending = preview.diskRestorePending ? " · disk restore pending" : "";
-    // The count's foreground reset precedes the still-dim restore notice.
-    const diskStatus = pending && (theme?.fg("dim", pending) ?? pending);
-    return `${tiers} · Cold ${coldCount(cold)}${diskStatus}`;
+    const cold = ` · Cold ${coldCount(Math.max(0, total - preview.matchedTokens))}`;
+    if (preview.diskRestorePending) {
+      const remainder = storageLabel + disk + cold;
+      return `VRAM ${theme?.fg("warning", vram) ?? vram}${theme?.fg("dim", remainder) ?? remainder}`;
+    }
+    return tiers + cold;
+  }
+  if (preview?.state === "unavailable") {
+    return `${tiers} · Cold ${coldCount(undefined)}`;
+  }
+  if (preview) {
+    // Connection, scheduler and preview updates can arrive separately. Keep one
+    // pending display until the saved prefix has an exact reuse result.
+    const pendingDisk = value?.diskSaved > 0 ? theme?.fg("warning", disk) ?? disk : disk;
+    const pendingCold = ` · Cold ${coldCount(undefined, false, "…")}`;
+    return `VRAM ${vram}${storageLabel}${pendingDisk}${theme?.fg("dim", pendingCold) ?? pendingCold}`;
   }
   if (value?.cold > 0 && value.gpu === 0 && value.ram === 0 && value.disk === 0) {
     return fullMiss(value.cold);
@@ -102,21 +115,34 @@ export function formatCacheBreakdown(value, preview, contextTokens, theme) {
   return `${tiers} · Cold ${coldCount(value?.cold)}`;
 }
 
+export function formatCompactionCacheBreakdown(progress, theme) {
+  const { phase, inputTokens, computedTokens, cachedTokens, resident } = progress ?? {};
+  const computed = count(inputTokens) && count(computedTokens) && computedTokens <= inputTokens
+    ? computedTokens : undefined;
+  const cached = count(inputTokens) && count(cachedTokens) && cachedTokens <= inputTokens ? cachedTokens : undefined;
+  // Admission can report zero computed before cache lookup has confirmed a hit or miss.
+  const cold = phase === "generate" && computed === inputTokens && computed !== undefined ? 0
+    : computed !== undefined && cached !== undefined ? inputTokens - Math.max(computed, cached) : undefined;
+  const gpu = resident === "gpu" ? computed : resident === "ram" || computed === 0 ? 0 : undefined;
+  const ram = resident === "ram" ? computed : resident === "gpu" || computed === 0 ? 0 : undefined;
+  // The saved transcript's disk count may cover a different prompt. Only a
+  // confirmed cache miss establishes that none of this request was reused.
+  const disk = cached === 0 ? 0 : undefined;
+  return formatCacheBreakdown({ gpu, ram, disk, diskSaved: disk, cold }, undefined, undefined, theme, true);
+}
+
+export function usesLegacyCacheResidency(model) {
+  const backend = piBackendFor(model);
+  return backend?.telemetry === "radiance-phase-feed" && backend.cachePreview === "legacy-chat-cache";
+}
+
 export class CacheResidencyTelemetry extends SchedulerTelemetry {
-  start(ctx) {
-    if (ctx.model?.id !== "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate") {
-      this.stop();
-      return;
-    }
-    super.start(ctx);
+  constructor() {
+    super({ includeDetailedPhases: false });
   }
 
-  bind(ctx) {
-    if (ctx.model?.id !== "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate") {
-      this.stop();
-      return;
-    }
-    super.bind(ctx);
+  supportsModel(model) {
+    return usesLegacyCacheResidency(model);
   }
 
 	readSample(now = Date.now()) {
@@ -150,13 +176,13 @@ export class CacheResidencyTelemetry extends SchedulerTelemetry {
     return undefined;
   }
 
-  readBreakdown(contextTokens, now = Date.now(), preview, theme) {
+  readBreakdown(contextTokens, now = Date.now(), preview, theme, working = false) {
     if (!this.config || !this.chat) {
       preview?.(undefined);
       return undefined;
     }
     const sample = this.readSample(now);
     return formatCacheBreakdown(sample && cacheBreakdown(sample, this.chat, contextTokens),
-      preview?.(cacheReuseRevision(sample, this.chat)), contextTokens, theme);
+      preview?.(cacheReuseRevision(sample, this.chat), sample?.schema === PREVIEW_SCHEMA), contextTokens, theme, working);
   }
 }
