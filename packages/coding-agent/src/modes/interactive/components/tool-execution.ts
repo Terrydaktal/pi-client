@@ -16,6 +16,7 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 import type { ToolBatchTimings, ToolPrefillCard } from "../../../core/session-manager.ts";
 import type { ToolName } from "../../../core/tools/index.ts";
 import {
+	formatToolDuration,
 	getTextOutput as getRenderedTextOutput,
 	renderToolPath,
 	replaceTabs,
@@ -56,32 +57,39 @@ export interface ToolExecutionOptions {
 	outputPad?: number;
 }
 
-let previousToolSuccessBg: string | undefined;
 function formatToolElapsed(elapsedMs: number): string {
 	return elapsedMs < 1000 ? `${Math.round(elapsedMs)}ms` : `${(elapsedMs / 1000).toFixed(1)}s`;
 }
-let toolResultColor: string | undefined;
-function toolResultBackground(text: string): string {
-	const source = theme.getBgAnsi("toolSuccessBg");
-	if (source !== previousToolSuccessBg) {
-		previousToolSuccessBg = source;
-		toolResultColor = source;
-		const rgb = /^\x1b\[48;2;(\d+);(\d+);(\d+)m$/.exec(source);
-		if (rgb) {
-			const [r, g, b] = rgb.slice(1).map(Number);
-			const target = 0.2126 * r + 0.7152 * g + 0.0722 * b >= 128 ? 255 : 0;
-			const tint = (channel: number) => Math.round(channel + (target - channel) * 0.14);
-			toolResultColor = `\x1b[48;2;${tint(r)};${tint(g)};${tint(b)}m`;
-		} else {
-			const indexed = /^\x1b\[48;5;(\d+)m$/.exec(source);
-			const index = indexed ? Number(indexed[1]) : 0;
-			if (index > 232 && index < 255) {
-				toolResultColor = `\x1b[48;5;${index < 244 ? index - 1 : index + 1}m`;
+
+function shadeToolResultBackground(color: "toolSuccessBg" | "toolErrorBg"): (text: string) => string {
+	let previous: string | undefined;
+	let shaded = "";
+	return (text) => {
+		const source = theme.getBgAnsi(color);
+		if (source !== previous) {
+			previous = source;
+			shaded = source;
+			const rgb = /^\x1b\[48;2;(\d+);(\d+);(\d+)m$/.exec(source);
+			if (rgb) {
+				const [r, g, b] = rgb.slice(1).map(Number);
+				const target = 0.2126 * r + 0.7152 * g + 0.0722 * b >= 128 ? 255 : 0;
+				const tint = (channel: number) => Math.round(channel + (target - channel) * 0.14);
+				shaded = `\x1b[48;2;${tint(r)};${tint(g)};${tint(b)}m`;
+			} else {
+				const indexed = /^\x1b\[48;5;(\d+)m$/.exec(source);
+				const index = indexed ? Number(indexed[1]) : 0;
+				if (index > 232 && index < 255) {
+					shaded = `\x1b[48;5;${index < 244 ? index - 1 : index + 1}m`;
+				}
 			}
 		}
-	}
-	return `${toolResultColor}${text}\x1b[49m`;
+		return `${shaded}${text}\x1b[49m`;
+	};
 }
+
+const successfulToolResultBackground = shadeToolResultBackground("toolSuccessBg");
+const failedToolResultBackground = shadeToolResultBackground("toolErrorBg");
+
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
 	private resultBox: Box;
@@ -492,7 +500,7 @@ export class ToolExecutionComponent extends Container {
 					? undefined
 					: performance.now() - this.executionStartedAt;
 		if (!isPartial && elapsedMs !== undefined && this.completionDuration === undefined) {
-			this.completionDuration = formatToolElapsed(elapsedMs);
+			this.completionDuration = elapsedMs < 1000 ? formatToolElapsed(elapsedMs) : formatToolDuration(elapsedMs);
 			this.completionTiming =
 				this.prefilledTokens === undefined
 					? `Tool Result ${this.completionDuration}`
@@ -588,10 +596,15 @@ export class ToolExecutionComponent extends Container {
 		const label = breakdown || prefill ? `Tool Batch${batchDuration}${breakdown}${prefill}` : undefined;
 		if (this.batchPrefillLabel === label) return false;
 		this.batchPrefillLabel = label;
-		this.batchPrefillText.setText(label ? theme.fg("muted", label) : "");
+		this.updateBatchPrefillText();
 		this.completedRows = undefined;
 		this.ui.requestRender();
 		return true;
+	}
+	private updateBatchPrefillText(): void {
+		const label = this.batchPrefillLabel;
+		const gap = this.completionTiming ? "\n" : "";
+		this.batchPrefillText.setText(label ? gap + theme.fg("muted", label) : "");
 	}
 	private prefilledCompletionTiming(): string {
 		const total = (this.prefilledTokens ?? 0) + (this.sharedPrefilledTokens ?? 0);
@@ -696,9 +709,10 @@ export class ToolExecutionComponent extends Container {
 	private updateDisplay(): void {
 		this.argsPending = false;
 		this.completedRows = undefined;
+		const failed = this.result?.isError;
 		const bgFn = this.isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)
-			: this.result?.isError
+			: failed
 				? (text: string) => theme.bg("toolErrorBg", text)
 				: (text: string) => theme.bg("toolSuccessBg", text);
 
@@ -709,7 +723,9 @@ export class ToolExecutionComponent extends Container {
 		const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
 		resultContainer.clear();
 		callContainer.setBgFn(bgFn);
-		this.resultBox.setBgFn(!this.isPartial && !this.result?.isError ? toolResultBackground : bgFn);
+		this.resultBox.setBgFn(
+			this.isPartial ? bgFn : failed ? failedToolResultBackground : successfulToolResultBackground,
+		);
 		const call = this.renderToolCall();
 		const timing = this.callTiming ? `\n${theme.fg("muted", this.callTiming)}` : undefined;
 		if (callContainer.children[0] !== call || this.callTimingText !== timing) {
@@ -748,7 +764,7 @@ export class ToolExecutionComponent extends Container {
 				new Text(`\n${theme.fg("muted", this.completionTiming)}`, selfRenderedEdit ? 1 : 0, 0),
 			);
 		}
-		if (this.batchPrefillLabel) this.batchPrefillText.setText(theme.fg("muted", this.batchPrefillLabel));
+		this.updateBatchPrefillText();
 		if (!selfRendered) resultContainer.addChild(this.batchPrefillText);
 
 		const previousImages = this.imageComponents;

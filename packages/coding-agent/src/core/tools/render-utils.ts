@@ -139,12 +139,13 @@ export function startToolTimer(context: ToolRenderContext<ToolTimerState>): void
 }
 
 /**
- * The row's timing line, from `renderResult`: `Elapsed 4.2s` while the result is partial, redrawn
- * every second, and `Took 4.2s` once it is final. Undefined when the row has no start time and no
- * recorded duration.
+ * Show `Elapsed 4.2s` during execution and redraw it every second. For a final result, the card
+ * displays its own timing line when available. Otherwise use `Took 4.2s` when there is a duration.
  */
 export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPartial: boolean): string | undefined {
 	const state = context.state;
+	// Some cards render their own call header and only invoke the result renderer.
+	if (isPartial) startToolTimer(context);
 	if (state.startedAt !== undefined && isPartial && !state.interval) {
 		state.interval = setInterval(() => context.invalidate(), 1000);
 	}
@@ -155,6 +156,7 @@ export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPart
 			state.interval = undefined;
 		}
 	}
+	if (!isPartial && context.completionTiming) return undefined;
 	// A final result's recorded duration wins: it is monotonic and survives reloads. The renderer's own clock is the
 	// fallback for live progress and for results stored without one.
 	if (!isPartial && context.durationMs !== undefined) return `Took ${formatToolDuration(context.durationMs)}`;

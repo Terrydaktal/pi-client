@@ -14,6 +14,7 @@ function render(
 	isError = false,
 	expanded = true,
 	width = 200,
+	durationMs?: number,
 ): string {
 	const context = {
 		args: { code: "" },
@@ -28,7 +29,7 @@ function render(
 		expanded,
 		showImages: false,
 		isError,
-		durationMs: undefined,
+		durationMs,
 		outputPad: 1,
 		keyText,
 		keyHint,
@@ -127,7 +128,11 @@ describe("codemode renderer", () => {
 		expect(text()).toContain("Elapsed 3.0s");
 
 		component.updateResult({ content: [], details: { calls: [] }, isError: false, durationMs: 5_100 }, false);
-		expect(text()).toContain("Took 5.1s");
-		expect(text()).not.toContain("Elapsed");
+		expect(text()).toContain("Tool Result 5.1s");
+		expect(text()).not.toMatch(/^\s*(?:Elapsed|Took) /m);
+	});
+
+	it("shows the recorded duration when rendered without a tool card", () => {
+		expect(render({ content: [], details: { calls: [] } }, false, true, 200, 5_100)).toBe("Took 5.1s");
 	});
 });

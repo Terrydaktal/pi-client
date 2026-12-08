@@ -1145,9 +1145,10 @@ test("Termux Mosh keyboard resizes retain history when the transport supports re
   }
 });
 
-function darkToolResultBackground(theme) {
-  if (theme.getColorMode() === "truecolor") return "\x1b[48;2;34;43;34m";
-  return theme.getBgAnsi("toolSuccessBg");
+function darkToolResultBackground(theme, isError = false) {
+  const background = theme.getBgAnsi(isError ? "toolErrorBg" : "toolSuccessBg");
+  const channels = /^\x1b\[48;2;(\d+);(\d+);(\d+)m$/.exec(background)?.slice(1);
+  return channels ? `\x1b[48;2;${channels.map(channel => Math.round(Number(channel) * 0.86)).join(";")}m` : background;
 }
 
 function toolTimingLine(component, theme, isError) {
@@ -1162,7 +1163,7 @@ function toolTimingLine(component, theme, isError) {
     if (stripVTControlCharacters(row.slice(0, match.index)).length > position) break;
     background = match[0];
   }
-  assert.equal(background, isError ? theme.getBgAnsi("toolErrorBg") : darkToolResultBackground(theme),
+  assert.equal(background, darkToolResultBackground(theme, isError),
     "the timing uses the result section's background");
   return text.trimEnd();
 }
@@ -1369,9 +1370,15 @@ test("a mixed tool batch shows measured timings before prefill and upgrades the 
   live.renderSessionEntries(manager.buildContextEntries());
   const rows = (mode) => mode.chatContainer[renderChunks](100).flat();
   const labels = (mode) => rows(mode).map(row => stripVTControlCharacters(row).trim());
-  const batchLines = (mode) => rows(mode).filter(row => stripVTControlCharacters(row).trim().startsWith("Tool Batch")).map(row => {
-    assert.ok(terminalCells(row).every(cell => cell.background === darkToolResultBackground(theme).slice(2, -1)));
-    return stripVTControlCharacters(row).trim();
+  const batchLines = (mode) => rows(mode).flatMap((row, index, rendered) => {
+    const label = stripVTControlCharacters(row).trim();
+    if (!label.startsWith("Tool Batch")) return [];
+    assert.match(stripVTControlCharacters(rendered[index - 2]).trim(), /^Tool Result /);
+    assert.equal(stripVTControlCharacters(rendered[index - 1]).trim(), "");
+    for (const coloredRow of [rendered[index - 1], row]) {
+      assert.ok(terminalCells(coloredRow).every(cell => cell.background === darkToolResultBackground(theme).slice(2, -1)));
+    }
+    return [label];
   });
   const reopen = () => {
     const reopened = SessionManager.open(manager.getSessionFile());
@@ -1404,7 +1411,7 @@ test("a mixed tool batch shows measured timings before prefill and upgrades the 
   }
   assert.deepEqual(batchLines(reopen()), [fallback]);
   assert.ok(labels(live).indexOf(fallback) > labels(live).indexOf("Fixture result 2"));
-  assert.deepEqual(labels(live).slice(-3), ["Tool Result 250ms", fallback, ""]);
+  assert.deepEqual(labels(live).slice(-4), ["Tool Result 250ms", "", fallback, ""]);
   screen.renderNow();
   const screenRows = () => screen.previousLines.map(row => stripVTControlCharacters(row).trim());
   const batchRow = screenRows().indexOf(fallback);
@@ -1997,6 +2004,9 @@ test("built-in and custom tools show full calls while keeping custom results", {
 
 test("batch prefill uses the final tool result background", { skip: !installed }, async (t) => {
   const { Container, Text, theme } = await modules();
+  const { initTheme, loadThemeFromPath, setThemeInstance } = await load("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  setThemeInstance(loadThemeFromPath(join(root, "pi-coding-agent/dist/modes/interactive/theme/dark.json"), "truecolor"));
+  t.after(() => initTheme("dark", false));
   const { ToolExecutionComponent } = await prefillToolRenderer();
   const chat = new Container();
   let renders = 0;
@@ -2030,7 +2040,7 @@ test("batch prefill uses the final tool result background", { skip: !installed }
   const summary = "Tool Batch 1.7s (tools 550ms · call generation 700ms) · 1,887 tok prefilled in 2.6s";
   const index = labels.indexOf(summary);
   assert.ok(index > labels.indexOf("final custom result"));
-  assert.deepEqual(labels.slice(index - 1, index + 2), ["Tool Result 96ms · 459 tok", summary, "Next reasoning block"]);
+  assert.deepEqual(labels.slice(index - 2, index + 2), ["Tool Result 96ms · 459 tok", "", summary, "Next reasoning block"]);
   assert.deepEqual(labels.filter(row => row.startsWith("Tool Batch")), [summary]);
   assert.deepEqual(labels.filter(row => row.startsWith("Tool Result")), tokens.map((count, i) =>
     `Tool Result ${92 + i}ms · ${count} tok`));
@@ -2050,14 +2060,18 @@ test("batch prefill uses the final tool result background", { skip: !installed }
   const standard = cards[0];
   standard.setBatchPrefill(observation);
   const standardRows = standard.render(100);
-  assert.deepEqual(standardRows.slice(-3).map(row => stripVTControlCharacters(row).trim()), ["Tool Result 92ms · 344 tok", summary, ""]);
-  assert.ok(standardRows.slice(-3).every(row => terminalCells(row).every(cell => cell.background === success)));
+  assert.deepEqual(standardRows.slice(-4).map(row => stripVTControlCharacters(row).trim()), ["Tool Result 92ms · 344 tok", "", summary, ""]);
+  assert.ok(standardRows.slice(-4).every(row => terminalCells(row).every(cell => cell.background === success)));
   assert.deepEqual(standard.render(100), standardRows);
   standard.setExpanded(true);
-  assert.deepEqual(standard.render(100).slice(-3), standardRows.slice(-3));
+  assert.deepEqual(standard.render(100).slice(-4), standardRows.slice(-4));
   standard.updateResult({ content: [{ type: "text", text: "Fixture failure" }], isError: true, qwenToolElapsedMs: 92 });
-  const error = theme.getBgAnsi("toolErrorBg").slice(2, -1);
-  assert.ok(standard.render(100).slice(-3).every(row => terminalCells(row).every(cell => cell.background === error)));
+  const errorCall = theme.getBgAnsi("toolErrorBg").slice(2, -1);
+  const errorResult = darkToolResultBackground(theme, true).slice(2, -1);
+  const failedRows = standard.render(100);
+  assert.notEqual(errorCall, errorResult, "the terminal can display two shades of red");
+  assert.ok(terminalCells(failedRows[0]).every(cell => cell.background === errorCall));
+  assert.ok(failedRows.slice(-4).every(row => terminalCells(row).every(cell => cell.background === errorResult)));
 
   for (const [batchElapsedMs, formatted] of [[999, " 999ms"], [1000, " 1.0s"], [undefined, ""]]) {
     assert.equal(final.setBatchPrefill({ elapsedMs: 27, toolTokens: 1887, batchElapsedMs }), true);
@@ -2326,7 +2340,16 @@ test("completed tool timers stay on the card without estimated counts", { skip: 
     for (const expanded of [false, true]) {
       tool.setExpanded(expanded);
       assert.match(toolTimingLine(tool, theme, isError), /^ Tool Result (?:\d+ms|\d+\.\ds)$/);
+      assert.doesNotMatch(stripVTControlCharacters(tool.render(100).join("\n")), /^\s*Took /m);
     }
+  }
+  const restoredError = new ToolExecutionComponent("run_shell_command", "restored-error", { command: "false" }, {}, bash, ui, cwd);
+  restoredError.updateResult({ ...result, isError: true, durationMs: 72, qwenToolElapsedMs: 82 });
+  restoredError.setPrefilledTokens(379, 1, undefined, 81, "prompt");
+  for (const expanded of [false, true]) {
+    restoredError.setExpanded(expanded);
+    assert.equal(toolTimingLine(restoredError, theme, true), " Tool Result 82ms · 379 tok prefilled in 81ms (prompt)");
+    assert.doesNotMatch(stripVTControlCharacters(restoredError.render(100).join("\n")), /^\s*Took /m);
   }
   const restored = new ToolExecutionComponent("read", "restored", { path: "synthetic" }, {}, undefined, ui, cwd);
   restored.updateResult(result);

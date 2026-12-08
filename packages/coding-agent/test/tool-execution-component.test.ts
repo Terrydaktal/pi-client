@@ -229,6 +229,7 @@ describe("ToolExecutionComponent parity", () => {
 	// Issue #9628: keep short durations precise and make long shell durations readable.
 	test.each([
 		{ ms: 0, formatted: "0.0s" },
+		{ ms: 72, formatted: "0.1s" },
 		{ ms: 4_200, formatted: "4.2s" },
 		{ ms: 59_900, formatted: "59.9s" },
 		{ ms: 59_999, formatted: "60.0s" },
@@ -257,14 +258,15 @@ describe("ToolExecutionComponent parity", () => {
 		component.invalidate();
 		const running = stripAnsi(component.render(120).join("\n"));
 
-		component.updateResult({ content: [], isError: false }, false);
+		component.updateResult({ content: [], isError: false, durationMs: ms }, false);
 		const completed = stripAnsi(component.render(120).join("\n"));
 
 		vi.advanceTimersByTime(1_000);
 		component.invalidate();
 		expect(stripAnsi(component.render(120).join("\n"))).toBe(completed);
 		expect(running).toContain(`Elapsed ${formatted}`);
-		expect(completed).toContain(`Took ${formatted}`);
+		expect(completed).toContain(`Tool Result ${ms < 1000 ? `${ms}ms` : formatted}`);
+		expect(completed).not.toMatch(/^\s*(?:Elapsed|Took) /m);
 	});
 
 	// #10549
@@ -290,8 +292,11 @@ describe("ToolExecutionComponent parity", () => {
 			component.updateResult({ content: [], isError: false, durationMs: 4_200 }, false);
 			return stripAnsi(component.render(120).join("\n"));
 		};
-		expect(render(true)).toContain("Took 4.2s");
-		expect(render(false)).toContain("Took 4.2s");
+		for (const live of [true, false]) {
+			const output = render(live);
+			expect(output).toContain("Tool Result 4.2s");
+			expect(output).not.toMatch(/^\s*Took /m);
+		}
 	});
 
 	test("does not duplicate built-in headers when passed the active built-in definition", () => {
