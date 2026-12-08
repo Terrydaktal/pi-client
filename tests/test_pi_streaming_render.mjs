@@ -12,6 +12,7 @@ const root = process.env.QWEN_TEST_PI_ROOT ??
   join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 const installed = existsSync(join(root, "pi-tui/dist/index.js"));
 const renderChunks = Symbol.for("pi.tui.renderChunks");
+const transcriptProviders = ["qwen-r9700", "qwen4-r9700", "openai"];
 const load = (name) => import(pathToFileURL(join(root, name)));
 const modules = async () => {
   const { initTheme, getMarkdownTheme, theme } = await load(
@@ -28,25 +29,76 @@ const modules = async () => {
 const line = (index) => "Step " + index + " checks the **input** and records the result in the cache.";
 const thinking = (text) => ({ role: "assistant", content: [{ type: "thinking", thinking: text }] });
 
+function terminalCells(row) {
+  let foreground, background, strike = false;
+  const result = [];
+  for (const [chunk, sgr] of row.matchAll(/\x1b\[([\d;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[^\x1b]+/g)) {
+    if (!chunk.startsWith("\x1b")) {
+      for (const text of chunk) result.push({ text, foreground, background, strike });
+    } else if (sgr === "0" || sgr === "") {
+      foreground = background = undefined;
+      strike = false;
+    } else if (/^(?:3[0-9]|9[0-7])$|^38[;:]/.test(sgr)) foreground = sgr === "39" ? undefined : sgr;
+    else if (/^(?:4[0-9]|10[0-7])$|^48[;:]/.test(sgr)) background = sgr === "49" ? undefined : sgr;
+    else if (sgr === "9" || sgr === "29") strike = sgr === "9";
+  }
+  return result;
+}
+
 test("startup renders the transcript and trust warning without a compaction count banner", { skip: !installed }, async () => {
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const entries = [{ type: "compaction", id: "saved-compaction" }];
   const calls = [];
-  InteractiveMode.prototype.renderInitialMessages.call({
-    sessionManager: { buildContextEntries: () => entries, getEntries: () => entries },
+  const sessionManager = { buildContextEntries: () => entries, getEntries: () => entries, getBranch: () => entries };
+  const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+    runtimeHost: { session: { sessionManager } },
     renderSessionEntries: (entries, options) => calls.push([entries, options]),
     renderProjectTrustWarningIfNeeded: () => calls.push("trust"),
     showStatus: (status) => calls.push(status),
   });
+  mode.renderInitialMessages();
   assert.deepEqual(calls, [[entries, { updateFooter: true, populateHistory: true }], "trust"]);
 });
 
-test("Radiance block backgrounds, padding and footers follow streaming, completion and reload", { skip: !installed }, async () => {
+test("direct prompts carry a process-local submit clock through preflight, independent of queued inputs", { skip: !installed }, async () => {
+  const { AgentSession } = await load("pi-coding-agent/dist/core/agent-session.js");
+  const submit = Symbol.for("qwen-r9700:prompt-start:v1");
+  const prompts = [], queued = [];
+  let inputAt, compactionAt;
+  const session = {
+    isStreaming: false, model: { provider: "fixture" }, agent: { state: {} },
+    _modelRequestPreparations: 0, _pendingNextTurnMessages: [{ role: "custom" }],
+    _assertNoModelSelection() {}, _flushPendingBashMessages() {}, _findLastAssistantMessage: () => ({}),
+    _checkCompaction() { compactionAt = performance.now(); }, _modelRuntime: { hasConfiguredAuth: () => true },
+    _extensionRunner: {
+      hasHandlers: () => true, emitInput() { inputAt = performance.now(); return { action: "continue" }; },
+      emitBeforeAgentStart: () => undefined,
+    },
+    _runAgentPrompt: (messages) => prompts.push(messages), _queueSteer: (...args) => queued.push(args),
+    _tryExecuteExtensionCommand: () => true,
+  };
+  const before = performance.now();
+  await AgentSession.prototype.prompt.call(session, "Synthetic submission", { expandPromptTemplates: false });
+  const [user, extra] = prompts[0];
+  assert.ok(before <= user[submit] && user[submit] <= inputAt && inputAt <= compactionAt);
+  assert.equal(Object.getOwnPropertyDescriptor(user, submit).enumerable, false);
+  assert.equal(extra[submit], undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(user)), {
+    role: "user", content: [{ type: "text", text: "Synthetic submission" }], timestamp: user.timestamp,
+  });
+  session.isStreaming = true;
+  await AgentSession.prototype.prompt.call(session, "Queued text", { expandPromptTemplates: false, streamingBehavior: "steer" });
+  await AgentSession.prototype.prompt.call(session, "/handled");
+  assert.deepEqual(queued, [["Queued text", undefined]]);
+  assert.equal(prompts.length, 1);
+});
+
+async function checkResponseCards(provider) {
   const { AssistantMessageComponent, Container, Editor, markdownTheme, theme } = await modules();
   const component = new AssistantMessageComponent(undefined, false, markdownTheme);
   const reasoning = { type: "thinking", thinking: "Checking the fixture." };
   const answer = { type: "text", text: "The fixture passed." };
-  const partial = { role: "assistant", provider: "qwen-r9700", content: [reasoning, answer],
+  const partial = { role: "assistant", provider, content: [reasoning, answer],
     qwenResponseMetrics: { blocks: [{ index: 0, elapsedMs: 1200, tokens: 5 }] } };
   const strip = (rows) => rows.map(row => stripVTControlCharacters(row).trim());
   component.updateContent(partial, true);
@@ -62,7 +114,7 @@ test("Radiance block backgrounds, padding and footers follow streaming, completi
   };
   const reasoningRows = [
     ["", reasoningBg], ["Checking the fixture.", reasoningBg], ["", reasoningBg],
-    ["Reasoning 1.2s · ~5 tok", reasoningBg], ["", reasoningBg],
+    ["Reasoning 1.2s", reasoningBg], ["", reasoningBg],
   ];
   const answerRows = [["", answerBg], ["The fixture passed.", answerBg]];
   assertRows(streaming.flat(), [...reasoningRows, ...answerRows, ["", answerBg]]);
@@ -77,11 +129,11 @@ test("Radiance block backgrounds, padding and footers follow streaming, completi
   component.updateContent(final, false);
   const completed = component[renderChunks](80).flat();
   const completedReasoning = reasoningRows.map(([row, bg]) =>
-    [row === "Reasoning 1.2s · ~5 tok" ? "Reasoning 1.2s · 8 tok" : row, bg]);
-  const totalLabel = "Total 1m 42s · 9,671 tok (6,273 generated · 3,398 prefilled)";
+    [row === "Reasoning 1.2s" ? "Reasoning 1.2s · 8 tok" : row, bg]);
+  const totalLabel = "Total 1m 42s (overhead 1m 42s) · 9,671 tok (6,273 generated · 3,398 prefilled)";
   const completedRows = [
     ...completedReasoning, ...answerRows, ["", answerBg], ["Answer 2.3s · 6 tok", answerBg],
-    ["", answerBg], [totalLabel, answerBg],
+    ["", answerBg], [totalLabel, answerBg], ["", answerBg],
   ];
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { getEditorTheme } = await load("pi-coding-agent/dist/modes/interactive/theme/theme.js");
@@ -90,69 +142,929 @@ test("Radiance block backgrounds, padding and footers follow streaming, completi
   InteractiveMode.prototype.renderWidgetContainer(widgets, new Map(), true, true);
   const editor = new Editor({ terminal: { rows: 24 } }, getEditorTheme());
   const beforeEditor = strip([...completed, ...widgets.render(80), editor.render(80)[0]]);
-  assert.deepEqual(beforeEditor.slice(-3), [totalLabel, "", "─".repeat(80)],
-    "the editor's usual single row is the only gap after Total");
+  assert.deepEqual(beforeEditor.slice(-4), [totalLabel, "", "", "─".repeat(80)],
+    "the Total bottom padding precedes the editor's spacing");
   assertRows(completed, completedRows);
   const nextPrompt = new UserMessageComponent("Next prompt.", markdownTheme);
-  assert.deepEqual(strip([...completed, ...nextPrompt.render(80)]).slice(-4), [totalLabel, "", "Next prompt.", ""],
-    "the following prompt still has its own padding");
+  assertRows([...completed, ...nextPrompt.render(80)].slice(-5), [
+    [totalLabel, answerBg], ["", answerBg], ["", theme.getBgAnsi("userMessageBg")],
+    ["Next prompt.", theme.getBgAnsi("userMessageBg")], ["", theme.getBgAnsi("userMessageBg")],
+  ]);
   const reopened = new AssistantMessageComponent(JSON.parse(JSON.stringify(final)), false, markdownTheme);
   assertRows(reopened.render(80), completedRows);
   reopened.setHideThinkingBlock(true);
   assertRows(reopened.render(80), [["", reasoningBg], ["Thinking...", reasoningBg], ...completedRows.slice(2)]);
   const totals = (total) => {
     component.updateContent({ ...final, qwenResponseMetrics: { total } }, false);
-    return strip(component.render(80)).find(row => row.startsWith("Total "));
+    return strip(component.render(300)).find(row => row.startsWith("Total "));
   };
   assert.equal(totals({ elapsedMs: 427_000, tokens: 16_608, prefilledTokens: 15_356 }),
-    "Total 7m 7s · 31,964 tok (16,608 generated · 15,356 prefilled)");
-  assert.equal(totals({ elapsedMs: 6400, tokens: 1234 }), "Total 6.4s · 1,234 tok generated");
+    "Total 7m 7s (overhead 7m 7s) · 31,964 tok (16,608 generated · 15,356 prefilled)");
+  assert.equal(totals({ elapsedMs: 6400, tokens: 1234 }), "Total 6.4s (overhead 6.4s) · 1,234 tok generated");
+  assert.equal(totals({ elapsedMs: 6400, tokens: 1234, completedAt: Date.UTC(2026, 11, 7, 1, 36, 11, 100) }),
+    "Total 6.4s (overhead 6.4s) · 1,234 tok generated · 2026-12-07 01:36:11");
+  assert.equal(totals({ elapsedMs: 6400, completedAt: Number.MAX_SAFE_INTEGER }), "Total 6.4s (overhead 6.4s)");
   assert.equal(totals({ elapsedMs: 6400, tokens: 1234, prefilledTokens: 10, prefillEstimated: true }),
-    "Total 6.4s · ~1,244 tok (1,234 generated · ~10 prefilled)");
+    "Total 6.4s (overhead 6.4s) · 1,234 tok generated");
   assert.equal(totals({ elapsedMs: 6400, tokens: 1234, estimated: true, prefilledTokens: 0 }),
-    "Total 6.4s · ~1,234 tok (~1,234 generated · 0 prefilled)");
+    "Total 6.4s (overhead 6.4s) · 0 tok prefilled");
+  assert.equal(totals({ elapsedMs: 6400, tokens: 1234, estimated: true, prefilledTokens: 10, prefillEstimated: true }),
+    "Total 6.4s (overhead 6.4s)");
+  assert.equal(totals({ elapsedMs: 6400 }), "Total 6.4s (overhead 6.4s)");
+  assert.equal(totals({ elapsedMs: 6400, generationMs: 2950, prefillMs: 150, toolMs: 3000 }),
+    "Total 6.4s (generation 3.0s · prefill 150ms · tools 3.0s · overhead 300ms)");
+  assert.equal(totals({ elapsedMs: 999 }), "Total 999ms (overhead 999ms)");
+  assert.equal(totals({ elapsedMs: 1000 }), "Total 1.0s (overhead 1.0s)");
+  const accounted = { elapsedMs: 1000, generationMs: 115, prefillMs: 120, toolMs: 70,
+    submissionMs: 5, clientSetupMs: 15, serverSetupMs: 15, admissionMs: 30, cacheRestoreMs: 35, preemptionMs: 40,
+    compactionMs: 45, requestOverheadMs: 50, requestOverheadEstimated: true, responseTailMs: 60,
+    responseTailEstimated: true, unattributedMs: 400, unattributedEstimated: true };
+  const phases = "generation 115ms · prefill 120ms · tools 70ms · overhead ~575ms · " +
+    "cache restore 35ms · preempted 40ms · compaction 45ms";
+  assert.equal(totals(accounted), `Total 1.0s (${phases})`);
+  const example = { elapsedMs: 25_570, generationMs: 21_651, prefillMs: 590, toolMs: 2252,
+    submissionMs: 25, clientSetupMs: 75, serverSetupMs: 407, admissionMs: 66, requestOverheadMs: 408,
+    requestOverheadEstimated: true, responseTailMs: 88, responseTailEstimated: true, unattributedMs: 8,
+    tokens: 3691, prefilledTokens: 664, completedAt: Date.UTC(2026, 11, 7, 23, 52, 45) };
+  const exampleLabel = "25.6s (generation 21.7s · prefill 590ms · tools 2.3s · overhead ~1.1s) · " +
+    "4,355 tok (3,691 generated · 664 prefilled) · 2026-12-07 23:52:45";
+  assert.equal(totals(example), `Total ${exampleLabel}`);
+  assert.equal(totals({ ...example, unattributedMs: undefined }), `Total ${exampleLabel}`);
+  const { formatStoppedResponse } = await load("pi-coding-agent/dist/modes/interactive/components/assistant-message.js");
+  assert.equal(formatStoppedResponse({ ...accounted, stopped: true }), `Stopped 1.0s (${phases})`);
+  assert.equal(formatStoppedResponse({ ...example, stopped: true }), `Stopped ${exampleLabel}`);
+  assert.equal(totals({ elapsedMs: 500, clientSetupMs: 45, requestOverheadMs: 55 }),
+    "Total 500ms (overhead 500ms)");
+  assert.equal(totals({ elapsedMs: 500, generationMs: 300, responseTailMs: 75, responseTailEstimated: true }),
+    "Total 500ms (generation 300ms · overhead ~200ms)");
+  assert.equal(totals({ elapsedMs: 500, submissionMs: 20, clientSetupMs: -10, serverSetupMs: Infinity,
+    requestOverheadMs: 0, requestOverheadEstimated: true }), "Total 500ms (overhead 500ms)");
+  assert.equal(totals({ elapsedMs: 500, prefillMs: 500, admissionMs: 0, compactionMs: -1, responseTailMs: Infinity }),
+    "Total 500ms (prefill 500ms)");
+  assert.equal(totals({ elapsedMs: 100, generationMs: 80, prefillMs: 70 }),
+    "Total 100ms (generation 80ms · prefill 70ms · phases exceed total by 50ms)");
+  assert.equal(totals({ elapsedMs: 1000, prefillMs: 999.9 }), "Total 1.0s (prefill 1000ms)");
+  component.updateContent({ ...final, qwenResponseMetrics: { blocks: [
+    { index: 0, elapsedMs: 0, tokens: 8, exact: true },
+    { index: 1, elapsedMs: 12.7, tokens: 6, exact: true },
+  ] } }, false);
+  assert.ok(strip(component.render(80)).includes("Reasoning 0ms · 8 tok"));
+  assert.ok(strip(component.render(80)).includes("Answer 13ms · 6 tok"));
+  component.updateContent({ ...final, qwenResponseMetrics: { blocks: [{ index: 1, elapsedMs: 2300 }] } }, false);
+  assert.ok(strip(component.render(80)).includes("Answer 2.3s"));
+}
+
+for (const provider of transcriptProviders) {
+  test(`${provider} renders the same block backgrounds, spacing and timings during streaming and replay`,
+    { skip: !installed }, () => checkResponseCards(provider));
+}
+
+async function checkStoppedResponse(provider) {
+  const { AssistantMessageComponent, markdownTheme, theme } = await modules();
+  const component = new AssistantMessageComponent(undefined, false, markdownTheme);
+  const partial = { type: "text", text: "Partial answer." };
+  const reasoning = { type: "thinking", thinking: "Checking the next step." };
+  const message = { role: "assistant", provider, stopReason: "aborted",
+    errorMessage: "Request was aborted", content: [partial, reasoning],
+    qwenResponseMetrics: { total: { elapsedMs: 12_700, stopped: true, tokens: 603 } } };
+  const plain = (rows) => rows.map(row => stripVTControlCharacters(row).trim());
+  const render = (message, isStreaming = false) => {
+    component.updateContent(message, isStreaming);
+    return component[renderChunks](80).flat();
+  };
+  const stopped = "Stopped 12.7s (overhead 12.7s) · 603 tok generated";
+  const rows = render(message);
+  assert.deepEqual(plain(rows), ["", partial.text, "", "", reasoning.thinking, "", stopped, ""]);
+  const stoppedRow = rows.at(-2);
+  const amber = theme.getColorMode() === "truecolor" ? "38;2;177;141;85" : "38;5;137";
+  assert.ok(terminalCells(stoppedRow).filter(cell => /\S/.test(cell.text))
+    .every(cell => cell.foreground === amber));
+  assert.equal(terminalCells(rows.at(-1))[0]?.background, terminalCells(stoppedRow)[0]?.background);
+  assert.ok(!plain(render(message, true)).some(row => row.startsWith("Stopped ")));
+
+  const total = { elapsedMs: 12_700, stopped: true };
+  const withoutTokens = { ...message, qwenResponseMetrics: { total } };
+  assert.deepEqual(plain(render({ ...withoutTokens, content: [reasoning] })), ["", reasoning.thinking, "", "Stopped 12.7s (overhead 12.7s)", ""]);
+  assert.deepEqual(plain(render({ ...withoutTokens, content: [] })), ["", "Stopped 12.7s (overhead 12.7s)"]);
+  const { formatStoppedResponse } = await load("pi-coding-agent/dist/modes/interactive/components/assistant-message.js");
+  const measured = { stopped: true, elapsedMs: 227_000, tokens: 1349, prefilledTokens: 200,
+    generationMs: 30_900, prefillMs: 1100, toolMs: 195_000, completedAt: Date.UTC(2026, 11, 6, 23, 59, 59, 999) };
+  const label = "Stopped 3m 47s (generation 30.9s · prefill 1.1s · tools 3m 15s) · 1,549 tok (1,349 generated · 200 prefilled) · 2026-12-06 23:59:59";
+  assert.equal(formatStoppedResponse(measured), label);
+  component.updateContent({ ...message, qwenResponseMetrics: { total: measured } }, false);
+  const narrow = plain(component.render(36));
+  assert.equal(narrow.slice(narrow.findIndex(row => row.startsWith("Stopped "))).filter(Boolean).join(" "), label);
+  assert.equal(formatStoppedResponse({ ...total, estimated: true, tokens: 5, prefilledTokens: 0,
+    generationMs: 155, generationEstimated: true, prefillMs: -1, toolMs: 0 }),
+    "Stopped 12.7s (generation ~155ms · tools 0ms · overhead ~12.5s) · 0 tok prefilled");
+  assert.equal(formatStoppedResponse({ ...total, generationMs: 2100, generationEstimated: true,
+    generationPartial: true, prefillMs: 1220, prefillPartial: true }),
+    "Stopped 12.7s (generation ~2.1s (partial) · prefill ≥1.2s · overhead ~9.4s)");
+  assert.equal(formatStoppedResponse({ ...total, generationMs: 2100 }), "Stopped 12.7s (generation 2.1s · overhead 10.6s)");
+  assert.equal(formatStoppedResponse({ ...total, prefillMs: 1220, toolMs: 8100 }), "Stopped 12.7s (prefill 1.2s · tools 8.1s · overhead 3.4s)");
+  assert.equal(plain(render({ ...message, qwenResponseMetrics: undefined })).at(-1), "Operation aborted");
+  assert.equal(plain(render({ ...message, stopReason: "error", errorMessage: "Provider failed." })).at(-1),
+    "Error: Provider failed.");
+  const compaction = { ...message, api: "openai-completions",
+    model: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+    errorMessage: "Interrupted for automatic context compaction." };
+  const compactionRows = plain(render(compaction));
+  if (provider === "qwen-r9700") {
+    assert.equal(compactionRows.at(-1), compaction.errorMessage);
+    assert.ok(!compactionRows.some(row => row.startsWith("Stopped ")));
+  } else {
+    assert.equal(compactionRows.at(-2), stopped, "the legacy automatic-compaction marker is provider-specific");
+  }
+}
+
+for (const provider of transcriptProviders) {
+  test(`${provider} styles the stopped receipt after its last visible block`,
+    { skip: !installed }, () => checkStoppedResponse(provider));
+}
+
+test("delete and undelete styling restores original prompt, reasoning, answer and tool colours on replay", { skip: !installed }, async () => {
+  const { Container, markdownTheme, theme } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
+  const provider = "qwen-r9700";
+  const assistant = (id, content) => ({ type: "message", id, message: {
+    role: "assistant", provider, content, stopReason: "stop",
+  } });
+  const result = (id, toolCallId, text) => ({ type: "message", id, message: {
+    role: "toolResult", toolCallId, content: [{ type: "text", text }],
+  } });
+  const user = (id, content) => ({ type: "message", id, message: { role: "user", content } });
+  const call = (id, query) => ({ type: "toolCall", id, name: "archive_search", arguments: { query } });
+  const last = user("last", "Deleted prompt with `code` and [a link](https://example.test).");
+  const promptText = "Deleted prompt with code and a link.";
+  const entries = [
+    user("kept-user", "Kept prompt."),
+    assistant("earlier", [call("lookup", "Earlier call")]),
+    result("earlier-result", "lookup", "Earlier result"),
+    assistant("calls", [call("keep", "Kept call"), call("lookup", "Deleted call")]),
+    result("kept-result", "keep", "Kept result"),
+    result("deleted-result", "lookup", "Deleted result"),
+    assistant("answer", [
+      { type: "thinking", thinking: "Kept reasoning." },
+      { type: "thinking", thinking: "Deleted **reasoning**." },
+      { type: "text", text: "Kept answer." },
+      { type: "text", text: "Deleted **answer**." },
+    ]),
+    last,
+  ];
+  const marker = (entryId, blockIndex) => ({ type: "custom", customType: "qwen-context-deleted-block-v1",
+    data: { version: 1, entryId, blockIndex } });
+  const markers = [marker("last", 0), marker("calls", 1), marker("answer", 1), marker("answer", 3)];
+  const restorations = markers.map((entry) => ({ ...entry, customType: "qwen-context-restored-block-v1" }));
+  const original = JSON.stringify(entries);
+  const makeMode = (sessionEntries) => Object.assign(Object.create(InteractiveMode.prototype), {
+    runtimeHost: { session: { model: { provider }, sessionManager: {
+      getCwd: () => process.cwd(), getEntry: (id) => sessionEntries.find(entry => entry.id === id),
+    }, settingsManager: { getShowCacheMissNotices: () => false, getShowImages: () => false,
+      getImageWidthCells: () => 60 } } },
+    isInitialized: true, chatContainer: new Container(), outputPad: 1,
+    pendingTools: new Map(), completedToolCards: new Map(), ui: { requestRender() {} }, footer: { invalidate() {} },
+    updatePendingMessagesDisplay() {},
+    getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
+    getRegisteredToolDefinition: (name) => ({ name }),
+  });
+  const redBackground = theme.getColorMode() === "truecolor" ? "48;2;71;22;26" : "48;5;52";
+  const renderRows = (mode) => mode.chatContainer[renderChunks](100).flat();
+  const baselineFor = (rows, value) => rows.find(row => stripVTControlCharacters(row).includes(value));
+  const deletableWords = [promptText, "Deleted reasoning.", "Deleted answer.", "Deleted call", "Deleted result"];
+  const assertMarks = (mode, baseline, deletedWords = deletableWords) => {
+    const rows = renderRows(mode);
+    const keptWords = ["Kept prompt.", "Kept reasoning.", "Kept answer.", "Kept call", "Kept result", "Earlier call", "Earlier result"];
+    for (const value of [...deletableWords, ...keptWords]) {
+      const matches = rows.filter(row => stripVTControlCharacters(row).includes(value));
+      assert.equal(matches.length, 1, value);
+      const marked = deletedWords.includes(value);
+      const painted = terminalCells(matches[0]);
+      assert.deepEqual(painted.map(({ text, foreground }) => ({ text, foreground })),
+        terminalCells(baselineFor(baseline, value)).map(({ text, foreground }) => ({ text, foreground })),
+        `same text and foreground colours for ${value}`);
+      assert.ok(painted.every(cell => (cell.background === redBackground) === marked), `background of ${value}`);
+      assert.ok(painted.filter(cell => /\S/.test(cell.text)).every(cell => cell.strike === marked), `strike through ${value}`);
+    }
+    const userRow = rows.indexOf(baselineFor(rows, promptText));
+    assert.ok(rows[userRow].includes("\x1b]8;;https://example.test\x1b\\"), "retains the original hyperlink");
+    for (const padding of [rows[userRow - 1], rows[userRow + 1]]) {
+      const paddingCells = terminalCells(padding);
+      assert.equal(paddingCells.length, 100);
+      assert.ok(paddingCells.every(cell => cell.text === " " &&
+        (cell.background === redBackground) === deletedWords.includes(promptText) && !cell.strike));
+    }
+  };
+  const live = makeMode(entries);
+  live.renderSessionEntries(entries.slice(0, -1));
+  await live.handleEvent({ type: "message_start", message: last.message });
+  const baseline = renderRows(live);
+  assert.ok(new Set(terminalCells(baselineFor(baseline, promptText)).filter(cell => /\S/.test(cell.text))
+    .map(cell => cell.foreground)).size > 1, "inline code has a distinct original text colour");
+  for (const entry of markers) await live.handleEvent({ type: "entry_appended", entry });
+  assertMarks(live, baseline);
+  assert.equal(JSON.stringify(entries), original, "rendering never mutates the original messages");
+
+  const reopenedEntries = JSON.parse(JSON.stringify([...entries, ...markers]));
+  const reopened = makeMode(reopenedEntries);
+  reopened.renderSessionEntries(reopenedEntries);
+  assertMarks(reopened, baseline);
+  const expandedBaseline = makeMode(entries);
+  expandedBaseline.renderSessionEntries(entries);
+  for (const mode of [reopened, expandedBaseline]) {
+    for (const card of mode.chatContainer.children) {
+      if (card instanceof ToolExecutionComponent) card.setExpanded(true);
+    }
+  }
+  assertMarks(reopened, renderRows(expandedBaseline));
+
+  const partialRestorations = restorations.slice(0, -1);
+  for (const entry of partialRestorations) {
+    await live.handleEvent({ type: "entry_appended", entry });
+    await reopened.handleEvent({ type: "entry_appended", entry });
+  }
+  assertMarks(live, baseline, ["Deleted answer."]);
+  assertMarks(reopened, renderRows(expandedBaseline), ["Deleted answer."]);
+
+  const partiallyRestoredEntries = JSON.parse(JSON.stringify([...entries, ...markers, ...partialRestorations]));
+  const partiallyRestored = makeMode(partiallyRestoredEntries);
+  partiallyRestored.renderSessionEntries(partiallyRestoredEntries);
+  assertMarks(partiallyRestored, baseline, ["Deleted answer."]);
+
+  await live.handleEvent({ type: "entry_appended", entry: restorations.at(-1) });
+  assert.deepEqual(renderRows(live), baseline, "restoring every block recovers the original rows");
+  await live.handleEvent({ type: "entry_appended", entry: markers[0] });
+  assertMarks(live, baseline, [promptText]);
+  const redeletedEntries = JSON.parse(JSON.stringify([...entries, ...markers, ...restorations, markers[0]]));
+  const redeleted = makeMode(redeletedEntries);
+  redeleted.renderSessionEntries(redeletedEntries);
+  assertMarks(redeleted, baseline, [promptText]);
+  assert.equal(JSON.stringify(entries), original, "restoring never mutates the original messages");
 });
 
-test("a completed Radiance Total gets a separator only when the next prompt is added", { skip: !installed }, async () => {
+test("/context styles selected messages and thinking on display and replay independently of /delete", { skip: !installed }, async () => {
   const { Container, markdownTheme, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const provider = "qwen-r9700";
+  const message = (id, message) => ({ type: "message", id, message });
+  const assistant = (id, content) => message(id, { role: "assistant", provider, content, stopReason: "stop" });
+  const text = (text) => ({ type: "text", text });
+  const prompt = "Selected prompt with code.";
+  const rationale = "Tool rationale.";
+  const commentary = "Call commentary.";
+  const query = "Selected tool call";
+  const result = "Selected tool result.";
+  const shellCommand = "printf 'Selected shell %s\\n' 'output.'";
+  const shellOutput = "Selected shell output.";
+  const privateThinking = "Selected thinking only.";
+  const answer = "Unselected answer.";
+  const earlierQuery = "Earlier tool call";
+  const earlierResult = "Earlier tool result.";
+  const call = (query) => ({ type: "toolCall", id: "lookup", name: "archive_search", arguments: { query } });
+  const entries = [
+    message("earlier-prompt", { role: "user", content: "Earlier prompt." }),
+    assistant("earlier-use", [call(earlierQuery)]),
+    message("earlier-result", { role: "toolResult", toolCallId: "lookup", content: [text(earlierResult)] }),
+    message("prompt", { role: "user", content: "Selected prompt with `code`." }),
+    assistant("tool-use", [
+      { type: "thinking", thinking: rationale }, text(commentary), call(query),
+    ]),
+    message("tool-result", { role: "toolResult", toolCallId: "lookup", content: [text(result)] }),
+    message("shell", { role: "bashExecution", command: shellCommand, output: shellOutput, exitCode: 0 }),
+    assistant("answer", [{ type: "thinking", thinking: privateThinking }, text(answer)]),
+  ];
+  const makeMode = (sessionEntries, renderedEntries = sessionEntries) => {
+    const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+      runtimeHost: { session: {
+        model: { provider }, extensionRunner: { getEntryRenderer() {} },
+        sessionManager: {
+          getCwd: () => process.cwd(), getEntry: (id) => sessionEntries.find(entry => entry.id === id),
+          getEntries: () => sessionEntries, getBranch: () => sessionEntries, buildContextEntries: () => renderedEntries,
+        },
+        settingsManager: {
+          getShowCacheMissNotices: () => false, getShowImages: () => false, getImageWidthCells: () => 60,
+        },
+      } },
+      isInitialized: true, chatContainer: new Container(), outputPad: 1,
+      pendingTools: new Map(), completedToolCards: new Map(), ui: { requestRender() {} }, footer: { invalidate() {} },
+      updatePendingMessagesDisplay() {},
+      getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
+      getRegisteredToolDefinition: (name) => ({ name }),
+    });
+    mode.renderSessionEntries([...renderedEntries]);
+    return mode;
+  };
+  const live = makeMode(entries);
+  const append = async (customType, data) => {
+    const entry = { type: "custom", id: `edit-${entries.length}`, customType, data: { version: 1, ...data } };
+    entries.push(entry);
+    await live.handleEvent({ type: "entry_appended", entry });
+  };
+  let preserveFutureThinking = false;
+  const select = (entryIds, part, excluded) => {
+    preserveFutureThinking ||= part === "thinking";
+    return append("qwen-context-selection-v1", {
+      changes: entryIds.map(entryId => ({ entryId, part, excluded })), preserveFutureThinking,
+    });
+  };
+  const deleteBlock = (deleted) => append(deleted ? "qwen-context-deleted-block-v1" : "qwen-context-restored-block-v1",
+    { entryId: "tool-use", blockIndex: 1 });
+  const redBackground = theme.getColorMode() === "truecolor" ? "48;2;71;22;26" : "48;5;52";
+  const selected = [prompt, rationale, commentary, query, result, shellCommand, shellOutput];
+  const renderRows = (mode) => mode.chatContainer[renderChunks](100).flat();
+  const matchingRows = (rows, value) => rows.filter(row => stripVTControlCharacters(row).includes(value));
+  const baseline = renderRows(live);
+  const assertRows = (rows, values, excluded) => {
+    for (const value of values) {
+      const matches = matchingRows(rows, value);
+      assert.equal(matches.length, 1, `one visible row for ${value}`);
+      if (!excluded.includes(value)) {
+        assert.deepEqual(matches, matchingRows(baseline, value), `normal row for ${value}`);
+        continue;
+      }
+      const cells = terminalCells(matches[0]);
+      const original = terminalCells(matchingRows(baseline, value)[0]);
+      const foreground = ({ text, foreground }) => ({ text, foreground });
+      assert.deepEqual(cells.map(foreground), original.map(foreground), `original text and foreground for ${value}`);
+      assert.ok(cells.every(cell => cell.background === redBackground), `red background for ${value}`);
+      assert.ok(cells.filter(cell => /\S/.test(cell.text)).every(cell => cell.strike), `struck text for ${value}`);
+    }
+  };
+  const assertSelection = (excluded) => {
+    for (const mode of [live, makeMode(JSON.parse(JSON.stringify(entries)))]) {
+      assertRows(renderRows(mode), [...selected, privateThinking, answer, earlierQuery, earlierResult], excluded);
+    }
+  };
+  const messageIds = ["prompt", "tool-use", "tool-result", "shell"];
+  await select(messageIds, "message", true);
+  await select(["answer"], "thinking", true);
+  await deleteBlock(true);
+  assertSelection([...selected, privateThinking]);
+  const savedBranch = JSON.parse(JSON.stringify(entries));
+  const keptSuffix = savedBranch.filter(entry => entry.id === "shell" || entry.id === "answer");
+  assertRows(renderRows(makeMode(savedBranch, keptSuffix)), [shellCommand, shellOutput, privateThinking, answer],
+    [shellCommand, shellOutput, privateThinking]);
+  await deleteBlock(false);
+  assertSelection([...selected, privateThinking]);
+  await deleteBlock(true);
+  await select(messageIds, "message", false);
+  assertSelection([commentary, privateThinking]);
+  await select(["answer"], "thinking", false);
+  assertSelection([commentary]);
+  await deleteBlock(false);
+  assertSelection([]);
+  assert.deepEqual(renderRows(live), baseline);
+});
+
+test("exact query prefill appears inside the sent prompt and survives replay", { skip: !installed }, async () => {
+  const { Container, markdownTheme, theme } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const { ExtensionRunner } = await load("pi-coding-agent/dist/core/extensions/runner.js");
+  const { default: installResponseMetrics } = await import("../integrations/pi/qwen-response-metrics.mjs");
+  const provider = "qwen-r9700";
+  const makeMode = (manager) => Object.assign(Object.create(InteractiveMode.prototype), {
+    runtimeHost: { session: { model: { provider }, sessionManager: manager, extensionRunner: { getEntryRenderer() {} },
+      settingsManager: { getShowCacheMissNotices: () => false } } },
+    isInitialized: true, chatContainer: new Container(), outputPad: 1,
+    pendingTools: new Map(), completedToolCards: new Map(), ui: { requestRender() {} }, footer: { invalidate() {} },
+    updatePendingMessagesDisplay() {}, getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
+  });
+  const plain = (row) => stripVTControlCharacters(row).trim();
+  const rowsOf = (mode) => mode.chatContainer[renderChunks](100).flat();
+  const user = (content) => ({ role: "user", content });
+  const directory = await mkdtemp(join(tmpdir(), "pi-query-prefill-"));
+  try {
+    const manager = SessionManager.create(directory, join(directory, "sessions"));
+    const live = makeMode(manager);
+    const handlers = new Map(), edits = [];
+    const appendEntry = (type, data) => {
+      const id = manager.appendCustomEntry(type, data);
+      edits.push(live.handleEvent({ type: "entry_appended", entry: manager.getEntry(id) }));
+    };
+    installResponseMetrics({ on: (type, handler) => handlers.set(type, handler), appendEntry });
+    const previous = user("Repeated query.");
+    const current = user(previous.content);
+    const skill = '<skill name="fixture" location="/tmp/SKILL.md">\nSkill content.\n</skill>';
+    const split = user(`${skill}\n\nSplit prompt.`);
+    const standalone = user(skill);
+    const queries = [current, split, standalone];
+    const userIds = [];
+    const emit = (type, event) => handlers.get(type)(event, { sessionManager: manager, model: { provider } });
+    for (const message of [previous, ...queries]) {
+      emit("message_start", { message });
+      await live.handleEvent({ type: "message_start", message });
+      userIds.push(manager.appendMessage(message));
+    }
+    assert.ok(!rowsOf(live).some(row => plain(row).startsWith("Message ·")), "no count before the authoritative receipt");
+    const before = manager.buildSessionContext().messages;
+    const queryPrefill = Symbol.for("qwen-r9700:query-prefill:v1");
+    const usage = (items) => Object.defineProperty({ role: "assistant", provider, content: [] }, queryPrefill, { value: items });
+    // A copied message with identical text is not a submitted user entry.
+    const unbound = usage([{ message: user(current.content), tokens: 900 }]);
+    emit("message_end", { message: unbound });
+    const snapshots = await ExtensionRunner.prototype.emitContext.call({ createContext() {}, extensions: [] }, queries);
+    assert.notEqual(snapshots[0], current, "Pi isolates extension context from the live messages");
+    const rewritten = usage([{ message: { ...snapshots[0], content: "Replacement text." }, tokens: 901 }]);
+    emit("message_end", { message: rewritten });
+    const counts = [{ tokens: 1348, prefillMs: 1320, prefillScope: "prompt" }, { tokens: 0, prefillMs: 8 }, { tokens: 48 }];
+    const partial = usage(snapshots.map((message, index) => ({ message, ...counts[index] })));
+    emit("message_update", { message: { role: "assistant", provider, content: [] },
+      assistantMessageEvent: { type: "usage_update", partial } });
+    const retry = usage([{ message: current, tokens: 1 }]);
+    emit("message_end", { message: partial });
+    emit("message_end", { message: retry });
+    await Promise.all(edits);
+    assert.equal(edits.length, 1, "retries and later usage leave the first exact count in place");
+    const receipt = manager.getBranch().find(entry => entry.customType === "qwen-query-prefill-v1");
+    assert.deepEqual(receipt.data, { version: 1,
+      queries: userIds.slice(1).map((entryId, index) => ({ entryId, ...counts[index] })) });
+    assert.deepEqual(manager.buildSessionContext().messages, before, "query receipts never enter the model context");
+
+    const initialLabels = ["Message · 1,348 tok prefilled in 1.3s (prompt)", "Message · 0 tok prefilled", "Message · 48 tok prefilled"];
+    const assertFooters = (mode, expected) => {
+      const rows = rowsOf(mode);
+      const labels = rows.map(plain).filter(line => line.startsWith("Message ·"));
+      assert.deepEqual(labels, expected);
+      for (const [label, prompt] of [[labels[0], current.content], [labels[1], "Split prompt."]]) {
+        const index = rows.findIndex(row => plain(row) === label);
+        assert.equal(plain(rows[index - 2]), prompt);
+        assert.ok(rows[index].includes(theme.getBgAnsi("userMessageBg")));
+      }
+    };
+    assertFooters(live, initialLabels);
+    const appendQueryUpdate = (queries) => appendEntry(receipt.customType, { version: 1, queries });
+    appendQueryUpdate([
+      { entryId: userIds[1], tokens: 1, overheadMs: 42 },
+      { entryId: userIds[1], tokens: 1348, overheadMs: -1 },
+      { entryId: userIds[2], tokens: 0, overheadMs: Infinity },
+      { entryId: userIds[3], tokens: 48, overheadMs: "17" },
+    ]);
+    await Promise.all(edits);
+    assertFooters(live, initialLabels);
+
+    appendQueryUpdate([
+      { entryId: userIds[1], tokens: 1348, overheadMs: 88.7 },
+      { entryId: userIds[2], tokens: 0, overheadMs: 0 },
+      { entryId: userIds[3], tokens: 48, overheadMs: 1250 },
+    ]);
+    appendQueryUpdate([{ entryId: userIds[1], tokens: 1348, prefillMs: 9, prefillScope: "batch", overheadMs: 10 }]);
+    await Promise.all(edits);
+    const measuredLabels = initialLabels.map((label, i) => `${label} · ${["89ms", "0ms", "1.3s"][i]} overhead`);
+    assertFooters(live, measuredLabels);
+    manager.appendMessage({ role: "assistant", provider, stopReason: "stop", content: [{ type: "text", text: "Got it." }] });
+    const reopened = SessionManager.open(manager.getSessionFile());
+    const replay = makeMode(reopened);
+    replay.renderSessionEntries(reopened.buildContextEntries().filter(entry => entry.id !== receipt.id));
+    assertFooters(replay, measuredLabels);
+    const excludedId = reopened.appendCustomEntry("qwen-context-selection-v1", { version: 1,
+      preserveFutureThinking: false, changes: [{ entryId: userIds[1], part: "message", excluded: true }] });
+    await replay.handleEvent({ type: "entry_appended", entry: reopened.getEntry(excludedId) });
+    const deletedFooter = rowsOf(replay).find(row => plain(row) === measuredLabels[0]);
+    assert.match(deletedFooter, /\x1b\[9m/);
+    assert.match(deletedFooter, /\x1b\[48;(?:2;71;22;26|5;52)m/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("live and reopened transcripts keep compaction in order with message prefill and answer totals", { skip: !installed }, async (t) => {
+  const { Container, markdownTheme, AssistantMessageComponent } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const provider = "qwen-r9700";
+  const directory = await mkdtemp(join(tmpdir(), "pi-replay-totals-"));
+  try {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2025, 9, 25, 23, 59, 58, 789) });
+    const manager = SessionManager.create(directory, join(directory, "sessions"));
+    const text = (text) => ({ type: "text", text });
+    const user = (content) => manager.appendMessage({ role: "user", content });
+    const answer = (response, total) => manager.appendMessage({ role: "assistant", provider, timestamp: Date.UTC(2020, 0, 1),
+      stopReason: "stop", content: [text(response)], qwenResponseMetrics: { total } });
+    const receive = (...queries) => manager.appendCustomEntry("qwen-query-prefill-v1", {
+      version: 1, queries: queries.map(([entryId, tokens, prefillMs]) => ({ entryId, tokens, prefillMs })),
+    });
+    const makeMode = (sessionManager) => Object.assign(Object.create(InteractiveMode.prototype), {
+      runtimeHost: { session: { model: { provider }, sessionManager, extensionRunner: { getEntryRenderer() {} },
+        settingsManager: { getShowCacheMissNotices: () => false, getShowImages: () => false, getImageWidthCells: () => 60,
+          getShowTerminalProgress: () => false } } },
+      chatContainer: new Container(), isInitialized: true, outputPad: 1, pendingTools: new Map(), completedToolCards: new Map(),
+      ui: { requestRender() {} }, footer: { invalidate() {} }, updatePendingMessagesDisplay() {},
+      editor: { getText: () => "" }, updateEditorBorderColor() {}, renderProjectTrustWarningIfNeeded() {},
+      clearStatusIndicator() {}, async flushCompactionQueue() {},
+      getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
+      getRegisteredToolDefinition: (name) => ({ name }),
+    });
+    const rowsOf = (mode) => mode.chatContainer[renderChunks](180).flat();
+    const plain = (row) => stripVTControlCharacters(row).trim();
+    const checkpointRows = (mode) => rowsOf(mode).map(plain).filter((row) =>
+      row === "Retained answer before compaction." || row === "[compaction]" || row.startsWith("Compacted from ") ||
+      row === "Answer after compaction.");
+
+    const legacy = user("Prompt with four prefilled tokens.");
+    receive([legacy, 4]);
+    answer("Legacy answer.", { elapsedMs: 40_400, tokens: 2_731 });
+    const late = user("Prompt with a late receipt.");
+    answer("Answer before the receipt.", { elapsedMs: 1100, tokens: 5 });
+    receive([late, 99]);
+
+    const queued = user("Queued prompt one.");
+    const zero = user("Queued prompt two.");
+    const receiptId = receive([queued, 7], [zero, 0], [late, 99]);
+    const toolCallId = "fixture-lookup";
+    const toolUseId = manager.appendMessage({ role: "assistant", provider, stopReason: "toolUse",
+      content: [{ type: "toolCall", id: toolCallId, name: "fixture", arguments: {} }] });
+    manager.appendMessage({ role: "toolResult", toolCallId, toolName: "fixture", content: [text("Tool result.")], isError: false });
+    receive([queued, 123], [zero, 88]);
+    answer("Retained answer before compaction.");
+    const result = { summary: "Fixture summary.", firstKeptEntryId: toolUseId, tokensBefore: 200, details: { elapsedMs: 43 } };
+    const compactionId = manager.appendCompaction(result.summary, result.firstKeptEntryId, result.tokensBefore, result.details);
+    const beforeCompletion = await readFile(manager.getSessionFile());
+    const live = makeMode(manager);
+    await live.handleEvent({ type: "compaction_end", reason: "manual", result });
+    const liveCheckpoint = checkpointRows(live);
+    assert.deepEqual(liveCheckpoint.slice(0, 2), ["Retained answer before compaction.", "[compaction]"]);
+    assert.equal(liveCheckpoint.length, 3, "one completion card appears in the live transcript");
+    assert.match(liveCheckpoint[2], /^Compacted from 200 tokens in 43ms /);
+    const liveRows = rowsOf(live);
+    const tail = liveRows.findIndex((row) => plain(row) === "Retained answer before compaction.");
+    const checkpoint = liveRows.findIndex((row) => plain(row) === "[compaction]");
+    const padding = liveRows.slice(tail + 1, checkpoint);
+    assert.deepEqual(padding.map(plain), ["", ""]);
+    assert.ok(padding.every((row) => /\x1b\[48[;:]/.test(row)), "only the two cards' colored edges separate their text");
+    assert.deepEqual(await readFile(manager.getSessionFile()), beforeCompletion);
+    const beforeReceipt = makeMode(SessionManager.open(manager.getSessionFile()));
+    beforeReceipt.renderInitialMessages();
+    assert.deepEqual(checkpointRows(beforeReceipt), liveCheckpoint);
+
+    const timingId = manager.appendCustomEntry("qwen-radiance-compaction-timing-v1", { compactionEntryId: compactionId, elapsedMs: 2200 });
+    await live.handleEvent({ type: "entry_appended", entry: manager.getEntry(timingId) });
+    assert.match(checkpointRows(live)[2], /^Compacted from 200 tokens in 2\.2s /);
+    const compactedAnswerId = answer("Answer after compaction.", { elapsedMs: 2200, tokens: 20, prefilledTokens: 5 });
+
+    receive([user("Prompt with combined saved prefill."), 6]);
+    answer("Combined-prefill answer.", { elapsedMs: 3300, tokens: 9, prefilledTokens: 10, messagePrefilledTokens: 6 });
+    receive([user("Prompt with message-only saved prefill."), 4]);
+    answer("Message-only prefill answer.", { elapsedMs: 1900, tokens: 8, prefilledTokens: 4, messagePrefilledTokens: 4 });
+    receive([user("Prompt with estimated tool prefill."), 7]);
+    answer("Estimated-prefill answer.", { elapsedMs: 4400, tokens: 8, prefilledTokens: 10, prefillEstimated: true });
+    receive([user("Prompt with an estimated generation count."), 3]);
+    answer("Estimated-generation answer.", { elapsedMs: 5500, tokens: 12, estimated: true,
+      prefilledTokens: 5, messagePrefilledTokens: 3 });
+    const call = (id, elapsedMs) => ({ role: "assistant", provider, stopReason: "toolUse",
+      content: [{ type: "toolCall", id, name: "fixture", arguments: {} }],
+      qwenResponseMetrics: { toolCalls: [{ id, exact: true, tokens: 1, elapsedMs }] } });
+    const resultMessage = (id, elapsedMs) => manager.appendMessage({ role: "toolResult", toolCallId: id,
+      toolName: "fixture", content: [text("Tool result.")], qwenToolElapsedMs: elapsedMs });
+    const toolPrefill = Symbol.for("qwen-r9700:tool-prefill:v1");
+    receive([user("Legacy completed turn with independent phase receipts."), 21, 120]);
+    manager.appendMessage(call("complete", 35));
+    resultMessage("complete", 180);
+    manager.appendMessage({ role: "assistant", provider, stopReason: "stop", content: [text("Saved final answer.")],
+      qwenResponseMetrics: { blocks: [{ index: 0, elapsedMs: 80, tokens: 8, exact: true }],
+        total: { elapsedMs: 900, tokens: 9 } },
+      [toolPrefill]: { toolCallIds: ["complete"], tokens: 15, prefillMs: 230 } });
+    receive([user("Prompt stopped in a tool."), 17, 125]);
+    manager.appendMessage(call("first", 100));
+    resultMessage("first", 350);
+    manager.appendMessage({ ...call("second", 150), [toolPrefill]: { toolCallIds: ["first"], tokens: 12, prefillMs: 500 } });
+    resultMessage("second", 400);
+    t.mock.timers.tick(1500);
+    const standalone = manager.appendCustomEntry("qwen-turn-stopped", { elapsedMs: 1800, stopped: true, tokens: 26 });
+    user("Prompt stopped partway.");
+    manager.appendMessage(call("third", 50));
+    resultMessage("third", 960);
+    const interrupted = manager.appendMessage({ role: "assistant", provider, stopReason: "aborted", errorMessage: "Operation aborted",
+      content: [text("A partial answer.")], qwenResponseMetrics: { total: { elapsedMs: 12_700, stopped: true, tokens: 603 } },
+      [toolPrefill]: { toolCallIds: ["third"], tokens: 6, prefillMs: 100 } });
+    receive([user("Turn with saved request timing."), 12, 150]);
+    const savedPhases = { elapsedMs: 700, clientSetupMs: 70, serverSetupMs: 30, admissionMs: 50,
+      requestOverheadMs: 30, requestOverheadEstimated: true, unattributedMs: 520,
+      completedAt: Date.UTC(2025, 9, 24, 19, 4, 3, 210) };
+    const timedAnswer = answer("Response with saved timing.", savedPhases);
+
+    t.mock.timers.tick(86_400_000);
+    const reopened = SessionManager.open(manager.getSessionFile());
+    const saved = await readFile(manager.getSessionFile());
+    const modelContext = structuredClone(reopened.buildSessionContext().messages);
+    const branch = reopened.getBranch();
+    const expected = [
+      "Total 40.4s (overhead 40.4s) · 2,731 tok generated",
+      "Total 1.1s (overhead 1.1s) · 5 tok generated",
+      "Total 2.2s (overhead 2.2s) · 25 tok (20 generated · 5 prefilled)",
+      "Total 3.3s (overhead 3.3s) · 13 tok (9 generated · 4 prefilled)",
+      "Total 1.9s (overhead 1.9s) · 8 tok generated",
+      "Total 4.4s (overhead 4.4s) · 8 tok generated",
+      "Total 5.5s (overhead 5.5s) · 2 tok prefilled",
+      "Total 900ms (generation ~115ms · prefill 350ms · tools 180ms · overhead ~255ms) · 9 tok generated",
+    ].map(label => label + " · 2025-10-25 23:59:58");
+    expected.push("Total 700ms (overhead ~700ms) · 2025-10-24 19:04:03");
+    const totals = (mode) => rowsOf(mode).map(plain).filter(row => row.startsWith("Total "));
+    const full = makeMode(reopened);
+    full.renderSessionEntries(branch);
+    assert.deepEqual(totals(full), expected);
+    const savedRows = rowsOf(full).map(plain);
+    const firstTotal = savedRows.indexOf(expected[0]);
+    assert.deepEqual(savedRows.slice(firstTotal, firstTotal + 4), [expected[0], "", "", "Prompt with a late receipt."]);
+    assert.match(stripVTControlCharacters(full.chatContainer.render(100).join("\n")), /Message · 4 tok prefilled/);
+    const stoppedRows = mode => mode.chatContainer[renderChunks](180).flat().map(plain).filter(row => row.startsWith("Stopped "));
+    const expectedStops = [
+      "Stopped 1.8s (generation ~250ms · prefill 625ms · tools 750ms · overhead ~175ms) · 38 tok (26 generated · 12 prefilled) · 2025-10-26 00:00:00",
+      "Stopped 12.7s (tools 960ms · overhead 11.7s) · 609 tok (603 generated · 6 prefilled) · 2025-10-26 00:00:00",
+    ];
+    assert.deepEqual(stoppedRows(full), expectedStops);
+    assert.deepEqual(reopened.getEntry(timedAnswer).message.qwenResponseMetrics.total, savedPhases);
+    assert.deepEqual(reopened.getEntry(standalone).data, { elapsedMs: 1800, stopped: true, tokens: 26 });
+    // A standalone stop with a missing output count could have an unrecorded
+    // in-flight response. A newer stop can intentionally have only one phase.
+    for (const data of [{ elapsedMs: 1800, stopped: true }, { elapsedMs: 1800, stopped: true, tokens: 26, toolMs: 65 },
+      { elapsedMs: 1800, stopped: true, tokens: 26, unattributedMs: 1800 }]) {
+      const stop = { ...reopened.getEntry(standalone), data };
+      const totals = full.collectReplayedTurnTotals(branch.map(entry => entry.id === standalone ? stop : entry));
+      assert.deepEqual(totals.get(stop), { ...data, completedAt: Date.parse(stop.timestamp) });
+    }
+    for (const timestamp of [undefined, "invalid", "2025-10-26T00:00:00"]) {
+      const stop = { ...reopened.getEntry(standalone), timestamp };
+      assert.equal(full.collectReplayedTurnTotals([stop]).get(stop), undefined);
+    }
+    const offsetStop = { ...reopened.getEntry(standalone), timestamp: "2025-10-26T01:00:00+01:00" };
+    assert.equal(full.collectReplayedTurnTotals([offsetStop]).get(offsetStop).completedAt, Date.UTC(2025, 9, 26));
+    assert.ok(full.chatContainer.children.some(child => child instanceof AssistantMessageComponent &&
+      child.lastMessage === reopened.getEntry(interrupted).message));
+    const retained = reopened.buildContextEntries();
+    assert.deepEqual(retained.slice(0, 2).map(({ id }) => id), [compactionId, toolUseId]);
+    assert.ok(!retained.some(entry => entry.id === receiptId || entry.id === queued || entry.id === zero));
+    const mode = makeMode(reopened);
+    mode.renderInitialMessages();
+    assert.deepEqual(checkpointRows(mode), [...checkpointRows(live), "Answer after compaction."]);
+    assert.equal(modelContext[0].role, "compactionSummary");
+    assert.deepEqual(reopened.buildSessionContext().messages, modelContext);
+    assert.deepEqual(totals(mode), expected.slice(2));
+    assert.deepEqual(stoppedRows(mode), expectedStops);
+    const originalMessage = reopened.getEntry(compactedAnswerId).message;
+    assert.ok(mode.chatContainer.children.some(child => child instanceof AssistantMessageComponent && child.lastMessage === originalMessage));
+    assert.deepEqual(originalMessage.qwenResponseMetrics.total, { elapsedMs: 2200, tokens: 20, prefilledTokens: 5 });
+    assert.deepEqual(await readFile(manager.getSessionFile()), saved);
+
+    const deletedId = reopened.appendCustomEntry("qwen-context-deleted-block-v1", {
+      version: 1, entryId: compactedAnswerId, blockIndex: 0,
+    });
+    await mode.handleEvent({ type: "entry_appended", entry: reopened.getEntry(deletedId) });
+    assert.match(rowsOf(mode).find(row => plain(row) === "Answer after compaction."), /\x1b\[9m/);
+    assert.deepEqual(totals(mode), expected.slice(2));
+    const reopenedWithDeletion = makeMode(SessionManager.open(manager.getSessionFile()));
+    reopenedWithDeletion.renderInitialMessages();
+    assert.match(rowsOf(reopenedWithDeletion).find(row => plain(row) === "Answer after compaction."), /\x1b\[9m/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("transcript blocks preserve colored padding without neutral gaps", { skip: !installed }, async () => {
+  const { Container, markdownTheme, Text, theme } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const provider = "qwen-r9700";
   const makeMode = () => Object.assign(Object.create(InteractiveMode.prototype), {
-    runtimeHost: { session: { model: { provider }, settingsManager: { getShowCacheMissNotices: () => false } } },
+    runtimeHost: { session: { model: { provider }, settingsManager: { getShowCacheMissNotices: () => false },
+      extensionRunner: { getEntryRenderer: () => () => new Text("Backend diagnostic.\nRetry the request.", 1, 0) } } },
     chatContainer: new Container(), isInitialized: true, outputPad: 1, pendingTools: new Map(), completedToolCards: new Map(),
     ui: { requestRender() {} }, footer: { invalidate() {} }, updatePendingMessagesDisplay() {},
     getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
   });
   const final = { role: "assistant", provider, stopReason: "stop", content: [{ type: "text", text: "Done." }],
     qwenResponseMetrics: { total: { elapsedMs: 1200, tokens: 2 } } };
+  const aborted = { role: "assistant", provider, stopReason: "aborted", content: [{ type: "text", text: "Working." }] };
+  const stopped = { ...aborted, qwenResponseMetrics: { total: { elapsedMs: 1400, stopped: true } } };
+  const failed = { role: "assistant", provider: "qwen4-r9700", stopReason: "error", content: [],
+    errorMessage: "Qwen4 is unavailable. Wait for backend readiness, then retry." };
+  const diagnostic = { type: "custom", customType: "qwen-radiance-transport-error-v1", data: {} };
   const user = { role: "user", content: "Next prompt." };
-  const total = "Total 1.2s · 2 tok generated";
   const plain = (row) => stripVTControlCharacters(row).trim();
   const rowsOf = (mode) => mode.chatContainer[renderChunks](80).flat();
-  const bareBlank = (row) => plain(row) === "" && !/\x1b\[48;/.test(row);
-  const assertGap = (mode) => {
+  const bareBlank = (row) => plain(row) === "" && !/\x1b\[48[;:]/.test(row);
+  const assertPromptPadding = (mode, notice, footerPadding = 0) => {
     const rows = rowsOf(mode);
-    const index = rows.findIndex((row) => plain(row) === total);
-    assert.ok(index >= 0, "the previous answer produced its Total");
-    assert.deepEqual(rows.slice(index + 1, index + 4).map(plain), ["", "", user.content]);
-    assert.ok(bareBlank(rows[index + 1]), "one uncolored separator follows Total");
-    assert.ok(rows[index + 2].includes(theme.getBgAnsi("userMessageBg")), "the prompt then supplies its own colored top row");
-    assert.equal(rows.filter(bareBlank).length, 1);
+    const index = rows.findIndex((row) => plain(row) === notice);
+    assert.ok(index >= 0, `the previous answer produced ${notice}`);
+    const prompt = index + 1 + footerPadding;
+    if (footerPadding) {
+      const background = terminalCells(rows[index]).find(cell => cell.text.trim()).background;
+      const paddingCells = terminalCells(rows[index + 1]);
+      assert.equal(paddingCells.length, 80);
+      assert.ok(paddingCells.every(cell => cell.text === " " && cell.background === background),
+        `the bottom padding matches the background of ${notice}`);
+    }
+    assert.deepEqual(rows.slice(prompt, prompt + 2).map(plain), ["", user.content]);
+    assert.ok(rows[prompt].includes(theme.getBgAnsi("userMessageBg")), "the prompt supplies its own colored top row");
+    assert.ok(!rows.some(bareBlank), "the transcript contains no uncolored spacer rows");
   };
-  const live = makeMode();
-  await live.handleEvent({ type: "message_start", message: { ...final, qwenResponseMetrics: undefined } });
-  await live.handleEvent({ type: "message_end", message: final });
-  assert.equal(plain(rowsOf(live).at(-1)), total, "no transcript spacer exists before a prompt");
-  await live.handleEvent({ type: "message_start", message: user });
-  assertGap(live);
+  for (const [message, notice, padding = 0] of [[final, "Total 1.2s (overhead 1.2s) · 2 tok generated", 1], [aborted, "Operation aborted"],
+    [stopped, "Stopped 1.4s (overhead 1.4s)", 1], [failed, `Error: ${failed.errorMessage}`]]) {
+    const live = makeMode();
+    await live.handleEvent({ type: "message_start", message: message === failed ? message :
+      { ...message, stopReason: "stop", qwenResponseMetrics: undefined } });
+    await live.handleEvent({ type: "message_end", message: { ...message } });
+    assert.equal(plain(rowsOf(live).at(-1 - padding)), notice);
+    await live.handleEvent({ type: "message_start", message: user });
+    assertPromptPadding(live, notice, padding);
 
-  const reopened = makeMode();
-  reopened.renderSessionItems(JSON.parse(JSON.stringify([final, user])));
-  assertGap(reopened);
+    const reopened = makeMode();
+    reopened.renderSessionItems(JSON.parse(JSON.stringify([message, user])));
+    assertPromptPadding(reopened, notice, padding);
+  }
+
+  const live = makeMode();
+  live.showError("Local connection refused.");
+  await live.handleEvent({ type: "message_start", message: user });
+  assertPromptPadding(live, "Error: Local connection refused.");
+
+  const diagnosed = makeMode();
+  diagnosed.renderSessionItems([failed, diagnostic, user]);
+  const diagnosticRows = rowsOf(diagnosed).map(plain);
+  assert.equal(diagnosticRows[diagnosticRows.indexOf(`Error: ${failed.errorMessage}`) + 1], "Backend diagnostic.");
+  assertPromptPadding(diagnosed, "Retry the request.");
+
+  const reloaded = makeMode();
+  reloaded.addMessageToChat(stopped);
+  reloaded.showStatus("Reloaded keybindings");
+  reloaded.addMessageToChat(user);
+  const rows = rowsOf(reloaded);
+  const stop = rows.findIndex(row => plain(row) === "Stopped 1.4s (overhead 1.4s)");
+  assert.deepEqual(rows.slice(stop + 1, stop + 3).map(plain), ["", "Reloaded keybindings"]);
+  assert.ok(!bareBlank(rows[stop + 1]), "the stopped card keeps its colored bottom padding");
+  assertPromptPadding(reloaded, "Reloaded keybindings");
+
+  const switched = makeMode();
+  switched.findExactModelMatch = async id => ({ id, provider });
+  switched.session.setModel = async model => { switched.session.model = model; };
+  switched.updateEditorBorderColor = switched.maybeWarnAboutAnthropicSubscriptionAuth = switched.checkDaxnutsEasterEgg = () => {};
+  await switched.handleEvent({ type: "message_start", message: { ...aborted, stopReason: "stop" } });
+  await switched.handleEvent({ type: "message_end", message: stopped });
+  switched.showStatus("Refreshing model catalogs…");
+  await switched.handleModelCommand("old-model");
+  await switched.handleModelCommand("new-model");
+  await switched.handleEvent({ type: "message_start", message: user });
+  const switchedRows = rowsOf(switched);
+  const notice = switchedRows.findIndex(row => plain(row) === "Model: new-model");
+  assert.deepEqual(switchedRows.slice(notice - 3, notice + 4).map(plain),
+    ["Stopped 1.4s (overhead 1.4s)", "", "", "Model: new-model", "", "", user.content]);
+  assert.deepEqual(switchedRows.filter(bareBlank), [switchedRows[notice - 1], switchedRows[notice + 1]]);
+  assert.ok(switchedRows[notice + 2].includes(theme.getBgAnsi("userMessageBg")));
 
   const withoutTotal = makeMode();
   withoutTotal.renderSessionItems([{ ...final, qwenResponseMetrics: undefined }, user]);
-  assert.ok(!rowsOf(withoutTotal).some(bareBlank), "messages without a Total retain their existing spacing");
+  assertPromptPadding(withoutTotal, "Done.", 1);
+
+  const firstInput = { role: "user", content: "First prompt." };
+  const first = makeMode();
+  await first.handleEvent({ type: "message_start", message: firstInput });
+  assert.ok(!rowsOf(first).some(bareBlank), "the first block needs no separator");
+  await first.handleEvent({ type: "message_start", message: user });
+  assertPromptPadding(first, firstInput.content, 1);
+  const adjacent = makeMode();
+  adjacent.renderSessionItems([firstInput, user]);
+  assert.deepEqual(rowsOf(adjacent), rowsOf(first));
+
+  const paragraphs = makeMode();
+  paragraphs.renderSessionItems([{ ...user, content: "First paragraph.\n\nSecond paragraph." }]);
+  const paragraphRows = rowsOf(paragraphs);
+  const paragraph = paragraphRows.findIndex((row) => plain(row) === "First paragraph.");
+  assert.deepEqual(paragraphRows.slice(paragraph, paragraph + 3).map(plain), ["First paragraph.", "", "Second paragraph."]);
+  assert.ok(paragraphRows[paragraph + 1].includes(theme.getBgAnsi("userMessageBg")));
+
+  const skill = { role: "user", content: '<skill name="fixture" location="/tmp/SKILL.md">\nSkill content.\n</skill>\n\nNext prompt.' };
+  const expandedInput = makeMode();
+  expandedInput.renderSessionItems([firstInput, skill]);
+  const skillRows = rowsOf(expandedInput);
+  assert.ok(!skillRows.some(bareBlank));
+  assert.match(skillRows.map(plain).join("\n"), /First prompt\.[\s\S]*fixture[\s\S]*Next prompt\./);
+});
+
+test("direct Termux Mosh scrolls the whole Pi document and keeps its place during output and keyboard resizes", { skip: !installed }, async (t) => {
+  const { createInteractiveTui, InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { SettingsManager } = await load("pi-coding-agent/dist/core/settings-manager.js");
+  const keys = ["MOSH_NATIVE_TERMUX", "TMUX", "STY", "ZELLIJ"];
+  const saved = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, i) => {
+    if (saved[i] === undefined) delete process.env[key];
+    else process.env[key] = saved[i];
+  }));
+  for (const key of keys) delete process.env[key];
+  function mode(settings) { return SettingsManager.inMemory(settings).getTuiMode(); }
+  assert.equal(mode(), "regular");
+  process.env.MOSH_NATIVE_TERMUX = "1";
+  for (const key of ["TMUX", "STY", "ZELLIJ"]) {
+    process.env[key] = "multiplexer";
+    assert.equal(mode(), "regular");
+    delete process.env[key];
+  }
+  assert.equal(mode({ tuiMode: "regular" }), "regular");
+  assert.equal(mode({ tuiMode: "fullscreen" }), "fullscreen");
+  assert.equal(mode(), "fullscreen");
+  const writes = [];
+  const terminal = { columns: 72, rows: 24, write: data => writes.push(data) };
+  const ui = createInteractiveTui({ tuiMode: mode(), terminal });
+  ui.requestRender = () => {};
+  const answer = Array.from({ length: 160 }, (_, i) => `Record ${i}`);
+  const editor = { render: () => ["EDITOR"], getText: () => "draft", invalidate() {} };
+  const parts = [{ render: () => answer, invalidate() {} }, editor, { render: () => ["FOOTER"], invalidate() {} }];
+  InteractiveMode.prototype.mountInteractiveTui.call({ termuxMoshViewport: true }, ui, parts);
+  ui.setFocus(editor);
+  ui.beforeTerminalStart();
+  const paint = () => {
+    ui.renderNow();
+    return ui.previousScreen.map(row => stripVTControlCharacters(row).trimEnd());
+  };
+  assert.deepEqual(paint(), [...answer.slice(-22), "EDITOR", "FOOTER"]);
+  assert.match(writes.join(""), /\x1b\[\?1002h/);
+  assert.doesNotMatch(writes.join(""), /\x1b\[\?1003h|Record 0\b/);
+  assert.equal(ui.handleViewportInput("\x1b[H"), undefined, "Home in a draft belongs to the editor");
+  assert.equal(ui.handleViewportInput("\x1b[F"), undefined, "End in a draft belongs to the editor");
+  for (const [input, first] of [["\x1b[<64;8;6M", "Record 133"], ["\x1b[5;2~", "Record 111"],
+    ["\x1b[6;2~", "Record 133"]]) {
+    assert.deepEqual(ui.handleViewportInput(input), { consume: true });
+    assert.equal(paint()[0], first);
+    assert.ok(!ui.previousScreen.some(row => row.includes("FOOTER")), "the footer scrolls with the transcript");
+  }
+  answer.push(...Array.from({ length: 40 }, (_, i) => `Stream ${i}`));
+  for (const rows of [16, 34, 17, 34, 24]) {
+    writes.length = 0;
+    terminal.rows = rows;
+    assert.equal(paint()[0], "Record 133");
+    assert.doesNotMatch(writes.join(""), /\x1b\[3J|Record 0\b/);
+  }
+  for (const toBottom of ["\x1b[F", "\x1b[<65;8;6M"]) {
+    ui.handleViewportInput("\x1b[<64;8;6M");
+    paint();
+    for (let i = 0; i < 12 && !ui.isFollowingOutput; i++) ui.handleViewportInput(toBottom);
+    assert.deepEqual(paint().slice(-3), ["Stream 39", "EDITOR", "FOOTER"]);
+    assert.equal(ui.isFollowingOutput, true);
+  }
+  answer.push("Latest streamed line");
+  assert.deepEqual(paint().slice(-3), ["Latest streamed line", "EDITOR", "FOOTER"]);
+});
+
+test("only a detached, unobstructed Termux Mosh document advertises a stationary top row", { skip: !installed }, async (t) => {
+  const { createInteractiveTui } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { SettingsManager } = await load("pi-coding-agent/dist/core/settings-manager.js");
+  const { Text } = await modules();
+  const vars = ["MOSH_NATIVE_TERMUX", "MOSH_VIEWPORT_ANCHOR", "TMUX", "STY", "ZELLIJ"];
+  const initial = vars.map(key => process.env[key]);
+  t.after(() => vars.forEach((key, i) => {
+    if (initial[i] === undefined) delete process.env[key];
+    else process.env[key] = initial[i];
+  }));
+  const mosh = { MOSH_NATIVE_TERMUX: "1", MOSH_VIEWPORT_ANCHOR: "1" };
+  for (const [env, chosenMode, capable] of [
+    [mosh, undefined, true], [mosh, "fullscreen", false], [mosh, "regular", false],
+    [{ ...mosh, TMUX: "nested" }, undefined, false], [{ MOSH_NATIVE_TERMUX: "1" }, undefined, false],
+    [{ MOSH_VIEWPORT_ANCHOR: "1" }, "fullscreen", false],
+  ]) {
+    vars.forEach(key => delete process.env[key]);
+    Object.assign(process.env, env);
+    const settings = SettingsManager.inMemory(chosenMode ? { tuiMode: chosenMode } : {});
+    const writes = [];
+    const terminal = { columns: 55, rows: 43, write: data => writes.push(data), hideCursor() {}, showCursor() {} };
+    const ui = createInteractiveTui({ tuiMode: settings.getTuiMode(), terminal,
+      termuxMoshViewport: settings.usesTermuxMoshViewport() });
+    ui.requestRender = () => {};
+    ui.addChild(new Text(Array.from({ length: 180 }, (_, i) => `row ${i}`).join("\n"), 0, 0));
+    ui.beforeTerminalStart();
+    const paint = (anchored) => {
+      const since = writes.length;
+      ui.renderNow();
+      if (capable) assert.ok(writes.slice(since).join("").endsWith(`\x1b[>3;${Number(anchored)}+z\x1b[?2026l`));
+    };
+    if (capable) assert.match(writes.join(""), /\x1b\[\?1049h\x1b\[>3;0\+z/);
+    paint(false);
+    if (ui.mode === "fullscreen") {
+      ui.scrollBy(-60);
+      paint(true);
+      const readingTop = ui.previousScreen[0];
+      terminal.rows = 23;
+      paint(true);
+      assert.equal(ui.previousScreen[0], readingTop);
+      ui.showOverlay(new Text("Overlay"));
+      paint(false);
+      ui.hideOverlay();
+      paint(true);
+      ui.flash("Status");
+      paint(false);
+      ui.flashes.dispose();
+      paint(true);
+      ui.handleViewportInput("\x1b[<0;4;6M");
+      paint(false);
+      ui.handleViewportInput("\x1b[<0;4;6m");
+      paint(true);
+      ui.scrollToBottom();
+      paint(false);
+      ui.scrollBy(-5);
+      paint(true);
+    }
+    ui.beforeTerminalStop({ preserveScreen: true });
+    if (capable) assert.ok(writes.at(-1).endsWith("\x1b[>3;0+z\x1b[?2026l"));
+    else assert.doesNotMatch(writes.join(""), /\x1b\[>3;/);
+  }
 });
 
 test("Termux Mosh keyboard resizes retain history when the transport supports recall", { skip: !installed }, async () => {
@@ -235,20 +1147,12 @@ async function prefillToolRenderer(t) {
   // Exercise the real pinned transforms on a private module fixture. Reversing
   // earlier transforms must reproduce their declared stock/old-release hashes.
   const driver = `
-import ast, hashlib, json, runpy, sys
+import hashlib, json, runpy, sys
 from pathlib import Path
 patcher = Path(sys.argv[1])
 sys.path.insert(0, str(patcher.parent))
 patch = runpy.run_path(str(patcher))
-tree = ast.parse(patcher.read_text())
 def digest(data): return hashlib.sha256(data).hexdigest()
-def undo(name, data):
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    changes = next(node for node in function.body if isinstance(node, ast.Assign))
-    for old, new in reversed(ast.literal_eval(changes.value)):
-        if data.count(new) != 1: raise ValueError("ambiguous renderer inverse")
-        data = data.replace(new, old)
-    return data
 relative = "modes/interactive/components/tool-execution.js"
 stock_hash, expected, transform = patch["TOOL_PATCHES"][relative]
 data = Path(sys.argv[2]).read_bytes()
@@ -256,36 +1160,25 @@ if digest(data) != expected:
     transform = transform if digest(data) == stock_hash else patch["UPGRADES"][(relative, digest(data))]
     data = transform(data)
 if digest(data) != expected: raise ValueError("renderer postimage mismatch")
-buffered_tools = undo("separate_tool_timing_fields", data)
-centered_tools = undo("display_buffered_tool_arguments", buffered_tools)
-painted_tools = undo("center_tool_section_gap", centered_tools)
-padded_tools = undo("paint_tool_call_padding", painted_tools)
-shaded_tools = undo("pad_tool_call_timing", padded_tools)
-timed_tools = undo("shade_tool_result", shaded_tools)
-labeled_tools = undo("show_tool_call_timing", timed_tools)
-compact_tools = undo("label_tool_timing", labeled_tools)
-tool_result_gap = undo("compact_tool_spacing", compact_tools)
-streamed_arguments = undo("space_tool_call_and_result", tool_result_gap)
-total_only = undo("show_streamed_tool_arguments", streamed_arguments)
-split_display = undo("show_total_prefilled_tokens", total_only)
-aggregate_only = undo("upgrade_tool_prefill_breakdown", split_display)
-current_old = undo("upgrade_tool_prefill", aggregate_only)
-oldest = undo("upgrade_tool_execution", current_old)
-stock = undo("patch_tool_execution", oldest)
 routes = {}
-for prior in (stock, oldest, current_old, aggregate_only, split_display, total_only, streamed_arguments, tool_result_gap, compact_tools, labeled_tools, timed_tools, shaded_tools, padded_tools, painted_tools, centered_tools, buffered_tools):
-    prior_hash = digest(prior)
+prior = data
+for prior_hash, changes in reversed(patch["TOOL_EXECUTION_STAGES"]):
+    for old, new in reversed(changes):
+        if prior.count(new) != 1: raise ValueError("ambiguous renderer inverse")
+        prior = prior.replace(new, old)
+    if digest(prior) != prior_hash: raise ValueError("renderer preimage mismatch")
     transform = patch["TOOL_PATCHES"][relative][2] if prior_hash == stock_hash else patch["UPGRADES"][(relative, prior_hash)]
     if digest(transform(prior)) != expected: raise ValueError("upgrade routes diverge")
     routes[prior_hash] = expected
 print(json.dumps({"source": data.decode(), "routes": routes, "postimage": expected}))
 `;
   const fixture = JSON.parse(execFileSync("uv", ["run", "--no-project", "python", "-c", driver, patcher, filename], {
-    encoding: "utf8", env: { ...process.env, UV_CACHE_DIR: "/data/.cache/uv" }, maxBuffer: 1024 * 1024,
+    encoding: "utf8", maxBuffer: 1024 * 1024,
   }));
   const sourceUrl = pathToFileURL(filename);
   const source = fixture.source.replace(/(from\s+["'])([^"']+)(["'])/g, (_match, prefix, specifier, suffix) => {
-    const resolved = specifier === "@earendil-works/pi-tui" ? pathToFileURL(join(root, "pi-tui/dist/index.js"))
+    const workspace = /^@earendil-works\/(pi-tui|pi-ai)$/.exec(specifier);
+    const resolved = workspace ? pathToFileURL(join(root, workspace[1], "dist/index.js"))
       : new URL(specifier, sourceUrl);
     return prefix + resolved.href + suffix;
   });
@@ -300,26 +1193,51 @@ test("tool prefill renderer upgrades stock and all prior renderers to one pinned
   const { routes, postimage } = await prefillToolRenderer(t);
   assert.deepEqual(Object.keys(routes).sort(), [
     "032aafe9eecfb218dc140a96e565035ab81281d2a16f39658086d6cbbe0ec4a4",
+    "04522981950c9e3df255bcabcca547acd4439b3bd17229789500ae4fb6dcccc9",
     "07887c6c0b99c1b951793a67c5f61a59bb14e8669901ab0920ff7ae7e87eabaa",
     "08e5e6806a2e2b36ca67efe0ed5a6fc8ba1d20a9c610da575fe8574a5279cf69",
     "103de43de5be0189218f5c76c84f102c43cb567535279b4aa3cfef179e469f62",
     "18e1c2df6798aa5342649397699398a9d9cc62f18997ea48ac1d42d31229b37f",
     "1951f4d09cfa38ac5fb3bc7887de81ce2889ac51cf83e4ef0be521f752d9b58a",
     "21203806be55bdf0130e00b705a678589215325bec303be0dc999b0a2eedcb9e",
+    "26f1ff2280a94297a289f3594519189d86788d744779e917ba8542045c041a69",
     "358d689acd9ee6e32f6d86a8987783a498efaa898e697bd4399f47f095ec9ad0",
+    "3f2471db90c3eea66f77ce6ebf14ca31397a8ede413c4e381e6172aadb8d25da",
+    "3608306c43f9c57f3c5e82b7182c25f282574842dbf0cb5c0ffefc36d75cdb09",
+    "380ffee7b8622a39ca4869a7d1da37f817f8493428f34e06b5d83271c7e236f3",
+    "49e1c0c89a9712c36f5740bece178957b2d7146e09724c3e569fad6075026e91",
+    "4d227b9ac9f43b440888b37b8e2342e1927f8267c66b8e999eadb8afe92a7280",
+    "4e529b75a38a9b63d3cec4be26fd58cd9b521adbf5ee0e7c4f7b0e425257868a",
+    "5d711602ce2177f83f650aca82ae2529eda903bd28837c30da331541c68b35d4",
+    "ba8bf9b2c815963e23184920165d9f95196ab10ed45f064bd1971be05d22c52d",
+    "7a635d16990655cc735254ee47835b14e020f3a74419911af9c08f64fc6e748b",
     "7f6a9ad3694d325895a3a537e1cd3e85e43555f8c0f6da8c7e26b00ff64881c8",
+    "8028aac42d27e84a4ef12fac786c9283949dd93159cb62cea06e838fc7f5be77",
+    "8fb34673c7df12af6c0f350f74e4c3bb2d6378ae868bb854eae53358d59710d1",
+    "96294e0e9450797f71a7da38dc1ed0dd4e07cf08fd406da135489c95c53f1f49",
+    "f56dd247169e6fad0d4b279526555065267803a42d7cae2865654a9e5abdc65f",
+    "9cc0a42deeaf6cc7acb123094b27470f5d60bef5224493aca168c897cdec1c69",
     "a9ed62a477a2bb88aaa7b98d5f489f3621dd9c66aa25c54a5cf331f389f051a0",
+    "b26c4c285868e37957b7b6d1316de2c8b86698fafb500078cfd096fd693179e0",
+    "b7ba9071bf47e4283efd235d25451ebd78dc0d99309f20ecf49b888193fa1b7a",
     "c1ce09cdd851e3e69837ba308d0d64817ab46224569cc7c23b26f9a8070a9bba",
+    "c3f38589adf95de2149e9db214176cd9e685608a2d89827826af5c69d1701420",
+    "d24ad4065fe44fc78599ba6ac161446ae3964077f4212a6afecbc65e9f20710a",
+    "d8f98c64c80dbe311903b61d9ee291b60b55c432ce85228d4caec40c6242d114",
     "e8521bc2f7299b7a306ce97f8d5bcf68a030682aaa99214861579c65298aef62",
     "eaee61aecdddd442c6d3d5066f55a0c52b4a642ba3f619965f6feef7dc130e8c",
+    "ee5e91eb4797888f2b40e7661433fabba48dd2928d0afe6f4fbeed603c2ae38b",
     "fd3bedb595c5533dcb97d14173ba0f285868d1a37e3a3645b9dee1ba8c2e0161",
     "e94a1272e473e352792159cf387e8a5b2b7a281fa4f509523f4bc9941619e976",
     "f0c6e68a619352d1b44d970260e6890e2635aec9d838ac7efb9c9b0b1da79d65",
+    "f89e4750039c420d61dccb05598805d3fc9fc59a9dcde74640e238a29b34d970",
+    "fb11729c2e5954ea3e04ce8c7ebc436017ecc46d7583faf504c68fba0675a673",
+    "ffda595a278d518f50b95bf7169ef10c27fa8d6693fef6b4aa4f9851a7bc2036",
   ].sort());
   assert.ok(Object.values(routes).every((value) => value === postimage));
 });
 
-test("buffered arguments temporarily replace only the live tool call display", { skip: !installed }, async (t) => {
+test("buffered arguments supplement the full live tool call display", { skip: !installed }, async (t) => {
   const { Text } = await modules();
   const { ToolExecutionComponent } = await prefillToolRenderer(t);
   const args = { action: "revise" };
@@ -333,6 +1251,8 @@ test("buffered arguments temporarily replace only the live tool call display", {
     const initial = rendered();
     const draft = '{"action":"revise","steps":[{"title":"part';
     card.setArgumentPreview(draft);
+    assert.match(initial, /manage_task_plan\s+\{"action":"revise"\}/);
+    assert.match(rendered(), /manage_task_plan\s+\{"action":"revise"\}/);
     assert.ok(rendered().includes("Preview " + draft));
     assert.doesNotMatch(rendered(), /Canonical/);
     assert.strictEqual(card.args, args);
@@ -352,18 +1272,22 @@ test("buffered arguments temporarily replace only the live tool call display", {
   }
 });
 
-test("Radiance chat joins message blocks and preserves tinted tool-card padding", { skip: !installed }, async () => {
+async function toolCardFixture() {
   const { Container, markdownTheme, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
-  const makeMode = (provider) => Object.assign(Object.create(InteractiveMode.prototype), {
-    runtimeHost: { session: { model: { provider }, sessionManager: { getCwd: () => process.cwd() },
+  const makeMode = (provider, sessionManager = { getCwd: () => process.cwd() }) => Object.assign(Object.create(InteractiveMode.prototype), {
+    runtimeHost: { session: { model: { provider }, sessionManager,
       settingsManager: { getShowCacheMissNotices: () => false, getShowImages: () => false, getImageWidthCells: () => 60 } } },
     isInitialized: true, chatContainer: new Container(), outputPad: 1,
     pendingTools: new Map(), completedToolCards: new Map(), footer: { invalidate() {} }, ui: { requestRender() {} },
     getMarkdownThemeWithSettings: () => markdownTheme,
     getMarkdownTransformers: () => [], getRegisteredToolDefinition: (name) => ({ name }),
   });
-  const provider = "qwen-r9700";
+  return { makeMode, theme };
+}
+
+async function checkToolCards(provider) {
+  const { makeMode, theme } = await toolCardFixture();
   const assistant = (content) => ({ role: "assistant", provider, content, stopReason: "stop" });
   const previous = assistant([{ type: "text", text: "Previous answer." }]);
   const user = { role: "user", content: "Run the fixture." };
@@ -375,37 +1299,67 @@ test("Radiance chat joins message blocks and preserves tinted tool-card padding"
   const lookupWithTiming = { ...lookup, qwenResponseMetrics: {
     ...lookup.qwenResponseMetrics, toolCalls: [{ id: call.id, elapsedMs: 700, tokens: 9 }],
   } };
-  const result = { role: "toolResult", toolCallId: call.id, content: [{ type: "text", text: "Search result" }] };
+  const result = { role: "toolResult", toolCallId: call.id, qwenToolElapsedMs: 250,
+    content: [{ type: "text", text: "Search result" }] };
   const callAgain = { ...call, id: "lookup-again", arguments: { query: "another fixture" } };
   const callLast = { ...call, id: "lookup-last", arguments: { query: "last fixture" } };
   const secondResult = { ...result, toolCallId: callAgain.id };
   const lastResult = { ...result, toolCallId: callLast.id };
   const next = assistant([{ type: "thinking", thinking: "Verifying the result." }, { type: "text", text: "Done." }]);
   const plain = (row) => stripVTControlCharacters(row).trim();
-  const isUnpaintedBlank = (row) => !plain(row) && !/\x1b\[48;[0-9;]+m/.test(row);
-  const assertToolSeparators = (rows, count) => {
-    const separators = rows.flatMap((row, index) => isUnpaintedBlank(row) ? [index] : []);
-    assert.equal(separators.length, count, "only adjacent tool cards get terminal-background separators");
-    for (const index of separators) {
-      assert.ok(rows[index - 1].includes(darkToolResultBackground(theme)));
-      assert.ok(rows[index + 1].includes(theme.getBgAnsi("toolSuccessBg")));
+  const isUnpaintedBlank = (row) => !plain(row) && !/\x1b\[48[;:]/.test(row);
+  const assertToolJoins = (rows, count) => {
+    assert.ok(!rows.some(isUnpaintedBlank));
+    const results = rows.flatMap((row, index) => plain(row) === "Tool Result 250ms" ? [index] : []);
+    assert.equal(results.length, count + 1);
+    for (const index of results.slice(0, -1)) {
+      const edges = rows.slice(index + 1, index + 3);
+      assert.deepEqual(edges.map(plain), ["", ""], "the tinted edges of adjacent tool cards touch");
+      assert.ok(edges[0].includes(darkToolResultBackground(theme)));
+      assert.ok(edges[1].includes(theme.getBgAnsi("toolSuccessBg")));
+      assert.ok(plain(rows[index + 3]));
     }
   };
+  const assertReasoningGap = (rows) => {
+    const index = rows.findIndex((row) => plain(row) === "Verifying the result.");
+    assert.ok(index > 2);
+    const gap = rows.slice(index - 2, index);
+    assert.deepEqual(gap.map(plain), ["", ""]);
+    assert.deepEqual(gap.map(isUnpaintedBlank), [false, false]);
+    assert.ok(gap[0].includes(darkToolResultBackground(theme)));
+    assert.equal(plain(rows[index - 3]), "Tool Result 250ms");
+  };
+  const assertEditGap = (rows) => {
+    const labels = rows.map(plain);
+    const start = labels.indexOf("Commentary 1.5s");
+    const edit = labels.indexOf("edit_file");
+    assert.ok(start > 0 && edit > start, labels.join("\n"));
+    assert.deepEqual(labels.slice(start + 1, edit), ["", ""]);
+  };
+  const editCall = { ...call, id: "edit", name: "edit_file", arguments: {} };
+  const lookupEdit = { ...lookup, content: [...lookupStart.content, editCall] };
 
   const reopened = makeMode(provider);
   reopened.renderSessionItems(JSON.parse(JSON.stringify([previous, user, lookupWithTiming, result, next])));
   const restored = reopened.chatContainer[renderChunks](100).flat();
   const restoredText = restored.map(plain).join("\n");
   assert.ok(restored.some((row) => !plain(row)), "existing user and tool padding should still render");
-  assert.ok(!restored.some(isUnpaintedBlank), "message transitions should not expose a bare terminal row");
-  assert.match(restoredText, /\{"query":"fixture"\}\n\nTool Call 0\.7s · ~9 tok\n\n\nSearch result/);
-  assert.match(restoredText, /I will check the index\.\n\nCommentary 1\.5s · ~6 tok/);
+  assert.ok(!restored.some(isUnpaintedBlank));
+  assertReasoningGap(restored);
+  assert.match(restoredText, /\{"query":"fixture"\}\n\nTool Call 700ms\n\n\nSearch result/);
+  assert.match(restoredText, /I will check the index\.\n\nCommentary 1\.5s$/m);
   assert.doesNotMatch(restoredText, /Answer 1\.5s/);
 
   const batch = makeMode(provider);
   batch.renderSessionItems([previous, user, assistant([...lookup.content, callAgain]), result, secondResult,
     assistant([callLast]), lastResult, next]);
-  assertToolSeparators(batch.chatContainer[renderChunks](100).flat(), 2);
+  const batchRows = batch.chatContainer[renderChunks](100).flat();
+  assertToolJoins(batchRows, 2);
+  assertReasoningGap(batchRows);
+
+  const reopenedEdit = makeMode(provider);
+  reopenedEdit.renderSessionItems([lookupEdit]);
+  assertEditGap(reopenedEdit.chatContainer[renderChunks](100).flat());
 
   const live = makeMode(provider);
   live.addMessageToChat(previous);
@@ -417,16 +1371,16 @@ test("Radiance chat joins message blocks and preserves tinted tool-card padding"
   await live.handleEvent({ type: "message_update", message: lookup,
     assistantMessageEvent: { type: "toolcall_start", contentIndex: 2, partial: lookup } });
   const callStarted = live.chatContainer[renderChunks](100).flat().map(plain).join("\n");
-  assert.match(callStarted, /I will check the index\.\n\nCommentary 1\.5s · ~6 tok/);
+  assert.match(callStarted, /I will check the index\.\n\nCommentary 1\.5s$/m);
   assert.doesNotMatch(callStarted, /Answer 1\.5s|Tool Call \d/);
   await live.handleEvent({ type: "message_update", message: lookupWithTiming,
     assistantMessageEvent: { type: "toolcall_end", contentIndex: 2, partial: lookupWithTiming } });
   const callEnded = live.chatContainer[renderChunks](100).flat().map(plain).join("\n");
-  assert.match(callEnded, /\{"query":"fixture"\}\n\nTool Call 0\.7s · ~9 tok/);
+  assert.match(callEnded, /\{"query":"fixture"\}\n\nTool Call 700ms$/m);
   await live.handleEvent({ type: "tool_execution_end", toolCallId: call.id, result });
   const streaming = live.chatContainer[renderChunks](100).flat();
   assert.ok(!streaming.some(isUnpaintedBlank));
-  assert.match(streaming.map(plain).join("\n"), /\{"query":"fixture"\}\n\nTool Call 0\.7s · ~9 tok\n\n\nSearch result/);
+  assert.match(streaming.map(plain).join("\n"), /\{"query":"fixture"\}\n\nTool Call 700ms\n\n\nSearch result/);
   await live.handleEvent({ type: "tool_execution_start", toolName: call.name, toolCallId: callAgain.id, args: callAgain.arguments });
   await live.handleEvent({ type: "tool_execution_end", toolCallId: callAgain.id, result: secondResult });
   const toolOnly = assistant([callLast]);
@@ -434,7 +1388,15 @@ test("Radiance chat joins message blocks and preserves tinted tool-card padding"
   await live.handleEvent({ type: "message_update", message: toolOnly,
     assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: toolOnly } });
   await live.handleEvent({ type: "tool_execution_end", toolCallId: callLast.id, result: lastResult });
-  assertToolSeparators(live.chatContainer[renderChunks](100).flat(), 2);
+  assertToolJoins(live.chatContainer[renderChunks](100).flat(), 2);
+  await live.handleEvent({ type: "message_start", message: next });
+  assertReasoningGap(live.chatContainer[renderChunks](100).flat());
+
+  const liveEdit = makeMode(provider);
+  await liveEdit.handleEvent({ type: "message_start", message: lookupStart });
+  await liveEdit.handleEvent({ type: "message_update", message: lookupEdit,
+    assistantMessageEvent: { type: "toolcall_start", contentIndex: 2, partial: lookupEdit } });
+  assertEditGap(liveEdit.chatContainer[renderChunks](100).flat());
 
   const afterStatus = makeMode(provider);
   afterStatus.addMessageToChat(previous);
@@ -445,13 +1407,157 @@ test("Radiance chat joins message blocks and preserves tinted tool-card padding"
   const promptIndex = withStatus.findIndex((row) => plain(row) === user.content);
   assert.ok(statusIndex >= 0 && promptIndex > statusIndex);
   const between = withStatus.slice(statusIndex + 1, promptIndex);
-  assert.deepEqual(between.map(isUnpaintedBlank), [true, false], "one terminal row precedes the prompt's tinted padding");
-  assert.equal(plain(between[1]), "");
-  assert.ok(between[1].includes(theme.getBgAnsi("userMessageBg")));
+  assert.deepEqual(between.map(plain), [""]);
+  assert.ok(between[0].includes(theme.getBgAnsi("userMessageBg")));
+  assert.ok(!withStatus.some(isUnpaintedBlank));
 
-  const standard = makeMode("openai");
-  standard.renderSessionItems([user, { ...lookup, provider: "openai" }, result]);
-  assert.ok(standard.chatContainer.render(100).some(isUnpaintedBlank), "other providers retain ordinary spacing");
+}
+
+for (const provider of transcriptProviders) {
+  test(`${provider} preserves tinted tool-card padding and call timing during streaming and replay`,
+    { skip: !installed }, () => checkToolCards(provider));
+}
+
+test("a mixed tool batch shows measured timings before prefill and upgrades the same line on replay", { skip: !installed }, async (t) => {
+  const { makeMode } = await toolCardFixture();
+  const { TuiMainScreen } = await load("pi-tui/dist/index.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const directory = await mkdtemp(join(tmpdir(), "pi-tool-batch-timing-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "sessions"));
+  const provider = "qwen4-r9700";
+  const live = makeMode(provider, manager);
+  const writes = [];
+  const terminal = { columns: 100, rows: 14, write: data => writes.push(data), hideCursor() {}, showCursor() {} };
+  const screen = new TuiMainScreen(terminal);
+  screen.addChild(live.chatContainer);
+  manager.appendMessage({ role: "user", content: "Run the fixture." });
+  live.renderSessionEntries(manager.buildContextEntries());
+  const labels = (mode) => mode.chatContainer[renderChunks](100).flat().map(row => stripVTControlCharacters(row).trim());
+  const batchLines = (mode) => labels(mode).filter(row => row.startsWith("Tool Batch"));
+  const reopen = () => {
+    const reopened = SessionManager.open(manager.getSessionFile());
+    const mode = makeMode(provider, reopened);
+    mode.renderSessionEntries(reopened.buildContextEntries());
+    return mode;
+  };
+  const names = ["run_windows_command", "run_windows_command", "copy_windows_file"];
+  const args = [{ mode: "screenshot" }, { mode: "background" }, { direction: "download" }];
+  const content = names.map((name, index) => ({ type: "toolCall", id: `fixture-${index}`, name, arguments: args[index] }));
+  const assistant = { role: "assistant", provider, stopReason: "toolUse", content,
+    qwenResponseMetrics: { toolWritingMs: 700, toolWritingEstimated: true } };
+  await live.handleEvent({ type: "message_start", message: assistant });
+  await live.handleEvent({ type: "message_update", message: assistant });
+  await live.handleEvent({ type: "message_end", message: assistant });
+  manager.appendMessage(assistant);
+  const image = { type: "image", mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=" };
+  const fallback = "Tool Batch (tools 550ms · writing calls ~700ms)";
+  for (const [index, call] of content.entries()) {
+    const final = index === content.length - 1;
+    const result = { role: "toolResult", toolCallId: call.id, toolName: call.name, isError: false,
+      content: [{ type: "text", text: `Fixture result ${index}` }, ...(index === 0 ? [image] : [])],
+      qwenToolElapsedMs: 250, ...(final ? { qwenToolBatchExecutionMs: 550 } : {}) };
+    await live.handleEvent({ type: "tool_execution_end", toolCallId: call.id, result });
+    assert.deepEqual(batchLines(live), [], "wait for the measured final message");
+    await live.handleEvent({ type: "message_end", message: result });
+    assert.deepEqual(batchLines(live), final ? [fallback] : []);
+    manager.appendMessage(result);
+  }
+  assert.deepEqual(batchLines(reopen()), [fallback]);
+  assert.ok(labels(live).indexOf(fallback) > labels(live).indexOf("Fixture result 2"));
+  assert.deepEqual(labels(live).slice(-4), ["", "", fallback, ""]);
+  screen.renderNow();
+  const screenRows = () => screen.previousLines.map(row => stripVTControlCharacters(row).trim());
+  const batchRow = screenRows().indexOf(fallback);
+  assert.ok(batchRow > screen.previousViewportTop);
+  const archived = screen.previousLines.slice(0, screen.previousViewportTop);
+  assert.ok(archived.length > 0);
+
+  const toolCallIds = content.map(call => call.id);
+  const observation = { toolCallIds, tokens: 40, prefillMs: 68, batchElapsedMs: 1300, sharedTokens: 16,
+    toolTokens: toolCallIds.map(toolCallId => ({ toolCallId, tokens: 8 })) };
+  const continuation = { role: "assistant", provider, stopReason: "stop", content: [],
+    [Symbol.for("qwen-r9700:tool-prefill:v1")]: observation };
+  await live.handleEvent({ type: "message_update", message: continuation,
+    assistantMessageEvent: { type: "usage_update", partial: continuation } });
+  const exact = "Tool Batch 1.3s (tools 550ms · writing calls ~700ms) · 40 tok prefilled in 68ms";
+  assert.deepEqual(batchLines(live), [exact]);
+  writes.length = 0;
+  screen.renderNow();
+  assert.deepEqual(screenRows().filter(row => row.startsWith("Tool Batch")), [exact]);
+  assert.deepEqual(screen.previousLines.slice(0, archived.length), archived);
+  assert.ok(!writes.join("").includes("\x1b[3J"));
+  await live.handleEvent({ type: "message_end", message: continuation });
+  manager.appendMessage(continuation);
+  assert.deepEqual(batchLines(live), [exact]);
+  assert.deepEqual(batchLines(reopen()), [exact]);
+});
+
+test("text tool results after an image show prefill during reasoning and after reopening", { skip: !installed }, async (t) => {
+  const { makeMode } = await toolCardFixture();
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const { runAgentLoopContinue } = await load("pi-agent-core/dist/agent-loop.js");
+  const { stream } = await load("pi-ai/dist/api/openai-completions.js");
+  const directory = await mkdtemp(join(tmpdir(), "pi-image-history-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "sessions"));
+  const provider = "qwen4-r9700";
+  const model = { id: "synthetic-qwen4-vision", name: "Synthetic vision", provider, api: "openai-completions",
+    baseUrl: "http://fixture.invalid/v1", reasoning: true, input: ["text", "image"], contextWindow: 32768, maxTokens: 1024,
+    compat: { supportsUsageInStreaming: true, thinkingFormat: "chat-template" },
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const call = (id, name) => ({ role: "assistant", api: model.api, provider, model: model.id, stopReason: "toolUse",
+    content: [{ type: "toolCall", id, name, arguments: {} }] });
+  const tool = (toolCallId, toolName, content, qwenToolElapsedMs) =>
+    ({ role: "toolResult", toolCallId, toolName, content, qwenToolElapsedMs, isError: false });
+  const image = { type: "image", mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=" };
+  const searchId = "fixture-search";
+  const messages = [
+    { role: "user", content: "Read the image, then search." },
+    call("fixture-image", "read_file"), tool("fixture-image", "read_file", [image], 8),
+    call(searchId, "google_ai_search"), tool(searchId, "google_ai_search", [{ type: "text", text: "Synthetic search result." }], 315),
+  ];
+  for (const message of messages) manager.appendMessage(message);
+  const live = makeMode(provider, manager);
+  live.renderSessionEntries(manager.buildContextEntries());
+  const labels = (mode) => mode.chatContainer[renderChunks](100).flat().map(row => stripVTControlCharacters(row).trim());
+  const resultRows = (mode) => labels(mode).filter(label => label.startsWith("Tool Result "));
+  assert.deepEqual(resultRows(live), ["Tool Result 8ms", "Tool Result 315ms"]);
+  const expected = ["Tool Result 8ms", "Tool Result 315ms · 22 tok prefilled in 67ms (prompt)"];
+  const reasoning = "Checking the search result.";
+  const fetch = async (_url, init) => {
+    const wire = JSON.parse(init.body).messages;
+    assert.ok(wire.some(msg => msg.role === "user" && Array.isArray(msg.content) &&
+      msg.content.some(part => part.image_url?.url === `data:image/png;base64,${image.data}`)));
+    assert.equal(wire.at(-1).tool_call_id, searchId);
+    const chunk = (delta, finish_reason = null) => ({ id: "chatcmpl-image-history", choices: [{ index: 0, delta, finish_reason }] });
+    const frames = [
+      { ...chunk({ role: "assistant", content: null }), usage: { prompt_tokens: 1200, completion_tokens: 0, total_tokens: 1200,
+        prompt_tokens_details: { cached_tokens: 1000 }, qwen_tool_prefill: { total_tokens: 200, prefix_tokens: 178,
+          shared_tokens: 2, tools: [{ tool_call_id: searchId, tokens: 20 }], prefill_ms: 67 } } },
+      chunk({ reasoning_content: reasoning }), chunk({ content: "Done." }, "stop"),
+    ];
+    return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  };
+  let sawReasoning = false;
+  await runAgentLoopContinue({ messages }, { model, convertToLlm: messages => messages }, async event => {
+    if (!["message_start", "message_update", "message_end"].includes(event.type)) return;
+    await live.handleEvent(event);
+    if (event.assistantMessageEvent?.type === "thinking_delta") {
+      assert.ok(labels(live).includes(reasoning));
+      assert.deepEqual(resultRows(live), expected);
+      sawReasoning = true;
+    }
+    if (event.type === "message_end") manager.appendMessage(event.message);
+  }, undefined, (model, context, options) => stream(model, context, { ...options, apiKey: "synthetic", fetch, maxRetries: 0 }));
+  assert.ok(sawReasoning);
+  const reopened = SessionManager.open(manager.getSessionFile());
+  const replay = makeMode(provider, reopened);
+  replay.renderSessionEntries(reopened.buildContextEntries());
+  assert.deepEqual(resultRows(replay), expected);
 });
 
 test("default tool cards show partial arguments as they stream", { skip: !installed }, async (t) => {
@@ -483,14 +1589,14 @@ test("default tool cards show partial arguments as they stream", { skip: !instal
   card.updateArgs(JSON.parse(json + ',"max_chars":256}'));
   card.setArgsComplete();
   card.setCallTiming({ elapsedMs: 1500, tokens: 42 });
-  assert.match(rendered(), /\} *\n *\n *Tool Call 1\.5s · ~42 tok/, "call timing is padded below final arguments");
-  assert.match(rendered(), /Tool Call 1\.5s · ~42 tok *\n *$/, "a pending call only has its bottom padding");
+  assert.match(rendered(), /\} *\n *\n *Tool Call 1\.5s *$/m, "call timing is padded below final arguments");
+  assert.match(rendered(), /Tool Call 1\.5s *\n *$/, "a pending call only has its bottom padding");
   card.setCallTiming(undefined);
   assert.doesNotMatch(rendered(), /Tool Call \d/, "a rejected provisional timing can be cleared");
-  card.setCallTiming({ elapsedMs: 1500, tokens: 42 });
+  card.setCallTiming({ elapsedMs: 1500 });
   card.markExecutionStarted();
   card.updateResult({ content: [{ type: "text", text: "Searching" }] }, true);
-  assert.match(rendered(), /Tool Call 1\.5s · ~42 tok *\n *\n *\n *Searching/, "partial output starts two blank rows after the call timing");
+  assert.match(rendered(), /Tool Call 1\.5s *\n *\n *\n *Searching/, "partial output starts two blank rows after the call timing");
   assert.doesNotMatch(rendered(), /Tool Result \d/);
   card.updateResult({ content: [{ type: "text", text: "Search complete" }], qwenToolElapsedMs: 2500 });
   assert.match(rendered(), /working set/);
@@ -508,7 +1614,7 @@ test("default tool cards show partial arguments as they stream", { skip: !instal
     assert.ok(row.startsWith(darkToolResultBackground(theme)));
   }
   assert.match(stripVTControlCharacters(completedRows.slice(callIndex).join("\n")),
-    /Tool Call 1\.5s · ~42 tok *\n *\n *\n *Search complete *\n *\n *Tool Result 2\.5s · ~4 tok/);
+    /Tool Call 1\.5s *\n *\n *\n *Search complete *\n *\n *Tool Result 2\.5s *$/m);
 
   const unregistered = new ToolExecutionComponent("archive_search", "old-search", { query: "saved" }, {}, undefined, ui, cwd);
   unregistered.updateResult({ content: [{ type: "text", text: "Old result" }] });
@@ -516,19 +1622,22 @@ test("default tool cards show partial arguments as they stream", { skip: !instal
   unregistered.setCallTiming({ elapsedMs: 300, tokens: 19 });
   const historicalRows = unregistered.render(100);
   assert.match(stripVTControlCharacters(historicalRows.join("\n")),
-    /Tool Call 0\.3s · ~19 tok *\n *\n *\n *Old result/);
+    /Tool Call 300ms *\n *\n *\n *Old result/);
   const historicalResultIndex = historicalRows.findIndex((row) => stripVTControlCharacters(row).trim() === "Old result");
   assert.ok(historicalRows[historicalResultIndex - 2].startsWith(theme.getBgAnsi("toolSuccessBg")));
   assert.ok(historicalRows[historicalResultIndex - 1].startsWith(darkToolResultBackground(theme)));
   assert.ok(historicalRows[historicalResultIndex].startsWith(darkToolResultBackground(theme)));
+  unregistered.setCallTiming({ elapsedMs: 300, tokens: 1234, exact: true });
+  const exactText = stripVTControlCharacters(unregistered.render(100).join("\n"));
+  assert.match(exactText, /Tool Call 300ms · 1,234 tok *\n *\n *\n *Old result/);
+  assert.doesNotMatch(exactText, /Tool Call 300ms · ~/);
 
   const read = new ToolExecutionComponent("read", "read", { path: "example.txt" }, {}, undefined, ui, cwd);
   const readOutput = stripVTControlCharacters(read.render(100).join("\n"));
-  assert.match(readOutput, /read example\.txt/);
-  assert.doesNotMatch(readOutput, /"path"/);
+  assert.match(readOutput, /read\s+\{"path":"example\.txt"\}/);
 });
 
-test("generic tool cards bound previews and show saved arguments when expanded", { skip: !installed }, async (t) => {
+test("archive search shows the full streamed and saved arguments while collapsed", { skip: !installed }, async (t) => {
   await modules();
   const { ToolExecutionComponent } = await prefillToolRenderer(t);
   const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
@@ -537,15 +1646,19 @@ test("generic tool cards bound previews and show saved arguments when expanded",
   const control = "\x1b]52;c;fixture\x07\u009d\u202e";
   const args = { query: "fixture ".repeat(100) + "long-query-end", control };
   const name = definition.name;
-  const card = new ToolExecutionComponent(name, "search", args, {}, definition, ui, process.cwd());
+  const card = new ToolExecutionComponent(name, "search", {}, {}, definition, ui, process.cwd());
   const output = (component) => component.render(160).join("\n");
-  card.setExpanded(true);
-  assert.doesNotMatch(output(card), /long-query-end/, "streaming args stay bounded in expanded mode");
-  card.setArgsComplete();
-  card.setExpanded(false);
-  assert.doesNotMatch(output(card), /long-query-end/);
+  card.updateArgs({ query: "fixture ".repeat(100) + "in-progress-end" });
+  assert.match(output(card), /in-progress-end/);
+  assert.doesNotMatch(output(card), /long-query-end|to expand/);
+  card.updateArgs(args, true);
+  assert.match(output(card), /long-query-end/);
   card.setExpanded(true);
   assert.match(output(card), /long-query-end/);
+  card.setArgsComplete();
+  card.setExpanded(false);
+  assert.match(output(card), /long-query-end/);
+  assert.doesNotMatch(output(card), /to expand/);
   assert.match(stripVTControlCharacters(output(card)), /\\u001b\]52;c;fixture\\u0007\\u009d\\u202e/i);
   assert.doesNotMatch(output(card), /\x1b\]52|\x07|\u009d|\u202e/);
 
@@ -563,17 +1676,478 @@ test("generic tool cards bound previews and show saved arguments when expanded",
   const [call] = assistant.content;
   const restored = new ToolExecutionComponent(call.name, call.id, call.arguments, {}, definition, ui, directory);
   restored.updateResult(result);
-  restored.setExpanded(true);
   assert.match(output(restored), /long-query-end/);
+  assert.doesNotMatch(output(restored), /to expand/);
   assert.match(stripVTControlCharacters(output(restored)), /\} *\n *\n *Saved result/,
-    "saved output starts one blank row after the expanded call");
+    "saved output starts one blank row after the full call");
 });
 
-test("exact prefill replaces estimates once on the same tool-card background without changing duration", { skip: !installed }, async (t) => {
+test("shell calls retain command lines during streaming, completion and session replay", { skip: !installed }, async (t) => {
+  await modules();
+  const { ToolExecutionComponent } = await prefillToolRenderer(t);
+  const { parseStreamingJson } = await load("pi-ai/dist/utils/json-parse.js");
+  const { createBashToolDefinition } = await load("pi-coding-agent/dist/core/tools/bash.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const directory = await mkdtemp(join(tmpdir(), "pi-shell-call-session-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "sessions"));
+  manager.appendMessage({ role: "user", content: "Synthetic shell display fixture" });
+  const ui = { requestRender() {} };
+  const partial = "for file in *.txt; do\n  printf '%s\\n' \"$fi";
+  const args = { command: partial + 'le"\ndone\n# \x1b]52;c;fixture\x07\u009d\u202e', timeout: 20 };
+  const result = { content: [{ type: "text", text: "Saved shell output" }] };
+  const rows = (card) => card.render(100).map(row => stripVTControlCharacters(row).trimEnd());
+  const finalCommand = [
+    " $ for file in *.txt; do", "   printf '%s\\n' \"$file\"", " done",
+    " # \\u001b]52;c;fixture\\u0007\\u009d\\u202e (timeout 20s)",
+  ];
+  const checkFinal = (card) => {
+    const rendered = rows(card);
+    const start = rendered.indexOf(finalCommand[0]);
+    assert.deepEqual(rendered.slice(start, start + finalCommand.length), finalCommand);
+    assert.doesNotMatch(card.render(100).join("\n"), /\x1b\]52|\x07|\u009d|\u202e|"(?:command|timeout)":/);
+    assert.ok(rendered.some(row => row.trim() === result.content[0].text));
+  };
+  for (const name of ["bash", "run_shell_command"]) {
+    const definition = name === "run_shell_command" ? createBashToolDefinition(directory) : undefined;
+    const card = new ToolExecutionComponent(name, name, {}, {}, definition, ui, directory);
+    const fragment = JSON.stringify({ command: partial }).slice(0, -2);
+    card.updateArgs(parseStreamingJson(fragment), true);
+    assert.deepEqual(rows(card).filter(Boolean), [" $ for file in *.txt; do", "   printf '%s\\n' \"$fi"]);
+    card.updateArgs(args, true);
+    card.setArgsComplete();
+    card.markExecutionStarted();
+    card.updateResult(result);
+    checkFinal(card);
+    manager.appendMessage({ role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: name, name, arguments: args },
+    ] });
+    manager.appendMessage({ role: "toolResult", toolCallId: name, toolName: name, ...result });
+  }
+  const messages = SessionManager.open(manager.getSessionFile()).buildSessionContext().messages;
+  assert.equal(messages.length, 5);
+  for (const index of [1, 3]) {
+    const [call] = messages[index].content;
+    const card = new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, directory);
+    card.updateResult(messages[index + 1]);
+    checkFinal(card);
+  }
+});
+
+test("write calls stream and replay the full code with indentation and terminal line wrap", { skip: !installed }, async (t) => {
+  const { visibleWidth } = await modules();
+  const { ToolExecutionComponent } = await prefillToolRenderer(t);
+  const { parseStreamingJson } = await load("pi-ai/dist/utils/json-parse.js");
+  const { createWriteToolDefinition } = await load("pi-coding-agent/dist/core/tools/write.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const directory = await mkdtemp(join(tmpdir(), "pi-write-call-session-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "sessions"));
+  manager.appendMessage({ role: "user", content: "Synthetic write rendering fixture" });
+  const ui = { requestRender() {} };
+  const path = "fixture.ts";
+  const partial = 'export function greet() {\r\n\treturn "hel';
+  const longLine = `const sample = "${"wrap".repeat(25)}";`;
+  const content = partial + 'lo";\r\n}\r\n\r\n' + longLine + "\r\n// literal \\n stays on one line\r\n" +
+    Array.from({ length: 12 }, (_, index) => `// comment ${index + 1}\r\n`).join("") +
+    "// end of source \x1b]52;c;fixture\x07\u202e";
+  const result = { content: [{ type: "text", text: "Synthetic write failed." }], isError: true };
+  const rows = (card, width) => card.render(width).map(row => stripVTControlCharacters(row).trimEnd());
+  const checkFinal = (card) => {
+    const wide = rows(card, 160);
+    const heading = wide.findIndex(row => row.includes(path));
+    assert.ok(heading >= 0);
+    assert.deepEqual(wide.slice(heading + 2, heading + 7), [
+      " export function greet() {", '    return "hello";', " }", "", " " + longLine,
+    ]);
+    assert.ok(wide.some(row => row.includes("// end of source \\u001b]52;c;fixture\\u0007\\u202e")));
+    assert.ok(wide.includes(" // literal \\n stays on one line"));
+    assert.ok(wide.some(row => row.trim() === result.content[0].text));
+    const narrow = card.render(36);
+    assert.ok(narrow.every(row => visibleWidth(row) <= 36));
+    assert.ok(narrow.length > wide.length);
+    assert.match(rows(card, 36).join("\n"), /comment 12/);
+    assert.doesNotMatch(narrow.join("\n"), /\x1b\]52|\x07|\u202e|to expand|"content":/);
+  };
+  for (const name of ["write", "write_file"]) {
+    const definition = name === "write_file" ? createWriteToolDefinition(directory) : undefined;
+    const card = new ToolExecutionComponent(name, name, {}, {}, definition, ui, directory);
+    const location = name === "write" ? { file_path: path } : { path };
+    const fragment = JSON.stringify({ ...location, content: partial }).slice(0, -2);
+    card.updateArgs(parseStreamingJson(fragment), true);
+    assert.deepEqual(rows(card, 80).filter(Boolean).slice(-2), [" export function greet() {", '    return "hel']);
+    const args = { ...location, content };
+    card.updateArgs(args, true);
+    card.setArgsComplete();
+    card.updateResult(result);
+    checkFinal(card);
+    manager.appendMessage({ role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: name, name, arguments: args },
+    ] });
+    manager.appendMessage({ role: "toolResult", toolCallId: name, toolName: name, ...result });
+  }
+  const messages = SessionManager.open(manager.getSessionFile()).buildSessionContext().messages;
+  for (const index of [1, 3]) {
+    const [call] = messages[index].content;
+    const card = new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, directory);
+    card.updateResult(messages[index + 1]);
+    checkFinal(card);
+  }
+});
+
+test("edit calls show full before-and-after code during streaming and replay", { skip: !installed }, async (t) => {
+  const { visibleWidth } = await modules();
+  const { ToolExecutionComponent } = await prefillToolRenderer(t);
+  const { parseStreamingJson } = await load("pi-ai/dist/utils/json-parse.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const { generateDiffString } = await load("pi-coding-agent/dist/core/tools/edit-diff.js");
+  const directory = await mkdtemp(join(tmpdir(), "pi-edit-call-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "sessions"));
+  manager.appendMessage({ role: "user", content: "Synthetic edit call fixture" });
+  const ui = { requestRender() {} };
+  const path = "fixture.ts";
+  const before = 'if (ready) {\r\n\treturn "previous";\r\n}';
+  const partial = 'if (ready) {\r\n\treturn "part';
+  const after = partial + 'ial";\r\n}\r\n\r\n' + Array.from({ length: 12 }, (_, i) => `// marker ${i + 1}\r\n`).join("") +
+    '// literal \\n and a control \x1b]52;c;fixture\x07';
+  const args = { path, edits: [{ oldText: before, newText: after }, { oldText: "// remove me", newText: "" }] };
+  const result = { content: [{ type: "text", text: "Synthetic result" }], qwenToolElapsedMs: 42,
+    details: generateDiffString("const before = 1;\n", "const after = 2;\n") };
+  const rows = (card, width = 120) => card.render(width).map(row => stripVTControlCharacters(row).trimEnd());
+  const assertFinal = (card, name) => {
+    const wide = rows(card);
+    assert.ok(wide.includes(` ${name} ${path}`));
+    for (const label of ["Before 1", "After 1", "Before 2", "After 2"]) assert.ok(wide.includes(" " + label));
+    assert.ok(wide.includes('    return "previous";'));
+    assert.ok(wide.includes('    return "partial";'));
+    assert.ok(wide.includes(" // marker 12"));
+    assert.ok(wide.includes(" (empty)"));
+    assert.ok(wide.includes(" // literal \\n and a control \\u001b]52;c;fixture\\u0007"));
+    assert.match(wide.join("\n"), /\+1 const after = 2;/);
+    assert.ok(wide.includes(" Tool Result 42ms"));
+    assert.doesNotMatch(wide.join("\n"), /"oldText":|"newText":|Preview |to expand/);
+    const narrow = card.render(31);
+    assert.ok(narrow.every(row => visibleWidth(row) <= 31));
+    assert.ok(narrow.length > wide.length);
+    assert.doesNotMatch(narrow.join("\n"), /\x1b\]52|\x07/);
+  };
+  for (const name of ["edit_file", "edit"]) {
+    const card = new ToolExecutionComponent(name, name, { path }, {}, undefined, ui, directory);
+    const raw = JSON.stringify({ edits: [{ oldText: before, newText: partial }] }, null, 2).slice(0, -10);
+    const preview = raw.replace(/[\n\r\t]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+    card.setArgumentPreview(preview);
+    assert.ok(rows(card).includes('    return "part'));
+    assert.strictEqual(card.args.edits, undefined, "raw preview stays out of tool arguments");
+    card.setArgumentPreview("");
+    assert.deepEqual(rows(card).filter(Boolean), [` ${name} ${path}`]);
+    const fragment = JSON.stringify({ path, edits: [{ newText: partial }] }).slice(0, -4);
+    card.updateArgs(parseStreamingJson(fragment), true);
+    assert.ok(rows(card).includes('    return "part'));
+    assert.ok(rows(card).includes(" After"));
+    card.updateArgs(args, true);
+    card.setArgsComplete();
+    card.updateResult(result);
+    assertFinal(card, name);
+    assert.deepEqual(card.args, args);
+    manager.appendMessage({ role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: name, name, arguments: args },
+    ] });
+    manager.appendMessage({ role: "toolResult", toolCallId: name, toolName: name, ...result });
+  }
+  const messages = SessionManager.open(manager.getSessionFile()).buildSessionContext().messages;
+  for (const index of [1, 3]) {
+    const [call] = messages[index].content;
+    const replay = new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, directory);
+    replay.updateResult(messages[index + 1]);
+    assertFinal(replay, call.name);
+  }
+  const legacy = new ToolExecutionComponent("edit", "legacy", { file_path: path, oldText: "old", newText: "new" },
+    {}, undefined, ui, directory);
+  assert.deepEqual(rows(legacy).filter(Boolean), [" edit fixture.ts", " Before", " old", " After", " new"]);
+});
+
+test("a failed edit result keeps its timing without a neutral gap before reasoning", { skip: !installed }, async (t) => {
+  const { Container, Text } = await modules();
+  const { ToolExecutionComponent } = await prefillToolRenderer(t);
+  const { createEditToolDefinition } = await load("pi-coding-agent/dist/core/tools/edit.js");
+  const directory = process.cwd();
+  const card = new ToolExecutionComponent("edit_file", "edit", { path: "fixture.txt" }, {},
+    createEditToolDefinition(directory), { requestRender() {} }, directory);
+  card.setCallTiming({ elapsedMs: 420 });
+  card.updateResult({ isError: true, qwenToolElapsedMs: 38, content: [{ type: "text", text: "Edit source text is absent." }] });
+  const chat = new Container();
+  chat.addChild(card);
+  chat.addChild(new Text("Next reasoning block", 0, 0));
+  const rows = chat.render(80);
+  const plain = rows.map(row => stripVTControlCharacters(row).trim());
+  const timing = plain.indexOf("Tool Result 38ms");
+  assert.ok(timing > plain.indexOf("Edit source text is absent."));
+  assert.deepEqual(plain.slice(timing, timing + 2), ["Tool Result 38ms", "Next reasoning block"]);
+  assert.match(stripVTControlCharacters(rows[timing]), /^ Tool Result 38ms/);
+  const callTiming = plain.indexOf("Tool Call 420ms");
+  assert.equal(plain.indexOf("Edit source text is absent."), callTiming + 3);
+});
+
+test("edit diff continuations preserve the numbered gutter, source indentation, and colour", { skip: !installed }, async (t) => {
+  const { Container, Text, theme, visibleWidth } = await modules();
+  const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
+  const { createEditToolDefinition } = await load("pi-coding-agent/dist/core/tools/edit.js");
+  const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
+  const directory = await mkdtemp(join(tmpdir(), "pi-edit-diff-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "sessions"));
+  manager.appendMessage({ role: "user", content: "Synthetic edit diff rendering fixture" });
+  const path = "fixture.txt";
+  const context = "  \tcontext then another context word then more wording";
+  const oldText = "\tconst before = " + "古界".repeat(15) + " tailOld";
+  const newText = "\t  const after = " + "琥珀".repeat(15) + " tailNew";
+  const args = { path, edits: [{ oldText, newText }] };
+  const input = Array.from({ length: 10 }, (_, index) => `marker ${index}`).concat(context, oldText, "wrap done", "").join("\n");
+  await writeFile(join(directory, path), input);
+  const definition = createEditToolDefinition(directory);
+  const ui = { requestRender() {} };
+  const live = new ToolExecutionComponent("edit_file", "edit", args, {}, definition, ui, directory);
+  live.setArgsComplete();
+  live.markExecutionStarted();
+  const result = { ...await definition.execute("edit", args), qwenToolElapsedMs: 38 };
+  live.updateResult(result);
+  manager.appendMessage({ role: "assistant", stopReason: "toolUse", content: [
+    { type: "toolCall", id: "edit", name: "edit_file", arguments: args },
+  ] });
+  manager.appendMessage({ role: "toolResult", toolCallId: "edit", toolName: "edit_file", ...result });
+  const [, savedCall, savedResult] = SessionManager.open(manager.getSessionFile()).buildSessionContext().messages;
+  const replay = new ToolExecutionComponent("edit_file", "edit", savedCall.content[0].arguments, {}, undefined, ui, directory);
+  replay.updateResult(savedResult);
+  const stockName = new ToolExecutionComponent("edit", "edit", args, {}, undefined, ui, directory);
+  stockName.updateResult(result);
+
+  for (const card of [live, replay, stockName]) {
+    card.setCallTiming({ elapsedMs: 420 });
+    const chat = new Container();
+    chat.addChild(card);
+    chat.addChild(new Text("Next reasoning block", 0, 0));
+    const rowsAt = width => chat.render(width).map(row => stripVTControlCharacters(row).trimEnd());
+    const wideRows = rowsAt(160);
+    const callTiming = wideRows.indexOf(" Tool Call 420ms");
+    const firstDiffRow = wideRows.findIndex((row, index) => index > callTiming && row.trim());
+    assert.ok(callTiming > 0);
+    assert.equal(firstDiffRow, callTiming + 3, "one call padding row and one plain row precede the diff");
+    const wide = chat.render(160);
+    assert.ok(terminalCells(wide[callTiming + 1]).some(cell => cell.background !== undefined));
+    assert.ok(terminalCells(wide[callTiming + 2]).every(cell => cell.background === undefined));
+    const wideStart = wideRows.findIndex(row => row.startsWith("  11 "));
+    assert.deepEqual(wideRows.slice(wideStart, wideStart + 4), [
+      "  11 " + context.replace("\t", "   "),
+      " -12 " + oldText.replace("\t", "   "),
+      " +12 " + newText.replace("\t", "   "),
+      "  13 wrap done",
+    ]);
+    const narrow = chat.render(42);
+    assert.ok(narrow.every(row => visibleWidth(row) <= 42));
+    const rows = rowsAt(42);
+    const contextRow = rows.findIndex(row => row.startsWith("  11 "));
+    const removedRow = rows.findIndex(row => row.startsWith(" -12 "));
+    const addedRow = rows.findIndex(row => row.startsWith(" +12 "));
+    const lastDiffRow = rows.indexOf("  13 wrap done");
+    for (const [start, end, indentation, token, terminalColour] of [
+      [contextRow, removedRow, 10, /word then more wording/, "toolDiffContext"],
+      [removedRow, addedRow, 8, /tailOld/, "toolDiffRemoved"],
+      [addedRow, lastDiffRow, 10, /tailNew/, "toolDiffAdded"],
+    ]) {
+      assert.ok(end > start + 1);
+      assert.match(rows[end - 1], token);
+      for (let index = start + 1; index < end; index++) {
+        assert.equal(rows[index].search(/\S/), indentation);
+        assert.ok(narrow[index].includes(theme.getFgAnsi(terminalColour)));
+      }
+    }
+    assert.equal(rows.slice(removedRow, addedRow).join("").match(/[古界]/g).length, 30);
+    assert.equal(rows.slice(addedRow, lastDiffRow).join("").match(/[琥珀]/g).length, 30);
+    const timing = rows.indexOf(" Tool Result 38ms");
+    assert.deepEqual(rows.slice(timing, timing + 2), [" Tool Result 38ms", "Next reasoning block"]);
+    assert.deepEqual(rowsAt(160), wideRows);
+  }
+});
+
+test("built-in and custom tools show full calls while keeping custom results", { skip: !installed }, async (t) => {
+  const { Text } = await modules();
+  const { ToolExecutionComponent } = await prefillToolRenderer(t);
+  const cwd = process.cwd();
+  const ui = { requestRender() {} };
+  const command = "printf %s ".repeat(70) + "long-bash-end";
+  const bash = new ToolExecutionComponent("bash", "shell", {}, {}, undefined, ui, cwd);
+  const output = (component) => stripVTControlCharacters(component.render(2048).join("\n"));
+  bash.updateArgs({ command, timeout: 20 });
+  assert.ok(output(bash).includes("$ " + command + " (timeout 20s)"));
+  assert.doesNotMatch(output(bash), /to expand/);
+  bash.setArgsComplete();
+  assert.match(output(bash), /long-bash-end/);
+  const shellArgs = { command: "printf 'fixture'\n  printf 'indented'", cwd: "/tmp/audit\u009b[3J", timeout: 20, idle_timeout: 0 };
+  const liveShell = new ToolExecutionComponent("run_shell_command", "shell-live", {}, {}, undefined, ui, cwd);
+  liveShell.updateArgs(shellArgs);
+  const reopenedShell = new ToolExecutionComponent("run_shell_command", "shell-reopen", shellArgs, {}, undefined, ui, cwd);
+  reopenedShell.setArgsComplete();
+  for (const card of [liveShell, reopenedShell]) {
+    assert.match(output(card), /cwd "\/tmp\/audit\\u009b\[3J", timeout 20s, idle timeout off/);
+    assert.match(output(card), /\n   printf 'indented'/);
+    assert.doesNotMatch(card.render(120).join("\n"), /\u009b/);
+  }
+
+  let oldRendererCalls = 0;
+  const custom = (name, renderShell) => ({ name, renderShell,
+    renderCall() {
+      oldRendererCalls++;
+      return new Text("Legacy call renderer", 0, 0);
+    },
+    renderResult(result, options) {
+      return new Text(`Custom ${options.expanded ? "expanded" : "collapsed"} result: ${result.content[0].text}`, 0, 0);
+    },
+  });
+  for (const renderShell of [undefined, "self"]) {
+    const name = "fixture_tool";
+    const definition = custom(name, renderShell);
+    const args = { input: "full ".repeat(150) + "long-custom-end", timeout: 20 };
+    const card = new ToolExecutionComponent(name, "custom", {}, {}, definition, ui, cwd);
+    card.updateArgs(args);
+    assert.match(output(card), /fixture_tool\s+\{"input":"full /);
+    assert.match(output(card), /long-custom-end","timeout":20\}/);
+    assert.doesNotMatch(output(card), /Legacy call renderer|to expand/);
+    card.setArgsComplete();
+    card.updateResult({ content: [{ type: "text", text: "kept" }] });
+    assert.match(output(card), /long-custom-end/);
+    assert.match(output(card), /Custom collapsed result: kept/);
+    card.setExpanded(true);
+    assert.match(output(card), /long-custom-end/);
+    assert.match(output(card), /Custom expanded result: kept/);
+  }
+  assert.equal(oldRendererCalls, 0);
+
+  const { generateDiffString } = await load("pi-coding-agent/dist/core/tools/edit-diff.js");
+  const editArgs = { path: "fixture.txt", edits: [{ oldText: "fixture-before", newText: "fixture-after" }] };
+  const edit = new ToolExecutionComponent("edit", "edit", editArgs, {}, undefined, ui, cwd);
+  edit.setArgsComplete();
+  edit.updateResult({ content: [{ type: "text", text: "Edited fixture" }],
+    details: generateDiffString("fixture-before\n", "fixture-after\n") });
+  assert.match(output(edit), /edit fixture\.txt\s+Before\s+fixture-before\s+After\s+fixture-after/);
+  assert.match(output(edit), /^\s*-\d+\s+fixture-before\s*$/m);
+  assert.match(output(edit), /^\s*\+\d+\s+fixture-after\s*$/m);
+
+  const winCmd = new ToolExecutionComponent("run_windows_command", "win1", {
+    host: "192.0.2.10", user: "alex example", mode: "desktop", timeout: 90,
+    script: "Write-Output 'line1'\nWrite-Output 'line2'",
+  }, {}, undefined, ui, cwd);
+  winCmd.setArgsComplete();
+  const winCmdOut = output(winCmd);
+  assert.match(winCmdOut, /win> alex example@192\.0\.2\.10 \(desktop, timeout 90s\)/);
+  assert.match(winCmdOut, /Write-Output 'line1'\s*\n\s*Write-Output 'line2'/);
+  assert.doesNotMatch(winCmdOut, /\{"host":/);
+
+  const winBg = new ToolExecutionComponent("run_windows_command", "winbg", {
+    host: "192.0.2.10", user: "alex example", mode: "background", script: "& C:\\KMS\\kms-host.ps1",
+  }, {}, undefined, ui, cwd);
+  winBg.setArgsComplete();
+  assert.match(output(winBg), /win> alex example@192\.0\.2\.10 \(background\)/);
+
+  const winCopy = new ToolExecutionComponent("copy_windows_file", "win2", {
+    host: "192.0.2.10", user: "alex example", direction: "upload",
+    local_path: "/tmp/a.ps1", remote_path: "C:\\Temp\\pi\\a.ps1", recursive: true,
+  }, {}, undefined, ui, cwd);
+  winCopy.setArgsComplete();
+  assert.match(output(winCopy), /win-cp> upload \/tmp\/a\.ps1 -> alex example@192\.0\.2\.10:C:\/Temp\/pi\/a\.ps1 \(recursive\)/);
+});
+
+test("batch prefill follows the final tool card on a neutral background", { skip: !installed }, async (t) => {
+  const { Container, Text, theme } = await modules();
+  const { ToolExecutionComponent } = await prefillToolRenderer(t);
+  const chat = new Container();
+  let renders = 0;
+  const ui = { requestRender() { renders++; } };
+  const tokens = [344, 426, 137, 521, 459];
+  const cards = tokens.map((count, index) => {
+    const name = `fixture_${index + 1}`;
+    const selfRendered = index === tokens.length - 1;
+    const definition = selfRendered ? { name, renderShell: "self",
+      renderResult: () => new Text("final custom result", 1, 0) } : undefined;
+    const card = new ToolExecutionComponent(name, name, {}, {}, definition, ui, process.cwd());
+    card.updateResult({ content: [{ type: "text", text: name }], qwenToolElapsedMs: 92 + index });
+    card.setPrefilledTokens(count, 1, undefined, undefined, undefined, true);
+    chat.addChild(card);
+    return card;
+  });
+  chat.addChild(new Text("Next reasoning block", 0, 0));
+  const final = cards.at(-1);
+  const observation = { elapsedMs: 2600, toolTokens: 1887, batchElapsedMs: 1700, toolsMs: 550, writingMs: 700 };
+  const renderCount = renders;
+  assert.equal(final.setBatchPrefill(observation), true);
+  assert.equal(final.setBatchPrefill(observation), false);
+  assert.equal(final.setBatchPrefill({ ...observation, elapsedMs: -1 }), false);
+  assert.equal(final.setBatchPrefill({ ...observation, toolTokens: 1.5 }), false);
+  assert.equal(final.setBatchPrefill({ ...observation, batchElapsedMs: -1 }), false);
+  assert.equal(final.setBatchPrefill({ ...observation, batchElapsedMs: Infinity }), false);
+  assert.equal(renders, renderCount + 1);
+
+  const rows = chat[renderChunks](100).flat();
+  const labels = rows.map(row => stripVTControlCharacters(row).trim());
+  const summary = "Tool Batch 1.7s (tools 550ms · writing calls 700ms) · 1,887 tok prefilled in 2.6s";
+  const index = labels.indexOf(summary);
+  assert.ok(index > labels.indexOf("final custom result"));
+  assert.deepEqual(labels.slice(index - 2, index + 3), ["Tool Result 96ms · 459 tok", "", summary, "", "Next reasoning block"]);
+  assert.equal(rows[index - 1], "");
+  assert.equal(rows[index + 1], "");
+  assert.deepEqual(labels.filter(row => row.startsWith("Tool Batch")), [summary]);
+  assert.deepEqual(labels.filter(row => row.startsWith("Tool Result")), tokens.map((count, i) =>
+    `Tool Result ${92 + i}ms · ${count} tok`));
+  const summaryCells = terminalCells(rows[index]).slice(1);
+  assert.ok(summaryCells.every(cell => cell.background === undefined));
+  assert.ok(summaryCells.every(cell => cell.foreground === theme.getFgAnsi("muted").slice(2, -1)));
+  const narrow = final.render(32).map(row => stripVTControlCharacters(row).trim());
+  const firstSummaryRow = narrow.findIndex(row => row.startsWith("Tool Batch"));
+  assert.equal(narrow[firstSummaryRow - 1], "");
+  assert.equal(narrow.at(-1), "");
+  const narrowSummary = narrow.slice(firstSummaryRow, -1);
+  assert.ok(narrowSummary.length > 1);
+  assert.equal(narrowSummary.join(" "), summary);
+
+  const standard = cards[0];
+  standard.setBatchPrefill(observation);
+  const standardRows = standard.render(100);
+  assert.deepEqual(standardRows.slice(-3), ["", rows[index], ""]);
+  assert.ok(standardRows.at(-4).includes(darkToolResultBackground(theme)));
+  assert.deepEqual(standard.render(100), standardRows);
+
+  for (const [batchElapsedMs, formatted] of [[999, " 999ms"], [1000, " 1.0s"], [undefined, ""]]) {
+    assert.equal(final.setBatchPrefill({ elapsedMs: 27, toolTokens: 1887, batchElapsedMs }), true);
+    assert.equal(stripVTControlCharacters(final.render(100).at(-2)).trim(),
+      `Tool Batch${formatted} · 1,887 tok prefilled in 27ms`);
+  }
+  for (const [phases, formatted] of [
+    [{ toolsMs: 550 }, "tools 550ms"],
+    [{ writingMs: 700, writingEstimated: true }, "writing calls ~700ms"],
+    [{ toolsMs: 0, writingMs: 1000, writingEstimated: true }, "tools 0ms · writing calls ~1.0s"],
+    [{ toolsMs: -1, writingMs: Infinity, writingEstimated: true }, ""],
+  ]) {
+    assert.equal(final.setBatchPrefill({ elapsedMs: 27, toolTokens: 1887, batchElapsedMs: 1700, ...phases }), true);
+    assert.equal(stripVTControlCharacters(final.render(100).at(-2)).trim(),
+      `Tool Batch 1.7s${formatted ? ` (${formatted})` : ""} · 1,887 tok prefilled in 27ms`);
+  }
+});
+
+test("exact prefill appears on the same tool-card background without changing duration", { skip: !installed }, async (t) => {
   const { theme } = await modules();
   const { ToolExecutionComponent } = await prefillToolRenderer(t);
   const { createBashToolDefinition } = await load("pi-coding-agent/dist/core/tools/bash.js");
   const cwd = process.cwd(), definition = createBashToolDefinition(cwd);
+  const quick = new ToolExecutionComponent("read", "quick", {}, {}, undefined, { requestRender() {} }, cwd);
+  quick.setCallTiming({ elapsedMs: 12.7, tokens: 19, exact: true });
+  quick.updateResult({ content: [{ type: "text", text: "brief result" }], qwenToolElapsedMs: 28 });
+  assert.match(stripVTControlCharacters(quick.render(100).join("\n")), /Tool Call 13ms · 19 tok/);
+  assert.equal(toolTimingLine(quick, theme, false), " Tool Result 28ms");
+  quick.setPrefilledTokens(41, 1);
+  assert.equal(toolTimingLine(quick, theme, false), " Tool Result 28ms · 41 tok prefilled");
+  assert.equal(quick.setPrefilledTokens(41, 1, undefined, 24.7), true);
+  assert.equal(toolTimingLine(quick, theme, false), " Tool Result 28ms · 41 tok prefilled in 25ms");
+  assert.equal(quick.setPrefilledTokens(41, 1, undefined, 24.7), false);
   for (const [name, toolDefinition, isError] of [
     ["read", undefined, false], ["run_shell_command", definition, true], ["fixture", undefined, false],
   ]) {
@@ -581,7 +2155,7 @@ test("exact prefill replaces estimates once on the same tool-card background wit
     const component = new ToolExecutionComponent(name, name, {}, {}, toolDefinition,
       { requestRender() { renders++; } }, cwd);
     component.updateResult({ content: [{ type: "text", text: "brief result" }], isError, qwenToolElapsedMs: 4400 });
-    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · ~3 tok");
+    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s");
     let invalidations = 0;
     const invalidate = component.invalidate.bind(component);
     component.invalidate = () => { invalidations++; invalidate(); };
@@ -596,7 +2170,7 @@ test("exact prefill replaces estimates once on the same tool-card background wit
     assert.equal(invalidations, 1);
     assert.equal(renders, 1);
     assert.equal(component.setPrefilledTokens(600, 2), true);
-    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 600 tok prefilled for batch");
+    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 600 tok for batch");
     assert.equal(renders, 2);
     for (const [tokens, batch] of [[-1, 1], [1.5, 1], [NaN, 1], [Infinity, 1],
       [Number.MAX_SAFE_INTEGER + 1, 1], ["600", 1], [600, 0], [600, -1], [600, 1.5], [600, Infinity]]) {
@@ -604,22 +2178,22 @@ test("exact prefill replaces estimates once on the same tool-card background wit
     }
     assert.equal(invalidations, 2);
     assert.equal(renders, 2);
-    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 600 tok prefilled for batch");
-    assert.equal(component.setPrefilledTokens(0, 1), true);
+    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 600 tok for batch");
+    assert.equal(component.setPrefilledTokens(0, 1, undefined, 1380, "batch"), true);
     assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 0 tok prefilled");
-    assert.equal(component.setPrefilledTokens(63, 1, 7), true);
-    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 70 tok prefilled");
-    assert.equal(component.setPrefilledTokens(63, 1, 7), false);
+    assert.equal(component.setPrefilledTokens(63, 1, 7, 1380, "batch"), true);
+    assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 70 tok prefilled in 1.4s (batch)");
+    assert.equal(component.setPrefilledTokens(63, 1, 7, 1380, "batch"), false);
     for (const invalid of [-1, 2.5, null, "2"]) {
       assert.equal(component.setPrefilledTokens(63, 1, invalid), false);
     }
     assert.equal(component.setPrefilledTokens(63, 2, 7), false);
-    assert.equal(component.setPrefilledTokens(63, 1, 0), true);
+    assert.equal(component.setPrefilledTokens(63, 1, 0, -5, "prompt"), true);
     assert.equal(toolTimingLine(component, theme, isError), " Tool Result 4.4s · 63 tok prefilled");
   }
 });
 
-test("per-tool prefill survives reload, binds the generating batch, and charges shared tokens once",
+test("per-tool counts and batch timings survive reload on the generating branch",
   { skip: !installed }, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "pi-card-receipts-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
@@ -628,72 +2202,146 @@ test("per-tool prefill survives reload, binds the generating batch, and charges 
     execFileSync("cp", ["-a", "--reflink=auto", join(root, "../.."), runtime]);
     const patcher = fileURLToPath(new URL("../scripts/patch-pi-precontinuation-compaction", import.meta.url));
     execFileSync(patcher, ["--apply", runtime]);
+    execFileSync(patcher, ["--check", runtime]);
     const core = join(runtime, "node_modules/@earendil-works/pi-coding-agent/dist");
     const { SessionManager } = await import(pathToFileURL(join(core, "core/session-manager.js")));
     const { InteractiveMode } = await import(pathToFileURL(join(core, "modes/interactive/interactive-mode.js")));
     const manager = SessionManager.create(directory, join(directory, "sessions"));
     const ids = ["call-a", "call-b"];
-    const owner = { role: "assistant", provider: "qwen-r9700", content: ids.map(id => ({
-      type: "toolCall", id, name: "fixture", arguments: {},
-    })) };
+    const owner = { role: "assistant", provider: "qwen-r9700", qwenResponseMetrics: {
+      toolWritingMs: 700, toolWritingEstimated: true,
+    }, content: ids.map(id => ({ type: "toolCall", id, name: "fixture", arguments: {} })) };
     const branch = manager.appendMessage(owner);
-    const appendResults = () => ids.map(id => manager.appendMessage({
+    const appendResults = (toolsMs) => ids.map((id, index) => manager.appendMessage({
       role: "toolResult", toolCallId: id, toolName: "fixture", content: [{ type: "text", text: "ok" }],
+      ...(index === ids.length - 1 ? { qwenToolBatchExecutionMs: toolsMs } : {}),
     }));
-    const otherBranch = appendResults();
+    const otherBranch = appendResults(1200);
     manager.branch(branch);
-    const resultIds = appendResults();
+    const resultIds = appendResults(550);
     manager.appendCustomEntry("diagnostic", {});
     const toolTokens = [{ toolCallId: ids[0], tokens: 0 }, { toolCallId: ids[1], tokens: 42 }];
-    const observation = { toolCallIds: ids, tokens: 1042, toolTokens, sharedTokens: 1000 };
-    const response = { role: "assistant", provider: "qwen-r9700", content: [] };
+    const timing = { prefillMs: 1380, prefillScope: "prompt" };
+    const batchElapsedMs = 1720;
+    const observation = { toolCallIds: ids, tokens: 1042, toolTokens, sharedTokens: 1000, ...timing, batchElapsedMs };
+    const usage = { input: 2300, cacheWrite: 50, cacheRead: 7000, output: 42, totalTokens: 9392 };
+    const response = { role: "assistant", provider: "qwen-r9700", content: [], usage };
     Object.defineProperty(response, Symbol.for("qwen-r9700:tool-prefill:v1"), { value: observation });
-    const aggregate = { toolResultEntryId: resultIds[1], tokens: 1042, batchSize: 2 };
-    const receipt = { ...aggregate, sharedTokens: 1000, toolTokens: toolTokens.map((row, index) => ({
+    const aggregate = { toolResultEntryId: resultIds[1], tokens: 1042, batchSize: 2, ...timing };
+    const legacyToolReceipt = { ...aggregate, sharedTokens: 1000, toolTokens: toolTokens.map((row, index) => ({
       ...row, toolResultEntryId: resultIds[index],
     })) };
+    const phases = { toolsMs: 550, writingMs: 700, writingEstimated: true };
+    const toolReceipt = { ...legacyToolReceipt, ...phases };
+    const receipt = { ...toolReceipt, batchElapsedMs };
     assert.deepEqual(manager.getToolPrefillReceipt(observation), receipt);
     for (const malformed of [
       { sharedTokens: -1 }, { sharedTokens: 1001 }, { sharedTokens: Number.MAX_SAFE_INTEGER + 1 },
       { toolTokens: [toolTokens[1], toolTokens[0]] }, { toolTokens: [toolTokens[0], toolTokens[0]] },
       { toolTokens: [toolTokens[0]] }, { toolTokens: [toolTokens[0], { ...toolTokens[1], tokens: 1.5 }] },
     ]) assert.deepEqual(manager.getToolPrefillReceipt({ ...observation, ...malformed }), aggregate);
+    for (const invalid of [-1, 86_400_001, Infinity, NaN, null, "1720"]) {
+      assert.deepEqual(manager.getToolPrefillReceipt({ ...observation, batchElapsedMs: invalid }), toolReceipt);
+    }
+    for (const boundary of [0, 86_400_000]) {
+      assert.deepEqual(manager.getToolPrefillReceipt({ ...observation, batchElapsedMs: boundary }),
+        { ...toolReceipt, batchElapsedMs: boundary });
+    }
     assert.equal(manager.getToolPrefillReceipt({ ...observation, toolCallIds: [ids[1], ids[0]] }), undefined);
+    assert.deepEqual(manager.getToolPrefillReceipt({ ...observation, promptTokens: 2350 }), receipt);
+    const prefillOnly = { elapsedMs: 1380, toolTokens: 1042 };
+    const batchPrefill = { ...prefillOnly, batchElapsedMs, ...phases };
     const calls = [];
     const live = { sessionManager: manager, observedToolPrefills: new WeakSet(), toolResultCards: new WeakMap() };
     for (const id of [...resultIds, ...otherBranch]) {
       live.toolResultCards.set(manager.getEntry(id).message, {
         setPrefilledTokens: (...args) => calls.push([id, ...args]),
+        setBatchPrefill: (summary) => calls.push([id, summary]),
       });
     }
     InteractiveMode.prototype.applyToolPrefill.call(live, response);
     InteractiveMode.prototype.applyToolPrefill.call(live, response);
-    assert.deepEqual(calls, [[resultIds[0], 0, 1, undefined], [resultIds[1], 42, 1, 1000]]);
+    assert.deepEqual(calls, [
+      [resultIds[0], 0, 1, undefined, undefined, undefined, true],
+      [resultIds[1], 42, 1, 1000, undefined, undefined, true],
+      [resultIds[1], batchPrefill],
+    ]);
     const responseId = manager.appendMessage(response);
     const reopened = SessionManager.open(manager.getSessionFile());
     assert.deepEqual(reopened.getEntry(responseId).qwenToolPrefill, receipt);
-    assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages), /qwenToolPrefill|toolResultEntryId|sharedTokens/);
+    assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages),
+      /qwenToolPrefill|toolResultEntryId|sharedTokens|promptTokens|batchElapsedMs/);
     const entries = reopened.buildContextEntries();
-    const cards = (history) => {
+    const cards = (history, sessionManager = reopened) => {
       let rendered;
-      InteractiveMode.prototype.renderSessionEntries.call({
-        sessionManager: reopened,
+      const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+        runtimeHost: { session: { sessionManager } },
         renderSessionItems(_items, _options, byResult) {
-          rendered = resultIds.map(id => byResult.get(reopened.getEntry(id).message));
+          rendered = resultIds.map(id => byResult.get(sessionManager.getEntry(id).message));
         },
-      }, history);
+      });
+      mode.renderSessionEntries(history);
       return rendered;
     };
-    assert.deepEqual(cards(entries), [
-      { toolResultEntryId: resultIds[0], tokens: 0, batchSize: 1 },
-      { toolResultEntryId: resultIds[1], tokens: 42, batchSize: 1, sharedTokens: 1000 },
-    ]);
+    const rows = [
+      { toolResultEntryId: resultIds[0], tokens: 0, batchSize: 1, batchMember: true },
+      { toolResultEntryId: resultIds[1], tokens: 42, batchSize: 1, sharedTokens: 1000, batchMember: true },
+    ];
+    const timedRows = [rows[0], { ...rows[1], batchPrefill }];
+    const prefillOnlyRows = [rows[0], { ...rows[1], batchPrefill: prefillOnly }];
+    assert.deepEqual(cards(entries), timedRows);
+
+    const legacyFile = join(directory, "legacy.jsonl");
+    const saved = await readFile(manager.getSessionFile(), "utf8");
+    const legacyReceipt = { ...legacyToolReceipt, promptTokens: 2350 };
+    const legacyJsonl = saved.split("\n").map(line => {
+      const entry = line && JSON.parse(line);
+      if (entry?.id === responseId) return JSON.stringify({ ...entry, qwenToolPrefill: legacyReceipt });
+      if (entry?.id === branch) delete entry.message.qwenResponseMetrics;
+      else if (entry?.id === resultIds[1]) delete entry.message.qwenToolBatchExecutionMs;
+      else return line;
+      return JSON.stringify(entry);
+    }).join("\n");
+    await writeFile(legacyFile, legacyJsonl);
+    const legacy = SessionManager.open(legacyFile);
+    assert.deepEqual(legacy.getEntry(responseId).qwenToolPrefill, legacyReceipt);
+    assert.deepEqual(cards(legacy.buildContextEntries(), legacy), prefillOnlyRows);
+    assert.equal(await readFile(legacyFile, "utf8"), legacyJsonl);
+
     const replaceReceipt = (patch) => entries.map(entry => entry.id === responseId
       ? { ...entry, qwenToolPrefill: { ...receipt, ...patch } } : entry);
+    assert.deepEqual(cards(replaceReceipt({ prefillMs: undefined, prefillScope: undefined })), rows);
+    assert.deepEqual(cards(replaceReceipt({
+      toolTokens: undefined, sharedTokens: undefined, prefillMs: undefined, prefillScope: undefined,
+    })), [undefined, { toolResultEntryId: resultIds[1], tokens: 1042, batchSize: 2 }]);
+    assert.deepEqual(cards(replaceReceipt({ toolTokens: undefined, sharedTokens: undefined })), [
+      undefined, { toolResultEntryId: resultIds[1], tokens: 1042, batchSize: 2, batchPrefill: prefillOnly },
+    ]);
+    assert.deepEqual(cards(replaceReceipt({ batchElapsedMs: 86_400_001 })), [rows[0], {
+      ...rows[1], batchPrefill: { ...prefillOnly, ...phases },
+    }]);
+    assert.deepEqual(cards(replaceReceipt({ toolsMs: 1, writingMs: 2, writingEstimated: false })), timedRows);
+    assert.deepEqual(cards(replaceReceipt({ prefillScope: "batch" })), timedRows);
     assert.deepEqual(cards(replaceReceipt({ sharedTokens: 999 })), [undefined, undefined]);
+    assert.deepEqual(cards(replaceReceipt({ toolResultEntryId: otherBranch[1] })), [undefined, undefined]);
     assert.deepEqual(cards(replaceReceipt({
       toolTokens: [{ ...receipt.toolTokens[0], toolResultEntryId: otherBranch[0] }, receipt.toolTokens[1]],
     })), [undefined, undefined]);
+
+    manager.appendMessage({ ...owner, content: owner.content.slice(0, 1) });
+    const singleResult = manager.appendMessage({
+      role: "toolResult", toolCallId: ids[0], toolName: "fixture", content: [{ type: "text", text: "ok" }],
+    });
+    const singleReceipt = manager.getToolPrefillReceipt({
+      toolCallIds: [ids[0]], tokens: 3, toolTokens: [toolTokens[0]], sharedTokens: 3, ...timing, batchElapsedMs,
+    });
+    assert.deepEqual(singleReceipt, {
+      toolResultEntryId: singleResult, tokens: 3, batchSize: 1, ...timing, sharedTokens: 3,
+      toolTokens: [{ ...toolTokens[0], toolResultEntryId: singleResult }],
+    });
+    assert.deepEqual(SessionManager.toolPrefillCards(singleReceipt), [
+      { toolResultEntryId: singleResult, tokens: 0, batchSize: 1, ...timing, sharedTokens: 3 },
+    ]);
   });
 
 test("prefill receipts without a historical duration do not invent execution time", { skip: !installed }, async (t) => {
@@ -705,7 +2353,7 @@ test("prefill receipts without a historical duration do not invent execution tim
   component.updateResult({ content: [{ type: "text", text: "historical result" }] });
   assert.equal(component.setPrefilledTokens(1200, 3), true);
   const output = stripVTControlCharacters(component.render(100).join("\n"));
-  assert.match(output, /Tool Result 1,200 tok prefilled for batch/);
+  assert.match(output, /Tool Result 1,200 tok for batch/);
   assert.doesNotMatch(output, /\b\d+(?:\.\d+)?s\b|undefined|NaN/);
   assert.equal(renders, 1);
   assert.equal(component.setPrefilledTokens(998, 1, 15), true);
@@ -716,7 +2364,7 @@ test("prefill receipts without a historical duration do not invent execution tim
   assert.match(stripVTControlCharacters(component.render(100).join("\n")), /Tool Result 4\.4s · 1,013 tok prefilled/);
 });
 
-test("completed tool timers stay on the card and estimate only the final model-facing result", { skip: !installed }, async () => {
+test("completed tool timers stay on the card without estimated counts", { skip: !installed }, async () => {
   const { theme } = await modules();
   const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
   const { createBashToolDefinition } = await load("pi-coding-agent/dist/core/tools/bash.js");
@@ -738,10 +2386,10 @@ test("completed tool timers stay on the card and estimate only the final model-f
       tool.updateResult({ ...result, isError });
     }
     assert.doesNotMatch(pending, /\bTool (?:Call|Result) \d|\b\d+ tok\b/);
-    if (name !== "read") assert.match(pending, /Elapsed \d+\.\ds/);
+    if (name !== "read") assert.match(pending, /Elapsed (?:\d+ms|\d+\.\ds)/);
     for (const expanded of [false, true]) {
       tool.setExpanded(expanded);
-      assert.match(toolTimingLine(tool, theme, isError), /^ Tool Result \d+\.\ds · ~3 tok$/);
+      assert.match(toolTimingLine(tool, theme, isError), /^ Tool Result (?:\d+ms|\d+\.\ds)$/);
     }
   }
   const restored = new ToolExecutionComponent("read", "restored", { path: "synthetic" }, {}, undefined, ui, cwd);
@@ -820,7 +2468,8 @@ test("completed tool timers survive a saved session reopening", { skip: !install
       assert.equal(isError, toolName === "fixture_error");
       const restored = new ToolExecutionComponent(toolName, toolCallId, {}, {}, undefined, ui, directory);
       restored.updateResult(message);
-      const expected = ` Tool Result ${(qwenToolElapsedMs / 1000).toFixed(1)}s · ~3 tok`;
+      const expected = qwenToolElapsedMs < 1000 ? ` Tool Result ${qwenToolElapsedMs}ms` :
+        ` Tool Result ${(qwenToolElapsedMs / 1000).toFixed(1)}s`;
       assert.equal(toolTimingLine(restored, theme, isError), expected);
       assert.equal(toolTimingLine(cards.get(toolCallId), theme, isError), expected);
     }
@@ -998,7 +2647,7 @@ test("structural Markdown updates preserve written scrollback and refresh the vi
   assertNoReplay(render(false), "final Markdown and timing must not clear scrollback");
   assert.deepEqual(ui.previousLines.slice(0, boundary), committed);
   assert.match(transcript(), /Last streamed paragraph\./);
-  assert.match(transcript(), /Total 2\.5s · 400 tok generated/);
+  assert.match(transcript(), /Total 2\.5s \(overhead 2\.5s\) · 400 tok generated/);
   verifyParagraphs();
 
   editor.setText("Next prompt");
@@ -1014,6 +2663,279 @@ test("structural Markdown updates preserve written scrollback and refresh the vi
   verifyParagraphs();
   assert.ok(render(false, true).includes("\x1b[3J"), "an explicit redraw remains available");
   verifyParagraphs();
+});
+
+test("delete and restore repaint archived Markdown after a streamed reference changed layout", { skip: !installed }, async t => {
+  const { AssistantMessageComponent, Text, TuiMainScreen, markdownTheme } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const checkTransition = async (type, initiallyDeleted) => {
+    const writes = [];
+    const terminal = { columns: 72, rows: 12, write: data => writes.push(data), hideCursor() {}, showCursor() {} };
+    const ui = new TuiMainScreen(terminal);
+    const assistant = new AssistantMessageComponent(undefined, false, markdownTheme);
+    ui.addChild(assistant);
+    ui.addChild(new Text("Editor", 0, 0));
+    const paragraphs = Array.from({ length: 30 }, (_, i) => `Archive paragraph ${i}.`).join("\n\n");
+    const body = `See [the reference][ref].\n\n${paragraphs}`;
+    const message = (content) => ({ role: "assistant", provider: "qwen-r9700", content: [{ type, [type]: content }] });
+    assistant.updateContent(message(body), true);
+    if (initiallyDeleted) assistant.setContextBlockDeleted(0, true);
+    ui.renderNow();
+    const final = message(`${body}\n\n[ref]: https://example.test\n\nFinal paragraph.`);
+    assistant.updateContent(final, true);
+    ui.renderNow();
+    assistant.updateContent(final, false);
+    ui.renderNow();
+    assert.ok(ui.previousLines.some(row => stripVTControlCharacters(row).includes("[the reference][ref]")),
+      "streaming kept the archived reference as it first appeared");
+
+    const entry = { type: "message", id: "source", message: final };
+    const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+      runtimeHost: { session: { sessionManager: { getEntry: id => id === entry.id ? entry : undefined } } },
+      chatContainer: ui, ui, isInitialized: true, footer: { invalidate() {} },
+    });
+    for (const deleted of [!initiallyDeleted, initiallyDeleted]) {
+      writes.length = 0;
+      await mode.handleEvent({ type: "entry_appended", entry: { type: "custom",
+        customType: deleted ? "qwen-context-deleted-block-v1" : "qwen-context-restored-block-v1",
+        data: { version: 1, entryId: entry.id, blockIndex: 0 },
+      } });
+      ui.renderNow();
+      const painted = writes.join("");
+      const rebuilt = new TuiMainScreen(terminal);
+      const fresh = new AssistantMessageComponent(final, false, markdownTheme);
+      fresh.setContextBlockDeleted(0, deleted);
+      rebuilt.addChild(fresh);
+      rebuilt.addChild(new Text("Editor", 0, 0));
+      rebuilt.renderNow();
+      const archiveRow = screen => screen.previousLines.find(row => stripVTControlCharacters(row).includes("Archive paragraph 0."));
+      assert.equal(archiveRow(ui), archiveRow(rebuilt), `${type} archive row after ${deleted ? "deletion" : "restoration"}`);
+      assert.ok(painted.includes(archiveRow(rebuilt)), "writes the corrected archived row to the terminal");
+      assert.deepEqual(ui.previousLines, rebuilt.previousLines);
+    }
+  };
+  await t.test("restore marked reasoning", () => checkTransition("thinking", true));
+  await t.test("delete normal answer", () => checkTransition("text", false));
+});
+
+test("tool transitions and late timing receipts keep archived terminal rows", { skip: !installed }, async () => {
+  const { AssistantMessageComponent, Text, TuiMainScreen, markdownTheme } = await modules();
+  const fixture = () => {
+    const writes = [];
+    const terminal = { columns: 76, rows: 20, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
+    const ui = new TuiMainScreen(terminal);
+    const assistant = new AssistantMessageComponent(undefined, false, markdownTheme);
+    ui.addChild(assistant);
+    ui.addChild(new Text("Editor", 0, 0));
+    const render = (content, qwenResponseMetrics, streaming = true) => {
+      writes.length = 0;
+      assistant.updateContent({ role: "assistant", provider: "qwen-r9700", content, qwenResponseMetrics }, streaming);
+      ui.renderNow();
+      return writes.join("");
+    };
+    return { ui, render };
+  };
+  const markers = (name) => Array.from({ length: 100 }, (_, index) => `${name}-${100 + index}`);
+  const thinking = markers("Reasoning-row");
+  const answer = markers("Answer-row");
+  const reasoning = { type: "thinking", thinking: thinking.join("\n\n") };
+  const text = { type: "text", text: answer.join("\n\n") };
+  const call = { type: "toolCall", id: "fixture-read", name: "read", arguments: { path: "fixture" } };
+  for (const block of [reasoning, text]) {
+    const { ui, render } = fixture();
+    render([block]);
+    assert.ok(ui.previousViewportTop > 100);
+    const archive = ui.previousLines.slice(0, ui.previousViewportTop);
+    assert.ok(archive.some(line => line.includes("\x1b]133;A\x07")));
+    const bytes = render([block, call]);
+    assert.ok(!bytes.includes("\x1b[3J"), "converting streamed text to commentary must not clear scrollback");
+    assert.deepEqual(ui.previousLines.slice(0, archive.length), archive);
+  }
+
+  const { ui, render } = fixture();
+  render([reasoning, text]);
+  const top = ui.previousViewportTop;
+  const archive = ui.previousLines.slice(0, top);
+  const viewport = ui.previousLines.slice(top, top + 4);
+  const metrics = { blocks: [{ index: 0, elapsedMs: 1270, tokens: 40, exact: true }] };
+  assert.ok(!render([reasoning, text], metrics).includes("\x1b[3J"), "a late timing row above the viewport must preserve history");
+  assert.deepEqual(ui.previousLines.slice(top, top + 4), viewport);
+  for (const tail of ["First continuation.", "First continuation. Final sentence."]) {
+    const bytes = render([reasoning, { ...text, text: `${text.text}\n\n${tail}` }], metrics);
+    assert.ok(!bytes.includes("\x1b[3J"));
+    assert.deepEqual(ui.previousLines.slice(0, top), archive);
+    const transcript = stripVTControlCharacters(ui.previousLines.join("\n"));
+    assert.deepEqual(transcript.match(/(?:Reasoning|Answer)-row-\d{3}/g), [...thinking, ...answer]);
+    assert.ok(transcript.includes(tail));
+  }
+  const completed = { ...text, text: `${text.text}\n\nFirst continuation. Final sentence.` };
+  assert.ok(!render([reasoning, completed], metrics, false).includes("\x1b[3J"), "the final frame keeps scrollback");
+  assert.ok(!render([reasoning, completed], metrics, false).includes("\x1b[3J"), "an idle refresh keeps scrollback");
+  const revised = { ...reasoning, thinking: reasoning.thinking.replace("Reasoning-row-100", "Explicit history edit") };
+  assert.ok(render([revised, completed], metrics, false).includes("\x1b[3J"), "an idle history edit redraws archived content");
+  assert.match(stripVTControlCharacters(ui.previousLines.join("\n")), /Explicit history edit/);
+});
+
+test("card completion and late receipts paint without replaying archived terminal rows", { skip: !installed }, async () => {
+  const { TuiMainScreen, Text, markdownTheme } = await modules();
+  const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
+  const { UserMessageComponent } = await load("pi-coding-agent/dist/modes/interactive/components/user-message.js");
+  const writes = [];
+  const terminal = { columns: 36, rows: 20, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
+  const ui = new TuiMainScreen(terminal);
+  const user = new UserMessageComponent("Earlier prompt", markdownTheme);
+  const body = Array.from({ length: 95 }, (_, index) => "const row" + index + " = '字';").join("\n");
+  const args = { path: "fixture.ts", content: body };
+  const card = new ToolExecutionComponent("write_file", "write", args, {}, undefined, ui, process.cwd());
+  ui.addChild(user);
+  ui.addChild(card);
+  const paint = () => {
+    writes.length = 0;
+    ui.renderNow();
+    assert.ok(!writes.join("").includes("\x1b[3J"));
+    return stripVTControlCharacters(writes.join(""));
+  };
+  paint();
+  const top = ui.previousViewportTop;
+  assert.ok(top > 50);
+  const archived = ui.previousLines.slice(0, top);
+  const update = card.updateDisplay;
+  let rebuilds = 0;
+  card.updateDisplay = function () { rebuilds++; return update.call(this); };
+  card.updateArgs(args, true);
+  assert.equal(rebuilds, 0);
+  card.setArgsComplete();
+  card.updateResult({ content: [], qwenToolElapsedMs: 321, isError: false });
+  paint();
+  assert.deepEqual(ui.previousLines.slice(0, top), archived);
+  const chunks = card[renderChunks](36);
+  assert.strictEqual(card[renderChunks](36)[0], chunks[0]);
+
+  ui.addChild(new Text(Array.from({ length: 40 }, (_, i) => "Later row " + i).join("\n"), 0, 0));
+  paint();
+  card.setPrefilledTokens(42, 1, undefined, undefined, undefined, true);
+  user.setQueryPrefill({ tokens: 1249, prefillMs: 742, overheadMs: 518, prefillScope: "prompt" });
+  const corrected = paint();
+  assert.match(corrected, /Tool Result 321ms · 42 tok/);
+  assert.match(corrected, /518ms overhead/);
+  assert.deepEqual(ui.previousLines.slice(0, top), archived);
+  assert.doesNotMatch(paint(), /518ms overhead|Tool Result 321ms · 42 tok/);
+  assert.match(stripVTControlCharacters(user.render(106).join("\n")), /518ms overhead/);
+});
+
+test("incremental tool wrapping preserves styled Unicode, ANSI state and width changes", { skip: !installed }, async () => {
+  const { visibleWidth, wrapTextWithAnsi } = await load("pi-tui/dist/utils.js");
+  assert.equal(visibleWidth("\x1b[31mlong ASCII\tpart\x1b[0m"), 17);
+  assert.equal(visibleWidth("\x1b]8;;https://example.invalid\x07abc\x1b]8;;\x07"), 3);
+  assert.equal(visibleWidth("\x1b[1m漢e\u0301 👩🏽‍💻\x1b[0m"), 6);
+  const state = {};
+  const base = "\x1b[1;31mASCII text\n\x1b]8;;https://example.invalid\x07字e\u0301 👩🏽‍💻";
+  for (const [input, width] of [[base, 7], [base + "\nwide 字字 and \x1b[0m resets", 7],
+    [base + "\nreplacement", 7], [base, 15], [base.substring(0, 21), 15], ["", 15], [base, 15]]) {
+    assert.deepEqual(wrapTextWithAnsi(input, width, state), wrapTextWithAnsi(input, width));
+  }
+  assert.ok(state.reusedRows > 0);
+});
+
+test("regular editor input reuses the transcript until a render can change it", { skip: !installed }, async () => {
+  const { AssistantMessageComponent, Container, Text, TuiMainScreen, markdownTheme } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { CustomEditor } = await load("pi-coding-agent/dist/modes/interactive/components/custom-editor.js");
+  const { KeybindingsManager } = await load("pi-coding-agent/dist/core/keybindings.js");
+  const { getEditorTheme, initTheme } = await load("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
+  const writes = [];
+  const terminal = { columns: 92, rows: 18, write: bytes => writes.push(bytes), hideCursor() {}, showCursor() {} };
+  const ui = new TuiMainScreen(terminal);
+  const editor = new CustomEditor(ui, getEditorTheme(), new KeybindingsManager());
+  const document = new Container();
+  const history = new Text(Array.from({ length: 120 }, (_, i) => `Saved transcript line ${i + 1}.`).join("\n"), 0, 0);
+  const assistant = new AssistantMessageComponent(undefined, false, markdownTheme);
+  const card = new ToolExecutionComponent("read", "fixture", { path: "example.txt" }, {}, undefined, ui, "/tmp");
+  card.updateResult({ content: [{ type: "text", text: "Read receipt fixture" }], qwenToolElapsedMs: 250 });
+  document.addChild(history);
+  document.addChild(assistant);
+  document.addChild(card);
+  InteractiveMode.prototype.mountInteractiveTui.call({ documentContainer: document, defaultEditor: editor }, ui, [document, editor]);
+  ui.setFocus(editor);
+
+  let transcriptRenders = 0;
+  const renderDocument = document[renderChunks].bind(document);
+  document[renderChunks] = width => {
+    transcriptRenders++;
+    return renderDocument(width);
+  };
+  const plain = () => stripVTControlCharacters(ui.previousLines.join("\n"));
+  const nextFrame = () => new Promise(resolve => setImmediate(resolve));
+  const type = async (keys, expectedRenders) => {
+    const before = transcriptRenders;
+    writes.length = 0;
+    for (const key of keys) ui.handleTerminalInput(key);
+    await nextFrame();
+    assert.equal(transcriptRenders - before, expectedRenders);
+    assert.equal(ui.renderRequested, false, "clean editor input settles without scheduling a transcript redraw");
+    return writes.join("");
+  };
+
+  ui.renderNow();
+  const archive = ui.previousLines.slice(0, ui.previousViewportTop);
+  const paint = await type(["a", "b", "\x1b[D", "\x7f", "c"], 0);
+  assert.equal(editor.getText(), "cb");
+  assert.match(plain(), /cb/);
+  assert.doesNotMatch(paint, /\x1b\[3J|Saved transcript line/);
+  assert.deepEqual(ui.previousLines.slice(0, archive.length), archive);
+
+  const updateAssistant = text => assistant.updateContent({ role: "assistant", provider: "qwen-r9700",
+    content: [{ type: "text", text }] }, true);
+  updateAssistant("New streamed answer.");
+  ui.requestRender();
+  assert.match(await type(["d"], 1), /New streamed answer/);
+
+  ui.handleTerminalInput("e");
+  card.setPrefilledTokens(42);
+  ui.requestRender();
+  await type(["f"], 1);
+  assert.match(plain(), /Tool Result 250ms · 42 tok/);
+
+  const overlay = ui.showOverlay(new Text("Open fixture overlay", 0, 0), { width: 30 });
+  ui.renderNow();
+  assert.match(plain(), /Open fixture overlay/);
+  overlay.hide();
+  await type(["g"], 1);
+  assert.doesNotMatch(plain(), /Open fixture overlay/);
+
+  terminal.columns = 78;
+  await type(["h"], 1);
+  terminal.rows = 22;
+  await type(["i"], 1);
+  initTheme("light", false);
+  ui.invalidate();
+  await type(["j"], 1);
+  assert.match(plain(), /Saved transcript line 1\./);
+  assert.match(plain(), /Saved transcript line 120\./);
+
+  editor.onSubmit = () => updateAssistant("Command submission changed the transcript.");
+  assert.match(await type(["\r"], 1), /Command submission changed the transcript/);
+});
+
+test("differential painting advances over visible rows without sending their existing contents", { skip: !installed }, async () => {
+  const { TuiMainScreen, Text } = await modules();
+  const writes = [];
+  const terminal = { columns: 44, rows: 12, write: data => writes.push(data), hideCursor() {}, showCursor() {} };
+  const ui = new TuiMainScreen(terminal);
+  const stable = ["An unchanged line", "A second unchanged line"];
+  const text = new Text(["Initial header", ...stable, "Initial footer"].join("\n"), 0, 0);
+  ui.addChild(text);
+  ui.renderNow();
+  writes.length = 0;
+  text.setText(["New header", ...stable, "New footer"].join("\n"));
+  ui.renderNow();
+  const paint = writes.join("");
+  assert.match(paint, /New header/);
+  assert.match(paint, /New footer/);
+  for (const line of stable) assert.ok(!paint.includes(line));
+  assert.ok(paint.includes("\r\n".repeat(3)));
+  assert.deepEqual(ui.previousLines.map(line => stripVTControlCharacters(line).trim()), ["New header", ...stable, "New footer"]);
 });
 
 test("an open Markdown block can change syntax without replaying or losing streamed text", { skip: !installed }, async () => {
@@ -1051,6 +2973,65 @@ test("an open Markdown block can change syntax without replaying or losing strea
   assert.ok(!frame.bytes.includes("\x1b[3J"));
   assert.match(frame.transcript, /New streamed continuation\. This sentence was appended after the syntax change\./);
   assert.equal(assistant.lastMessage.content[0].text, text);
+});
+
+test("a streamed table stays a single rendered table when late cells grow past the viewport", { skip: !installed }, async () => {
+  const { AssistantMessageComponent, Text, TuiMainScreen, markdownTheme } = await modules();
+  const writes = [];
+  const terminal = { columns: 76, rows: 20, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
+  const ui = new TuiMainScreen(terminal);
+  const assistant = new AssistantMessageComponent(undefined, false, markdownTheme);
+  ui.addChild(assistant);
+  ui.addChild(new Text("Editor", 0, 0));
+
+  const rows = Array.from({ length: 36 }, (_, index) => `| row-${100 + index} | Short archive excerpt. | chat |`);
+  let text = "Archive matches\n\n| Date | Excerpt | Context |\n| :--- | :--- | :--- |\n" + rows.join("\n") + "\n";
+  const render = (streaming = true) => {
+    writes.length = 0;
+    assistant.updateContent({ role: "assistant", provider: "qwen-r9700", content: [{ type: "text", text }] }, streaming);
+    ui.renderNow();
+    return ui.previousLines.map(stripVTControlCharacters);
+  };
+  const assertTable = (frame, last) => {
+    assert.ok(frame.every(row => !row.trimStart().startsWith("|")), "no visible or archived row falls back to Markdown source");
+    assert.equal(frame.filter(row => row.trimStart().startsWith("┌")).length, 1, "the table has one header");
+    assert.equal(frame.filter(row => row.trimStart().startsWith("└")).length, 1, "the table has one bottom border");
+    const renderedRows = frame.filter(row => /row-\d{3}/.test(row));
+    assert.ok(renderedRows.every(row => row.trimStart().startsWith("│")), "every streamed row stays inside the table");
+    assert.deepEqual(renderedRows.map(row => row.match(/row-\d{3}/)[0]),
+      Array.from({ length: last - 99 }, (_, index) => `row-${100 + index}`));
+  };
+
+  assertTable(render(), 135);
+  assert.ok(ui.previousViewportTop > 20, "the table header has scrolled into terminal history");
+  const archived = ui.previousLines.slice(0, ui.previousViewportTop);
+  const assertNoReplay = () => {
+    const bytes = writes.join("");
+    assert.ok(!bytes.includes("\x1b[3J"), "table growth must preserve terminal scrollback");
+    assert.ok(!bytes.includes("row-100"), "table growth must leave archived rows in place");
+    assert.deepEqual(ui.previousLines.slice(0, archived.length), archived);
+  };
+  // A later row grows the second and third columns after earlier rows have
+  // already been written to the terminal. Keep the width fixed between frames.
+  text += "| row-136 | A much longer excerpt gives the table a reason to reallocate column widths";
+  assertTable(render(), 136);
+  assertNoReplay();
+  text += " and wrap the saved archive matches. | a longer context |\n";
+  assertTable(render(), 136);
+  assertNoReplay();
+  text += "| row-137 | The next row follows the same table. | chat |\n\nThe table is complete.";
+  assertTable(render(), 137);
+  assertNoReplay();
+  const completed = render(false);
+  assertTable(completed, 137);
+  assertNoReplay();
+  assert.ok(completed.some(row => row.includes("The table is complete.")));
+
+  terminal.columns = 110;
+  const resized = render(false);
+  assertTable(resized, 137);
+  const header = (frame) => frame.find((row) => row.trimStart().startsWith("┌")).trim();
+  assert.notEqual(header(resized), header(completed), "an explicit width change recalculates visible table geometry");
 });
 
 test("fullscreen retains its own scroll position through streamed appends and resize", { skip: !installed }, async () => {

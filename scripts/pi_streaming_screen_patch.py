@@ -162,14 +162,14 @@ import { prepareScreenFrame } from "./pi-streaming-screen.mjs";''',
         b'''        if (firstChanged !== -1 && (this.previousKittyImageIds.size || newKittyImageIds.size)) {
             const expandedRange = this.expandChangedRangeForKittyImages''',
     )
-    return patch_pinned_scrollback(replace(
+    return keep_archived_cards(preserve_live_scrollback(patch_pinned_scrollback(replace(
         source,
         b'''        if (firstChanged === -1) {
             this.positionHardwareCursor''',
         b'''        if (firstChanged === -1) {
             this.previousRenderChunks = chunks;
             this.positionHardwareCursor''',
-    ))
+    ))))
 
 
 def patch_pinned_scrollback(source: bytes) -> bytes:
@@ -222,3 +222,207 @@ def patch_pinned_scrollback(source: bytes) -> bytes:
         indent = anchor[: len(anchor) - len(anchor.lstrip())]
         source = replace(source, anchor, anchor + indent + b"    if (preserveScrollback()) return;\n")
     return source
+
+
+def preserve_live_scrollback(source: bytes) -> bytes:
+    changes = (
+        (b"/** TUI implementation that renders into the terminal's main screen and scrollback. */",
+         br'''const SHELL_MARK = "\x1b]133;";
+const withoutShellMarks = (line) => line.replace(/\x1b\]133;[ABC]\x07/g, "");
+
+function hasStreamingRows(sources) {
+    for (const source of sources?.values() ?? []) if (source.streaming) return true;
+    return false;
+}
+
+function sameArchivedRows(previous, current, count) {
+    if (!previous || count < 0 || count > Math.min(previous.length, current.length)) return false;
+    for (let i = 0; i < count; i++) {
+        if (previous[i] !== current[i] && withoutShellMarks(previous[i]) !== withoutShellMarks(current[i])) return false;
+    }
+    return true;
+}
+
+// Find the old viewport by several consecutive visible rows. If the match
+// is ambiguous, keep the regular redraw path rather than skipping content.
+function findViewportStart(previous, current, top, expected, height) {
+    const anchor = previous.slice(top, top + Math.min(height, 4)).map(withoutShellMarks);
+    if (anchor.length < 2 || new Set(anchor).size < 2) return undefined;
+    const matchesAt = (index) => anchor.every((line, offset) => line === withoutShellMarks(current[index + offset]));
+    if (expected >= 0 && expected + anchor.length <= current.length && matchesAt(expected)) return expected;
+    const end = Math.min(current.length - anchor.length, expected + 2 * height);
+    let match;
+    for (let i = Math.max(0, expected - 2 * height); i <= end; i++) {
+        if (!matchesAt(i)) continue;
+        if (match !== undefined) return undefined;
+        match = i;
+    }
+    return match;
+}
+
+/** TUI implementation that renders into the terminal's main screen and scrollback. */'''),
+        (b"    previousScrollbackSources;\n", b"    previousScrollbackSources;\n    scrollbackRowOffset;\n    previousLogicalLines;\n"),
+        (b"            previousViewportTop: this.previousViewportTop,\n",
+         b'''            previousViewportTop: this.previousViewportTop,
+            scrollbackRowOffset: this.scrollbackRowOffset,
+            previousLogicalLines: this.previousLogicalLines,
+'''),
+        (b"        this.previousViewportTop = state.previousViewportTop;\n",
+         b'''        this.previousViewportTop = state.previousViewportTop;
+        this.scrollbackRowOffset = state.scrollbackRowOffset;
+        this.previousLogicalLines = state.previousLogicalLines;
+'''),
+        (b"        this.previousViewportTop = 0;\n",
+         b'''        this.previousViewportTop = 0;
+        this.scrollbackRowOffset = undefined;
+        this.previousLogicalLines = undefined;
+'''),
+        (b"    doRender(scrollbackPins) {\n", b"    doRender(scrollbackPins, archiveStart) {\n"),
+        (b"        const { lines, chunks, reusedPrefix, sources } = prepareScreenFrame(this, width, height, scrollbackPins);\n",
+         b"        let { lines, chunks, reusedPrefix, sources } = prepareScreenFrame(this, width, height, scrollbackPins);\n"),
+        (b"        const cursorPos = this.extractCursorPosition(newLines, height);\n",
+         b"        let cursorPos = this.extractCursorPosition(newLines, height);\n"),
+        (b"        const newKittyImageIds = this.collectKittyImageIds(newLines, reusedPrefix);\n",
+         b'''        const newKittyImageIds = this.collectKittyImageIds(newLines, reusedPrefix);
+        const previousOffset = this.scrollbackRowOffset;
+        const isStreaming = () => hasStreamingRows(sources) || hasStreamingRows(this.previousScrollbackSources);
+        const canKeepArchive = !widthChanged && !heightChanged && prevViewportTop > 0 &&
+            prevViewportTop <= this.previousLines.length && !this.previousKittyImageIds.size && !newKittyImageIds.size;
+        if (archiveStart !== undefined || previousOffset !== undefined) {
+            const expected = prevViewportTop - (previousOffset ?? 0);
+            const keep = canKeepArchive && (archiveStart !== undefined || isStreaming() ||
+                sameArchivedRows(this.previousLogicalLines, newLines, expected));
+            const start = keep ? archiveStart ?? findViewportStart(this.previousLines, newLines, prevViewportTop, expected, height) ?? expected : -1;
+            if (start >= 0 && start < newLines.length) {
+                // The terminal owns these archived rows. Keep their exact
+                // bytes and write the newly aligned suffix to the live screen.
+                const offset = prevViewportTop - start;
+                this.previousLogicalLines = newLines;
+                newLines = this.previousLines.slice(0, prevViewportTop).concat(newLines.slice(start));
+                reusedPrefix = prevViewportTop;
+                if (cursorPos) cursorPos = cursorPos.row < start ? null : { ...cursorPos, row: cursorPos.row + offset };
+                this.scrollbackRowOffset = offset;
+            } else {
+                this.scrollbackRowOffset = undefined;
+                this.previousLogicalLines = undefined;
+            }
+        }
+'''),
+        (b"            this.fullRedrawCount += 1;\n",
+         b'''            this.fullRedrawCount += 1;
+            this.scrollbackRowOffset = undefined;
+            this.previousLogicalLines = undefined;
+'''),
+        (b"        if (this.getClearOnShrink() && newLines.length < this.maxLinesRendered && !this.hasOverlayEntries) {\n",
+         b"        if (this.scrollbackRowOffset === undefined && this.getClearOnShrink() && newLines.length < this.maxLinesRendered && !this.hasOverlayEntries) {\n"),
+        (b"            const pins = pinScrollbackSources(this.previousScrollbackSources, sources);\n",
+         b"            const pins = pinScrollbackSources(this.previousScrollbackSources, sources, prevViewportTop - (previousOffset ?? 0));\n"),
+        (b'''            if (oldLine !== newLine) {
+                if (firstChanged === -1) {''',
+         b'''            if (oldLine !== newLine) {
+                // A streamed answer can become commentary when it calls a
+                // tool. Its archived prompt markers are invisible and cannot
+                // be changed in place.
+                if (i < prevViewportTop && (oldLine.includes(SHELL_MARK) || newLine.includes(SHELL_MARK)) &&
+                    withoutShellMarks(oldLine) === withoutShellMarks(newLine)) {
+                    newLines[i] = oldLine;
+                    continue;
+                }
+                if (firstChanged === -1) {'''),
+        (b'''        if (firstChanged < prevViewportTop) {
+            if (preserveScrollback()) return;
+''',
+         b'''        if (firstChanged < prevViewportTop) {
+            if (preserveScrollback()) return;
+            if (canKeepArchive && archiveStart === undefined && isStreaming()) {
+                const start = findViewportStart(this.previousLines, newLines, prevViewportTop, prevViewportTop, height);
+                if (start !== undefined) {
+                    this.doRender(scrollbackPins, start);
+                    return;
+                }
+            }
+'''),
+    )
+    for old, new in changes:
+        source = replace(source, old, new)
+    return source
+
+
+def keep_archived_cards(source: bytes) -> bytes:
+    source = replace(
+        source,
+        b'import { pinScrollbackSources, prepareScreenFrame } from "./pi-streaming-screen.mjs";',
+        b'import { pinScrollbackSources, planScrollbackUpdate, prepareScreenFrame } from "./pi-streaming-screen.mjs";',
+    )
+    source = replace(source, b"    previousScrollbackSources;\n", b"    previousScrollbackSources;\n    previousArchiveCards;\n")
+    source = replace(
+        source,
+        b"        this.previousScrollbackSources = undefined;\n",
+        b"        this.previousScrollbackSources = undefined;\n        this.previousArchiveCards = undefined;\n",
+        count=2,
+    )
+    for indent, count in ((b" " * 12, 3), (b" " * 8, 1)):
+        anchor = b"\n" + indent + b"this.previousScrollbackSources = sources;"
+        source = replace(
+            source, anchor, anchor + b"\n" + indent + b"this.previousArchiveCards = cards;", count=count,
+        )
+    source = replace(
+        source, b"let { lines, chunks, reusedPrefix, sources }", b"let { lines, chunks, reusedPrefix, sources, cards }",
+    )
+    source = replace(
+        source,
+        b"""        if (archiveStart !== undefined || previousOffset !== undefined) {
+            const expected = prevViewportTop - (previousOffset ?? 0);
+            const keep = canKeepArchive && (archiveStart !== undefined || isStreaming() ||
+                sameArchivedRows(this.previousLogicalLines, newLines, expected));
+            const start = keep ? archiveStart ?? findViewportStart(this.previousLines, newLines, prevViewportTop, expected, height) ?? expected : -1;
+            if (start >= 0 && start < newLines.length) {
+""",
+        b"""        const expected = prevViewportTop - (previousOffset ?? 0);
+        const archiveUpdate = canKeepArchive && cards && planScrollbackUpdate(
+            this.previousArchiveCards, cards, this.previousLogicalLines ?? this.previousLines, newLines, expected, width);
+        if (archiveUpdate || archiveStart !== undefined || previousOffset !== undefined) {
+            const keep = canKeepArchive && (archiveUpdate || archiveStart !== undefined || isStreaming() ||
+                sameArchivedRows(this.previousLogicalLines, newLines, expected));
+            const start = keep ? archiveUpdate?.start ?? archiveStart ??
+                findViewportStart(this.previousLines, newLines, prevViewportTop, expected, height) ?? expected : -1;
+            if (start >= 0 && start < newLines.length) {
+""",
+    )
+    source = replace(
+        source,
+        b"""                const offset = prevViewportTop - start;
+                this.previousLogicalLines = newLines;
+                newLines = this.previousLines.slice(0, prevViewportTop).concat(newLines.slice(start));
+""",
+        b"""                const notices = this.applyLineResets(archiveUpdate?.notices ?? []);
+                // Place the correction immediately after the archived region.
+                // Give it enough following rows to become terminal history in
+                // this frame, even when the corrected card shrank slightly.
+                const from = notices.length ? Math.min(start, Math.max(0, newLines.length - height)) : start;
+                const offset = prevViewportTop + notices.length - from;
+                this.previousLogicalLines = newLines;
+                newLines = this.previousLines.slice(0, prevViewportTop).concat(notices, newLines.slice(from));
+""",
+    )
+    source = replace(source, b"cursorPos.row < start ?", b"cursorPos.row < from ?")
+    return replace(
+        source,
+        br"""        for (let i = firstChanged; i <= renderEnd; i++) {
+            if (i > firstChanged)
+                buffer += "\r\n";
+            const line = newLines[i];
+""",
+        br"""        // Preserve rows that are already on the physical screen. Keep
+        // advancing with CR/LF so appending new rows still scrolls normally.
+        const sparsePaint = !heightChanged && !this.previousKittyImageIds.size && !newKittyImageIds.size;
+        let paintedRow = firstChanged;
+        for (let i = firstChanged; i <= renderEnd; i++) {
+            const line = newLines[i];
+            if (sparsePaint && i > firstChanged && i < renderEnd && i <= prevViewportBottom &&
+                line === this.previousLines[i] && !isImageLine(line)) continue;
+            if (i > firstChanged)
+                buffer += sparsePaint ? "\r\n".repeat(i - paintedRow) : "\r\n";
+            paintedRow = i;
+""",
+    )

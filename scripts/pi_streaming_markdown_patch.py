@@ -104,7 +104,7 @@ const renderChunks = Symbol.for("pi.tui.renderChunks");''',
         return result.length > 0 ? result : [""];''',
     )
 
-    return patch_streaming_transform(source)
+    return patch_scrollback_table_widths(patch_streaming_transform(source))
 
 
 def patch_streaming_transform(source: bytes) -> bytes:
@@ -120,4 +120,81 @@ def patch_streaming_transform(source: bytes) -> bytes:
             this.cachedWidth = width;
         }
         return this.streamingRows.render(this.transformedStreamingText, width);""",
+    )
+
+
+def patch_scrollback_table_widths(source: bytes) -> bytes:
+    """Allow the main screen to retain widths from an archived table header."""
+    source = _replace(
+        source,
+        b"        this.standardChunks = undefined;\n",
+        b"        this.standardChunks = undefined;\n        this.scrollbackTableRender = undefined;\n",
+    )
+    source = _replace(
+        source,
+        b"    renderMarkdownTokens(tokens, width) {",
+        b'''    renderScrollbackTables(text, width, columnWidths) {
+        const previous = this.scrollbackTableRender;
+        if (previous?.text === text && previous.width === width && previous.columnWidths === columnWidths) {
+            return previous;
+        }
+        const contentWidth = Math.max(1, width - this.paddingX * 2);
+        const transform = this.canStreamRows() ? this.options.streamingTransform : this.options.transform;
+        const tokens = this.lexMarkdown(transform?.(text, contentWidth) ?? text);
+        const tables = new Map();
+        const rows = Object.freeze(this.renderMarkdownTokens(tokens, width, { columnWidths, tables }));
+        this.scrollbackTableRender = { text, width, columnWidths, tables, rows };
+        return this.scrollbackTableRender;
+    }
+    renderMarkdownTokens(tokens, width, scrollbackTables) {''',
+    )
+    source = _replace(
+        source,
+        b"        const renderedLines = [];\n        for (let i = 0; i < tokens.length; i++) {",
+        b'''        const renderedLines = [];
+        const tableStarts = scrollbackTables && new Map();
+        for (let i = 0; i < tokens.length; i++) {''',
+    )
+    source = _replace(
+        source,
+        b"            const tokenLines = this.renderToken(token, contentWidth, nextToken?.type);",
+        br'''            let tokenLines;
+            if (scrollbackTables && token.type === "table") {
+                const key = `${i}:${token.raw.split("\n", 2).join("\n")}`;
+                const layout = { widths: scrollbackTables.columnWidths?.get(key) };
+                tokenLines = this.renderTable(token, contentWidth, nextToken?.type, undefined, layout);
+                if (layout.widths) {
+                    scrollbackTables.tables.set(key, layout);
+                    tableStarts.set(renderedLines.length, layout);
+                }
+            } else {
+                tokenLines = this.renderToken(token, contentWidth, nextToken?.type);
+            }''',
+    )
+    source = _replace(
+        source,
+        b"        for (const line of renderedLines) {\n",
+        b'''        for (let index = 0; index < renderedLines.length; index++) {
+            const line = renderedLines[index];
+            const layout = tableStarts?.get(index);
+            if (layout) layout.row = this.paddingY + wrappedLines.length;
+''',
+    )
+    source = _replace(
+        source,
+        b"    renderTable(token, availableWidth, nextTokenType, styleContext) {",
+        b"    renderTable(token, availableWidth, nextTokenType, styleContext, scrollbackLayout) {",
+    )
+    return _replace(
+        source,
+        b"        // Render top border\n",
+        b'''        if (scrollbackLayout) {
+            const retained = scrollbackLayout.widths;
+            if (retained?.length === numCols && retained.reduce((total, width) => total + width, 0) <= availableForCells) {
+                columnWidths = retained;
+            }
+            scrollbackLayout.widths = columnWidths;
+        }
+        // Render top border
+''',
     )

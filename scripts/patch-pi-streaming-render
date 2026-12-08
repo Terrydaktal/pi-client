@@ -6,44 +6,282 @@ import hashlib
 import os
 import stat
 import tempfile
+from functools import partial
 from pathlib import Path
 
-from pi_streaming_markdown_patch import patch_markdown, patch_streaming_transform
-from pi_streaming_screen_patch import (
-    patch_main_screen, patch_mosh_keyboard, patch_mosh_grow, patch_pinned_scrollback, patch_tui, replace,
+import pi_radiance_tool_prefill_patch as radiance_prefill
+from pi_shell_result_patch import CODING_BASH, MANAGED_BASH
+from pi_streaming_markdown_patch import (
+    patch_markdown,
+    patch_scrollback_table_widths,
+    patch_streaming_transform,
 )
-
+from pi_streaming_screen_patch import (
+    keep_archived_cards,
+    patch_main_screen,
+    patch_mosh_grow,
+    patch_mosh_keyboard,
+    patch_pinned_scrollback,
+    patch_tui,
+    preserve_live_scrollback,
+    replace,
+)
+from pi_terminal_output_patch import (
+    INTERACTIVE_MOUNT,
+    TRANSCRIPT_EDITOR_MOUNT,
+    patch_editor_frames,
+    patch_layout_output,
+    patch_main_output_snapshot,
+    patch_render_backpressure,
+    patch_terminal_output,
+)
 
 HERE = Path(__file__).resolve().parent
 DIST = "node_modules/@earendil-works/pi-tui/dist"
 CODING_DIST = "node_modules/@earendil-works/pi-coding-agent/dist"
+INTERACTIVE_PATH = "modes/interactive/interactive-mode.js"
+LEGACY_INTERACTIVE_SHA256 = "9e5e0177806328b8f1d951b005a75a7db4b724c2463d0679dcb7a5692fdba747"
+
+
+def patch_visible_width(source):
+    return replace(
+        source,
+        b"    // Calculate width\n    let width = 0;",
+        b"""    // Styled ASCII needs no grapheme segmentation after normalization.
+    if (isPrintableAscii(clean)) {
+        return clean.length;
+    }
+    // Calculate width
+    let width = 0;""",
+    )
+
+
+def reuse_wrapped_write_rows(source):
+    return replace(
+        source,
+        br"""export function wrapTextWithAnsi(text, width) {
+    if (!text) {
+        return [""];
+    }
+    // Handle newlines by processing each line separately
+    // Track ANSI state across lines so styles carry over after literal newlines
+    const inputLines = text.split(/\r\n|\r|\n/);
+    const result = [];
+    const tracker = new AnsiCodeTracker();
+    for (const inputLine of inputLines) {
+        // Prepend active ANSI codes from previous lines (except for first line)
+        const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
+        const wrappedLines = wrapSingleLine(prefix + inputLine, width);
+        for (const wrappedLine of wrappedLines) {
+            result.push(wrappedLine);
+        }
+        // Update tracker with codes from this line for next iteration
+        updateTrackerFromText(inputLine, tracker);
+    }
+""",
+        br"""export function wrapTextWithAnsi(text, width, state) {
+    if (!text) {
+        if (state) state.reusedRows = 0;
+        return [""];
+    }
+    const inputLines = text.split(/\r\n|\r|\n/);
+    let from = 0;
+    let reusedRows = 0;
+    const tracker = new AnsiCodeTracker();
+    if (state?.width === width && state.inputLines) {
+        while (from < inputLines.length && inputLines[from] === state.inputLines[from]) from++;
+        reusedRows = state.lineStarts[from];
+        updateTrackerFromText(state.prefixes[from], tracker);
+    }
+    const result = reusedRows ? state.rows.slice(0, reusedRows) : [];
+    if (state) {
+        state.width = width;
+        state.inputLines = inputLines;
+        state.reusedRows = reusedRows;
+        state.lineStarts ??= [];
+        state.prefixes ??= [];
+    }
+    for (let i = from; i < inputLines.length; i++) {
+        const prefix = tracker.getActiveCodes();
+        if (state) {
+            state.lineStarts[i] = result.length;
+            state.prefixes[i] = prefix;
+        }
+        for (const wrappedLine of wrapSingleLine(prefix + inputLines[i], width)) {
+            result.push(wrappedLine);
+        }
+        updateTrackerFromText(inputLines[i], tracker);
+    }
+    if (state) {
+        state.lineStarts[inputLines.length] = result.length;
+        state.prefixes[inputLines.length] = tracker.getActiveCodes();
+        state.lineStarts.length = inputLines.length + 1;
+        state.prefixes.length = inputLines.length + 1;
+        state.rows = result;
+    }
+""",
+    )
+
+
+def patch_streaming_width(source):
+    return reuse_wrapped_write_rows(patch_visible_width(source))
+
+
+def keep_wrapped_text_rows(source):
+    source = replace(
+        source,
+        b"""    invalidate() {
+        this.cachedText""",
+        b"""    invalidate() {
+        if (this.streamingWrapState) this.streamingWrapState = {};
+        this.cachedText""",
+    )
+    source = replace(
+        source,
+        b"""    setCustomBgFn(customBgFn) {
+        this.customBgFn = customBgFn;
+""",
+        b"""    setCustomBgFn(customBgFn) {
+        this.customBgFn = customBgFn;
+        if (this.streamingWrapState) this.streamingWrapState = {};
+""",
+    )
+    return replace(
+        source,
+        b"""        const wrappedLines = wrapTextWithAnsi(normalizedText, contentWidth);
+        // Add margins and background to each line
+        const leftMargin = " ".repeat(this.paddingX);
+        const rightMargin = " ".repeat(this.paddingX);
+        const contentLines = [];
+        for (const line of wrappedLines) {
+""",
+        b"""        const state = this.streamingWrapState;
+        const wrappedLines = wrapTextWithAnsi(normalizedText, contentWidth, state);
+        // Wrapped rows in the unchanged prefix already have the right padding.
+        const from = state?.reusedRows ?? 0;
+        const leftMargin = " ".repeat(this.paddingX);
+        const rightMargin = " ".repeat(this.paddingX);
+        const contentLines = from ? state.paddedRows.slice(0, from) : [];
+        for (let i = from; i < wrappedLines.length; i++) {
+            const line = wrappedLines[i];
+""",
+    ).replace(
+        b"        // Add top/bottom padding (empty lines)",
+        b"        if (state) state.paddedRows = contentLines;\n        // Add top/bottom padding (empty lines)",
+    )
+
+
+def keep_painted_box_rows(source):
+    return replace(
+        source,
+        b"""        // Content
+        for (const line of childLines) {
+            result.push(this.applyBg(line, width));
+        }""",
+        b"""        // A streamed edit can leave nearly all child rows unchanged.
+        const previous = this.cache?.width === width && this.cache.bgSample === bgSample ? this.cache : undefined;
+        for (let i = 0; i < childLines.length; i++) {
+            const line = childLines[i];
+            result.push(previous?.childLines[i] === line ? previous.lines[this.paddingY + i] : this.applyBg(line, width));
+        }""",
+    )
+
+
+def identify_local_editor_input(source):
+    source = b'import { EDITOR_ONLY_INPUT } from "../pi-streaming-screen.mjs";\n' + source
+    for action in (
+        b"this.handleBackspace();",
+        b"this.handleForwardDelete();",
+        b"this.moveCursor(0, 1);",
+        b"this.moveCursor(0, -1);",
+        b'this.insertCharacter(" ");',
+        b"this.insertCharacter(printable);",
+    ):
+        source = replace(source, b"            " + action + b"\n            return;",
+                         b"            " + action + b"\n            return EDITOR_ONLY_INPUT;")
+    return replace(source, b"            this.insertCharacter(data);\n        }",
+                   b"            this.insertCharacter(data);\n            return EDITOR_ONLY_INPUT;\n        }")
+
+
+def forward_local_editor_input(source):
+    return replace(source, b"""        // Pass to parent for editor handling
+        super.handleInput(data);
+""", b"""        // Pass to parent for editor handling
+        return super.handleInput(data);
+""")
+
+
 PATCHES = {
+    "utils.js": (
+        "70c037e8c3c6ec909c4bab6b14777e1f33ab1f5c39f5f1f3aa6f8966357d8052",
+        "38f48871c7dd7122390b85953969d4b34faf5d27ca863e60bca9e56b341f90be",
+        patch_streaming_width,
+    ),
+    "components/text.js": (
+        "123a7422a64ede6139b44e399ab8e98d8396b74bcba1c89c6ae59491e41b96d9",
+        "fd30f0550097fa9bbdabc02bc5e40aa795084169b9574c64e74c4da536692ff4",
+        keep_wrapped_text_rows,
+    ),
+    "components/box.js": (
+        "cb81f51bbb09035a1c33227064e558d3dbab72484943e0d1dc9dc0a479649ab7",
+        "eb16dcbaa5b22d3481c288afbb773f2de35fb99ef34f407f35ede66db61f9a96",
+        keep_painted_box_rows,
+    ),
+    "components/editor.js": (
+        "a384c140d84e5352605250fab0e1284add133dbdda1e986419c4a0778ffa0853",
+        "03483f213b5f3f1d93672c6435c9929d912684cd19156283407bae3acef455b2",
+        identify_local_editor_input,
+    ),
     "components/markdown.js": (
         "bbffe68aa6bb6968e9eca2681e19b0ea7787fff8124ef996fae282a4c2201465",
-        "ef8cd1ac1ce95ad7de14a659b7c0afcc7d479c1eb54bde85d016bd691f7123ed",
+        "a6848ef784372ec3197bf5dd0e6695f1d98f79f48a0581718215a19853f85aa4",
         patch_markdown,
     ),
     "tui.js": (
         "744202644a70acf4b0c9f893f115a136dd42524a0d195dec53557b24dc0239e8",
-        "0f22915f08fac4aa42a628418e055933223e884ad6fc9b5448257b7f79dd1035",
-        patch_tui,
+        "2d02315fba07e10a7bd7c685004b3660ad20e151633d88145487666bbbad982f",
+        lambda data: patch_editor_frames(patch_render_backpressure(patch_tui(data))),
+    ),
+    "layout.js": (
+        "c117ab224541475a1dc4ac08b30e38a0e3c73277ba72167f38c524800bdcf9ac",
+        "495494b5b98bdd56330e03196f67c4477d0280e4d1104d1900556ebe12308962",
+        patch_layout_output,
+    ),
+    "terminal.js": (
+        "22f6d38cfea3c44f5e69c87c931d2e6d32dd37a810a00d2c3687eb85fcb26681",
+        "d093af1075608e7017b377b9ad21ba4fadfd8645b597b31fe083f9c02a5a8797",
+        patch_terminal_output,
     ),
     "tui-main-screen.js": (
         "c039d81fb26597669b13fd249dd4bf685c9a7608e3eb0c9bb3460df89271cd49",
-        "547a1624e2072416e79331e086107faa8fb2f993e869c4afc06ab5e5e8c312e5",
-        patch_main_screen,
+        "e82475236030c846b579be80f64295b4e6626f153c9feb74b1d2c3d3ab827b77",
+        lambda data: patch_main_output_snapshot(patch_main_screen(data)),
     ),
 }
 # Allow the exact previous renderer to upgrade without reinstalling Pi.
 UPGRADES = {
+    ("tui.js", "0f22915f08fac4aa42a628418e055933223e884ad6fc9b5448257b7f79dd1035"):
+        lambda data: patch_editor_frames(patch_render_backpressure(data)),
+    ("tui.js", "294e1a2d9f6dc11d8046ffe62fefd72b0da5c3725b7a6a99d38fc383198a6897"):
+        patch_editor_frames,
     ("components/markdown.js", "49fdc21a28eeabf6a95dde6bb601944928718aea9dc21bbfffb00bd6f1c03fbf"):
-        patch_streaming_transform,
+        lambda data: patch_scrollback_table_widths(patch_streaming_transform(data)),
+    ("components/markdown.js", "ef8cd1ac1ce95ad7de14a659b7c0afcc7d479c1eb54bde85d016bd691f7123ed"):
+        patch_scrollback_table_widths,
+    ("tui-main-screen.js", "04efc821ed4309569bd04dc5a2e5156b271ae5d2d622965701b6649fc9596e16"):
+        patch_main_output_snapshot,
     ("tui-main-screen.js", "f3d53e0a4e07a30bef27e43b61b90ac5f0d39689e24c43fc0a6fb9011ec6b26f"):
-        lambda data: patch_pinned_scrollback(patch_mosh_grow(data)),
+        lambda data: patch_main_output_snapshot(keep_archived_cards(preserve_live_scrollback(
+            patch_pinned_scrollback(patch_mosh_grow(data))))),
     ("tui-main-screen.js", "1459800fcdbfefb98bd2d80a5cfd7a3fec981d15bfdfe20d7badf8f1b37b2e9a"):
-        lambda data: patch_pinned_scrollback(patch_mosh_keyboard(data)),
+        lambda data: patch_main_output_snapshot(keep_archived_cards(preserve_live_scrollback(
+            patch_pinned_scrollback(patch_mosh_keyboard(data))))),
     ("tui-main-screen.js", "416ee1ed3845464512e258a3ffc7e68a2c916e52f99a927a775295325e1bebe6"):
-        patch_pinned_scrollback,
+        lambda data: patch_main_output_snapshot(keep_archived_cards(preserve_live_scrollback(patch_pinned_scrollback(data)))),
+    ("tui-main-screen.js", "547a1624e2072416e79331e086107faa8fb2f993e869c4afc06ab5e5e8c312e5"):
+        lambda data: patch_main_output_snapshot(keep_archived_cards(preserve_live_scrollback(data))),
+    ("tui-main-screen.js", "e76d47220e27dd9aef3ea90502bdc197404a992be1c82bc27fab4df9b935a8fd"):
+        lambda data: patch_main_output_snapshot(keep_archived_cards(data)),
 }
 MODULES = {
     "components/pi-streaming-markdown.mjs": "pi-streaming-markdown.mjs",
@@ -51,29 +289,28 @@ MODULES = {
 }
 
 
-def patch_tool_execution(data):
-    changes = (
-        (
-            b'Image, Spacer, Text } from "@earendil-works/pi-tui";',
-            b'Image, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";\n'
-            b'import { estimateTokens } from "../../../core/compaction/compaction.js";',
-        ),
-        (
-            b"    executionStarted = false;\n",
-            b"    executionStarted = false;\n    executionStartedAt;\n    completionTiming;\n",
-        ),
-        (
-            b"            executionStarted: this.executionStarted,\n",
-            b"            executionStarted: this.executionStarted,\n"
-            b"            completionTiming: this.completionTiming,\n",
-        ),
-        (
-            b"    markExecutionStarted() {\n",
-            b"    markExecutionStarted() {\n        this.executionStartedAt ??= performance.now();\n",
-        ),
-        (
-            b"        this.isPartial = isPartial;\n",
-            b"""        this.isPartial = isPartial;
+PATCH_TOOL_EXECUTION = (
+    (
+        b'Image, Spacer, Text } from "@earendil-works/pi-tui";',
+        (b'Image, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";\n'
+        b'import { estimateTokens } from "../../../core/compaction/compaction.js";'),
+    ),
+    (
+        b"    executionStarted = false;\n",
+        b"    executionStarted = false;\n    executionStartedAt;\n    completionTiming;\n",
+    ),
+    (
+        b"            executionStarted: this.executionStarted,\n",
+        (b"            executionStarted: this.executionStarted,\n"
+        b"            completionTiming: this.completionTiming,\n"),
+    ),
+    (
+        b"    markExecutionStarted() {\n",
+        b"    markExecutionStarted() {\n        this.executionStartedAt ??= performance.now();\n",
+    ),
+    (
+        b"        this.isPartial = isPartial;\n",
+        b"""        this.isPartial = isPartial;
         if (!isPartial && this.executionStartedAt !== undefined && !this.completionTiming) {
             const seconds = ((performance.now() - this.executionStartedAt) / 1000).toFixed(1);
             // This is the final result after extension transformations, independent of the preview.
@@ -81,18 +318,18 @@ def patch_tool_execution(data):
             this.completionTiming = `Took ${seconds}s (~${tokens.toLocaleString("en-GB")} tok)`;
         }
 """,
-        ),
-        (
-            b"        return super.render(width);\n",
-            b"        return this.withCompletionTiming(super.render(width), width);\n",
-        ),
-        (
-            b"            return lines;\n",
-            b"            return this.withCompletionTiming(lines, width);\n",
-        ),
-        (
-            b"    updateDisplay() {\n",
-            b"""    withCompletionTiming(lines, width) {
+    ),
+    (
+        b"        return super.render(width);\n",
+        b"        return this.withCompletionTiming(super.render(width), width);\n",
+    ),
+    (
+        b"            return lines;\n",
+        b"            return this.withCompletionTiming(lines, width);\n",
+    ),
+    (
+        b"    updateDisplay() {\n",
+        b"""    withCompletionTiming(lines, width) {
         if (this.completionTiming) {
             lines.push("", truncateToWidth(theme.fg("muted", this.completionTiming), width));
         }
@@ -100,36 +337,31 @@ def patch_tool_execution(data):
     }
     updateDisplay() {
 """,
-        ),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return upgrade_tool_execution(data)
+    ),
+)
 
-
-def upgrade_tool_execution(data):
-    changes = (
-        (
-            b'Image, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";',
-            b'Image, Spacer, Text } from "@earendil-works/pi-tui";',
-        ),
-        (
-            b"        if (!isPartial && this.executionStartedAt !== undefined && !this.completionTiming) {\n"
-            b"            const seconds = ((performance.now() - this.executionStartedAt) / 1000).toFixed(1);\n",
-            b"""        const savedElapsedMs = result.qwenToolElapsedMs;
+UPGRADE_TOOL_EXECUTION = (
+    (
+        b'Image, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";',
+        b'Image, Spacer, Text } from "@earendil-works/pi-tui";',
+    ),
+    (
+        (b"        if (!isPartial && this.executionStartedAt !== undefined && !this.completionTiming) {\n"
+        b"            const seconds = ((performance.now() - this.executionStartedAt) / 1000).toFixed(1);\n"),
+        b"""        const savedElapsedMs = result.qwenToolElapsedMs;
         const elapsedMs = Number.isFinite(savedElapsedMs) && savedElapsedMs >= 0
             ? savedElapsedMs
             : this.executionStartedAt === undefined ? undefined : performance.now() - this.executionStartedAt;
         if (!isPartial && elapsedMs !== undefined && !this.completionTiming) {
             const seconds = (elapsedMs / 1000).toFixed(1);
 """,
-        ),
-        (
-            b"            return this.withCompletionTiming(lines, width);\n",
-            b"            return lines;\n",
-        ),
-        (
-            b"""        return this.withCompletionTiming(super.render(width), width);
+    ),
+    (
+        b"            return this.withCompletionTiming(lines, width);\n",
+        b"            return lines;\n",
+    ),
+    (
+        b"""        return this.withCompletionTiming(super.render(width), width);
     }
     withCompletionTiming(lines, width) {
         if (this.completionTiming) {
@@ -138,17 +370,17 @@ def upgrade_tool_execution(data):
         return lines;
     }
 """,
-            b"""        return super.render(width);
+        b"""        return super.render(width);
     }
 """,
-        ),
-        (
-            b"""        }
+    ),
+    (
+        b"""        }
         else {
             this.contentText.setCustomBgFn(bgFn);
             this.contentText.setText(this.formatToolExecution());
 """,
-            b"""            if (this.completionTiming) {
+        b"""            if (this.completionTiming) {
                 renderContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), 0, 0));
                 hasContent = true;
             }
@@ -158,108 +390,17 @@ def upgrade_tool_execution(data):
             const timing = this.completionTiming ? "\\n\\n" + theme.fg("muted", this.completionTiming) : "";
             this.contentText.setText(this.formatToolExecution() + timing);
 """,
-        ),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return upgrade_tool_prefill(data)
+    ),
+)
 
-
-def upgrade_tool_prefill(data):
-    changes = (
-        (
-            b"    completionTiming;\n",
-            b"    completionTiming;\n    completionSeconds;\n    prefilledTokens;\n    prefilledBatchSize;\n",
-        ),
-        (
-            b"""        if (!isPartial && elapsedMs !== undefined && !this.completionTiming) {
-            const seconds = (elapsedMs / 1000).toFixed(1);
-            // This is the final result after extension transformations, independent of the preview.
-            const tokens = estimateTokens({ role: "toolResult", content: result.content ?? [] });
-            this.completionTiming = `Took ${seconds}s (~${tokens.toLocaleString("en-GB")} tok)`;
-        }
-""",
-            b"""        if (!isPartial && elapsedMs !== undefined && this.completionSeconds === undefined) {
-            this.completionSeconds = (elapsedMs / 1000).toFixed(1);
-            // This estimate is replaced only by the next request's observed prefill receipt.
-            const tokens = estimateTokens({ role: "toolResult", content: result.content ?? [] });
-            this.completionTiming = this.prefilledTokens === undefined
-                ? `Took ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`
-                : this.prefilledCompletionTiming();
-        }
-""",
-        ),
-        (
-            b"    maybeConvertImagesForKitty() {\n",
-            b"""    setPrefilledTokens(tokens, batchSize = 1) {
-        if (!Number.isSafeInteger(tokens) || tokens < 0 || !Number.isSafeInteger(batchSize) || batchSize < 1) {
-            return false;
-        }
-        if (this.prefilledTokens === tokens && this.prefilledBatchSize === batchSize) {
-            return false;
-        }
-        this.prefilledTokens = tokens;
-        this.prefilledBatchSize = batchSize;
-        this.completionTiming = this.prefilledCompletionTiming();
-        this.invalidate();
-        this.ui.requestRender();
-        return true;
-    }
-    prefilledCompletionTiming() {
-        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}`;
-        return this.completionSeconds === undefined ? detail : `Took ${this.completionSeconds}s (${detail})`;
-    }
-    maybeConvertImagesForKitty() {
-""",
-        ),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return upgrade_tool_prefill_breakdown(data)
-
-
-def upgrade_tool_prefill_breakdown(data):
-    changes = (
-        (b"    prefilledBatchSize;\n", b"    prefilledBatchSize;\n    sharedPrefilledTokens;\n"),
-        (b"    setPrefilledTokens(tokens, batchSize = 1) {",
-         b"    setPrefilledTokens(tokens, batchSize = 1, sharedTokens) {"),
-        (b"|| batchSize < 1) {",
-         b"""|| batchSize < 1 ||
-            (sharedTokens !== undefined && (batchSize !== 1 || !Number.isSafeInteger(sharedTokens) || sharedTokens < 0))) {"""),
-        (b"this.prefilledBatchSize === batchSize) {",
-         b"this.prefilledBatchSize === batchSize && this.sharedPrefilledTokens === sharedTokens) {"),
-        (b"        this.prefilledBatchSize = batchSize;\n",
-         b"        this.prefilledBatchSize = batchSize;\n        this.sharedPrefilledTokens = sharedTokens;\n"),
-        (b'        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}`;',
-         b"""        const shared = this.sharedPrefilledTokens === undefined ? "" : ` + ${this.sharedPrefilledTokens.toLocaleString("en-GB")} shared tok`;
-        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}${shared}`;"""),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return show_total_prefilled_tokens(data)
-
-
-def show_total_prefilled_tokens(data):
-    changes = (
-        (b"""        const shared = this.sharedPrefilledTokens === undefined ? "" : ` + ${this.sharedPrefilledTokens.toLocaleString("en-GB")} shared tok`;
-        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}${shared}`;""",
-         b"""        const total = this.prefilledTokens + (this.sharedPrefilledTokens ?? 0);
-        const detail = `${total.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}`;"""),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return show_streamed_tool_arguments(data)
-
-
-def show_streamed_tool_arguments(data):
-    changes = (
-        (b"const FALLBACK_PREVIEW_LINES = 10;\n",
-         b"const FALLBACK_PREVIEW_LINES = 10;\nconst FALLBACK_ARGUMENT_PREVIEW_CHARS = 512;\n"),
-        (b"""    createCallFallback() {
+SHOW_STREAMED_TOOL_ARGUMENTS = (
+    (b"const FALLBACK_PREVIEW_LINES = 10;\n",
+     b"const FALLBACK_PREVIEW_LINES = 10;\nconst FALLBACK_ARGUMENT_PREVIEW_CHARS = 512;\n"),
+    (b"""    createCallFallback() {
         return new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
     }
 """,
-         br"""    createCallFallback() {
+     br"""    createCallFallback() {
         const title = theme.fg("toolTitle", theme.bold(this.toolName));
         const expanded = this.expanded && (this.argsComplete || !this.isPartial);
         const args = JSON.stringify(this.args, null, expanded ? 2 : undefined);
@@ -275,50 +416,29 @@ def show_streamed_tool_arguments(data):
         return new Text(`${title}\n${theme.fg("text", safe + more)}`, 0, 0);
     }
 """),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return space_tool_call_and_result(data)
+)
 
+SPACE_TOOL_CALL_AND_RESULT = (
+    (b"        return new Text(text, 0, 0);\n",
+     b'        return new Text("\\n" + text, 0, 0);\n'),
+    (br"            text += `\n${output}`;", br"            text += `\n\n${output}`;"),
+)
 
-def space_tool_call_and_result(data):
-    changes = (
-        (b"        return new Text(text, 0, 0);\n",
-         b'        return new Text("\\n" + text, 0, 0);\n'),
-        (br"            text += `\n${output}`;", br"            text += `\n\n${output}`;"),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return compact_tool_spacing(data)
+COMPACT_TOOL_SPACING = (
+    (b"        this.addChild(new Spacer(1));\n",
+     b"        if (!options.compactSpacing) this.addChild(new Spacer(1));\n"),
+)
 
+LABEL_TOOL_TIMING = (
+    (b'? `Took ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
+     b'? `Tool ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`'),
+    radiance_prefill.PREFILL_TOOL_TIMING_LABEL,
+)
 
-def compact_tool_spacing(data):
-    changes = (
-        (b"        this.addChild(new Spacer(1));\n",
-         b"        if (!options.compactSpacing) this.addChild(new Spacer(1));\n"),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return label_tool_timing(data)
-
-
-def label_tool_timing(data):
-    changes = (
-        (b'? `Took ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
-         b'? `Tool ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`'),
-        (b'undefined ? detail : `Took ${this.completionSeconds}s (${detail})`',
-         b'undefined ? detail : `Tool ${this.completionSeconds}s (${detail})`'),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return show_tool_call_timing(data)
-
-
-def show_tool_call_timing(data):
-    changes = (
-        (b"    completionTiming;\n", b"    callTiming;\n    completionTiming;\n"),
-        (b"    setArgsComplete() {\n",
-         b"""    setCallTiming(timing) {
+SHOW_TOOL_CALL_TIMING = (
+    (b"    completionTiming;\n", b"    callTiming;\n    completionTiming;\n"),
+    (b"    setArgsComplete() {\n",
+     b"""    setCallTiming(timing) {
         let label;
         if (timing !== undefined) {
             const { elapsedMs, tokens } = timing ?? {};
@@ -332,38 +452,30 @@ def show_tool_call_timing(data):
     }
     setArgsComplete() {
 """),
-        (b"""            if (this.result) {
+    (b"""            if (this.result) {
                 const resultRenderer = this.getResultRenderer();
 """,
-         b'''            if (this.callTiming) {
+     b'''            if (this.callTiming) {
                 renderContainer.addChild(new Text("\\n" + theme.fg("muted", this.callTiming), 0, 0));
             }
             if (this.result) {
                 const resultRenderer = this.getResultRenderer();
 '''),
-        (b"        const output = this.getTextOutput();\n        if (output) {\n",
-         b'''        if (this.callTiming) {
+    (b"        const output = this.getTextOutput();\n        if (output) {\n",
+     b'''        if (this.callTiming) {
             text += "\\n\\n" + theme.fg("muted", this.callTiming);
         }
         const output = this.getTextOutput();
         if (output) {
 '''),
-        (b'? `Tool ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
-         b'? `Tool Result ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`'),
-        (b'        return this.completionSeconds === undefined ? detail : `Tool ${this.completionSeconds}s (${detail})`;\n',
-         b'''        const duration = this.completionSeconds === undefined ? "" : ` ${this.completionSeconds}s`;
-        return `Tool Result${duration} (${detail})`;
-'''),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return shade_tool_result(data)
+    (b'? `Tool ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
+     b'? `Tool Result ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`'),
+    radiance_prefill.PREFILL_TOOL_RESULT_LABEL,
+)
 
-
-def shade_tool_result(data):
-    changes = (
-        (b"export class ToolExecutionComponent extends Container {\n    contentBox;\n    contentText;\n",
-         br'''let previousToolSuccessBg;
+SHADE_TOOL_RESULT = (
+    (b"export class ToolExecutionComponent extends Container {\n    contentBox;\n    contentText;\n",
+     br'''let previousToolSuccessBg;
 let toolResultColor;
 function toolResultBackground(text) {
     const source = theme.getBgAnsi("toolSuccessBg");
@@ -390,7 +502,7 @@ export class ToolExecutionComponent extends Container {
     contentBox;
     resultBox;
 '''),
-        (b'''        // Always create all shell variants. contentBox is used for default renderer-based composition.
+    (b'''        // Always create all shell variants. contentBox is used for default renderer-based composition.
         // selfRenderContainer is used when the tool renders its own framing.
         // contentText is reserved for generic fallback rendering when no tool definition exists.
         this.contentBox = new Box(1, 1, (text) => theme.bg("toolPendingBg", text));
@@ -403,7 +515,7 @@ export class ToolExecutionComponent extends Container {
             this.addChild(this.contentText);
         }
 ''',
-         b'''        this.contentBox = new Box(1, 1);
+     b'''        this.contentBox = new Box(1, 1);
         this.resultBox = new Box(1, 1);
         this.selfRenderContainer = new Container();
         if (this.getRenderShell() === "self") {
@@ -418,8 +530,8 @@ export class ToolExecutionComponent extends Container {
             });
         }
 '''),
-        (b"    getCallRenderer() {\n",
-         b'''    renderSections(width) {
+    (b"    getCallRenderer() {\n",
+     b'''    renderSections(width) {
         const call = this.contentBox.render(width);
         const result = this.resultBox.render(width);
         if (call.length === 0) return result;
@@ -431,20 +543,20 @@ export class ToolExecutionComponent extends Container {
     }
     getCallRenderer() {
 '''),
-        (b'''        if (!output) {
+    (b'''        if (!output) {
             return undefined;
         }
         const lines = output.split("\\n");
 ''',
-         b'''        if (!output) {
+     b'''        if (!output) {
             return undefined;
         }
         if (!this.hasRendererDefinition()) return new Text("\\n" + output, 0, 0);
         const lines = output.split("\\n");
 '''),
-        (b"        let hasContent = false;\n        this.hideComponent = false;\n",
-         b"        this.hideComponent = false;\n"),
-        (b'''        if (this.hasRendererDefinition()) {
+    (b"        let hasContent = false;\n        this.hideComponent = false;\n",
+     b"        this.hideComponent = false;\n"),
+    (b'''        if (this.hasRendererDefinition()) {
             const renderContainer = this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox;
             if (renderContainer instanceof Box) {
                 renderContainer.setBgFn(bgFn);
@@ -509,7 +621,7 @@ export class ToolExecutionComponent extends Container {
             hasContent = true;
         }
 ''',
-         b'''        const selfRendered = this.getRenderShell() === "self";
+     b'''        const selfRendered = this.getRenderShell() === "self";
         const callContainer = selfRendered ? this.selfRenderContainer : this.contentBox;
         const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
         callContainer.clear();
@@ -554,16 +666,16 @@ export class ToolExecutionComponent extends Container {
             resultContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), 0, 0));
         }
 '''),
-        (b'''        if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
+    (b'''        if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
             this.hideComponent = true;
         }
     }
     getTextOutput() {
 ''',
-         b'''    }
+     b'''    }
     getTextOutput() {
 '''),
-        (b'''    formatToolExecution() {
+    (b'''    formatToolExecution() {
         let text = theme.fg("toolTitle", theme.bold(this.toolName));
         const content = JSON.stringify(this.args, null, 2);
         if (content) {
@@ -579,52 +691,42 @@ export class ToolExecutionComponent extends Container {
         return text;
     }
 ''',
-         b'''    formatToolCall() {
+     b'''    formatToolCall() {
         const title = theme.fg("toolTitle", theme.bold(this.toolName));
         const content = JSON.stringify(this.args, null, 2);
         return content ? `${title}\\n\\n${content}` : title;
     }
 '''),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return pad_tool_call_timing(data)
+)
 
-
-def pad_tool_call_timing(data):
-    changes = (
-        (b"""        if (this.result) {
+PAD_TOOL_CALL_TIMING = (
+    (b"""        if (this.result) {
             const resultRenderer = this.getResultRenderer();
             let component;
 """,
-         b"""        let component;
+     b"""        let component;
         if (this.result) {
             const resultRenderer = this.getResultRenderer();
 """),
-        (b"""            component ??= this.createResultFallback();
+    (b"""            component ??= this.createResultFallback();
             if (component) resultContainer.addChild(component);
         }
 """,
-         b"""            component ??= this.createResultFallback();
+     b"""            component ??= this.createResultFallback();
         }
         if (this.callTiming && (component || this.completionTiming)) {
             resultContainer.addChild(new Spacer(1));
         }
         if (component) resultContainer.addChild(component);
 """),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return paint_tool_call_padding(data)
+)
 
-
-def paint_tool_call_padding(data):
-    changes = (
-        (b"""        // The join uses the result renderer's separator and omits the two outer pads.
+PAINT_TOOL_CALL_PADDING = (
+    (b"""        // The join uses the result renderer's separator and omits the two outer pads.
         const rows = call.slice(0, -1);
         for (let index = 1; index < result.length; index++) rows.push(result[index]);
 """,
-         br"""        const rows = call.slice(0, -1);
+     br"""        const rows = call.slice(0, -1);
         const callPadding = call.at(-1);
         // Keep the inter-section gap with the call. The result tint starts at its content.
         let index = 1;
@@ -634,15 +736,10 @@ def paint_tool_call_padding(data):
         }
         for (; index < result.length; index++) rows.push(result[index]);
 """),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return center_tool_section_gap(data)
+)
 
-
-def center_tool_section_gap(data):
-    changes = (
-        (br"""        // Keep the inter-section gap with the call. The result tint starts at its content.
+CENTER_TOOL_SECTION_GAP = (
+    (br"""        // Keep the inter-section gap with the call. The result tint starts at its content.
         let index = 1;
         while (index < result.length - 1 && !result[index].replace(/\x1b\[[\d;:]*m/g, "").trim()) {
             rows.push(callPadding);
@@ -650,7 +747,7 @@ def center_tool_section_gap(data):
         }
         for (; index < result.length; index++) rows.push(result[index]);
 """,
-         br"""        // Split the blank rows evenly between the call and result backgrounds.
+     br"""        // Split the blank rows evenly between the call and result backgrounds.
         let firstContent = 1;
         while (firstContent < result.length - 1 && !result[firstContent].replace(/\x1b\[[\d;:]*m/g, "").trim()) {
             firstContent++;
@@ -660,21 +757,16 @@ def center_tool_section_gap(data):
             rows.push(index < boundary ? callPadding : result[index]);
         }
 """),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return display_buffered_tool_arguments(data)
+)
 
-
-def display_buffered_tool_arguments(data):
-    changes = (
-        (b"    args;\n", b"    args;\n    argumentPreview;\n"),
-        (b"""    updateArgs(args) {
+DISPLAY_BUFFERED_TOOL_ARGUMENTS = (
+    (b"    args;\n", b"    args;\n    argumentPreview;\n"),
+    (b"""    updateArgs(args) {
         this.args = args;
         this.updateDisplay();
     }
 """,
-         b"""    updateArgs(args, committed = false) {
+     b"""    updateArgs(args, committed = false) {
         this.args = args;
         if (committed) this.argumentPreview = undefined;
         this.updateDisplay();
@@ -687,108 +779,802 @@ def display_buffered_tool_arguments(data):
         this.updateDisplay();
     }
 """),
-        (b"    setArgsComplete() {\n        this.argsComplete = true;\n",
-         b"    setArgsComplete() {\n        this.argumentPreview = undefined;\n        this.argsComplete = true;\n"),
-        (b"    updateResult(result, isPartial = false) {\n        this.result = result;\n",
-         b"    updateResult(result, isPartial = false) {\n        this.argumentPreview = undefined;\n        this.result = result;\n"),
-        (b"""        const callRenderer = this.getCallRenderer();
+    (b"    setArgsComplete() {\n        this.argsComplete = true;\n",
+     b"    setArgsComplete() {\n        this.argumentPreview = undefined;\n        this.argsComplete = true;\n"),
+    (b"    updateResult(result, isPartial = false) {\n        this.result = result;\n",
+     b"    updateResult(result, isPartial = false) {\n        this.argumentPreview = undefined;\n        this.result = result;\n"),
+    (b"""        const callRenderer = this.getCallRenderer();
         if (!this.hasRendererDefinition()) {
 """,
-         b"""        const callRenderer = this.getCallRenderer();
+     b"""        const callRenderer = this.getCallRenderer();
         if (this.argumentPreview && this.isPartial && !this.argsComplete && !this.executionStarted) {
             const title = theme.fg("toolTitle", theme.bold(this.toolName));
             const preview = theme.fg("muted", "Preview ") + theme.fg("text", this.argumentPreview);
             callContainer.addChild(new Text(title + "\\n" + preview, 0, 0));
         } else if (!this.hasRendererDefinition()) {
 """),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
-    return separate_tool_timing_fields(data)
+)
 
+SEPARATE_TOOL_TIMING_FIELDS = (
+    (b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s (~${tokens.toLocaleString("en-GB")} tok)`',
+     b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`'),
+    (b'`Tool Result ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
+     b'`Tool Result ${this.completionSeconds}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`'),
+    radiance_prefill.PREFILL_TIMING_SEPARATOR,
+)
 
-def separate_tool_timing_fields(data):
-    changes = (
-        (b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s (~${tokens.toLocaleString("en-GB")} tok)`',
-         b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`'),
-        (b'`Tool Result ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
-         b'`Tool Result ${this.completionSeconds}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`'),
-        (b'''        const duration = this.completionSeconds === undefined ? "" : ` ${this.completionSeconds}s`;
-        return `Tool Result${duration} (${detail})`;
+FORMAT_EXACT_TOOL_CALL_TOKENS = (
+    (b"            const { elapsedMs, tokens } = timing ?? {};\n",
+     b"            const { elapsedMs, tokens, exact } = timing ?? {};\n"),
+    (b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`',
+     b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s \xc2\xb7 ${exact === true ? "" : "~"}${tokens.toLocaleString("en-GB")} tok`'),
+)
+
+HIDE_INEXACT_TOOL_TOKENS = (
+    ((b'import { estimateTokens } from "../../../core/compaction/compaction.js";\n'
+     b'import { createAllToolDefinitions } from "../../../core/tools/index.js";\n'),
+     b'import { createAllToolDefinitions } from "../../../core/tools/index.js";\n'),
+    (b'''            if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || !Number.isSafeInteger(tokens) || tokens < 0) return;
+            label = `Tool Call ${(elapsedMs / 1000).toFixed(1)}s \xc2\xb7 ${exact === true ? "" : "~"}${tokens.toLocaleString("en-GB")} tok`;
 ''',
-         b'''        const duration = this.completionSeconds === undefined ? "" : `${this.completionSeconds}s \xc2\xb7 `;
-        return `Tool Result ${duration}${detail}`;
+     b'''            if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+            label = `Tool Call ${(elapsedMs / 1000).toFixed(1)}s`;
+            if (exact === true && Number.isSafeInteger(tokens) && tokens >= 0) {
+                label += ` \xc2\xb7 ${tokens.toLocaleString("en-GB")} tok`;
+            }
 '''),
-    )
-    for old, new in changes:
-        data = replace(data, old, new)
+    radiance_prefill.REMOVE_TOOL_RESULT_ESTIMATE,
+)
+
+RENDER_FULL_TOOL_CALLS = (
+    (b"const FALLBACK_ARGUMENT_PREVIEW_CHARS = 512;\nlet previousToolSuccessBg;\n",
+     b"let previousToolSuccessBg;\n"),
+    (b"    callRendererComponent;\n",
+     b'    callText = new Text("", 0, 0);\n    callArgumentText;\n'),
+    (b'''        if (this.getRenderShell() === "self") {
+            this.addChild(this.selfRenderContainer);
+''',
+     b'''        if (this.getRenderShell() === "self") {
+            this.addChild(this.contentBox);
+            this.addChild(this.selfRenderContainer);
+'''),
+    (b'''    getCallRenderer() {
+        if (!this.builtInToolDefinition) {
+            return this.toolDefinition?.renderCall;
+        }
+        if (!this.toolDefinition) {
+            return this.builtInToolDefinition.renderCall;
+        }
+        return this.toolDefinition.renderCall ?? this.builtInToolDefinition.renderCall;
+    }
+    getResultRenderer() {
+''',
+     b'''    getResultRenderer() {
+'''),
+    (b'''            executionStarted: this.executionStarted,
+            completionTiming: this.completionTiming,
+''',
+     b'''            executionStarted: this.executionStarted,
+            executionStartedAt: this.executionStartedAt === undefined ? undefined : performance.timeOrigin + this.executionStartedAt,
+            completionTiming: this.completionTiming,
+'''),
+    (br'''    createCallFallback() {
+        const title = theme.fg("toolTitle", theme.bold(this.toolName));
+        const expanded = this.expanded && (this.argsComplete || !this.isPartial);
+        const args = JSON.stringify(this.args, null, expanded ? 2 : undefined);
+        if (!args || args === "{}") {
+            return new Text(title, 0, 0);
+        }
+        const clipped = !expanded && args.length > FALLBACK_ARGUMENT_PREVIEW_CHARS;
+        const preview = clipped ? args.slice(0, FALLBACK_ARGUMENT_PREVIEW_CHARS).toWellFormed() : args;
+        // JSON.stringify already escapes C0 controls. Escape C1 and directional controls as well.
+        const safe = preview.replace(/[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+            (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+        const more = clipped ? `\u2026${this.expanded ? "" : ` (${keyHint("app.tools.expand", "to expand")})`}` : "";
+        return new Text(`${title}\n${theme.fg("text", safe + more)}`, 0, 0);
+    }
+''',
+     br'''    renderToolCall() {
+        const escapeControls = value => value.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+            character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+        let text = theme.fg("toolTitle", theme.bold(escapeControls(this.toolName)));
+        if (this.callArgumentText && this.callArgumentText !== "{}") {
+            text += "\n" + theme.fg("text", this.callArgumentText);
+        }
+        if (this.argumentPreview && this.isPartial && !this.argsComplete && !this.executionStarted) {
+            text += "\n" + theme.fg("muted", "Preview ") + theme.fg("text", escapeControls(this.argumentPreview));
+        }
+        if (this.callText.text !== text) this.callText.setText(text);
+        return this.callText;
+    }
+'''),
+    (b'''    updateArgs(args, committed = false) {
+        this.args = args;
+''',
+     b'''    updateArgs(args, committed = false) {
+        this.args = args;
+        this.callArgumentText = undefined;
+'''),
+    (b'''            const contentLines = this.selfRenderContainer.render(width);
+            if (contentLines.length === 0 && this.imageComponents.length === 0) {
+                return [];
+            }
+            const lines = [];
+            if (contentLines.length > 0) {
+                lines.push("");
+                lines.push(...contentLines);
+            }
+''',
+     b'''            const lines = ["", ...this.contentBox.render(width), ...this.selfRenderContainer.render(width)];
+'''),
+    (br'''        const callContainer = selfRendered ? this.selfRenderContainer : this.contentBox;
+        const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
+        callContainer.clear();
+        if (!selfRendered) {
+            this.contentBox.setBgFn(bgFn);
+            this.resultBox.clear();
+            this.resultBox.setBgFn(!this.isPartial && !this.result?.isError ? toolResultBackground : bgFn);
+        }
+        const callRenderer = this.getCallRenderer();
+        if (this.argumentPreview && this.isPartial && !this.argsComplete && !this.executionStarted) {
+            const title = theme.fg("toolTitle", theme.bold(this.toolName));
+            const preview = theme.fg("muted", "Preview ") + theme.fg("text", this.argumentPreview);
+            callContainer.addChild(new Text(title + "\n" + preview, 0, 0));
+        } else if (!this.hasRendererDefinition()) {
+            callContainer.addChild(new Text(this.formatToolCall(), 0, 0));
+        } else if (!callRenderer) {
+            callContainer.addChild(this.createCallFallback());
+        } else {
+            try {
+                const component = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
+                this.callRendererComponent = component;
+                callContainer.addChild(component);
+            } catch {
+                this.callRendererComponent = undefined;
+                callContainer.addChild(this.createCallFallback());
+            }
+        }
+''',
+     b'''        const callContainer = this.contentBox;
+        const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
+        callContainer.clear();
+        resultContainer.clear();
+        callContainer.setBgFn(bgFn);
+        if (!selfRendered) {
+            this.resultBox.setBgFn(!this.isPartial && !this.result?.isError ? toolResultBackground : bgFn);
+        }
+        callContainer.addChild(this.renderToolCall());
+'''),
+    (br'''    getTextOutput() {
+        return getRenderedTextOutput(this.result, this.showImages);
+    }
+    formatToolCall() {
+        const title = theme.fg("toolTitle", theme.bold(this.toolName));
+        const content = JSON.stringify(this.args, null, 2);
+        return content ? `${title}\n\n${content}` : title;
+    }
+''',
+     b'''    getTextOutput() {
+        return getRenderedTextOutput(this.result, this.showImages);
+    }
+'''),
+)
+
+FORMAT_TOOL_ELAPSED = (
+    (b"let previousToolSuccessBg;\n",
+     b'''let previousToolSuccessBg;
+function formatToolElapsed(elapsedMs) {
+    return elapsedMs < 1000 ? `${Math.round(elapsedMs)}ms` : `${(elapsedMs / 1000).toFixed(1)}s`;
+}
+'''),
+    (b"    completionSeconds;\n", b"    completionDuration;\n"),
+    (b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s`',
+     b'`Tool Call ${formatToolElapsed(elapsedMs)}`'),
+    *radiance_prefill.FORMAT_PREFILL_TOOL_DURATION,
+)
+
+
+RENDER_SHELL_COMMAND = (
+    (b"    builtInToolDefinition;\n",
+     b"    builtInToolDefinition;\n    shellCallRenderer;\n"),
+    (b"        this.builtInToolDefinition = createAllToolDefinitions(cwd)[toolName];\n",
+     b'''        const builtIns = createAllToolDefinitions(cwd);
+        this.builtInToolDefinition = builtIns[toolName];
+        if (toolName === "run_shell_command" || toolName === "bash") {
+            this.shellCallRenderer = builtIns.bash.renderCall;
+        }
+'''),
+    (b'''        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+''',
+     b'''        if (this.shellCallRenderer) {
+            const { command, timeout } = this.args ?? {};
+            // Canonical streaming deltas already contain the decoded shell string.
+            // Keep newlines and indentation while escaping other terminal controls.
+            if (typeof command === "string") {
+                this.callArgumentText ??= command.replace(/[^\\n\\t]+/g, escapeControls);
+            }
+            const displayArgs = {
+                command: this.callArgumentText ?? command,
+                timeout: Number.isFinite(timeout) ? timeout : undefined,
+            };
+            return this.shellCallRenderer(displayArgs, theme, this.getRenderContext(this.callText));
+        }
+        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+'''),
+)
+
+RENDER_WRITE_CALL = (
+    (b"    shellCallRenderer;\n",
+     b"    shellCallRenderer;\n    writeCallRenderer;\n    writeCallComponent;\n"),
+    (b'            this.shellCallRenderer = builtIns.bash.renderCall;\n        }\n',
+     b'''            this.shellCallRenderer = builtIns.bash.renderCall;
+        } else if (toolName === "write_file" || toolName === "write") {
+            this.writeCallRenderer = builtIns.write.renderCall;
+        }
+'''),
+    (b'''            return this.shellCallRenderer(displayArgs, theme, this.getRenderContext(this.callText));
+        }
+''',
+     br'''            return this.shellCallRenderer(displayArgs, theme, this.getRenderContext(this.callText));
+        }
+        if (this.writeCallRenderer) {
+            const path = this.args?.file_path ?? this.args?.path;
+            const content = this.args?.content;
+            if (typeof content === "string") {
+                this.callArgumentText ??= content.replace(/\r\n/g, "\n").replace(/[^\n\t]+/g, escapeControls);
+            }
+            const displayArgs = { path: typeof path === "string" ? escapeControls(path) : path,
+                content: this.callArgumentText ?? content };
+            const context = this.getRenderContext(this.writeCallComponent);
+            // Show the whole call, even while the card's result is collapsed.
+            this.writeCallComponent = this.writeCallRenderer(displayArgs, theme, { ...context, expanded: true });
+            return this.writeCallComponent;
+        }
+'''),
+)
+
+
+SEPARATE_SELF_RENDERED_TOOL_ERROR = (
+    (b'            lines = ["", ...this.contentBox.render(width), ...this.selfRenderContainer.render(width)];\n',
+     b'''            const result = this.selfRenderContainer.render(width);
+            lines = ["", ...this.contentBox.render(width), ...result];
+            if (!this.isPartial && this.result?.isError && !this.batchPrefillLabel && result.at(-1)?.trim()) {
+                lines.push("");
+            }
+'''),
+)
+
+
+SEPARATE_COMPLETED_EDIT = (
+    (b"        this.builtInToolDefinition = builtIns[toolName];\n",
+     b'        this.builtInToolDefinition = builtIns[toolName === "edit_file" ? "edit" : toolName];\n'),
+    (b"""            const result = this.selfRenderContainer.render(width);
+            lines = ["", ...this.contentBox.render(width), ...result];
+            if (!this.isPartial && this.result?.isError && !this.batchPrefillLabel && result.at(-1)?.trim()) {
+                lines.push("");
+            }
+""",
+     b'            lines = ["", ...this.contentBox.render(width), ...this.selfRenderContainer.render(width)];\n'),
+    (b"""        } else {
+            lines = super.render(width);
+""",
+     b"""            const isEdit = this.toolName === "edit" || this.toolName === "edit_file";
+            if (this.result && !this.isPartial && (isEdit || this.result.isError) &&
+                !this.batchPrefillLabel && lines.at(-1)?.trim()) {
+                lines.push("");
+            }
+        } else {
+            lines = super.render(width);
+"""),
+)
+
+ALIGN_EDIT_RESULT = (
+    (b'        const selfRendered = this.getRenderShell() === "self";\n',
+     b'''        const selfRendered = this.getRenderShell() === "self";
+        const selfRenderedEdit = selfRendered && (this.toolName === "edit" || this.toolName === "edit_file");
+'''),
+    (b'''        if (this.callTiming && (component || this.completionTiming)) {
+            resultContainer.addChild(new Spacer(1));
+        }
+        if (component) resultContainer.addChild(component);
+        if (this.completionTiming) {
+            resultContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), 0, 0));
+        }
+''',
+     b'''        // The edit renderer supplies its own leading spacer and left margin.
+        if (!selfRenderedEdit && this.callTiming && (component || this.completionTiming)) {
+            resultContainer.addChild(new Spacer(1));
+        }
+        if (component) resultContainer.addChild(component);
+        if (this.completionTiming) {
+            resultContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), selfRenderedEdit ? 1 : 0, 0));
+        }
+'''),
+)
+
+SPACE_TOOL_TRANSCRIPT_BOUNDARIES = (
+    (b"    hideComponent = false;\n",
+     b"    hideComponent = false;\n    followingAssistant;\n"),
+    (b'''        let lines;
+        if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
+            lines = ["", ...this.contentBox.render(width), ...this.selfRenderContainer.render(width)];
+            for (let i = 0; i < this.imageComponents.length; i++) {
+                const spacer = this.imageSpacers[i];
+                if (spacer) {
+                    lines.push(...spacer.render(width));
+                }
+                const imageComponent = this.imageComponents[i];
+                if (imageComponent) {
+                    lines.push(...imageComponent.render(width));
+                }
+            }
+            const isEdit = this.toolName === "edit" || this.toolName === "edit_file";
+            if (this.result && !this.isPartial && (isEdit || this.result.isError) &&
+                !this.batchPrefillLabel && lines.at(-1)?.trim()) {
+                lines.push("");
+            }
+        } else {
+            lines = super.render(width);
+        }
+''',
+     b'''        const lines = super.render(width);
+        if (this.result && !this.isPartial && !this.batchPrefillLabel) {
+            if (this.getRenderShell() === "self") {
+                const isEdit = this.toolName === "edit" || this.toolName === "edit_file";
+                if ((isEdit || this.result.isError) && lines.at(-1)?.trim()) lines.push("");
+            } else if (lines.length && !this.imageComponents.length &&
+                this.followingAssistant?.contentContainer.children.length) {
+                // The Box already reserves one bottom row. Use it as the
+                // neutral separator before the following assistant card.
+                lines[lines.length - 1] = "";
+            }
+        }
+'''),
+)
+
+RENDER_EDIT_CALL = (
+    (b'import { createAllToolDefinitions } from "../../../core/tools/index.js";\n',
+     (b'import { parseStreamingJson } from "@earendil-works/pi-ai";\n'
+      b'import { createAllToolDefinitions } from "../../../core/tools/index.js";\n')),
+    (b'import { getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.js";\n',
+     b'import { getTextOutput as getRenderedTextOutput, renderToolPath, replaceTabs } from "../../../core/tools/render-utils.js";\n'),
+    (b'import { theme } from "../theme/theme.js";\n',
+     b'import { getLanguageFromPath, highlightCode, theme } from "../theme/theme.js";\n'),
+    (b"    callArgumentText;\n", b"    callArgumentText;\n    editCallPreview;\n"),
+    (b"    renderToolCall() {\n",
+     br'''    formatEditCall(escapeControls, preview) {
+        const title = theme.fg("toolTitle", theme.bold(this.toolName));
+        // Qwen's XML parser can buffer an edits array until its closing tag.
+        // Restore transport-escaped JSON whitespace outside strings only.
+        const previewJson = preview?.replace(/"(?:[^"\\]|\\[\s\S])*(?:"|\\?$)|\\u000[9ad]/g,
+            (part) => part.startsWith('"') ? part : " ");
+        const draft = previewJson ? parseStreamingJson(previewJson) : undefined;
+        const args = { ...draft, ...this.args };
+        const path = args.path ?? args.file_path;
+        const language = typeof path === "string" ? getLanguageFromPath(path) : undefined;
+        const sections = [typeof path === "string" && path
+            ? title + " " + renderToolPath(escapeControls(path), theme, this.cwd)
+            : title];
+        let edits = args.edits;
+        // Historical providers can serialize edits as a JSON string.
+        if (typeof edits === "string") {
+            try { edits = JSON.parse(edits); }
+            catch { edits = undefined; }
+        }
+        const replacements = Array.isArray(edits) ? [...edits] : [];
+        if (typeof args.oldText === "string" || typeof args.newText === "string") {
+            replacements.push(args);
+        }
+        for (const [index, edit] of replacements.entries()) {
+            const suffix = replacements.length > 1 ? ` ${index + 1}` : "";
+            for (const [label, value] of [["Before", edit?.oldText], ["After", edit?.newText]]) {
+                if (typeof value !== "string") continue;
+                const code = replaceTabs(value.replace(/\r\n/g, "\n").replace(/[^\n\t]+/g, escapeControls));
+                const body = code ? highlightCode(code, language).join("\n") : theme.fg("muted", "(empty)");
+                sections.push(theme.fg("muted", label + suffix) + "\n" + body);
+            }
+        }
+        return sections.join("\n\n");
+    }
+    renderToolCall() {
+'''),
+    (b'''        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+''',
+     b'''        if (this.toolName === "edit_file" || this.toolName === "edit") {
+            const preview = this.isPartial && !this.argsComplete && !this.executionStarted ? this.argumentPreview : undefined;
+            if (preview !== this.editCallPreview) {
+                this.editCallPreview = preview;
+                this.callArgumentText = undefined;
+            }
+            this.callArgumentText ??= this.formatEditCall(escapeControls, preview);
+            if (this.callText.text !== this.callArgumentText) this.callText.setText(this.callArgumentText);
+            return this.callText;
+        }
+        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+'''),
+    (b'''    invalidate() {
+        super.invalidate();
+        this.updateDisplay();
+    }
+''',
+     b'''    invalidate() {
+        super.invalidate();
+        this.callArgumentText = undefined;
+        this.updateDisplay();
+    }
+'''),
+)
+
+
+SEPARATE_TOOL_RESULT_FROM_ASSISTANT = (
+    (b'''                // The Box already reserves one bottom row. Use it as the
+                // neutral separator before the following assistant card.
+                lines[lines.length - 1] = "";
+''',
+     b'''                // Keep the result's padding above the separator.
+                lines.push("");
+'''),
+)
+
+
+REMOVE_TOOL_CARD_SEPARATORS = (
+    (b"    hideComponent = false;\n    followingAssistant;\n    constructor(toolName,",
+     b"    hideComponent = false;\n    constructor(toolName,"),
+    (b"""        this.cwd = cwd;
+        if (!options.compactSpacing) this.addChild(new Spacer(1));
+        this.contentBox = new Box(1, 1);
+""",
+     b"""        this.cwd = cwd;
+        this.contentBox = new Box(1, 1);
+"""),
+    (b"""        const lines = super.render(width);
+        if (this.result && !this.isPartial && !this.batchPrefillLabel) {
+            if (this.getRenderShell() === "self") {
+                const isEdit = this.toolName === "edit" || this.toolName === "edit_file";
+                if ((isEdit || this.result.isError) && lines.at(-1)?.trim()) lines.push("");
+            } else if (lines.length && !this.imageComponents.length &&
+                this.followingAssistant?.contentContainer.children.length) {
+                // Keep the result's padding above the separator.
+                lines.push("");
+            }
+        }
+        if (this.batchPrefillLabel && width > 1) {
+            lines.push("");
+            for (const line of wrapTextWithAnsi(this.batchPrefillLabel, width - 1)) {
+                lines.push(" " + theme.fg("muted", line));
+            }
+            lines.push("");
+        }
+        return lines;
+""",
+     b"""        const lines = super.render(width);
+        if (this.batchPrefillLabel && width > 1) {
+            for (const line of wrapTextWithAnsi(this.batchPrefillLabel, width - 1)) {
+                lines.push(" " + theme.fg("muted", line));
+            }
+        }
+        return lines;
+"""),
+)
+
+
+RENDER_WINDOWS_SSH_CALL = (
+    (br'''            if (this.callText.text !== this.callArgumentText) this.callText.setText(this.callArgumentText);
+            return this.callText;
+        }
+        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+''',
+     br'''            if (this.callText.text !== this.callArgumentText) this.callText.setText(this.callArgumentText);
+            return this.callText;
+        }
+        if (this.toolName === "run_windows_command" || this.toolName === "copy_windows_file") {
+            const a = this.args ?? {};
+            const host = typeof a.host === "string" && a.host.trim() ? escapeControls(a.host.trim()) : "...";
+            const user = typeof a.user === "string" && a.user.trim() ? `${escapeControls(a.user.trim())}@` : "";
+            const port = Number.isInteger(a.port) ? `:${a.port}` : "";
+            let text;
+            if (this.toolName === "run_windows_command") {
+                const meta = [];
+                if (a.mode === "desktop") meta.push("desktop");
+                if (a.shell === "pwsh") meta.push("pwsh");
+                if (typeof a.cwd === "string" && a.cwd.trim()) meta.push(`cwd=${escapeControls(a.cwd.trim())}`);
+                if (Number.isFinite(a.timeout)) meta.push(`timeout ${a.timeout}s`);
+                if (Number.isFinite(a.idle_timeout)) meta.push(`idle ${a.idle_timeout}s`);
+                const suffix = meta.length ? theme.fg("muted", ` (${meta.join(", ")})`) : "";
+                text = theme.fg("toolTitle", theme.bold(`win> ${user}${host}${port}`)) + suffix;
+                if (typeof a.script_file === "string" && a.script_file.trim()) {
+                    text += "\n" + theme.fg("toolOutput", `file: ${escapeControls(a.script_file.trim())}`);
+                } else if (typeof a.script === "string" && a.script.length > 0) {
+                    this.callArgumentText ??= a.script.replace(/\r\n/g, "\n").replace(/[^\n\t]+/g, escapeControls);
+                    text += "\n" + theme.fg("toolOutput", this.callArgumentText);
+                }
+            } else {
+                const dir = a.direction === "upload" || a.direction === "download" ? a.direction : "...";
+                const local = typeof a.local_path === "string" && a.local_path ? escapeControls(a.local_path) : "...";
+                const remote = typeof a.remote_path === "string" && a.remote_path ? escapeControls(a.remote_path.replaceAll("\\", "/")) : "...";
+                const arrow = dir === "upload" ? `${local} -> ${user}${host}${port}:${remote}` : `${user}${host}${port}:${remote} -> ${local}`;
+                const suffix = a.recursive ? theme.fg("muted", " (recursive)") : "";
+                text = theme.fg("toolTitle", theme.bold(`win-cp> ${dir} ${arrow}`)) + suffix;
+            }
+            if (this.argumentPreview && this.isPartial && !this.argsComplete && !this.executionStarted) {
+                text += "\n" + theme.fg("muted", "Preview ") + theme.fg("text", escapeControls(this.argumentPreview));
+            }
+            if (this.callText.text !== text) this.callText.setText(text);
+            return this.callText;
+        }
+        this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+'''),
+)
+
+
+RENDER_WINDOWS_BACKGROUND_MODE = (
+    (b'                if (a.mode === "desktop") meta.push("desktop");\n',
+     b'                if (a.mode === "desktop" || a.mode === "background") meta.push(a.mode);\n'),
+)
+
+
+SKIP_UNCHANGED_BUILTIN_TOOL_EXPANSION = (
+    (b"""    setExpanded(expanded) {
+        this.expanded = expanded;
+        this.updateDisplay();
+    }""", b"""    setExpanded(expanded) {
+        // History sets the current expansion preference even on a new card.
+        if (this.expanded === expanded && !this.toolDefinition?.renderCall && !this.toolDefinition?.renderResult) return;
+        this.expanded = expanded;
+        this.updateDisplay();
+    }"""),
+)
+
+
+TOOL_EXECUTION_PATH = "modes/interactive/components/tool-execution.js"
+# An accepted digest selects the first replacement stage to apply.
+REUSE_TOOL_CALL_LAYOUT = (
+    (b"    writeCallComponent;\n",
+     b"""    writeCallComponent;
+    writeCallWasComplete;
+    callTimingComponent;
+    completedRows;
+"""),
+    (b"            const { command, timeout } = this.args ?? {};\n",
+     b"            const { command, timeout, cwd, idle_timeout } = this.args ?? {};\n"),
+    (b"                timeout: Number.isFinite(timeout) ? timeout : undefined,\n",
+     b"""                timeout: Number.isFinite(timeout) ? timeout : undefined,
+                cwd: typeof cwd === "string" ? cwd : undefined,
+                idle_timeout: Number.isFinite(idle_timeout) ? idle_timeout : undefined,
+"""),
+    (b"        if (this.writeCallRenderer) {\n",
+     b"""        if (this.writeCallRenderer) {
+            if (this.writeCallComponent && this.writeCallWasComplete === this.argsComplete &&
+                this.callArgumentText !== undefined) return this.writeCallComponent;
+"""),
+    (b"            return this.writeCallComponent;\n",
+     b"""            this.writeCallWasComplete = this.argsComplete;
+            this.writeCallComponent.streamingWrapState = this.argsComplete
+                ? undefined : this.writeCallComponent.streamingWrapState ?? {};
+            return this.writeCallComponent;
+"""),
+    (b"""    updateArgs(args, committed = false) {
+        this.args = args;
+        this.callArgumentText = undefined;
+""",
+     b"""    updateArgs(args, committed = false) {
+        if (args === this.args && !(committed && this.argumentPreview)) return;
+        if (args !== this.args) this.callArgumentText = undefined;
+        this.args = args;
+"""),
+    (b"        this.batchPrefillLabel = label;\n",
+     b"        this.batchPrefillLabel = label;\n        this.completedRows = undefined;\n"),
+    (b"    render(width) {\n        if (this.hideComponent) {\n",
+     b"""    [Symbol.for("pi.tui.scrollbackTool")]() {
+        if (this.hideComponent) return;
+        return {
+            kind: this.shellCallRenderer ? "shell" : this.writeCallRenderer ? "write" : "tool",
+            args: this.args,
+            expanded: this.expanded,
+            complete: this.argsComplete,
+            pending: this.isPartial,
+            output: this.result,
+            call: this.callTiming,
+            result: this.completionTiming,
+            batch: this.batchPrefillLabel,
+        };
+    }
+    [Symbol.for("pi.tui.renderChunks")](width) {
+        const result = this.resultRendererComponent;
+        const dynamicResult = this.toolDefinition?.renderResult && result &&
+            (result.render !== Container.prototype.render || result.children.length !== 0);
+        if (this.render !== ToolExecutionComponent.prototype.render || !this.writeCallRenderer ||
+            this.isPartial || dynamicResult || this.imageComponents.length) {
+            return [this.render(width)];
+        }
+        if (this.completedRows?.width !== width) {
+            this.completedRows = { width, rows: Object.freeze(this.render(width)) };
+        }
+        return [this.completedRows.rows];
+    }
+    render(width) {
+        if (this.hideComponent) {
+"""),
+    (b"    updateDisplay() {\n        const bgFn ",
+     b"    updateDisplay() {\n        this.completedRows = undefined;\n        const bgFn "),
+    (b"        callContainer.clear();\n        resultContainer.clear();\n",
+     b"        resultContainer.clear();\n"),
+    (br'''        callContainer.addChild(this.renderToolCall());
+        if (this.callTiming) {
+            callContainer.addChild(new Text("\n" + theme.fg("muted", this.callTiming), 0, 0));
+        }
+''',
+     br'''        const call = this.renderToolCall();
+        const timing = this.callTiming ? "\n" + theme.fg("muted", this.callTiming) : undefined;
+        if (callContainer.children[0] !== call || this.callTimingComponent?.text !== timing) {
+            callContainer.clear();
+            callContainer.addChild(call);
+            this.callTimingComponent = timing ? new Text(timing, 0, 0) : undefined;
+            if (this.callTimingComponent) callContainer.addChild(this.callTimingComponent);
+        }
+'''),
+    (b"        this.invalidate();\n        this.ui.requestRender();\n        return true;\n",
+     b"        if (this.writeCallRenderer) this.updateDisplay();\n        else this.invalidate();\n        this.ui.requestRender();\n        return true;\n"),
+)
+
+
+TOOL_EXECUTION_STAGES = (
+    ("032aafe9eecfb218dc140a96e565035ab81281d2a16f39658086d6cbbe0ec4a4", PATCH_TOOL_EXECUTION),
+    ("e94a1272e473e352792159cf387e8a5b2b7a281fa4f509523f4bc9941619e976", UPGRADE_TOOL_EXECUTION),
+    ("f0c6e68a619352d1b44d970260e6890e2635aec9d838ac7efb9c9b0b1da79d65", radiance_prefill.UPGRADE_TOOL_PREFILL),
+    ("fd3bedb595c5533dcb97d14173ba0f285868d1a37e3a3645b9dee1ba8c2e0161", radiance_prefill.UPGRADE_TOOL_PREFILL_BREAKDOWN),
+    ("103de43de5be0189218f5c76c84f102c43cb567535279b4aa3cfef179e469f62", radiance_prefill.SHOW_TOTAL_PREFILLED_TOKENS),
+    ("358d689acd9ee6e32f6d86a8987783a498efaa898e697bd4399f47f095ec9ad0", SHOW_STREAMED_TOOL_ARGUMENTS),
+    ("7f6a9ad3694d325895a3a537e1cd3e85e43555f8c0f6da8c7e26b00ff64881c8", SPACE_TOOL_CALL_AND_RESULT),
+    ("18e1c2df6798aa5342649397699398a9d9cc62f18997ea48ac1d42d31229b37f", COMPACT_TOOL_SPACING),
+    ("1951f4d09cfa38ac5fb3bc7887de81ce2889ac51cf83e4ef0be521f752d9b58a", LABEL_TOOL_TIMING),
+    ("a9ed62a477a2bb88aaa7b98d5f489f3621dd9c66aa25c54a5cf331f389f051a0", SHOW_TOOL_CALL_TIMING),
+    ("07887c6c0b99c1b951793a67c5f61a59bb14e8669901ab0920ff7ae7e87eabaa", SHADE_TOOL_RESULT),
+    ("e8521bc2f7299b7a306ce97f8d5bcf68a030682aaa99214861579c65298aef62", PAD_TOOL_CALL_TIMING),
+    ("c1ce09cdd851e3e69837ba308d0d64817ab46224569cc7c23b26f9a8070a9bba", PAINT_TOOL_CALL_PADDING),
+    ("eaee61aecdddd442c6d3d5066f55a0c52b4a642ba3f619965f6feef7dc130e8c", CENTER_TOOL_SECTION_GAP),
+    ("21203806be55bdf0130e00b705a678589215325bec303be0dc999b0a2eedcb9e", DISPLAY_BUFFERED_TOOL_ARGUMENTS),
+    ("08e5e6806a2e2b36ca67efe0ed5a6fc8ba1d20a9c610da575fe8574a5279cf69", SEPARATE_TOOL_TIMING_FIELDS),
+    ("26f1ff2280a94297a289f3594519189d86788d744779e917ba8542045c041a69", FORMAT_EXACT_TOOL_CALL_TOKENS),
+    ("ffda595a278d518f50b95bf7169ef10c27fa8d6693fef6b4aa4f9851a7bc2036", HIDE_INEXACT_TOOL_TOKENS),
+    ("b7ba9071bf47e4283efd235d25451ebd78dc0d99309f20ecf49b888193fa1b7a", RENDER_FULL_TOOL_CALLS),
+    ("b26c4c285868e37957b7b6d1316de2c8b86698fafb500078cfd096fd693179e0", FORMAT_TOOL_ELAPSED),
+    ("c3f38589adf95de2149e9db214176cd9e685608a2d89827826af5c69d1701420", radiance_prefill.FORMAT_TOOL_PREFILL_ELAPSED),
+    ("fb11729c2e5954ea3e04ce8c7ebc436017ecc46d7583faf504c68fba0675a673", radiance_prefill.RENDER_BATCH_PREFILL),
+    ("3608306c43f9c57f3c5e82b7182c25f282574842dbf0cb5c0ffefc36d75cdb09", radiance_prefill.SHOW_BATCH_TOOL_RESULT_TOKENS),
+    ("380ffee7b8622a39ca4869a7d1da37f817f8493428f34e06b5d83271c7e236f3", radiance_prefill.LABEL_BATCH_TOOL_PREFILL),
+    ("ba8bf9b2c815963e23184920165d9f95196ab10ed45f064bd1971be05d22c52d", radiance_prefill.FORMAT_BATCH_TOOL_PREFILL),
+    ("5d711602ce2177f83f650aca82ae2529eda903bd28837c30da331541c68b35d4", radiance_prefill.SHOW_BATCH_TOOL_ELAPSED),
+    ("8fb34673c7df12af6c0f350f74e4c3bb2d6378ae868bb854eae53358d59710d1", RENDER_SHELL_COMMAND),
+    ("f89e4750039c420d61dccb05598805d3fc9fc59a9dcde74640e238a29b34d970",
+     RENDER_WRITE_CALL + SEPARATE_SELF_RENDERED_TOOL_ERROR),
+    ("3f2471db90c3eea66f77ce6ebf14ca31397a8ede413c4e381e6172aadb8d25da", SEPARATE_COMPLETED_EDIT),
+    ("d8f98c64c80dbe311903b61d9ee291b60b55c432ce85228d4caec40c6242d114", ALIGN_EDIT_RESULT),
+    ("f56dd247169e6fad0d4b279526555065267803a42d7cae2865654a9e5abdc65f", SPACE_TOOL_TRANSCRIPT_BOUNDARIES),
+    ("9cc0a42deeaf6cc7acb123094b27470f5d60bef5224493aca168c897cdec1c69", RENDER_EDIT_CALL),
+    ("4e529b75a38a9b63d3cec4be26fd58cd9b521adbf5ee0e7c4f7b0e425257868a", SEPARATE_TOOL_RESULT_FROM_ASSISTANT),
+    ("96294e0e9450797f71a7da38dc1ed0dd4e07cf08fd406da135489c95c53f1f49", REMOVE_TOOL_CARD_SEPARATORS),
+    ("4d227b9ac9f43b440888b37b8e2342e1927f8267c66b8e999eadb8afe92a7280", radiance_prefill.PAD_TOOL_BATCH),
+    ("49e1c0c89a9712c36f5740bece178957b2d7146e09724c3e569fad6075026e91", RENDER_WINDOWS_SSH_CALL),
+    ("7a635d16990655cc735254ee47835b14e020f3a74419911af9c08f64fc6e748b", RENDER_WINDOWS_BACKGROUND_MODE),
+    ("8028aac42d27e84a4ef12fac786c9283949dd93159cb62cea06e838fc7f5be77", REUSE_TOOL_CALL_LAYOUT),
+    ("ee5e91eb4797888f2b40e7661433fabba48dd2928d0afe6f4fbeed603c2ae38b", radiance_prefill.SHOW_BATCH_TOOL_BREAKDOWN),
+    ("04522981950c9e3df255bcabcca547acd4439b3bd17229789500ae4fb6dcccc9", SKIP_UNCHANGED_BUILTIN_TOOL_EXPANSION),
+    ("d24ad4065fe44fc78599ba6ac161446ae3964077f4212a6afecbc65e9f20710a", radiance_prefill.SHOW_COMPLETED_TOOL_BATCH),
+)
+
+
+def patch_tool_execution(data, *, start=0):
+    for _, changes in TOOL_EXECUTION_STAGES[start:]:
+        for old, new in changes:
+            data = replace(data, old, new)
     return data
 
 
 def patch_bash_result(data):
-    return replace(
+    data = replace(
         data,
         b"            rebuildBashResultRenderComponent(component, result, options, context.showImages, state.startedAt, state.endedAt);",
         b"""            const startedAt = options.isPartial || !context.completionTiming ? state.startedAt : undefined;
             rebuildBashResultRenderComponent(component, result, options, context.showImages, startedAt, state.endedAt);""",
     )
+    return keep_bash_result_elapsed(data)
+
+
+def keep_bash_result_elapsed(data):
+    data = replace(
+        data,
+        b'''        renderResult(result, options, _theme, context) {
+            const state = context.state;
+            if (state.startedAt !== undefined && options.isPartial && !state.interval) {
+''',
+        b'''        renderResult(result, options, _theme, context) {
+            const state = context.state;
+            if (state.startedAt === undefined && Number.isFinite(context.executionStartedAt)) {
+                state.startedAt = Math.min(context.executionStartedAt, Date.now());
+            }
+            if (state.startedAt !== undefined && options.isPartial && !state.interval) {
+''',
+    )
+    return format_bash_elapsed(data)
+
+
+
+def format_bash_elapsed(data):
+    data = replace(data, b'''function formatDuration(ms) {
+    return `${(ms / 1000).toFixed(1)}s`;
+}
+''', b'''function formatDuration(ms) {
+    return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+''')
+    return preserve_bash_completion(data)
+
+
+def preserve_bash_completion(data):
+    for old, new in CODING_BASH:
+        data = replace(data, old, new)
+    return support_managed_bash(data)
+
+
+def support_managed_bash(data):
+    for old, new in MANAGED_BASH:
+        data = replace(data, old, new)
+    return reuse_bash_call_layout(data)
+
+
+def reuse_bash_call_layout(data):
+    data = replace(
+        data,
+        b'''    if (typeof args?.cwd === "string") settings.push(\x60cwd \x24{JSON.stringify(args.cwd)}\x60);''',
+        br'''    if (typeof args?.cwd === "string") {
+        const cwd = JSON.stringify(args.cwd).replace(/[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+            (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+        settings.push("cwd " + cwd);
+    }''',
+    )
+    return replace(
+        data,
+        b"            text.setText(formatBashCall(args));\n",
+        b"""            const call = formatBashCall(args);
+            if (text.text !== call) text.setText(call);
+""",
+    )
 
 
 TOOL_PATCHES = {
-    "modes/interactive/components/tool-execution.js": (
-        "032aafe9eecfb218dc140a96e565035ab81281d2a16f39658086d6cbbe0ec4a4",
-        "26f1ff2280a94297a289f3594519189d86788d744779e917ba8542045c041a69",
+    "modes/interactive/components/custom-editor.js": (
+        "303f77130ba019420fbc2ca92fb404952b5084d3fbc191a82b52de7efeb7b525",
+        "bbd9b894c9f7a619c0bd837265d40e96233932302a804dce5402660781010990",
+        forward_local_editor_input,
+    ),
+    TOOL_EXECUTION_PATH: (
+        TOOL_EXECUTION_STAGES[0][0],
+        "88a4ef14ba38e8734279a8e0d4496586072dd8b8554bcf1c563e760a84236e3d",
         patch_tool_execution,
     ),
     "core/tools/bash.js": (
         "05f9650819d446fd3accf69552d620385786e51e50b5a0343ebdf817b62bf534",
-        "2663e22a656e0b37884cfbed682a98416a48cdd15277b6b2297ac14f51251567",
+        "8d78ffe10354b35c5b521d7813de442b489dd8e3731b4ba09f6947c629357fb9",
         patch_bash_result,
     ),
 }
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "e94a1272e473e352792159cf387e8a5b2b7a281fa4f509523f4bc9941619e976")] = upgrade_tool_execution
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "f0c6e68a619352d1b44d970260e6890e2635aec9d838ac7efb9c9b0b1da79d65")] = upgrade_tool_prefill
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "fd3bedb595c5533dcb97d14173ba0f285868d1a37e3a3645b9dee1ba8c2e0161")] = upgrade_tool_prefill_breakdown
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "103de43de5be0189218f5c76c84f102c43cb567535279b4aa3cfef179e469f62")] = show_total_prefilled_tokens
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "358d689acd9ee6e32f6d86a8987783a498efaa898e697bd4399f47f095ec9ad0")] = show_streamed_tool_arguments
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "7f6a9ad3694d325895a3a537e1cd3e85e43555f8c0f6da8c7e26b00ff64881c8")] = space_tool_call_and_result
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "18e1c2df6798aa5342649397699398a9d9cc62f18997ea48ac1d42d31229b37f")] = compact_tool_spacing
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "1951f4d09cfa38ac5fb3bc7887de81ce2889ac51cf83e4ef0be521f752d9b58a")] = label_tool_timing
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "a9ed62a477a2bb88aaa7b98d5f489f3621dd9c66aa25c54a5cf331f389f051a0")] = show_tool_call_timing
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "07887c6c0b99c1b951793a67c5f61a59bb14e8669901ab0920ff7ae7e87eabaa")] = shade_tool_result
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "e8521bc2f7299b7a306ce97f8d5bcf68a030682aaa99214861579c65298aef62")] = pad_tool_call_timing
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "c1ce09cdd851e3e69837ba308d0d64817ab46224569cc7c23b26f9a8070a9bba")] = paint_tool_call_padding
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "eaee61aecdddd442c6d3d5066f55a0c52b4a642ba3f619965f6feef7dc130e8c")] = center_tool_section_gap
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "21203806be55bdf0130e00b705a678589215325bec303be0dc999b0a2eedcb9e")] = display_buffered_tool_arguments
-
-UPGRADES[("modes/interactive/components/tool-execution.js",
-          "08e5e6806a2e2b36ca67efe0ed5a6fc8ba1d20a9c610da575fe8574a5279cf69")] = separate_tool_timing_fields
+UPGRADES.update({
+    (TOOL_EXECUTION_PATH, digest): partial(patch_tool_execution, start=index)
+    for index, (digest, _) in enumerate(TOOL_EXECUTION_STAGES)
+    if index > 0
+})
+UPGRADES[("core/tools/bash.js",
+          "2663e22a656e0b37884cfbed682a98416a48cdd15277b6b2297ac14f51251567")] = keep_bash_result_elapsed
+UPGRADES[("core/tools/bash.js",
+          "1014396fcd3dc3ec52f77a01e91826e76840bea19be829e0dedc9a7fda7442af")] = format_bash_elapsed
+UPGRADES[("core/tools/bash.js",
+          "54e41dc0fb9e8496c3a29225c1769d20c410939eac4377861a0613ba27ff8086")] = preserve_bash_completion
+UPGRADES[("core/tools/bash.js",
+          "8110d295d44d10997b0612341dc7fb9b5226f3e9756ee81372e859da246a723d")] = support_managed_bash
+UPGRADES[("core/tools/bash.js",
+          "a8a35529e58960b2d259d9d1594cbc6fd57e6a50bd6a46b2dc894eb23451c3b8")] = reuse_bash_call_layout
 
 
 def owned_directory(path):
@@ -868,6 +1654,14 @@ def run(runtime, *, apply):
             if hashlib.sha256(updated).hexdigest() != postimage:
                 raise ValueError(f"unexpected renderer postimage: {path}")
             updates.append((path, updated, mode))
+    interactive = coding_dist / INTERACTIVE_PATH
+    data, mode = stable_file(interactive)
+    if data.count(TRANSCRIPT_EDITOR_MOUNT) != 1:
+        # This deployed desktop predecessor has the full regular transcript.
+        # Upgrade its mount without applying the broader pre-continuation patch.
+        if hashlib.sha256(data).hexdigest() != LEGACY_INTERACTIVE_SHA256:
+            raise ValueError(f"file differs from pinned Pi renderer mount: {interactive}")
+        updates.append((interactive, replace(data, INTERACTIVE_MOUNT, TRANSCRIPT_EDITOR_MOUNT), mode))
     if updates and not apply:
         raise ValueError(f"renderer patch is absent or incomplete: {updates[0][0]}")
     for path, data, mode in updates:
