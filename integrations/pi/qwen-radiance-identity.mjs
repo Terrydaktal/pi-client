@@ -35,6 +35,13 @@ export function radianceIdentityPath(sessionFile) {
   return resolve(record.identity_path);
 }
 
+export function radianceSessionFingerprint(sessionFile, sessionId) {
+  if (!sessionFile || typeof sessionId !== "string" || !sessionId) {
+    throw new Error("Radiance requires an identifiable saved Pi session");
+  }
+  return digest([radianceIdentityPath(sessionFile), sessionId]);
+}
+
 export function radianceChatIdentity(ctx) {
   const manager = ctx.sessionManager;
   const sessionFile = manager.getSessionFile();
@@ -42,7 +49,7 @@ export function radianceChatIdentity(ctx) {
   // Use the latest committed compaction in the file, including when navigating
   // an older branch. Tree navigation must not resurrect a retired generation.
   const compaction = manager.getEntries().filter((entry) => entry.type === "compaction").at(-1);
-  return { id: digest([radianceIdentityPath(sessionFile), manager.getSessionId()]),
+  return { id: radianceSessionFingerprint(sessionFile, manager.getSessionId()),
     generation: digest(compaction?.id ?? "initial"),
     title: manager.getSessionName() ?? manager.getCwd(), cwd: manager.getCwd(),
     session_file: resolve(sessionFile) };

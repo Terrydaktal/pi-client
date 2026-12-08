@@ -250,6 +250,53 @@ test("active Pi marker follows session lifecycle and records PID and port", asyn
   await assert.rejects(readFile(markerPath, "utf8"), { code: "ENOENT" });
 });
 
+test("maintains the active conversation without a legacy cache ABI or model", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "radiance-session-activity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const [key, value] of Object.entries({
+    PI_CODING_AGENT_DIR: root, QWEN_RADIANCE_LOCAL_PORT: "8013", QWEN_RADIANCE_CACHE_ABI: undefined,
+  })) {
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const handlers = new Map();
+  install({ on: (name, handler) => handlers.set(name, handler), registerCommand() {} }, {
+    run: async () => assert.fail("Session identity must not call the cache backend"),
+  });
+  let path = join(root, "first.jsonl"), id = "first";
+  const ctx = { sessionManager: {
+    getSessionFile: () => path, getSessionId: () => id,
+    getEntries: () => assert.fail("Session identity must not read cache generations"),
+  } };
+  const markerPath = join(root, "radiance-active", `${process.pid}.json`);
+  const readMarker = async () => JSON.parse(await readFile(markerPath, "utf8"));
+  await handlers.get("session_start")({ reason: "startup" }, ctx);
+  const first = await readMarker();
+  assert.equal(first.schema, "urn:qwen-r9700:radiance-active-pi:v1");
+  assert.equal(first.pid, process.pid);
+  assert.equal(first.port, 8013);
+  assert.match(first.chat_id, /^[0-9a-f]{64}$/);
+  assert.equal((await stat(markerPath)).mode & 0o777, 0o600);
+  const processStat = await readFile("/proc/self/stat", "utf8");
+  assert.equal(first.process_start_ticks, processStat.slice(processStat.lastIndexOf(")") + 2).split(/\s+/)[19]);
+
+  path = join(root, "second.jsonl");
+  id = "second";
+  await handlers.get("session_start")({ reason: "resume" }, ctx);
+  assert.notEqual((await readMarker()).chat_id, first.chat_id);
+  const payload = { messages: [] };
+  assert.equal(await handlers.get("before_provider_request")({ payload }, ctx), payload);
+
+  path = undefined;
+  await handlers.get("session_switch")({}, ctx);
+  await assert.rejects(readMarker(), { code: "ENOENT" });
+});
+
 test("/cache includes legacy bytes from older runtime ABIs", async (t) => {
   enable(t);
   let handler;

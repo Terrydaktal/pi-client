@@ -9,7 +9,7 @@ import { appendCompactionTiming, getCompactionProgress } from "./qwen-radiance-c
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 import installPriority, { radianceRequestOwnership } from "./qwen-radiance-priority.mjs";
 import installBackend from "./qwen-radiance-backend.mjs";
-import { radianceChatIdentity, radiancePreCompactionIdentity } from "./qwen-radiance-identity.mjs";
+import { radianceChatIdentity, radiancePreCompactionIdentity, radianceSessionFingerprint } from "./qwen-radiance-identity.mjs";
 export { radianceIdentityPath, radianceChatIdentity, radiancePreCompactionIdentity } from "./qwen-radiance-identity.mjs";
 
 const exec = promisify(execFile);
@@ -38,15 +38,16 @@ export async function publishActivity(ctx) {
   const agentDirectory = process.env.PI_CODING_AGENT_DIR;
   const port = Number(process.env.QWEN_RADIANCE_LOCAL_PORT);
   if (!agentDirectory || !Number.isInteger(port) || port < 1 || port > 65535) return;
+  const manager = ctx.sessionManager;
+  const chatId = radianceSessionFingerprint(manager.getSessionFile(), manager.getSessionId());
   const directory = join(agentDirectory, "radiance-active");
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const directoryInfo = await lstat(directory);
   if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() ||
       directoryInfo.uid !== process.getuid()) throw new Error("unsafe Radiance activity directory");
-  const chat = radianceChatIdentity(ctx);
   const destination = join(directory, `${process.pid}.json`);
   const temporary = join(directory, `.${process.pid}.${randomUUID()}.tmp`);
-  const record = { schema: ACTIVITY_SCHEMA, chat_id: chat.id, pid: process.pid, port,
+  const record = { schema: ACTIVITY_SCHEMA, chat_id: chatId, pid: process.pid, port,
     process_start_ticks: await processStartTicks(), updated_at: new Date().toISOString() };
   try {
     await writeFile(temporary, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
@@ -111,12 +112,17 @@ export default function radianceCache(pi, {
   installBackend(pi);
   const applies = (ctx) => piBackendFor(ctx.model)?.cachePreview === "legacy-chat-cache" && process.env.QWEN_RADIANCE_CACHE_ABI;
   const durableGenerations = new Map();
+  const clearActivity = async () => {
+    try { await activity.remove(); } catch { /* A stale marker is rejected by PID identity. */ }
+  };
   const refreshActivity = async (ctx) => {
-    if (!applies(ctx)) return;
-    try { await activity.publish(ctx); } catch { /* Cache operation remains available. */ }
+    try { await activity.publish(ctx); } catch { await clearActivity(); }
   };
   const onSession = async (_event, ctx) => {
     ctx.ui?.setStatus?.("qwen-cache", undefined);
+    // The launcher needs the active session even if this model does not use
+    // snapshot caching. Never retain the previous conversation on a switch.
+    await clearActivity();
     await refreshActivity(ctx);
   };
   pi.on("session_start", onSession);
@@ -172,9 +178,7 @@ export default function radianceCache(pi, {
       ctx.ui.notify(`Could not save completed compaction duration: ${error.message}`, "warning");
     }
   });
-  pi.on("session_shutdown", async () => {
-    try { await activity.remove(); } catch { /* A stale marker is rejected by PID identity. */ }
-  });
+  pi.on("session_shutdown", clearActivity);
   pi.registerCommand("cache", {
     description: "Show Radiance cache usage or force-flush this chat's RAM tail",
     handler: async (args, ctx) => {
