@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/.."
+manifest=integrations/pi/client-manifest.json
+version=$(jq -er '.sdk.version' "$manifest")
+sdk=$(realpath -m -- "${QWEN_TEST_PI_ROOT:-$HOME/.local/share/qwen-r9700/pi/$version/node_modules/@earendil-works}")
+receipt="$sdk/pi-coding-agent/coherence-build.json"
+if [[ ! -f "$sdk/pi-coding-agent/dist/core/sdk.js" || ! -f "$receipt" ]] ||
+	! jq -e --arg version "$version" '.schema == "coherence.pi.installed-build.v1" and .version == $version and .patches_verified == true' "$receipt" >/dev/null; then
+	printf 'Set QWEN_TEST_PI_ROOT to the @earendil-works directory of the patched Pi %s installation.\n' "$version" >&2
+	exit 2
+fi
+PYTHONDONTWRITEBYTECODE=1 scripts/pi-build-manifest --check --runtime "$(dirname "$(dirname "$sdk")")" --patch-root "$PWD" >/dev/null
+
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p "$fixture/home" "$fixture/agent" "$fixture/state" "$fixture/cache" "$fixture/config"
+export QWEN_TEST_PI_ROOT="$sdk" QWEN_TEST_PI_NAMING="$PWD/integrations/pi/qwen-tool-names.ts"
+export PI_WINDOWS_SSH_TOOLS_ROOT="${PI_WINDOWS_SSH_TOOLS_ROOT-$HOME/Dev/pi-windows-tools}"
+export PI_OFFLINE=1 PI_CODING_AGENT_DIR="$fixture/agent" UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+if [[ -z ${QWEN_TEST_PWSH:-} ]] && command -v pwsh >/dev/null; then
+	QWEN_TEST_PWSH=$(command -v pwsh)
+	export QWEN_TEST_PWSH
+fi
+env HOME="$fixture/home" XDG_STATE_HOME="$fixture/state" XDG_CACHE_HOME="$fixture/cache" XDG_CONFIG_HOME="$fixture/config" \
+	node --test --test-concurrency=2 "$@" tests/test_*.mjs

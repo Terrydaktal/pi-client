@@ -42,3 +42,18 @@ plans/
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
 collect.sh
+
+# Pi client generated files and private state
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+target/
+*.so
+integrations/pi/search-wrappers/grep2rg/bin/grep2rg-native*
+.pi/
+sessions/
+artifacts/
+*.sqlite*
+.env

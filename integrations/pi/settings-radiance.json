@@ -12,7 +12,10 @@
     "extract_webpage_snippets",
     "rehydrate_tool_result",
     "pi_session_search",
-    "manage_task_plan"
+    "archive_search",
+    "manage_task_plan",
+    "run_windows_command",
+    "copy_windows_file"
   ],
   "httpIdleTimeoutMs": 0
 }

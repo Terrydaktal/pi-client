@@ -74,14 +74,13 @@ curl -sS -m 30 --connect-timeout 10 \
   initially. Request context: 3 around relevant matches afterward. Prefer the native find_files tool for filename
   discovery with a specific glob, a bounded path, and limit: 100. Use list_directory with
   limit: 100 for a directory listing. These search tools use ripgrep and fd.
-- For matching filenames only, multiple directory exclusions, or ignored build
-  files, use run_shell_command with rg -l -F and an explicit timeout (20 seconds
-  initially). Apply repeated -g exclusions before scanning, for example
-  -g '!**/.git/**'. Search the relevant project before the whole repository collection.
-  A downstream grep -v only filters names after their files were read, and head
-  only bounds displayed output. --include='*' excludes nothing. Preserve relevant
-  build/configuration files in the search scope; explicitly search ignored files
-  with --no-ignore when needed rather than silently treating them as absent.
+- For matching filenames only, set files_only: true on search_file_contents.
+  Pass multiple filters in globs, such as ["*.ts", "*.tsx", "!**/build/**"].
+  Search the relevant project before the whole repository collection. A downstream
+  grep -v only filters names after their files were read, and head only bounds
+  displayed output. To search ignored build or configuration files, use
+  run_shell_command with rg --no-ignore, a narrow path, and an explicit timeout
+  (20 seconds initially).
 - Use read_file with offset and limit for focused excerpts, normally up to 120 lines.
   Avoid reading more than 200 lines unless the task needs the additional context.
   Keep edit_file operations focused; use write_file for new files or deliberate rewrites.

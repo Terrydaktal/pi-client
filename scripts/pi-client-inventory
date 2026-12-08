@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""List Coherence Pi client files for a separate installation."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from pi_client_manifest import CLIENT_DIR, MANIFEST, PATH, load_client_manifest, patch_sources
+
+
+MODULES = {".js", ".mjs", ".ts"}
+IMPORTS = re.compile(
+    r"""(?:from\s*|import\s*(?:\(\s*)?)["'](\./[^"'\r\n]+)["']"""
+    r"""|new\s+URL\(\s*["'](\./[^"'\r\n]+)["']\s*,\s*import\.meta\.url\s*\)"""
+)
+
+
+def source_file(root, relative):
+    path = root / relative
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"missing or linked Pi client file: {relative}")
+    return path
+
+
+def inventory(root, profile, manifest):
+    files = {
+        MANIFEST,
+        Path("scripts/pi-build-manifest"),
+        Path("scripts/pi_client_manifest.py"),
+        Path("scripts/pi_client_restart.py"),
+    }
+    files.update(patch_sources(manifest))
+    pending = [CLIENT_DIR / name for field in ("extensions", "providerHelpers", "resources")
+               for name in manifest[field]]
+    if profile:
+        pending.append(CLIENT_DIR / manifest["operatingPrompts"][profile])
+    if profile == "desktop":
+        pending.extend(CLIENT_DIR / name for name in manifest.get("desktopExtensions", []))
+    while pending:
+        relative = pending.pop()
+        if relative in files:
+            continue
+        files.add(relative)
+        path = source_file(root, relative)
+        if relative.suffix in MODULES:
+            for match in IMPORTS.finditer(path.read_text(encoding="utf-8")):
+                name = (match[1] or match[2])[2:]
+                if not PATH.fullmatch(name):
+                    raise ValueError(f"unsupported Pi client dependency in {relative}: {name!r}")
+                pending.append(relative.parent / name)
+    for relative in files:
+        source_file(root, relative)
+    return sorted(path.as_posix() for path in files)
+
+
+def release_sources(root, files, manifest, windows_root):
+    sources = {name: str(root / name) for name in files}
+    if not manifest.get("windowsSshTools"):
+        if windows_root is not None:
+            raise ValueError("selected Pi client has no external Windows SSH tools dependency")
+        return sources
+
+    selected = windows_root if windows_root is not None else os.environ.get("PI_WINDOWS_SSH_TOOLS_ROOT")
+    checkout = Path(selected) if selected is not None else Path.home() / "Dev/pi-windows-tools"
+    if not checkout.is_absolute():
+        raise ValueError("Windows SSH tools checkout must be an absolute path")
+    checkout = checkout.resolve()
+    if checkout == root or not checkout.is_dir():
+        raise ValueError(f"Windows SSH tools checkout required at {checkout}; set PI_WINDOWS_SSH_TOOLS_ROOT to select it")
+    for name, source in (("windows-ssh-transport.mjs", "index.mjs"), ("windows-ssh-tools.LICENSE", "LICENSE")):
+        destination = str(CLIENT_DIR / name)
+        if destination in sources:
+            raise ValueError(f"external Windows SSH asset overlaps Pi client source: {destination}")
+        sources[destination] = str(source_file(checkout, Path(source)))
+    return dict(sorted(sources.items()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--profile", choices=("desktop", "opsec"),
+                        help="include the selected profile's operating prompt and extensions")
+    parser.add_argument("--sources", action="store_true", help="map release paths to absolute paths, including dependencies")
+    parser.add_argument("--windows-ssh-tools-root", help="absolute path to the Windows SSH tools checkout")
+    args = parser.parse_args()
+    if args.windows_ssh_tools_root is not None and not args.sources:
+        parser.error("--windows-ssh-tools-root requires --sources")
+    try:
+        root = args.root.resolve(strict=True)
+        manifest = load_client_manifest(root)
+        files = inventory(root, args.profile, manifest)
+        print(json.dumps(release_sources(root, files, manifest, args.windows_ssh_tools_root) if args.sources else files))
+    except (OSError, ValueError) as error:
+        print(f"pi-client-inventory: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

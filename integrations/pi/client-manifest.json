@@ -1,0 +1,93 @@
+{
+  "schema": "coherence.pi.client.v1",
+  "windowsSshTools": true,
+  "sdk": {
+    "package": "@earendil-works/pi-coding-agent",
+    "version": "0.84.2",
+    "tag": "v0.84.2",
+    "commit": "914cf1472e715297caa30db4b9535d534a9eb718",
+    "integrity": "sha512-l4E+B7hgXKWddRo8bC/eSue2aWZjEgJ9xIpf5p0Og+lq8a2TArCwJ0HCoCPCgaBP/tN4zbYH/wOwvx9pJpeLCA==",
+    "repository": "https://github.com/earendil-works/pi.git",
+    "patchers": [
+      "streaming-usage",
+      "footer",
+      "tool-call-integrity",
+      "internal-guard-retry",
+      "precontinuation-compaction",
+      "project-history",
+      "streaming-render",
+      "startup"
+    ]
+  },
+  "extensions": [
+    "qwen-progress.mjs",
+    "qwen-response-metrics.mjs",
+    "qwen-running-build-title.mjs",
+    "qwen-client-commands.mjs",
+    "qwen-gpu-temperature.mjs",
+    "qwen-tool-output-condense.mjs",
+    "qwen-tool-turn-rehydrate.mjs",
+    "qwen-task-plan.ts",
+    "qwen-radiance-compaction.ts",
+    "qwen-radiance-cache.mjs",
+    "qwen-searchtool-recovery.mjs",
+    "qwen-tool-names.ts",
+    "qwen-windows-ssh.ts",
+    "qwen4-telemetry.ts",
+    "qwen-action-receipts.mjs"
+  ],
+  "desktopExtensions": [
+    "qwen-model-switch.mjs"
+  ],
+  "opsecExtensions": [
+    "qwen-progress.mjs",
+    "qwen-response-metrics.mjs",
+    "qwen-gpu-temperature.mjs",
+    "qwen-tool-output-condense.mjs",
+    "qwen-tool-turn-rehydrate.mjs",
+    "qwen-radiance-compaction.ts",
+    "qwen-radiance-cache.mjs",
+    "qwen-searchtool-recovery.mjs",
+    "qwen-task-plan.ts",
+    "qwen-tool-names.ts",
+    "qwen-windows-ssh.ts",
+    "qwen-running-build-title.mjs",
+    "qwen-client-commands.mjs",
+    "qwen4-telemetry.ts",
+    "qwen-action-receipts.mjs"
+  ],
+  "providerHelpers": [
+    "qwen-transport-diagnostics.mjs",
+    "qwen-prefix-lineage.mjs"
+  ],
+  "operatingPrompts": {
+    "desktop": "prompts/qwen-radiance-desktop-operating-prompt.md",
+    "opsec": "prompts/qwen-radiance-opsec-operating-prompt.md"
+  },
+  "resources": [
+    "backend-lifecycle.json",
+    "prompts/qwen-loss-sensitive-compact-prompt.md",
+    "prompts/qwen-searchtool-recovery.md",
+    "settings-radiance.json"
+  ],
+  "patchHelpers": [
+    "pi_control_path_patch.py",
+    "pi_transcript_history_patch.py",
+    "pi_edit_match_patch.py",
+    "pi_precontinuation_patch_types.py",
+    "pi_precontinuation_presentation_patch.py",
+    "pi_precontinuation_session_patch.py",
+    "pi_session_journal_patch.py",
+    "pi_radiance_footer_patch.py",
+    "pi_model_switch_patch.py",
+    "pi_radiance_precontinuation_patch.py",
+    "pi_radiance_provider_patch.py",
+    "pi_radiance_tool_prefill_patch.py",
+    "pi_shell_result_patch.py",
+    "pi_streaming_markdown_patch.py",
+    "pi_streaming_screen_patch.py",
+    "pi_terminal_output_patch.py",
+    "pi-streaming-markdown.mjs",
+    "pi-streaming-screen.mjs"
+  ]
+}

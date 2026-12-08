@@ -19,6 +19,8 @@ const STREAMING_PATCH_SOURCES = [
   "pi_streaming_markdown_patch.py", "pi_streaming_screen_patch.py",
   "pi-streaming-markdown.mjs", "pi-streaming-screen.mjs",
 ];
+const PATCH_SOURCE_NAME = /^[\w-][\w.-]*$/;
+const SHA256 = /^[a-f0-9]{64}$/;
 const cleanTitle = (text) => String(text ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, "").trim();
 const strike = (text) => [...text].map((c) => `${c}\u0336`).join("");
 
@@ -293,16 +295,46 @@ export function createRunningBuildMonitor({
       if (manifest.schema !== "coherence.pi.installed-build.v1" || manifest.package !== "@earendil-works/pi-coding-agent"
         || manifest.entry_point !== "dist/cli.js" || manifest.patches_verified !== true || !/^[a-f0-9]{64}$/.test(manifest.sdk_fingerprint)
         || !Array.isArray(manifest.patches)) throw new Error("Unknown installed build manifest");
-      const sources = manifest.patches.length === LEGACY_PATCH_SOURCES.length
-        ? LEGACY_PATCH_SOURCES : STREAMING_PATCH_SOURCES;
-      if (manifest.patches.length !== sources.length) throw new Error("Unknown installed patch set");
-      const expected = new Set(sources);
+      const packageRoot = dirname(manifestPath);
+      const sourcePath = (reference) => {
+        if (typeof reference?.path !== "string" || reference.path.length > 4096 ||
+            typeof reference.sha256 !== "string" || !SHA256.test(reference.sha256)) throw new Error("Unknown patch identity");
+        return resolve(packageRoot, reference.path);
+      };
+      let expected, sourceKey;
+      if (Object.hasOwn(manifest, "client_manifest")) {
+        const path = sourcePath(manifest.client_manifest);
+        const root = dirname(dirname(dirname(path)));
+        if (path !== join(root, "integrations", "pi", "client-manifest.json")) throw new Error("Unknown client manifest path");
+        const current = await content(path, names, { files: 0, bytes: 0 });
+        if (current.text.length > 64 * 1024) throw new Error("Client manifest exceeds bound");
+        if (current.hash !== manifest.client_manifest.sha256) {
+          return { manifest_path: manifestPath, patches_status: "outdated" };
+        }
+        const client = JSON.parse(current.text);
+        const patchers = client.sdk?.patchers, helpers = client.patchHelpers;
+        if (client.schema !== "coherence.pi.client.v1" || client.sdk?.version !== manifest.version ||
+            !Array.isArray(patchers) || !patchers.length ||
+            !patchers.every(name => typeof name === "string" && /^[a-z0-9-]+$/.test(name)) ||
+            !Array.isArray(helpers) || !helpers.every(name => typeof name === "string" && PATCH_SOURCE_NAME.test(name))) {
+          throw new Error("Unknown client patch inventory");
+        }
+        const sources = [...patchers.map(name => `patch-pi-${name}`), ...helpers];
+        expected = new Set(sources.map(name => join(root, "scripts", name)));
+        if (sources.length !== expected.size) throw new Error("Duplicate client patch sources");
+        sourceKey = path => path;
+      } else {
+        expected = new Set(manifest.patches.length === LEGACY_PATCH_SOURCES.length
+          ? LEGACY_PATCH_SOURCES : STREAMING_PATCH_SOURCES);
+        sourceKey = path => path.split("/").at(-1);
+      }
+      if (manifest.patches.length !== expected.size) throw new Error("Unknown installed patch set");
       let changed = manifest.sdk_fingerprint !== identity.sdk_fingerprint;
+      const budget = { files: 0, bytes: 0 };
       for (const patch of manifest.patches) {
-        if (typeof patch.path !== "string" || patch.path.length > 4096 || !/^[a-f0-9]{64}$/.test(patch.sha256)) throw new Error("Unknown patch identity");
-        const path = resolve(dirname(manifestPath), patch.path);
-        if (!expected.delete(path.split("/").at(-1))) throw new Error("Unknown patch source");
-        const source = await content(path, names, { files: 0, bytes: 0 });
+        const path = sourcePath(patch);
+        if (!expected.delete(sourceKey(path))) throw new Error("Unknown patch source");
+        const source = await content(path, names, budget);
         if (source.hash !== patch.sha256) changed = true;
       }
       return { manifest_path: manifestPath, patches_status: changed ? "outdated" : "verified" };
