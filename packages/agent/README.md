@@ -113,7 +113,7 @@ Tool execution mode is configurable:
 
 In parallel mode, tool completion events follow tool completion order, but persisted toolResult messages still follow assistant source order.
 
-The mode can be set globally via `toolExecution` in the agent config, or per-tool via `executionMode` on `AgentTool`. If any tool call in a batch targets a tool with `executionMode: "sequential"`, the entire batch executes sequentially regardless of the global setting.
+The mode can be set globally via `toolExecution` in the agent config, or per-tool via `executionMode` on `AgentTool`. When the global mode is parallel and a batch contains a tool with `executionMode: "sequential"`, only adjacent calls that explicitly declare `executionMode: "parallel"` execute concurrently, up to four at a time. Each sequential or undeclared call runs to completion in source order. The global sequential mode runs every call one at a time.
 
 The `beforeToolCall` hook runs after `tool_execution_start` and validated argument parsing. It can block execution and attach `terminate: true` to the blocked result. The `afterToolCall` hook runs after tool execution finishes and before `tool_execution_end` and final tool result message events are emitted.
 
@@ -470,9 +470,9 @@ const readFileTool: AgentTool<typeof readFileParameters> = {
   description: "Read a file's contents",
   parameters: readFileParameters,
   // Override execution mode for this tool (optional).
-  // "sequential" forces the entire batch to run one at a time.
-  // "parallel" allows concurrent execution with other tool calls.
-  // If omitted, the global toolExecution config applies.
+  // "sequential" runs this call alone and in source order.
+  // "parallel" allows concurrency, including in a batch with sequential calls.
+  // The global sequential mode always runs every call one at a time.
   executionMode: "sequential",
   execute: async (toolCallId, params, signal, onUpdate) => {
     const content = await fs.readFile(params.path, "utf-8");

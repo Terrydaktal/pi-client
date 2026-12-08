@@ -562,6 +562,8 @@ async function failToolCallsFromTruncatedMessage(
 	return { messages, terminate: false };
 }
 
+const MIXED_TOOL_CONCURRENCY = 4;
+
 /**
  * Execute tool calls from an assistant message.
  */
@@ -573,13 +575,36 @@ async function executeToolCalls(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
-	const hasSequentialToolCall = toolCalls.some(
-		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
-	);
-	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
+	if (config.toolExecution === "sequential") {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
 	}
-	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
+	const executionModes = toolCalls.map(
+		(call) => currentContext.tools?.find((tool) => tool.name === call.name)?.executionMode,
+	);
+	if (!executionModes.includes("sequential")) {
+		return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
+	}
+	if (!executionModes.includes("parallel")) {
+		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
+	}
+
+	const messages: ToolResultMessage[] = [];
+	let terminate = true;
+	for (let start = 0; start < toolCalls.length && !(signal?.reason instanceof EditorAbortError); ) {
+		let end = start + 1;
+		if (executionModes[start] === "parallel") {
+			while (end - start < MIXED_TOOL_CONCURRENCY && executionModes[end] === "parallel") end++;
+		}
+		// Only explicitly parallel tools may overlap in a batch with a sequential tool.
+		const execute = end - start > 1 ? executeToolCallsParallel : executeToolCallsSequential;
+		const run = await execute(currentContext, assistantMessage, toolCalls.slice(start, end), config, signal, emit);
+		if (run.messages.length) {
+			messages.push(...run.messages);
+			terminate &&= run.terminate;
+		}
+		start = end;
+	}
+	return { messages, terminate: messages.length > 0 && terminate };
 }
 
 type ExecutedToolCallBatch = {

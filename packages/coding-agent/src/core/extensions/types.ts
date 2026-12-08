@@ -696,9 +696,10 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	/**
 	 * Per-tool execution mode override.
 	 * - "sequential": this tool must execute one at a time with other tool calls.
-	 * - "parallel": this tool can execute concurrently with other tool calls.
+	 * - "parallel": this tool can execute concurrently, including in a batch with a sequential tool.
 	 *
-	 * If omitted, the default execution mode applies.
+	 * If omitted, the default execution mode applies. In a batch with a sequential tool,
+	 * calls without an explicit mode execute one at a time as well.
 	 */
 	executionMode?: ToolExecutionMode;
 

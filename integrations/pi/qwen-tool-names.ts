@@ -99,9 +99,8 @@ export default function namedTools(pi: ExtensionAPI) {
     const guidelines = definition.name === "grep" ? searchGuidelines : definition.name === "bash" ? shellGuidelines : [];
     pi.registerTool({
       ...definition,
-      // The agent runs the entire batch in order if any call is sequential.
-      // Shell operations can observe or change the same files as the other calls.
-      ...(["bash", "edit", "write"].includes(definition.name) ? { executionMode: "sequential" as const } : {}),
+      // Keep shell commands and file mutations ordered with surrounding filesystem observations.
+      executionMode: ["read", "find", "grep", "ls"].includes(definition.name) ? "parallel" : "sequential",
       name: canonicalToolName(definition.name),
       description: definition.description + (guidelines.length ? " " + guidelines[0] : ""),
       promptSnippet: definition.name === "bash" ? "Run builds, tests, version-control commands and other shell operations"

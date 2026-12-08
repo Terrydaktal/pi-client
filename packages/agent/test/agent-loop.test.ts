@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { arr, obj, str } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
-import { agentLoop, agentLoopContinue, runAgentLoop, runToolCall } from "../src/agent-loop.ts";
+import { agentLoop, agentLoopContinue, EditorAbortError, runAgentLoop, runToolCall } from "../src/agent-loop.ts";
 import { setDefaultStreamFn } from "../src/index.ts";
 import type {
 	AgentContext,
@@ -127,6 +127,40 @@ function toolResultTexts(messages: AgentMessage[]): Array<[string, string]> {
 
 function toolEventIds(events: AgentEvent[], type: "tool_execution_start" | "tool_execution_end"): string[] {
 	return events.flatMap((event) => (event.type === type ? [event.toolCallId] : []));
+}
+
+async function runMixedToolBatch(
+	tools: AgentTool[],
+	calls: [name: string, value: string][],
+	config: Partial<AgentLoopConfig> = {},
+	signal?: AbortSignal,
+) {
+	const events: AgentEvent[] = [];
+	let requests = 0;
+	const messages = await runAgentLoop(
+		[createUserMessage("run the batch")],
+		{ messages: [], tools },
+		{ model: createModel(), convertToLlm: identityConverter, ...config },
+		(event) => {
+			events.push(event);
+		},
+		signal,
+		() => {
+			const stream = createAssistantMessageEventStream();
+			if (requests++ === 0) {
+				const message = createAssistantMessage(
+					calls.map(([name, value]) => ({ type: "toolCall", id: value, name, arguments: { value } })),
+					"toolUse",
+				);
+				stream.push({ type: "done", reason: "toolUse", message });
+			} else {
+				const message = createAssistantMessage([{ type: "text", text: "done" }]);
+				stream.push({ type: "done", reason: "stop", message });
+			}
+			return stream;
+		},
+	);
+	return { events, messages, requests };
 }
 
 describe("default stream function compatibility", () => {
@@ -1153,6 +1187,186 @@ describe("agentLoop with AgentMessage", () => {
 		// Fast tool should NOT run before slow tool finishes
 		expect(executionOrder[0]).toBe("slow:a");
 		expect(executionOrder).toContain("fast:b");
+	});
+
+	it("parallelizes declared readers in a mixed batch without crossing effectful tools or their hooks", async () => {
+		const toolSchema = obj({ value: str() });
+		const lifecycle: string[] = [];
+		let file = "initial";
+		const read: AgentTool<typeof toolSchema> = {
+			name: "read",
+			label: "Read",
+			description: "Read the fixture",
+			parameters: toolSchema,
+			executionMode: "parallel",
+			async execute(id, { value }) {
+				lifecycle.push(`execute ${id}`);
+				if (id === "first" || id === "fourth") await new Promise<void>((resolve) => setImmediate(resolve));
+				return { content: [{ type: "text", text: `${value} saw ${file}` }], details: {} };
+			},
+		};
+		const effect = (name: string, executionMode?: AgentTool["executionMode"]): AgentTool<typeof toolSchema> => ({
+			name,
+			label: name,
+			description: "Change the fixture",
+			parameters: toolSchema,
+			executionMode,
+			async execute(id) {
+				lifecycle.push(`execute ${id}`);
+				file = name;
+				return { content: [{ type: "text", text: file }], details: {} };
+			},
+		});
+		const { events, messages } = await runMixedToolBatch(
+			[read, effect("extension"), effect("shell", "sequential")],
+			[
+				["read", "first"],
+				["read", "second"],
+				["extension", "ext"],
+				["read", "third"],
+				["shell", "sh"],
+				["read", "fourth"],
+				["read", "fifth"],
+			],
+			{
+				beforeToolCall: async ({ toolCall, args }) => {
+					lifecycle.push(`before ${toolCall.id}`);
+					(args as { value: string }).value += " prepared";
+					return undefined;
+				},
+				afterToolCall: async ({ toolCall, result }) => {
+					lifecycle.push(`after ${toolCall.id}`);
+					if (toolCall.name !== "read") file += " finalized";
+					return { details: { ...result.details, finished: toolCall.id } };
+				},
+			},
+		);
+		expect(lifecycle).toEqual([
+			"before first",
+			"before second",
+			"execute first",
+			"execute second",
+			"after second",
+			"after first",
+			"before ext",
+			"execute ext",
+			"after ext",
+			"before third",
+			"execute third",
+			"after third",
+			"before sh",
+			"execute sh",
+			"after sh",
+			"before fourth",
+			"before fifth",
+			"execute fourth",
+			"execute fifth",
+			"after fifth",
+			"after fourth",
+		]);
+		expect(toolEventIds(events, "tool_execution_start")).toEqual([
+			"first",
+			"second",
+			"ext",
+			"third",
+			"sh",
+			"fourth",
+			"fifth",
+		]);
+		expect(toolEventIds(events, "tool_execution_end")).toEqual([
+			"second",
+			"first",
+			"ext",
+			"third",
+			"sh",
+			"fifth",
+			"fourth",
+		]);
+		const messageEndEvents = events.flatMap((event) => (event.type === "message_end" ? [event.message] : []));
+		expect(toolResultTexts(messageEndEvents)).toEqual(toolResultTexts(messages));
+		expect(toolResultTexts(messages)).toEqual([
+			["first", "first prepared saw initial"],
+			["second", "second prepared saw initial"],
+			["ext", "extension"],
+			["third", "third prepared saw extension finalized"],
+			["sh", "shell"],
+			["fourth", "fourth prepared saw shell finalized"],
+			["fifth", "fifth prepared saw shell finalized"],
+		]);
+	});
+
+	it.each([
+		["parallel", 4, true],
+		["parallel", 4, false],
+		["sequential", 1, true],
+	] as const)(
+		"limits a mixed batch with %s mode to %i concurrent calls (all terminate=%s)",
+		async (toolExecution, expectedMaxActive, allTerminate) => {
+			let active = 0;
+			let maxActive = 0;
+			const tool: AgentTool = {
+				name: "read",
+				label: "Read",
+				description: "Read the fixture",
+				parameters: obj({ value: str() }),
+				executionMode: "parallel",
+				async execute(id) {
+					maxActive = Math.max(maxActive, ++active);
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					active--;
+					return { content: [], details: {}, terminate: id !== "shell" || allTerminate };
+				},
+			};
+			const calls: [string, string][] = Array.from({ length: 7 }, (_, i) => ["read", `read-${i}`]);
+			calls.push(["shell", "shell"]);
+			const result = await runMixedToolBatch(
+				[tool, { ...tool, name: "shell", executionMode: "sequential" }],
+				calls,
+				{ toolExecution },
+			);
+			expect(maxActive).toBe(expectedMaxActive);
+			expect(result.requests).toBe(allTerminate ? 1 : 2);
+			expect(toolResultTexts(result.messages).map(([id]) => id)).toEqual(calls.map(([, id]) => id));
+		},
+	);
+
+	it.each([true, false])("preserves mixed-batch cancellation across the next tool (editor=%s)", async (editor) => {
+		const controller = new AbortController();
+		const executed: string[] = [];
+		const tool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read the fixture",
+			parameters: obj({ value: str() }),
+			executionMode: "parallel",
+			async execute(id) {
+				executed.push(id);
+				controller.abort(editor ? new EditorAbortError() : undefined);
+				throw new Error("interrupted");
+			},
+		};
+		const { messages } = await runMixedToolBatch(
+			[tool, { ...tool, name: "shell", executionMode: "sequential" }],
+			[
+				["read", "first"],
+				["read", "second"],
+				["shell", "shell"],
+				["read", "third"],
+			],
+			{},
+			controller.signal,
+		);
+		expect(executed).toEqual(["first"]);
+		expect(toolResultTexts(messages)).toEqual(
+			editor
+				? [["first", "interrupted"]]
+				: [
+						["first", "interrupted"],
+						["second", "Operation aborted"],
+						["shell", "Operation aborted"],
+						["third", "Operation aborted"],
+					],
+		);
 	});
 
 	it("should allow parallel execution when all tools have executionMode=parallel", async () => {

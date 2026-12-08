@@ -43,6 +43,8 @@ export type StreamFn = (
  * - "parallel": tool calls are prepared sequentially, then allowed tools execute concurrently.
  *   `tool_execution_end` is emitted in tool completion order after each tool is finalized,
  *   while tool-result message artifacts are emitted later in assistant source order.
+ *   Batches containing a sequential tool only parallelize bounded runs of adjacent tools
+ *   that explicitly declare parallel execution.
  */
 export type ToolExecutionMode = "sequential" | "parallel";
 
@@ -312,7 +314,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * - "sequential": execute tool calls one by one
 	 * - "parallel": preflight tool calls sequentially, then execute allowed tools concurrently;
 	 *   emit `tool_execution_end` in tool completion order after each tool is finalized,
-	 *   then emit tool-result message artifacts later in assistant source order
+	 *   then emit tool-result message artifacts later in assistant source order. Batches with a
+	 *   sequential tool only run adjacent tools that explicitly declare parallel execution concurrently.
 	 *
 	 * Default: "parallel"
 	 */
@@ -507,9 +510,10 @@ export interface AgentTool<TParameters extends object = object, TDetails = any> 
 	/**
 	 * Per-tool execution mode override.
 	 * - "sequential": this tool must execute one at a time with other tool calls.
-	 * - "parallel": this tool can execute concurrently with other tool calls.
+	 * - "parallel": this tool can execute concurrently, including in a batch with a sequential tool.
 	 *
-	 * If omitted, the default execution mode applies.
+	 * If omitted, the default execution mode applies. In a batch with a sequential tool,
+	 * calls without an explicit mode execute one at a time as well.
 	 */
 	executionMode?: ToolExecutionMode;
 }
