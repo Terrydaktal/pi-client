@@ -5,8 +5,10 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { CacheReusePreview, prepareCacheReusePreviewRequest } from "../integrations/pi/qwen-cache-reuse-preview.mjs";
-import { createCacheReuseStatus, setCacheReusePreviewProvider } from "../integrations/pi/qwen-cache-preview-status.mjs";
+import { CacheResidencyTelemetry } from "../integrations/pi/qwen-cache-residency.mjs";
+import { CacheReusePreview, projectCacheReusePreviewRequest } from "../integrations/pi/qwen-cache-reuse-preview.mjs";
+import { createCacheReuseStatus, prepareCacheReusePreviewRequest,
+  setCacheReusePreviewProvider } from "../integrations/pi/qwen-cache-preview-status.mjs";
 import { THINKING_PURGE_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
 import { TASK_PLAN_CONTEXT, TASK_PLAN_ENTRY } from "../integrations/pi/qwen-task-plan.mjs";
 import { TOOL_OUTPUT_GUIDANCE } from "../integrations/pi/qwen-tool-output-condense.mjs";
@@ -24,10 +26,8 @@ test("footer rechecks saved context and cache revisions while ignoring unsent ed
     setCacheReusePreviewProvider(undefined);
   });
   const calls = [];
-  let now = 0;
   const render = createCacheReuseStatus({ getThinkingLevel: () => "xhigh" }, () => {}, {
     check: (_pi, request, signal) => new Promise(resolve => calls.push({ request, signal, resolve })),
-    now: () => now,
   });
   const state = { messages: [], tools: [], systemPrompt: "Synthetic system prompt" };
   let idle = true, leaf = "branch-a", editor = "", editorReads = 0;
@@ -36,12 +36,40 @@ test("footer rechecks saved context and cache revisions while ignoring unsent ed
     sessionManager: { getLeafId: () => leaf },
     getCacheReusePreviewState: () => state,
   };
+  const cache = new CacheResidencyTelemetry();
+  cache.config = {};
+  cache.chat = { id: "a".repeat(64), generation: "b".repeat(64) };
+  const observation = { schema: "urn:qwen-r9700:cache-residency:v3", live: false, complete: true,
+    chats: [{ chat_id: cache.chat.id, generation: cache.chat.generation, gpu_tokens: 0, ram_tokens: 0,
+      disk_tokens: 25, disk_saved_tokens: 25, input_tokens: 26, reuse_revision: null }] };
+  let sample = observation;
+  cache.readSample = () => sample;
+  const theme = { fg: (color, text) => `[${color}]${text}[/${color}]` };
+  const footer = () => cache.readBreakdown(26, Date.now(), (...args) => render.read(ctx, ...args), theme);
+  const verifying = /Disk \[warning\]25\[\/warning\]\[dim\] · Cold\s+…\[\/dim\]$/;
+  assert.match(footer(), verifying, "the first saved count is yellow while waiting for live telemetry");
+  observation.live = true;
+  for (let poll = 0; poll < 3; poll++) {
+    assert.match(footer(), verifying, "a busy backend keeps the saved count and pending display");
+    assert.equal(render.read(ctx, null).state, "deferred");
+    await tick();
+  }
+  observation.live = false;
+  assert.match(footer(), verifying, "an incoherent sample keeps the saved count yellow");
+  sample = undefined;
+  assert.match(footer(), /Disk \?\[dim\] · Cold\s+…\[\/dim\]$/, "a missing sample keeps the cold count pending");
+  sample = observation;
+  observation.live = true;
+  assert.equal(calls.length, 0);
+  observation.chats[0].reuse_revision = "cache-a";
+  assert.match(footer(), verifying, "the check has the same pending display");
   assert.equal(render.read(ctx, "cache-a").state, "checking");
   await tick();
   calls[0].resolve({ matchedTokens: 25, totalTokens: 26 });
   await tick();
   const checked = render.read(ctx, "cache-a");
   assert.equal(checked.matchedTokens, 25);
+  assert.match(footer(), /Disk 25 · Cold\s+1$/);
   for (editor of ["a", "ab", "/compact", "", "!pwd"]) {
     assert.equal(render.read(ctx, "cache-a"), checked);
     await tick();
@@ -55,11 +83,10 @@ test("footer rechecks saved context and cache revisions while ignoring unsent ed
   await tick();
   editor = "text after a confirmed miss";
   assert.equal(render.read(ctx, "cache-a").state, "cold");
+  assert.match(footer(), /Disk 0 · Cold\s+\[error\]26\[\/error\]$/);
   assert.equal(editorReads, 0);
   assert.equal(calls.length, 2);
 
-  assert.equal(render.read(ctx, "cache-b").state, "unchecked");
-  now += 2_000;
   assert.equal(render.read(ctx, "cache-b").state, "checking");
   await tick();
   idle = false;
@@ -68,10 +95,13 @@ test("footer rechecks saved context and cache revisions while ignoring unsent ed
   calls[2].resolve({ matchedTokens: 25, totalTokens: 26 });
   await tick();
   idle = true;
-  assert.equal(render.read(ctx, null).state, "unchecked");
+  assert.equal(render.read(ctx, null).state, "deferred");
+  render.reset();
+  observation.schema = "urn:qwen-r9700:cache-residency:v2";
+  assert.match(footer(), verifying, "an older backend still reports the saved disk count");
 });
 
-test("short backend idle gaps between other chats' requests do not restart the reuse probe", async (t) => {
+test("confirmed idle starts immediately and short gaps cannot repeatedly restart an interrupted probe", async (t) => {
   const originalBridge = process.env.QWEN_RADIANCE_BRIDGE_URL;
   process.env.QWEN_RADIANCE_BRIDGE_URL = "http://127.0.0.1:18080/qwen-radiance/control";
   setCacheReusePreviewProvider({});
@@ -80,36 +110,47 @@ test("short backend idle gaps between other chats' requests do not restart the r
     else process.env.QWEN_RADIANCE_BRIDGE_URL = originalBridge;
     setCacheReusePreviewProvider(undefined);
   });
-  let now = 0, checks = 0;
+  let now = 0;
+  const checks = [];
   const changes = [];
   const render = createCacheReuseStatus({ getThinkingLevel: () => "xhigh" }, (state) => changes.push(state.state), {
     now: () => now,
-    check: async () => { checks++; return { matchedTokens: 0, totalTokens: 26 }; },
+    check: (_pi, request, signal) => new Promise(resolve => checks.push({ request, signal, resolve })),
   });
   const state = { messages: [], tools: [], systemPrompt: "" };
   const ctx = { isIdle: () => true, sessionManager: { getLeafId: () => "branch" },
     getCacheReusePreviewState: () => state };
   assert.equal(render.read(ctx, "idle-before").state, "checking");
   await tick();
+  checks[0].resolve({ matchedTokens: 0, totalTokens: 26 });
+  await tick();
   assert.equal(render.read(ctx, "idle-before").state, "cold");
 
+  assert.equal(render.read(ctx, null).state, "deferred");
+  now += 100;
+  assert.equal(render.read(ctx, "first-confirmed-idle").state, "checking");
+  await tick();
+  assert.equal(checks.length, 2);
+
   for (const gap of ["between-one-and-two", "between-two-and-three"]) {
-    assert.equal(render.read(ctx, null).state, "unchecked");
+    assert.equal(render.read(ctx, null).state, "deferred");
     now += 100;
-    assert.equal(render.read(ctx, gap).state, "unchecked");
-    now += 1_999;
-    assert.equal(render.read(ctx, gap).state, "unchecked");
+    assert.equal(render.read(ctx, gap).state, "deferred");
     await tick();
   }
-  assert.equal(checks, 1);
-  assert.deepEqual(changes, ["checking", "cold", "unchecked"]);
+  assert.equal(checks.length, 2);
+  assert.ok(checks[1].signal.aborted);
+  assert.deepEqual(changes, ["checking", "cold", "unchecked", "checking", "unchecked"]);
 
-  assert.equal(render.read(ctx, "idle-after").state, "unchecked");
-  now += 2_000;
+  assert.equal(render.read(ctx, "idle-after").state, "deferred");
+  now += 150;
   assert.equal(render.read(ctx, "idle-after").state, "checking");
   await tick();
+  assert.equal(checks[2].request.waiting.restart_throttle, 150);
+  checks[2].resolve({ matchedTokens: 0, totalTokens: 26 });
+  await tick();
   assert.equal(render.read(ctx, "idle-after").state, "cold");
-  assert.equal(checks, 2);
+  assert.equal(checks.length, 3);
 });
 
 test("idle telemetry refreshes check a revision once and preserve backend counts", async () => {
@@ -159,7 +200,7 @@ test("cache changes invalidate the result immediately and discard superseded che
   assert.deepEqual(preview.read(), { state: "cold", matchedTokens: 0, totalTokens: 14, diskRestorePending: false });
 });
 
-test("unavailable and malformed results stay unchecked until inputs or connection change", async () => {
+test("unavailable and malformed results settle until inputs or connection change", async () => {
   const counts = [{ matchedTokens: 15, totalTokens: 14 }, { matchedTokens: 0, totalTokens: 0 }, undefined];
   const preview = new CacheReusePreview({
     check: async () => {
@@ -170,8 +211,8 @@ test("unavailable and malformed results stay unchecked until inputs or connectio
   for (const requestRevision of ["a", "b", "c", "d"]) {
     preview.update({ ...original, requestRevision });
     await tick();
-    assert.deepEqual(preview.read(), { state: "unchecked" });
-    assert.equal(preview.update({ ...original, requestRevision }).state, "unchecked");
+    assert.deepEqual(preview.read(), { state: "unavailable" });
+    assert.equal(preview.update({ ...original, requestRevision }).state, "unavailable");
   }
   counts.push({ matchedTokens: 14, totalTokens: 14 });
   preview.reset();
@@ -231,7 +272,7 @@ function projectionFixture(t) {
   const state = { messages: [assistant, tool], tools: [{ name: "search_file_contents" }], systemPrompt: "Synthetic system",
     hooks: {
       before_agent_start: ["/extensions/qwen-tool-output-condense.mjs", "/extensions/qwen-task-plan.ts"],
-      context: ["/extensions/qwen-task-plan.ts", "/extensions/qwen-radiance-compaction.ts", "/extensions/qwen-tool-names.ts"],
+      context: ["/extensions/qwen-radiance-compaction.ts", "/extensions/qwen-tool-names.ts"],
       before_provider_request: ["/extensions/qwen-radiance-compaction.ts", "/extensions/qwen-radiance-cache.mjs"],
     } };
   const captured = [];
@@ -278,6 +319,167 @@ test("projection declines unsupported or stale inputs", async (t) => {
   assert.equal(await prepareCacheReusePreviewRequest(pi, ctx, dependencies, undefined,
     { ...state, hooks: { ...state.hooks, context: ["/extensions/unknown.mjs"] } }), undefined);
   assert.equal(captured.length, 0);
+});
+
+test("shared projection preserves native thinking without Qwen3 snapshot metadata or budget changes", async (t) => {
+  const { pi, ctx, state, dependencies } = projectionFixture(t);
+  const native = { ...ctx, model: { ...ctx.model, id: "qwen4-35b-a3b-uncensored", provider: "qwen4-r9700",
+    baseUrl: "http://127.0.0.1:18084/v1" } };
+  const payload = await projectCacheReusePreviewRequest(pi, native, dependencies, undefined, state);
+  assert.deepEqual(payload.chat_template_kwargs, { preserve_reasoning: true, preserve_thinking: true });
+  assert.equal(payload.max_tokens, 50);
+  assert.equal(payload.kv_transfer_params, undefined);
+  assert.equal(payload.cache_salt, undefined);
+  assert.equal(await prepareCacheReusePreviewRequest(pi, native, dependencies, undefined, state), undefined);
+});
+
+test("cache-only revisions reuse the projected payload and record bounded numeric timings", async (t) => {
+  const { pi, ctx, state, captured, dependencies } = projectionFixture(t);
+  const originalBridge = process.env.QWEN_RADIANCE_BRIDGE_URL;
+  process.env.QWEN_RADIANCE_BRIDGE_URL = "http://127.0.0.1:8012/qwen-radiance/control";
+  setCacheReusePreviewProvider(dependencies);
+  t.after(() => {
+    if (originalBridge === undefined) delete process.env.QWEN_RADIANCE_BRIDGE_URL;
+    else process.env.QWEN_RADIANCE_BRIDGE_URL = originalBridge;
+    setCacheReusePreviewProvider(undefined);
+  });
+
+  let now = 0, leaf = "a", authChecks = 0;
+  Object.assign(ctx, {
+    isIdle: () => true, getCacheReusePreviewState: () => state,
+    modelRegistry: { getApiKeyAndHeaders: async () => { authChecks++; now += 1; return dependencies.auth; } },
+  });
+  ctx.sessionManager.getLeafId = () => leaf;
+  const records = [], bodies = [];
+  const render = createCacheReuseStatus(pi, () => {}, {
+    now: () => now,
+    recorder: { record: record => records.push(record) },
+    fetcher: async (_url, { body, headers }) => {
+      bodies.push(body);
+      const id = headers.get("X-Qwen-Cache-Preview-Id");
+      assert.match(id, /^[0-9a-f]{32}$/);
+      now += 8;
+      return Response.json({
+        status: "checked", matched_tokens: 33, total_tokens: 34, preview_id: id, coalesced: true,
+        timings_ms: { render_and_tokenize: 4.25, snapshot_inventory: 1.1, total: 5.35,
+          invalid_data: "/synthetic/session.jsonl", body: -7, preparation: 500_000 },
+      });
+    },
+  });
+  assert.equal(render.read(ctx, null).state, "deferred");
+  now += 37;
+  assert.equal(render.read(ctx, "disk-a").state, "checking");
+  await tick();
+  assert.equal(render.read(ctx, "disk-a").matchedTokens, 33);
+  assert.equal(render.read(ctx, "disk-b").state, "checking");
+  await tick();
+  assert.equal(render.read(ctx, "disk-b").matchedTokens, 33);
+  assert.equal(captured.length, 1);
+  assert.equal(authChecks, 2);
+  assert.equal(bodies[1], bodies[0]);
+  assert.equal(records[0].projection_reused, false);
+  assert.equal(records[1].projection_reused, true);
+  assert.equal(records[0].client_ms.idle_revision_wait, 37);
+  assert.equal(records[0].client_ms.roundtrip, 8);
+  assert.equal(records[0].client_ms.end_to_end, 46);
+  assert.deepEqual(records[0].attempts[0].backend_ms, {
+    render_and_tokenize: 4.3, snapshot_inventory: 1.1, total: 5.4,
+  });
+  assert.equal(records[0].attempts[0].backend_preview_id, records[0].preview_id);
+  const logged = JSON.stringify(records);
+  assert.doesNotMatch(logged, /synthetic|private reasoning|tool result|messages|Authorization/);
+
+  leaf = "b";
+  state.systemPrompt = "Different context";
+  assert.equal(render.read(ctx, "disk-b").state, "checking");
+  await tick();
+  assert.equal(captured.length, 2);
+  assert.notEqual(bodies[2], bodies[1]);
+  assert.equal(records[2].projection_reused, false);
+});
+
+test("busy cache previews retry the same revision with backoff and settle at the limit", async (t) => {
+  const { pi, ctx, state, captured, dependencies } = projectionFixture(t);
+  const previousBridge = process.env.QWEN_RADIANCE_BRIDGE_URL;
+  process.env.QWEN_RADIANCE_BRIDGE_URL = "http://127.0.0.1:8012/qwen-radiance/control";
+  setCacheReusePreviewProvider(dependencies);
+  t.after(() => {
+    if (previousBridge === undefined) delete process.env.QWEN_RADIANCE_BRIDGE_URL;
+    else process.env.QWEN_RADIANCE_BRIDGE_URL = previousBridge;
+    setCacheReusePreviewProvider(undefined);
+  });
+  let leaf = "a";
+  ctx.sessionManager.getLeafId = () => leaf;
+  Object.assign(ctx, {
+    isIdle: () => true, getCacheReusePreviewState: () => state,
+    modelRegistry: { getApiKeyAndHeaders: async () => dependencies.auth },
+  });
+
+  const records = [], delays = [], requests = [];
+  let reply, pauseRetry;
+  const checked = { status: "checked", matched_tokens: 33, total_tokens: 34 };
+  const busy = { status: "unchecked", reason: "preview_busy" };
+  reply = attempt => attempt <= 3 ? busy : checked;
+  const render = createCacheReuseStatus(pi, () => {}, {
+    recorder: { record: record => records.push(record) },
+    sleep: async (ms, _value, { signal }) => {
+      delays.push(ms);
+      if (pauseRetry) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+    fetcher: async (_url, { body, headers }) => {
+      const id = headers.get("X-Qwen-Cache-Preview-Id");
+      requests.push({ id, body });
+      return Response.json(reply(requests.filter(request => request.id === id).length));
+    },
+  });
+
+  assert.equal(render.read(ctx, "disk-a").state, "checking");
+  await tick();
+  assert.equal(render.read(ctx, "disk-a").matchedTokens, 33);
+  assert.equal(requests.length, 4, "the fourth attempt resolves the same revision");
+  assert.equal(new Set(requests.map(request => request.id)).size, 1);
+  assert.equal(new Set(requests.map(request => request.body)).size, 1);
+  assert.equal(captured.length, 1, "the projection is reused for each retry");
+  assert.equal(records.at(-1).outcome, "checked");
+
+  reply = () => busy;
+  delays.length = 0;
+  assert.equal(render.read(ctx, "disk-b").state, "checking");
+  await tick();
+  assert.equal(render.read(ctx, "disk-b").state, "unavailable");
+  assert.equal(records.at(-1).outcome, "busy");
+  assert.equal(records.at(-1).attempts.length, 6);
+  assert.equal(delays.length, 5);
+  for (const [index, cap] of [500, 1000, 2000, 3000, 3000].entries()) {
+    assert.ok(delays[index] >= cap * 0.8 && delays[index] <= cap, `retry delay ${index}: ${delays[index]}`);
+  }
+  await tick();
+  assert.equal(requests.length, 10, "refreshing the exhausted revision adds no requests");
+
+  leaf = "b";
+  reply = () => ({ status: "unchecked", reason: "scheduler_busy" });
+  assert.equal(render.read(ctx, "disk-b").state, "checking");
+  await tick();
+  assert.equal(render.read(ctx, "disk-b").state, "unavailable");
+  assert.equal(records.at(-1).attempts.length, 1, "wait for idle telemetry instead of retrying an active scheduler");
+  assert.equal(delays.length, 5);
+  assert.equal(render.read(ctx, null).state, "deferred");
+  reply = () => checked;
+  assert.equal(render.read(ctx, "disk-b").state, "checking");
+  await tick();
+  assert.equal(render.read(ctx, "disk-b").matchedTokens, 33);
+
+  pauseRetry = true;
+  reply = () => busy;
+  assert.equal(render.read(ctx, "disk-c").state, "checking");
+  await tick();
+  assert.equal(delays.length, 6);
+  const beforeCancel = requests.length;
+  assert.equal(render.read(ctx, null).state, "deferred");
+  await tick();
+  assert.equal(records.at(-1).outcome, "aborted");
+  assert.equal(requests.length, beforeCancel, "a lost idle sample cancels a pending retry");
+  render.reset();
 });
 
 const sdk = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");

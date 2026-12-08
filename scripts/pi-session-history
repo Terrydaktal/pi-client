@@ -35,6 +35,10 @@ OPTIONS
         Pi state root to scan. Repeatable. Defaults to ~/.local/state/qwen-r9700/
         pi-remote and ~/.pi.
 
+    --allow-empty-last
+        With resolve last, succeed without printing a path if the project has
+        no saved sessions.
+
     -h, --help
         Show this help text and exit.
 
@@ -171,7 +175,7 @@ def write_index(path: Path, value: dict) -> None:
             temporary.unlink()
 
 
-def prepare(cwd_value: str, roots: list[Path]) -> Path:
+def prepare(cwd_value: str, roots: list[Path], *, exact_session: Path | None = None) -> Path:
     cwd = Path(cwd_value).expanduser().resolve(strict=True)
     info = cwd.stat()
     if not cwd.is_dir() or info.st_uid != os.getuid():
@@ -182,6 +186,15 @@ def prepare(cwd_value: str, roots: list[Path]) -> Path:
     ensure_private_directory(history)
     index_path = history / INDEX
     index = load_index(index_path)
+    if exact_session is not None and exact_session.parent == history and index_path.exists():
+        # An authenticated restart already has its journal path. Legacy
+        # discovery still runs when resolving session names and on fresh launches.
+        try:
+            verify_session(exact_session, index)
+        except HistoryError:
+            pass
+        else:
+            return history
     changed = False
     unique_sources: dict[str, tuple[Path, os.stat_result]] = {}
     for source in standard_sources(roots, project_key(cwd)):
@@ -232,7 +245,7 @@ def prepare(cwd_value: str, roots: list[Path]) -> Path:
     return history
 
 
-def resolve_selector(history: Path, selector: str) -> Path:
+def resolve_selector(history: Path, selector: str, *, allow_empty_last: bool = False) -> Path | None:
     candidates: list[tuple[Path, os.stat_result]] = []
     for path in history.glob("*.jsonl"):
         if path.is_symlink():
@@ -242,6 +255,8 @@ def resolve_selector(history: Path, selector: str) -> Path:
             candidates.append((path, info))
     if selector == "last":
         if not candidates:
+            if allow_empty_last:
+                return None
             raise HistoryError(f"no project session exists in {history}", status=4)
         return max(candidates, key=lambda item: (item[1].st_mtime_ns, item[0].name))[0]
     selected = Path(selector).expanduser()
@@ -273,7 +288,7 @@ def resolve_selector(history: Path, selector: str) -> Path:
     return matches[0]
 
 
-def verify_session(path: Path) -> Path:
+def verify_session(path: Path, index: dict | None = None) -> Path:
     actual = path.absolute()
     try:
         info = actual.lstat()
@@ -288,7 +303,8 @@ def verify_session(path: Path) -> Path:
     identity_history = actual.parent
     if identity_history.name != "sessions" or identity_history.parent.name != ".pi":
         raise HistoryError(f"multiply-linked session is not in project history: {actual}")
-    index = load_index(identity_history / INDEX)
+    if index is None:
+        index = load_index(identity_history / INDEX)
     record = index["sessions"].get(actual.name)
     if (
         not isinstance(record, dict)
@@ -324,6 +340,10 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--source-root", action="append")
         if name in ("resolve", "verify"):
             command.add_argument("selector")
+        if name == "resolve":
+            command.add_argument("--allow-empty-last", action="store_true")
+        if name == "prepare":
+            command.add_argument("--exact-session", type=Path, help=argparse.SUPPRESS)
     return result
 
 
@@ -333,11 +353,19 @@ def main() -> int:
         print(HELP, end="")
         return 0 if arguments.help else 2
     try:
-        history = prepare(arguments.cwd, source_roots(arguments.source_root))
+        history = prepare(
+            arguments.cwd, source_roots(arguments.source_root),
+            exact_session=getattr(arguments, "exact_session", None),
+        )
         if arguments.command == "prepare":
             output = history
         else:
-            output = resolve_selector(history, arguments.selector)
+            output = resolve_selector(
+                history, arguments.selector,
+                allow_empty_last=getattr(arguments, "allow_empty_last", False),
+            )
+            if output is None:
+                return 0
             if arguments.command == "verify":
                 output = verify_session(output)
         print(output)

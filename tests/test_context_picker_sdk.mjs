@@ -7,9 +7,12 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { DELETED_BLOCK_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
+import { selectedContinuityEntries } from "../integrations/pi/qwen-radiance-compaction.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 const selectionType = "qwen-context-selection-v1";
+const restoredBlockType = "qwen-context-restored-block-v1";
 test("installed picker persists context exclusions through resume/compaction, supports undo and protects tool pairs", {
   skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
 }, async (t) => {
@@ -56,7 +59,8 @@ test("installed picker persists context exclusions through resume/compaction, su
     ]);
     assert.equal(String(url), "http://fixture.invalid/v1/chat/completions");
     requests.push(body);
-    return sse([{ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "FUTURE_THINKING", content: "New answer" }, finish_reason: null }] },
+    return sse([{ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "FUTURE_THINKING" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: `Synthetic answer ${requests.length}.` }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 } }]);
   };
   t.mock.method(globalThis, "fetch", fetcher);
@@ -97,7 +101,7 @@ test("installed picker persists context exclusions through resume/compaction, su
         const deadline = Date.now() + 2000;
         while (component.previewAbort && Date.now() < deadline) await new Promise(setImmediate);
         assert.ok(component.previewResult, component.notice);
-        assert.ok(component.render(120).join("\n").includes("Exact prompt:"));
+        assert.ok(component.render(120).join("\n").includes("Base prompt:"));
         component.handleInput("\r"); component.dispose(); return outcome;
       } } });
     assert.ok(matchesKey("\x1b[H", "home") && matchesKey("\x1b[F", "end"));
@@ -140,7 +144,7 @@ test("installed picker persists context exclusions through resume/compaction, su
     // Resume a real saved session after Escape interrupted a streamed call.
     // The provider retains interrupted prose, omits failures, and never replays
     // unexecuted tools; selection/purge validation must not invent results.
-    for (const stopReason of ["aborted", "error"]) {
+    for (const stopReason of ["aborted", "error", "toolUse"]) {
       await close();
       manager.appendMessage({ role: "assistant", api: model.api, provider: model.provider, model: model.id,
         timestamp: Date.now(), stopReason, usage,
@@ -163,8 +167,126 @@ test("installed picker persists context exclusions through resume/compaction, su
       const payload = JSON.stringify(requests.at(-1).messages);
       assert.doesNotMatch(payload, /error_partial_output|unfinished-|No result provided/);
       if (stopReason === "aborted") assert.match(payload, /aborted_partial_output/);
+      if (stopReason === "toolUse") assert.match(payload, /execution status is unknown/);
       assert.ok(manager.getEntries().some((e) => e.type === "message" && e.message.stopReason === stopReason));
     }
+    const latestAnswer = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
+    const answerIndex = latestAnswer.message.content.findLastIndex((block) => block.type === "text");
+    const answerText = latestAnswer.message.content[answerIndex].text;
+    const originalAnswerLine = (await readFile(path, "utf8")).split("\n")
+      .find((line) => line && JSON.parse(line).id === latestAnswer.id);
+    // A request can leave a user message as the final visible block, for example
+    // when generation is interrupted before the assistant emits any content.
+    const unsentUserText = "Delete this saved follow-up only.";
+    const userId = manager.appendMessage({ role: "user", timestamp: Date.now(),
+      content: [{ type: "text", text: unsentUserText }] });
+    const originalUserLine = (await readFile(path, "utf8")).split("\n")
+      .find((line) => line && JSON.parse(line).id === userId);
+    await close(); manager = SessionManager.open(path); session = await create(manager);
+    const beforeDelete = requests.length;
+    await session.prompt("/delete last");
+    assert.equal(requests.length, beforeDelete, "deleting a block makes no inference request");
+    const userDeletion = manager.getBranch().findLast((entry) => entry.customType === DELETED_BLOCK_ENTRY);
+    assert.deepEqual(userDeletion?.data, { version: 1, entryId: userId, blockIndex: 0 }, notices.join("\n"));
+    const beforeAnswerDelete = selectedContinuityEntries({ sessionManager: manager, model });
+    assert.equal(beforeAnswerDelete.some((entry) => entry.id === userId), false);
+    assert.ok(beforeAnswerDelete.find((entry) => entry.id === latestAnswer.id)
+      .message.content.some((block) => block.text === answerText));
+    await session.prompt("/delete last");
+    const deletion = manager.getBranch().findLast((entry) => entry.customType === DELETED_BLOCK_ENTRY);
+    assert.deepEqual(deletion?.data, { version: 1, entryId: latestAnswer.id, blockIndex: answerIndex }, notices.join("\n"));
+    assert.equal((await readFile(path, "utf8")).split("\n")
+      .find((line) => line && JSON.parse(line).id === userId), originalUserLine);
+    assert.equal((await readFile(path, "utf8")).split("\n")
+      .find((line) => line && JSON.parse(line).id === latestAnswer.id), originalAnswerLine);
+    await close(); manager = SessionManager.open(path); session = await create(manager);
+    const continuity = selectedContinuityEntries({ sessionManager: manager, model });
+    const retained = continuity.find((entry) => entry.id === latestAnswer.id);
+    assert.equal(retained.message.content.some((block) => block.type === "thinking"), true);
+    assert.equal(retained.message.content.some((block) => block.text === answerText), false);
+    await session.prompt("After deleting the last answer block.");
+    assert.equal(requests.length, beforeDelete + 1, notices.join("\n"));
+    const request = JSON.stringify(requests.at(-1).messages);
+    assert.equal(request.includes(answerText), false);
+    assert.equal(request.includes(unsentUserText), false);
+
+    // Count visible blocks, including several blocks in one assistant message.
+    // A tool's result follows its call and does not occupy a separate slot.
+    manager.appendMessage({ role: "user", timestamp: 100, content: "BATCH_KEEP_BOUNDARY" });
+    const batchAssistant = manager.appendMessage({ role: "assistant", api: model.api, provider: model.provider,
+      model: model.id, timestamp: 101, stopReason: "toolUse", usage, content: [
+        { type: "thinking", thinking: "BATCH_THINK", thinkingSignature: "reasoning_content" },
+        { type: "text", text: "BATCH_COMMENTARY" },
+        { type: "toolCall", id: "batch-call", name: "lookup", arguments: { value: "BATCH_TOOL_ARGS" } },
+      ] });
+    const batchResult = manager.appendMessage({ role: "toolResult", toolCallId: "batch-call", toolName: "lookup", timestamp: 102,
+      isError: false, content: [{ type: "text", text: "BATCH_TOOL_RESULT" }] });
+    const batchAnswer = manager.appendMessage({ role: "assistant", api: model.api, provider: model.provider,
+      model: model.id, timestamp: 103, stopReason: "stop", usage, content: [{ type: "text", text: "BATCH_FINAL_ANSWER" }] });
+    const batchUser = manager.appendMessage({ role: "user", timestamp: 104, content: "BATCH_LATEST_USER" });
+    const predeleted = manager.appendMessage({ role: "user", timestamp: 105, content: "BATCH_ALREADY_DELETED" });
+    const beforeBatch = await readFile(path, "utf8");
+    await close(); manager = SessionManager.open(path); session = await create(manager);
+    const deletionMarkers = () => manager.getBranch().filter((entry) => entry.customType === DELETED_BLOCK_ENTRY);
+    const priorRequests = requests.length;
+    await session.prompt("/delete last");
+    assert.equal(deletionMarkers().at(-1).data.entryId, predeleted);
+    const priorMarkers = deletionMarkers().length;
+    await session.prompt("/delete last 5");
+    assert.equal(requests.length, priorRequests, "deleting five blocks makes no inference request");
+    const targets = deletionMarkers().slice(priorMarkers).map(({ data }) => [data.entryId, data.blockIndex]);
+    assert.equal(targets.length, 5, notices.join("\n"));
+    assert.deepEqual(new Set(targets.map(([id, index]) => `${id}:${index}`)), new Set([
+      `${batchUser}:0`, `${batchAnswer}:0`, `${batchAssistant}:2`, `${batchAssistant}:1`, `${batchAssistant}:0`,
+    ]));
+    assert.ok((await readFile(path, "utf8")).startsWith(beforeBatch), "deletion appends to the existing transcript");
+    await close(); manager = SessionManager.open(path); session = await create(manager);
+    await session.prompt("Continue after the five deletions.");
+    assert.equal(requests.length, priorRequests + 1, notices.join("\n"));
+    const batchRequest = JSON.stringify(requests.at(-1).messages);
+    assert.match(batchRequest, /BATCH_KEEP_BOUNDARY/);
+    assert.doesNotMatch(batchRequest, /BATCH_(?:THINK|COMMENTARY|TOOL_ARGS|TOOL_RESULT|FINAL_ANSWER|LATEST_USER|ALREADY_DELETED)/);
+
+    const beforeRestore = await readFile(path, "utf8");
+    const restorationMarkers = () => manager.getBranch().filter((entry) => entry.customType === restoredBlockType);
+    const restore = (entryId, blockIndex) => ({ version: 1, entryId, blockIndex });
+    await session.prompt("/undelete last");
+    assert.equal(requests.length, priorRequests + 1, "restoring a block makes no inference request");
+    assert.deepEqual(restorationMarkers().map(({ data }) => data), [restore(batchAssistant, 0)], notices.join("\n"));
+    const partiallyRestored = selectedContinuityEntries({ sessionManager: manager, model });
+    assert.deepEqual(partiallyRestored.find((entry) => entry.id === batchAssistant)?.message.content.map((block) => block.type), ["thinking"]);
+    assert.equal(partiallyRestored.some((entry) => entry.id === batchResult), false);
+    await session.prompt("/undelete last 5");
+    assert.equal(requests.length, priorRequests + 1, "restoring five blocks makes no inference request");
+    assert.deepEqual(restorationMarkers().map(({ data }) => data), [restore(batchAssistant, 0), restore(batchAssistant, 1),
+      restore(batchAssistant, 2), restore(batchAnswer, 0), restore(batchUser, 0), restore(predeleted, 0)], notices.join("\n"));
+    assert.ok((await readFile(path, "utf8")).startsWith(beforeRestore), "restoration appends to the existing transcript");
+    await close(); manager = SessionManager.open(path); session = await create(manager);
+    await session.prompt("Continue after restoring the deleted blocks.");
+    assert.equal(requests.length, priorRequests + 2, notices.join("\n"));
+    const restoredMessages = requests.at(-1).messages;
+    const restoredRequest = JSON.stringify(restoredMessages);
+    for (const marker of ["KEEP_BOUNDARY", "THINK", "COMMENTARY", "TOOL_ARGS", "TOOL_RESULT", "FINAL_ANSWER", "LATEST_USER", "ALREADY_DELETED"]) {
+      assert.ok(restoredRequest.includes(`BATCH_${marker}`), marker);
+    }
+    assert.equal(restoredRequest.includes(answerText), false, "older deletions stay in effect");
+    assert.equal(restoredRequest.includes(unsentUserText), false);
+    const restoredTool = restoredMessages.flatMap((message) => message.tool_calls ?? []).find((call) => call.id === "batch-call");
+    assert.equal(restoredTool?.function.name, "lookup");
+    assert.ok(restoredMessages.some((message) => message.role === "tool" && message.tool_call_id === restoredTool.id));
+
+    const beforeAll = restorationMarkers().length;
+    await session.prompt("/undelete all");
+    assert.deepEqual(restorationMarkers().slice(beforeAll).map(({ data }) => data),
+      [restore(latestAnswer.id, answerIndex), restore(userId, 0)], notices.join("\n"));
+    await session.prompt("/undelete all");
+    assert.equal(restorationMarkers().length, beforeAll + 2);
+    assert.equal(requests.length, priorRequests + 2, "bulk restoration makes no inference request");
+    await close(); manager = SessionManager.open(path); session = await create(manager);
+    const afterAll = selectedContinuityEntries({ sessionManager: manager, model });
+    assert.ok(afterAll.find((entry) => entry.id === latestAnswer.id)?.message.content.some((block) => block.text === answerText));
+    assert.ok(afterAll.some((entry) => entry.id === userId));
+
     // A corrupt saved policy must not fall through the SDK's swallowed hook
     // exception and make an HTTP inference request.
     const count = requests.length;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,8 @@ import {
   installTaskPlan, isTrustedPlanTool, planRelevantPaths, planToolGate, renderTaskPlan, replayTaskPlan,
   taskPlanContext, taskPlanState, validateReadOnlyBash,
 } from "../integrations/pi/qwen-task-plan.mjs";
-import { CONTEXT_POLICY_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
+import { CONTEXT_POLICY_ENTRY, filterContext } from "../integrations/pi/qwen-context-policy.mjs";
+import { canonicalizeToolMessages } from "../integrations/pi/qwen-tool-names.mjs";
 
 const user = { type: "message", id: "user-1", parentId: null, message: { role: "user", content: "Synthetic task", timestamp: 1 } };
 const result = { type: "message", id: "tool-1", parentId: "user-1", message: { role: "toolResult", toolName: "read", toolCallId: "read-1", content: [{ type: "text", text: "Synthetic result" }], timestamp: 2 } };
@@ -46,6 +47,24 @@ test("revise preserves named IDs and never reuses deleted automatically assigned
   assert.equal(first.plan.steps.length, 3, "actions must not mutate their input");
 });
 
+test("implicit step provenance survives repeated user turns while explicit citations stay bounded", () => {
+  const entries = [...branch], state = create();
+  let current = state;
+  for (let index = 1; index <= 10; index++) {
+    entries.push({ type: "message", id: `update-${index}`, message: { role: "user", content: `Update ${index}` } });
+    current = applyTaskPlanAction(current, { action: "update", steps: [{ id: "s1", status: "blocked" }] }, entries);
+  }
+  assert.equal(current.plan.steps[0].sourceEntryIds.length, 11);
+  assert.match(renderTaskPlan(current, { stepId: "s1" }), /\+3 linked entries/);
+  assert.deepEqual(replayTaskPlan([entry(current)]), current);
+  for (const excluded of [user.id, "update-1", "update-10"]) {
+    assert.ok(filterTaskPlanForContext(current, new Set([excluded])).plan.steps.every((step) => step.id !== "s1"));
+  }
+  assert.throws(() => applyTaskPlanAction(current, { action: "update", steps: [
+    { id: "s1", sourceEntryIds: entries.slice(-9).map(({ id }) => id) },
+  ] }, entries), /at most 8/);
+});
+
 test("schema validation rejects unsupported actions, accidental replacement and unknown evidence", () => {
   const state = create();
   const bad = [
@@ -63,6 +82,9 @@ test("schema validation rejects unsupported actions, accidental replacement and 
   assert.throws(() => create({ steps: [{ title: "x".repeat(281) }] }), /280/);
   assert.throws(() => create({ steps: Array.from({ length: 31 }, () => ({ title: "Too many" })) }), /30/);
   assert.throws(() => create({ goalSourceEntryIds: [user.id, user.id] }), /Duplicate/);
+  assert.throws(() => applyTaskPlanAction(state, { action: "update",
+    steps: [{ id: "s1", evidence: [{ entryId: "other-branch", note: "synthetic evidence" }] }] }, branch),
+  /steps\[s1\]\.evidence\.entryId: entry ID "other-branch".*pi_session_search/);
 });
 
 test("selected-branch replay ignores siblings, retains compaction ancestors and persists clear/mode", () => {
@@ -140,17 +162,19 @@ test("render escapes chat-template controls, preserves UTF-16 pairs and prioriti
   }
 });
 
-test("literal bash allowlist canonicalizes commands and disables git/rg helper execution", () => {
+test("literal bash allowlist returns system argv and disables git/rg helpers", () => {
   for (const command of ["pwd", "ls -lah .", "cat -- 'file name'", "head -n 40 file", "tail --lines=12 file",
     "wc -lc file", "stat -c '%s %n' file", "tree -L 3 .", "rg -n -C 3 'literal pattern' .", "rg --files .", "fd --exclude .git .",
     "git -C /tmp ls-files --cached", "git ls-files --stage -z"]) {
     const checked = validateReadOnlyBash(command);
     assert.equal(checked.allowed, true, `${command}: ${checked.reason}`);
-    assert.match(checked.command, /^'\/usr\/bin\//);
+    assert.match(checked.argv[0], /^\/usr\/bin\//);
   }
+  assert.deepEqual(validateReadOnlyBash("cat -- 'file name'").argv, ["/usr/bin/cat", "--", "file name"]);
   assert.ok(validateReadOnlyBash("rg -n text .").argv.includes("--no-config"));
   const git = validateReadOnlyBash("git ls-files").argv;
-  for (const flag of ["-i", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "--no-pager", "--no-optional-locks", "core.fsmonitor=false"]) assert.ok(git.includes(flag));
+  assert.equal(git[0], "/usr/bin/git");
+  for (const flag of ["--no-pager", "--no-optional-locks", "core.fsmonitor=false"]) assert.ok(git.includes(flag));
 });
 
 test("bash gate rejects shell interpretation, arbitrary programs and mutating/helper options", () => {
@@ -195,6 +219,26 @@ test("commands persist mode without inference; clear keeps mode; model cannot sw
   assert.equal(h.events.get("user_bash")({ command: "touch x" }, h.ctx), undefined);
 });
 
+test("unchanged actions skip snapshots and the user can recover a malformed plan in read-only mode", async () => {
+  const h = harness([...branch, entry(create())]);
+  const command = h.commands.get("plan").handler;
+  const tool = h.tools.get("manage_task_plan");
+  const count = h.entries.length;
+  await command("off", h.ctx);
+  await tool.execute("no-op", { action: "update" }, undefined, undefined, h.ctx);
+  assert.equal(h.entries.length, count);
+
+  h.entries.push(entry({ version: 99, mode: "execute", plan: null }, "malformed"));
+  await command("execute", h.ctx);
+  assert.equal(h.entries.length, count + 1);
+  assert.match(h.notices.at(-1), /\/plan clear/);
+  await command("clear", h.ctx);
+  assert.deepEqual(taskPlanState(h.ctx), { ...initial(), mode: "plan" });
+  assert.equal(h.events.get("tool_call")({ toolName: "write_file", input: {} }, h.ctx).block, true);
+  await command("execute", h.ctx);
+  assert.deepEqual(taskPlanState(h.ctx), initial());
+});
+
 test("plan mode blocks mutations and unknown tools, and permits only known reads and metadata", () => {
   const state = { ...create(), mode: "plan" };
   for (const toolName of ["edit", "edit_file", "write", "write_file", "unknown", "web_write", "exec", "qwen_evaluate"]) {
@@ -205,13 +249,16 @@ test("plan mode blocks mutations and unknown tools, and permits only known reads
     assert.equal(planToolGate(state, { toolName, input: {} }), undefined, toolName);
   }
   const event = { toolName: "bash", input: { command: "rg -n word ." } };
-  assert.equal(planToolGate(state, event), undefined);
-  assert.match(event.input.command, /\/usr\/bin\/rg/);
+  assert.match(planToolGate(state, event).reason, /built-in bash uses shell settings/);
   assert.equal(planToolGate(state, { toolName: "bash", input: { command: "touch mutation" } }).block, true);
   const renamedShell = { toolName: "run_shell_command", input: { command: "cat fixture" } };
-  assert.equal(planToolGate(state, renamedShell), undefined);
-  assert.match(renamedShell.input.command, /'\/usr\/bin\/cat'/);
+  assert.equal(planToolGate(state, renamedShell)?.block, process.platform === "linux" ? undefined : true);
+  assert.equal(renamedShell.input.command, "cat fixture");
   assert.equal(planToolGate(state, { toolName: "run_shell_command", input: { command: "touch mutation" } }).block, true);
+  assert.equal(planToolGate(state, { toolName: "run_shell_command", input: { command: "pwd", mode: "background" } }).block, true);
+  assert.equal(planToolGate(state, { toolName: "run_shell_command", input: { job_action: "cancel", job_id: "owner-fixture" } })?.block,
+    process.platform === "linux" ? undefined : true);
+  assert.equal(planToolGate(state, { toolName: "run_shell_command", input: { job_action: "cancel" } }).block, true);
   assert.equal(planToolGate(create(), { toolName: "edit", input: {} }), undefined);
 });
 
@@ -223,7 +270,7 @@ test("invalid persisted plan blocks tool calls and user shell commands without t
   assert.match(shell.result.output, /blocked/);
 });
 
-test("plan tool provenance rejects custom replacements for read and bash", () => {
+test("plan tool provenance rejects custom replacements for read and bash", async (t) => {
   for (const name of ["read", "grep", "find", "ls", "bash"]) {
     assert.equal(isTrustedPlanTool(name, { sourceInfo: { source: "builtin", path: `<builtin:${name}>` } }), true);
     assert.equal(isTrustedPlanTool(name, { sourceInfo: { source: "sdk", path: `<sdk:${name}>` } }), false);
@@ -236,10 +283,25 @@ test("plan tool provenance rejects custom replacements for read and bash", () =>
     assert.equal(isTrustedPlanTool(name, { sourceInfo: { source: "builtin", path: `<builtin:${name}>` } }), false);
     assert.equal(isTrustedPlanTool(name, { sourceInfo: { path: join(import.meta.dirname, "../integrations/pi/qwen-task-plan.ts") } }), false);
   }
-  const searchToolsRoot = process.env.QWEN_PI_SEARCH_TOOLS_ROOT || "/home/example/projects/recovery-1";
+  const searchRoot = await mkdtemp(join(tmpdir(), "pi-plan-search-provenance-"));
+  const originalRoot = process.env.QWEN_PI_SEARCH_TOOLS_ROOT;
+  const originalExtension = process.env.QWEN_PI_SESSION_SEARCH_EXTENSION;
+  const sessionSearchPath = join(searchRoot, "session-search.mjs");
+  const legacyPath = join(searchRoot, "index.ts");
+  t.after(async () => {
+    if (originalRoot === undefined) delete process.env.QWEN_PI_SEARCH_TOOLS_ROOT;
+    else process.env.QWEN_PI_SEARCH_TOOLS_ROOT = originalRoot;
+    if (originalExtension === undefined) delete process.env.QWEN_PI_SESSION_SEARCH_EXTENSION;
+    else process.env.QWEN_PI_SESSION_SEARCH_EXTENSION = originalExtension;
+    await rm(searchRoot, { recursive: true, force: true });
+  });
+  await writeFile(sessionSearchPath, "export default {};\n");
+  await writeFile(legacyPath, "export default {};\n");
+  process.env.QWEN_PI_SESSION_SEARCH_EXTENSION = sessionSearchPath;
+  process.env.QWEN_PI_SEARCH_TOOLS_ROOT = searchRoot;
   for (const name of ["session_search", "pi_session_search"]) {
-    assert.equal(isTrustedPlanTool(name, { sourceInfo: { path: join(searchToolsRoot, "session-search/index.mjs") } }), true);
-    assert.equal(isTrustedPlanTool(name, { sourceInfo: { path: join(searchToolsRoot, "index.ts") } }), true);
+    assert.equal(isTrustedPlanTool(name, { sourceInfo: { path: sessionSearchPath } }), true);
+    assert.equal(isTrustedPlanTool(name, { sourceInfo: { path: legacyPath } }), true);
   }
   for (const name of ["qwen_rehydrate_tool_turn", "read_archived_tool_result", "rehydrate_tool_result"]) {
     assert.equal(isTrustedPlanTool(name, { sourceInfo: { path: join(import.meta.dirname, "../integrations/pi/qwen-tool-turn-rehydrate.mjs") } }), true);
@@ -258,15 +320,19 @@ test("before_agent_start appends bounded hidden state while ordinary context kee
   assert.equal(start.message.display, false);
   assert.ok(start.message.content.length <= 3000);
   const old = { role: "custom", ...start.message }, plain = { role: "user", content: "Continue" };
-  assert.equal(h.events.get("context")({ messages: [old, plain] }, h.ctx), undefined);
+  const messages = [old, plain];
+  assert.equal(filterContext(messages, h.ctx), messages);
+  const call = { role: "assistant", content: [{ type: "toolCall", id: "plan-1", name: "qwen_plan", arguments: { action: "create", goal: "Old plan" } }] };
   const toolResult = { role: "toolResult", toolName: "qwen_plan", toolCallId: "plan-1", content: [{ type: "text", text: "Old plan" }], details: start.message.details };
+  h.entries.push({ type: "message", id: "plan-call-1", message: call }, { type: "message", id: "plan-result-1", message: toolResult });
   h.entries.push({ type: "custom", customType: CONTEXT_POLICY_ENTRY, data: { version: 1, preserveFutureThinking: false,
     changes: [{ entryId: user.id, part: "message", excluded: true }] } });
-  const filtered = h.events.get("context")({ messages: [old, plain, toolResult] }, h.ctx).messages;
-  assert.equal(filtered.length, 2);
+  const filtered = filterContext([old, plain, call, toolResult], h.ctx);
+  assert.equal(filtered.length, 3);
   assert.equal(filtered[0], plain);
-  assert.equal(filtered[1].toolCallId, "plan-1", "retain matching tool result to avoid orphaning tool calls");
-  assert.match(filtered[1].content[0].text, /withheld/);
+  assert.deepEqual(filtered[1].content[0].arguments, {});
+  assert.equal(filtered[2].toolCallId, "plan-1", "retain matching tool result to avoid orphaning tool calls");
+  assert.match(filtered[2].content[0].text, /withheld/);
   assert.doesNotMatch(h.events.get("before_agent_start")({}, h.ctx).message.content, /Implement synthetic feature|Preserve fixture/);
 });
 
@@ -299,17 +365,103 @@ test("both plan-result names suppress duplicate context and honor exclusions wit
     // Simulate a saved historical result; retired names have no executable registration.
     const recorded = { type: "message", id: `plan-output-${toolName}`, message: { role: "toolResult", toolName,
       toolCallId: "plan-show", ...response } };
-    h.entries.push(recorded);
+    const call = { type: "message", id: `plan-call-${toolName}`, message: { role: "assistant", content: [
+      { type: "toolCall", id: "plan-show", name: toolName, arguments: { action: "show" } },
+    ] } };
+    h.entries.push(call, recorded);
     assert.equal(h.events.get("before_agent_start")({}, h.ctx), undefined, `${toolName} records count as current plan state`);
     h.entries.push({ type: "custom", customType: CONTEXT_POLICY_ENTRY, data: { version: 1, preserveFutureThinking: false,
       changes: [{ entryId: user.id, part: "message", excluded: true }] } });
     const snapshot = structuredClone(recorded);
-    const filtered = h.events.get("context")({ messages: [recorded.message] }, h.ctx).messages[0];
+    const [projectedCall, filtered] = filterContext([call.message, recorded.message], h.ctx);
+    assert.deepEqual(projectedCall.content[0].arguments, {});
     assert.equal(filtered.toolName, toolName);
     assert.equal(filtered.toolCallId, recorded.message.toolCallId);
     assert.match(filtered.content[0].text, /manage_task_plan show/);
     assert.deepEqual(recorded, snapshot, "saved historical tool-result names and content remain untouched");
   }
+});
+
+test("plan redaction follows the selected saved pair even when a later call reuses its ID", () => {
+  const later = { ...user, id: "user-2", message: { role: "user", content: "Later task", timestamp: 4 } };
+  const pair = (suffix, source, goal) => [
+    { type: "message", id: `assistant-${suffix}`, message: { role: "assistant", content: [
+      { type: "toolCall", id: "reused-plan", name: "qwen_plan", arguments: { action: "create", goal } },
+    ] } },
+    { type: "message", id: `result-${suffix}`, message: { role: "toolResult", toolCallId: "reused-plan", toolName: "qwen_plan",
+      content: [{ type: "text", text: goal }], details: { sourceEntryIds: [source] } } },
+  ];
+  const entries = [user, ...pair("old", user.id, "excluded-goal"), later, ...pair("later", later.id, "retained-goal")];
+  const h = harness([...entries, { type: "custom", customType: CONTEXT_POLICY_ENTRY, data: { version: 1, preserveFutureThinking: false,
+    changes: [{ entryId: user.id, part: "message", excluded: true }] } }]);
+  const messages = canonicalizeToolMessages(structuredClone(entries.map((entry) => entry.message)));
+  const filtered = filterContext(messages, h.ctx);
+  assert.deepEqual(filtered[0].content[0].arguments, {});
+  assert.match(filtered[1].content[0].text, /withheld/);
+  assert.deepEqual(filtered.slice(2), messages.slice(3));
+  assert.equal(entries[1].message.content[0].arguments.goal, "excluded-goal");
+});
+
+test("show can recover steps omitted from a bounded excerpt without changing saved state", async () => {
+  const state = create({ steps: Array.from({ length: 30 }, (_, index) => ({ id: `custom-${index + 1}`,
+    title: `Step ${index + 1} ${"x".repeat(250)}`, evidence: [{ entryId: result.id, note: "Evidence " + "e".repeat(250) }] })) });
+  const h = harness([...branch, entry(state)]), tool = h.tools.get("manage_task_plan");
+  const show = async (options) => (await tool.execute("show", { action: "show", ...options }, undefined, undefined, h.ctx)).content[0].text;
+  const full = await show({ maxChars: 1000 });
+  assert.doesNotMatch(full, /custom-30/);
+  assert.match(full, /stepIndex \(1–30\)/);
+  const selected = await show({ stepIndex: 30 });
+  assert.match(selected, /Step 30 of 30\ncustom-30/);
+  assert.match(selected, /Evidence \(model cited\)/);
+  assert.equal(await show({ stepId: "custom-30" }), selected);
+  assert.equal(h.entries.length, branch.length + 1);
+  assert.equal(h.events.get("before_agent_start")({}, h.ctx).message.customType, TASK_PLAN_CONTEXT);
+  await assert.rejects(() => show({ stepId: "custom-30", stepIndex: 30 }), /without stepId/);
+});
+
+test("overview indices match step selectors and detail pages fit the configured byte budget", async (t) => {
+  const budgetName = "QWEN_PI_TOOL_RESULT_MAX_BYTES";
+  const previous = process.env[budgetName];
+  process.env[budgetName] = "1024";
+  t.after(() => { if (previous === undefined) delete process.env[budgetName]; else process.env[budgetName] = previous; });
+  const relevantFiles = Array.from({ length: 12 }, (_, index) => `fixture-${index}-${"界".repeat(350)}.txt`);
+  const state = create({ steps: [{ title: "First in saved order" }, { title: "Currently active", status: "in_progress", relevantFiles,
+    evidence: [{ entryId: result.id, note: "Evidence beside a large file list" }] }] });
+  const h = harness([...branch, entry(state)]), tool = h.tools.get("manage_task_plan");
+  const show = async (options) => {
+    const { content: [{ text }] } = await tool.execute("show", { action: "show", maxChars: 12000, ...options }, undefined, undefined, h.ctx);
+    assert.ok(Buffer.byteLength(text) <= 1024);
+    assert.ok(text.isWellFormed());
+    return text;
+  };
+  const overview = await show({});
+  assert.ok(overview.indexOf("2. s2") < overview.indexOf("1. s1"));
+  assert.match(overview, /Constraint:/);
+  assert.match(await show({ stepIndex: 1 }), /Step 1 of 2\ns1 /);
+  assert.match(await show({ stepId: "s2", section: "evidence" }), /Evidence beside a large file list/);
+
+  let allFiles = "", offset = 0;
+  for (let page = 0; page < 30; page++) {
+    const text = await show({ stepId: "s2", section: "files", offset });
+    const body = text.split("\n").slice(2).join("\n");
+    const footer = /\n\[More entries\..*offset (\d+) and the same selectors\.\]$/u.exec(body);
+    allFiles += footer ? body.slice(0, footer.index) : body;
+    if (!footer) break;
+    const next = Number(footer[1]);
+    assert.ok(next > offset);
+    offset = next;
+  }
+  assert.equal(allFiles, relevantFiles.join("\n"));
+  assert.equal(h.entries.length, branch.length + 1);
+});
+
+test("a rewritten plan result does not suppress the current hidden plan", async () => {
+  const h = harness([...branch, entry(create())]);
+  const tool = h.tools.get("manage_task_plan");
+  const result = await tool.execute("show", { action: "show" }, undefined, undefined, h.ctx);
+  h.entries.push({ type: "message", id: "rewritten", message: { role: "toolResult", toolName: "manage_task_plan", ...result,
+    content: [{ type: "text", text: "Condensed plan output" }] } });
+  assert.match(h.events.get("before_agent_start")({}, h.ctx).message.content, /Implement synthetic feature/);
 });
 
 const sdkRoot = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");

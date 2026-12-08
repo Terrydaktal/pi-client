@@ -1,2924 +1,285 @@
 #!/usr/bin/env python3
-"""Apply and authenticate Pi's compaction, editor, spinner and context-safety patches."""
+"""Apply and authenticate Pi session, chat rendering, and Radiance patches."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import stat
+import sys
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
+
+# Adjacent authenticators and tests use runpy, which leaves the caller's import
+# path in place. Load these same-directory helpers from either entry point.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import pi_control_path_patch as control_paths
+    import pi_model_switch_patch as model_switch
+    import pi_precontinuation_presentation_patch as presentation
+    import pi_precontinuation_session_patch as session
+    import pi_radiance_precontinuation_patch as radiance
+    import pi_transcript_history_patch as transcript_history
+    import pi_session_journal_patch as journal
+    import pi_terminal_output_patch as terminal_output
+    from pi_precontinuation_patch_types import FilePatch, sha256
+    from pi_radiance_precontinuation_patch import remove_retired_prefill_backfill
+    from pi_shell_result_patch import AGENT_LOOP_SHELL_ERROR
+finally:
+    sys.path.pop(0)
 
 
 class PatchError(RuntimeError):
     """The runtime is absent, unsafe, or does not match the pinned patch ABI."""
 
 
-@dataclass(frozen=True)
-class FilePatch:
-    relative_path: str
-    preimage_sha256: str
-    old: bytes
-    new: bytes
-    legacy: tuple[bytes, ...] = ()
-    alternate_preimage_sha256: tuple[str, ...] = ()
-
-
-CACHE_REUSE_PREVIEW_STATE = b"""            getContextUsage: () => this.getContextUsage(),
-            getCacheReusePreviewState: (validate) => {
-                if (!this.isIdle || this.isCompacting || this.isBashRunning ||
-                    this._pendingBashMessages.length || this._pendingNextTurnMessages.length ||
-                    this.pendingMessageCount || this._retryAttempt) return undefined;
-                if (validate) {
-                    const settings = this.settingsManager.getCompactionSettings();
-                    const assistant = this._findLastAssistantMessage();
-                    const compaction = settings.enabled && assistant
-                        ? getLatestCompactionEntry(this.sessionManager.getBranch()) : undefined;
-                    if (settings.enabled && assistant &&
-                        (!compaction || assistant.timestamp > new Date(compaction.timestamp).getTime())) {
-                        const used = assistant.usage ? calculateContextTokens(assistant.usage) : 0;
-                        if (!used || ["error", "length"].includes(assistant.stopReason) ||
-                            shouldCompact(used, this.model?.contextWindow ?? 0, settings) ||
-                            isContextOverflow(assistant, this.model?.contextWindow ?? 0)) return undefined;
-                    }
-                }
-                return {
-                    messages: this.agent.state.messages,
-                    tools: this.agent.state.tools,
-                    systemPrompt: this._baseSystemPrompt,
-                    blockImages: this.settingsManager.getBlockImages(),
-                    convertToLlm: this.agent.convertToLlm,
-                };
-            },
-"""
-
-
-PATCHES = (
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
-        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
-        old=b"""        this.getContextUsageFn = contextActions.getContextUsage;
-""",
-        new=b"""        this.getContextUsageFn = contextActions.getContextUsage;
-        this.getCacheReusePreviewStateFn = contextActions.getCacheReusePreviewState;
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
-        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
-        old=b"""            getContextUsage: () => {
-                runner.assertActive();
-                return runner.getContextUsageFn();
-            },
-""",
-        new=b"""            getContextUsage: () => {
-                runner.assertActive();
-                return runner.getContextUsageFn();
-            },
-            getCacheReusePreviewState: (allowedHooks, validate) => {
-                runner.assertActive();
-                const hooks = {};
-                for (const event of ["input", "before_agent_start", "context", "before_provider_request"]) {
-                    hooks[event] = runner.extensions.flatMap(extension =>
-                        extension.handlers.get(event)?.length ? [extension.path] : []);
-                    const allowed = allowedHooks?.[event] ?? [];
-                    if (hooks[event].some(path => !allowed.includes(path))) return undefined;
-                }
-                const state = runner.getCacheReusePreviewStateFn?.(validate);
-                return state && { ...state, hooks };
-            },
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""            getContextUsage: () => this.getContextUsage(),
-""",
-        new=CACHE_REUSE_PREVIEW_STATE.replace(
-            b"""                if (validate) {
-                    const settings = this.settingsManager.getCompactionSettings();
-                    const assistant = this._findLastAssistantMessage();
-                    const compaction = settings.enabled && assistant
-                        ? getLatestCompactionEntry(this.sessionManager.getBranch()) : undefined;
-                    if (settings.enabled && assistant &&
-                        (!compaction || assistant.timestamp > new Date(compaction.timestamp).getTime())) {
-                        const used = assistant.usage ? calculateContextTokens(assistant.usage) : 0;
-                        if (!used || ["error", "length"].includes(assistant.stopReason) ||
-                            shouldCompact(used, this.model?.contextWindow ?? 0, settings) ||
-                            isContextOverflow(assistant, this.model?.contextWindow ?? 0)) return undefined;
-                    }
-                }
-""",
-            b"""                if (validate && this._getAutoCompactionReason(this._findLastAssistantMessage())) return undefined;
-""",
-        ),
-        legacy=(CACHE_REUSE_PREVIEW_STATE,),
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    async _checkCompaction(assistantMessage, skipAbortedCheck = true) {
-        const settings = this.settingsManager.getCompactionSettings();
-        if (!settings.enabled)
-            return false;
-        // Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
-        if (skipAbortedCheck && assistantMessage.stopReason === "aborted")
-            return false;
-        const contextWindow = this.model?.contextWindow ?? 0;
-        // Skip overflow check if the message came from a different model.
-        // This handles the case where user switched from a smaller-context model (e.g. opus)
-        // to a larger-context model (e.g. codex) - the overflow error from the old model
-        // shouldn't trigger compaction for the new model.
-        const sameModel = this.model && assistantMessage.provider === this.model.provider && assistantMessage.model === this.model.id;
-        // Skip compaction checks if this assistant message is older than the latest
-        // compaction boundary. This prevents a stale pre-compaction usage/error
-        // from retriggering compaction on the first prompt after compaction.
-        const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
-        const assistantIsFromBeforeCompaction = compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
-        if (assistantIsFromBeforeCompaction) {
-            return false;
-        }
-        // Case 1: Recoverable failure. Explicit/silent context overflow still uses context metadata.
-        // A length stop is recoverable when output ended below the model's original desired limit,
-        // independent of the configured context size or any context-clamped provider request limit.
-        // A successful response over the configured window should compact but must not retry: the
-        // assistant answer already completed and agent.continue() cannot continue from an assistant.
-        const recoverableLength = sameModel && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
-        if (sameModel && (isContextOverflow(assistantMessage, contextWindow) || recoverableLength)) {
-            const willRetry = assistantMessage.stopReason !== "stop";
-            if (!willRetry) {
-                return await this._runAutoCompaction("overflow", false);
-            }
-            if (this._overflowRecoveryAttempted) {
-                this._emit({
-                    type: "compaction_end",
-                    reason: "overflow",
-                    result: undefined,
-                    aborted: false,
-                    willRetry: false,
-                    errorMessage: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
-                });
-                return false;
-            }
-            this._overflowRecoveryAttempted = true;
-            // Remove the failed or truncated message from agent state. It remains in session history,
-            // but must not be included in the compact-and-retry context.
-            const messages = this.agent.state.messages;
-            if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
-                this.agent.state.messages = messages.slice(0, -1);
-            }
-            return await this._runAutoCompaction("overflow", willRetry);
-        }
-        // Case 2: Threshold - context is getting large
-        // For error messages or all-zero usage messages, estimate from the last valid response.
-        // This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
-        // responses can still compact and do not reset context accounting.
-        let contextTokens;
-        const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-        if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-            const messages = this.agent.state.messages;
-            const estimate = estimateContextTokens(messages);
-            if (estimate.lastUsageIndex === null)
-                return false; // No usage data at all
-            // Verify the usage source is post-compaction. Kept pre-compaction messages
-            // have stale usage reflecting the old (larger) context and would falsely
-            // trigger compaction right after one just finished.
-            const usageMsg = messages[estimate.lastUsageIndex];
-            if (compactionEntry &&
-                usageMsg.role === "assistant" &&
-                usageMsg.timestamp <= new Date(compactionEntry.timestamp).getTime()) {
-                return false;
-            }
-            contextTokens = estimate.tokens;
-        }
-        else {
-            contextTokens = directContextTokens;
-        }
-        if (shouldCompact(contextTokens, contextWindow, settings)) {
-            return await this._runAutoCompaction("threshold", false);
-        }
-        return false;
-    }
-""",
-        new=b"""    _getAutoCompactionReason(assistantMessage) {
-        const settings = this.settingsManager.getCompactionSettings();
-        if (!settings.enabled || !assistantMessage)
-            return undefined;
-        const contextWindow = this.model?.contextWindow ?? 0;
-        // Skip overflow check if the message came from a different model.
-        // This handles the case where user switched from a smaller-context model (e.g. opus)
-        // to a larger-context model (e.g. codex) - the overflow error from the old model
-        // shouldn't trigger compaction for the new model.
-        const sameModel = this.model && assistantMessage.provider === this.model.provider && assistantMessage.model === this.model.id;
-        // Skip compaction checks if this assistant message is older than the latest
-        // compaction boundary. This prevents a stale pre-compaction usage/error
-        // from retriggering compaction on the first prompt after compaction.
-        const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
-        const assistantIsFromBeforeCompaction = compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
-        if (assistantIsFromBeforeCompaction) {
-            return undefined;
-        }
-        // Case 1: Recoverable failure. Explicit/silent context overflow still uses context metadata.
-        // A length stop is recoverable when output ended below the model's original desired limit,
-        // independent of the configured context size or any context-clamped provider request limit.
-        // A successful response over the configured window should compact but must not retry: the
-        // assistant answer already completed and agent.continue() cannot continue from an assistant.
-        const recoverableLength = sameModel && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
-        if (sameModel && (isContextOverflow(assistantMessage, contextWindow) || recoverableLength)) {
-            return "overflow";
-        }
-        // Case 2: Threshold - context is getting large
-        // For error messages or all-zero usage messages, estimate from the last valid response.
-        // This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
-        // responses can still compact and do not reset context accounting.
-        let contextTokens;
-        const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-        if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-            const messages = this.agent.state.messages;
-            const estimate = estimateContextTokens(messages);
-            if (estimate.lastUsageIndex === null)
-                return undefined; // No usage data at all
-            // Verify the usage source is post-compaction. Kept pre-compaction messages
-            // have stale usage reflecting the old (larger) context and would falsely
-            // trigger compaction right after one just finished.
-            const usageMsg = messages[estimate.lastUsageIndex];
-            if (compactionEntry &&
-                usageMsg.role === "assistant" &&
-                usageMsg.timestamp <= new Date(compactionEntry.timestamp).getTime()) {
-                return undefined;
-            }
-            contextTokens = estimate.tokens;
-        }
-        else {
-            contextTokens = directContextTokens;
-        }
-        return shouldCompact(contextTokens, contextWindow, settings) ? "threshold" : undefined;
-    }
-    async _checkCompaction(assistantMessage, skipAbortedCheck = true) {
-        if (skipAbortedCheck && assistantMessage.stopReason === "aborted")
-            return false;
-        const reason = this._getAutoCompactionReason(assistantMessage);
-        if (reason === "overflow") {
-            const willRetry = assistantMessage.stopReason !== "stop";
-            if (!willRetry) {
-                return await this._runAutoCompaction("overflow", false);
-            }
-            if (this._overflowRecoveryAttempted) {
-                this._emit({
-                    type: "compaction_end",
-                    reason: "overflow",
-                    result: undefined,
-                    aborted: false,
-                    willRetry: false,
-                    errorMessage: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
-                });
-                return false;
-            }
-            this._overflowRecoveryAttempted = true;
-            // Remove the failed or truncated message from agent state. It remains in session history,
-            // but must not be included in the compact-and-retry context.
-            const messages = this.agent.state.messages;
-            if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
-                this.agent.state.messages = messages.slice(0, -1);
-            }
-            return await this._runAutoCompaction("overflow", willRetry);
-        }
-        return reason === "threshold" ? await this._runAutoCompaction(reason, false) : false;
-    }
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
-        preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",
-        # The host has the earlier project-local session-directory patch. The
-        # Opsec guest keeps Pi's default encoded-cwd directory; authenticate both
-        # complete public SDK baselines without changing either directory policy.
-        alternate_preimage_sha256=("af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",),
-        old=b"""        return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
-""",
-        new=b"""        // Old Radiance entries saved a stale pre-filter usage estimate. Project
-        // their recorded selected-history tokenizer count without rewriting JSONL.
-        const historicalTokens = entry.details?.contract === "radiance-prefix-compaction-v1"
-            ? entry.details.historicalTokens
-            : undefined;
-        const tokensBefore = Number.isSafeInteger(historicalTokens) && historicalTokens >= 0
-            ? historicalTokens
-            : entry.tokensBefore;
-        return [createCompactionSummaryMessage(entry.summary, tokensBefore, entry.timestamp)];
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/status-indicator.js",
-        preimage_sha256="17ab1d377df099d69f4a4404b8a36dc1f060d0f73dd21a9f258c8ab465e1a21b",
-        old=b"""        const retryMessage = (seconds) => `Retrying (${attempt}/${maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`;
-""",
-        new=b"""        const retryMessage = (seconds) =>
-            `Retrying (${attempt}/${maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`;
-""",
-        legacy=(b"""        const retryMessage = (seconds) => [
-            `Retrying (${attempt}/${maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`,
-            `   \\u203a Retry backoff: ${seconds}s remaining`,
-            "   \\u00b7 Send next request: waiting",
-            "   \\u00b7 Scheduler admission: if needed",
-            "   \\u00b7 Check reusable context: waiting",
-            "   \\u00b7 Find and load cached context: if needed",
-            "   \\u00b7 Prompt prefill: if needed",
-            "   \\u00b7 Await first model output: waiting",
-        ].join("\\n");
-""",),
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
-        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
-        old=b"""                        event: "before_provider_request",
-                        error: message,
-                        stack,
-                    });
-                }
-            }
-        }
-        return currentPayload;
-    }
-    async emitBeforeProviderHeaders(headers) {
-""",
-        new=b"""                        event: "before_provider_request",
-                        error: message,
-                        stack,
-                    });
-                    // Exclusion filters must fail closed. Continuing here would
-                    // silently send context the user explicitly excluded.
-                    if (err?.code === "QWEN_CONTEXT_FILTER_FAILURE") throw err;
-                }
-            }
-        }
-        return currentPayload;
-    }
-    async emitBeforeProviderHeaders(headers) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
-        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
-        old=b"""            get mode() {
-                runner.assertActive();
-                return runner.mode;
-            },
-            get hasUI() {
-""",
-        new=b"""            get mode() {
-                runner.assertActive();
-                return runner.mode;
-            },
-            contextFilterErrorsPropagate: true,
-            get hasUI() {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    _installAgentNextTurnRefresh() {
-        const previousPrepareNextTurnWithContext = this.agent.prepareNextTurnWithContext ??
-            (this.agent.prepareNextTurn
-                ? async (_turn, signal) => await this.agent.prepareNextTurn?.(signal)
-                : undefined);
-        this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-            const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
-            const previousContext = previousSnapshot?.context ?? turn.context;
-            return {
-                ...previousSnapshot,
-                context: {
-                    ...previousContext,
-                    systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
-                    tools: this.agent.state.tools.slice(),
-                },
-                model: this.agent.state.model,
-                thinkingLevel: this.agent.state.thinkingLevel,
-            };
-        };
-    }
-""",
-        new=b"""    _installAgentNextTurnRefresh() {
-        const previousPrepareNextTurnWithContext = this.agent.prepareNextTurnWithContext ??
-            (this.agent.prepareNextTurn
-                ? async (_turn, signal) => await this.agent.prepareNextTurn?.(signal)
-                : undefined);
-        this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-            const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
-            let previousContext = previousSnapshot?.context ?? turn.context;
-            // agent-core owns the multi-tool loop, so agent_end is too late to
-            // prevent a continuation from crossing the context limit. Account
-            // for the newly appended tool result at the final safe boundary
-            // before the next provider request.
-            if (turn.message.stopReason === "toolUse" && turn.toolResults.length > 0) {
-                const settings = this.settingsManager.getCompactionSettings();
-                const contextWindow = this.model?.contextWindow ?? 0;
-                const measuredTokens = turn.message.usage
-                    ? calculateContextTokens(turn.message.usage)
-                    : 0;
-                const projectedTokens = measuredTokens > 0
-                    ? measuredTokens + estimateMessagesTokens(turn.toolResults)
-                    : estimateMessagesTokens(turn.context.messages);
-                if (settings.enabled && shouldCompact(projectedTokens, contextWindow, settings)) {
-                    const beforeCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
-                    await this._runAutoCompaction("threshold", false);
-                    const afterCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
-                    if (!afterCompactionId || afterCompactionId === beforeCompactionId) {
-                        throw new Error("Automatic compaction was required before a tool continuation but did not commit");
-                    }
-                    const sessionContext = this.sessionManager.buildSessionContext();
-                    this.agent.state.messages = sessionContext.messages;
-                    previousContext = {
-                        ...previousContext,
-                        messages: sessionContext.messages,
-                    };
-                }
-            }
-            return {
-                ...previousSnapshot,
-                context: {
-                    ...previousContext,
-                    systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
-                    tools: this.agent.state.tools.slice(),
-                },
-                model: this.agent.state.model,
-                thinkingLevel: this.agent.state.thinkingLevel,
-            };
-        };
-    }
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""        // After compaction, the last assistant usage reflects pre-compaction context size.
-        // We can only trust usage from an assistant that responded after the latest compaction.
-        // If no such assistant exists, context token count is unknown until the next LLM response.
-""",
-        new=b"""        // The active stream belongs to this agent and is cleared at run/session boundaries.
-        // Its fresh provider usage is usable before message_end persists the answer.
-        // Require measured prompt usage; zero/output-only partials must not revive
-        // a stale pre-compaction count or replace an unknown count with an estimate.
-        const streaming = this.agent.state.streamingMessage;
-        const usage = streaming?.usage;
-        if (this.agent.state.isStreaming && streaming?.role === "assistant" &&
-            streaming.provider === model.provider && streaming.model === model.id &&
-            streaming.stopReason !== "aborted" && streaming.stopReason !== "error" &&
-            [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite].every(
-                (value) => Number.isSafeInteger(value) && value >= 0,
-            )) {
-            const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-            const tokens = promptTokens + usage.output;
-            if (promptTokens > 0 && Number.isSafeInteger(tokens) &&
-                (usage.totalTokens === undefined || usage.totalTokens === 0 || usage.totalTokens === tokens)) {
-                return { tokens, contextWindow, percent: (tokens / contextWindow) * 100 };
-            }
-        }
-        // Persisted usage must still come from after the latest compaction.
-        // Until fresh prompt usage arrives, keep the context count unknown.
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""            setWorkingMessage: (message) => {
-                this.workingMessage = message;
-                if (this.activeStatusIndicator?.kind === "working") {
-                    this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
-                }
-            },
-""",
-        new=b"""            setWorkingMessage: (message) => {
-                this.workingMessage = message;
-                if (this.activeStatusIndicator?.kind === "working") {
-                    this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
-                }
-                else if (this.activeStatusIndicator?.kind === "compaction" && message !== undefined) {
-                    // Extension compaction progress belongs to the existing
-                    // spinner. compaction_end owns disposal and Escape cleanup;
-                    // clearing the override must not stop an ongoing compaction.
-                    this.activeStatusIndicator.setMessage(message);
-                }
-                else if (this.activeStatusIndicator === undefined && message !== undefined &&
-                    this.workingVisible && this.session.isStreaming) {
-                    // A compaction can end between provider requests in one tool
-                    // loop. That continuation has no new agent_start event, so
-                    // restore the ordinary working indicator when progress resumes.
-                    this.showStatusIndicator(new WorkingStatusIndicator(this.ui, message, this.workingIndicatorOptions));
-                }
-            },
-""",
-        legacy=(b"""            setWorkingMessage: (message) => {
-                this.workingMessage = message;
-                if (this.activeStatusIndicator?.kind === "working") {
-                    this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
-                }
-                else if (this.activeStatusIndicator?.kind === "compaction" && message !== undefined) {
-                    // Extension compaction progress belongs to the existing
-                    // spinner. compaction_end owns disposal and Escape cleanup;
-                    // clearing the override must not stop an ongoing compaction.
-                    this.activeStatusIndicator.setMessage(message);
-                }
-            },
-""",),
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""                else if (event.result) {
-                    this.chatContainer.clear();
-                    this.rebuildChatFromMessages();
-                    this.addMessageToChat(createCompactionSummaryMessage(event.result.summary, event.result.tokensBefore, new Date().toISOString()));
-                    this.footer.invalidate();
-                }
-""",
-        new=b"""                else if (event.result) {
-                    this.chatContainer.clear();
-                    this.rebuildChatFromMessages();
-                    const message = createCompactionSummaryMessage(event.result.summary, event.result.tokensBefore, new Date().toISOString());
-                    const elapsedMs = event.result.details?.elapsedMs;
-                    if (Number.isSafeInteger(elapsedMs) && elapsedMs >= 0) {
-                        message.elapsedMs = elapsedMs;
-                    }
-                    this.addMessageToChat(message);
-                    this.footer.invalidate();
-                }
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""    addCustomEntryToChat(entry) {
-        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
-        if (!renderer) {
-            return;
-        }
-        const component = new CustomEntryComponent(entry, renderer);
-        component.setExpanded(this.toolOutputExpanded);
-        if (!component.hasContent()) {
-            return;
-        }
-        if (this.streamingComponent) {
-            const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
-            if (streamingIndex >= 0) {
-                this.chatContainer.children.splice(streamingIndex, 0, component);
-                return;
-            }
-        }
-        this.chatContainer.addChild(component);
-    }
-""",
-        new=b"""    addCustomEntryToChat(entry) {
-        if (entry.customType === "qwen-radiance-compaction-timing-v1") {
-            const timing = entry.data;
-            if (timing && typeof timing.compactionEntryId === "string" &&
-                Number.isSafeInteger(timing.elapsedMs) && timing.elapsedMs >= 0) {
-                for (let index = this.chatContainer.children.length - 1; index >= 0; index--) {
-                    const component = this.chatContainer.children[index];
-                    if (component instanceof CompactionSummaryMessageComponent) {
-                        component.setElapsedMs(timing.elapsedMs);
-                        break;
-                    }
-                }
-            }
-            return;
-        }
-        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
-        if (!renderer) {
-            return;
-        }
-        const component = new CustomEntryComponent(entry, renderer);
-        component.setExpanded(this.toolOutputExpanded);
-        if (!component.hasContent()) {
-            return;
-        }
-        if (this.streamingComponent) {
-            const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
-            if (streamingIndex >= 0) {
-                this.chatContainer.children.splice(streamingIndex, 0, component);
-                return;
-            }
-        }
-        this.chatContainer.addChild(component);
-    }
-""",
-        legacy=(b"""    addCustomEntryToChat(entry) {
-        if (entry.customType === "qwen-radiance-compaction-timing-v1") {
-            const timing = entry.data;
-            if (timing && entry.parentId === timing.compactionEntryId &&
-                Number.isSafeInteger(timing.elapsedMs) && timing.elapsedMs >= 0) {
-                for (let index = this.chatContainer.children.length - 1; index >= 0; index--) {
-                    const component = this.chatContainer.children[index];
-                    if (component instanceof CompactionSummaryMessageComponent) {
-                        component.setElapsedMs(timing.elapsedMs);
-                        break;
-                    }
-                }
-            }
-            return;
-        }
-        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
-        if (!renderer) {
-            return;
-        }
-        const component = new CustomEntryComponent(entry, renderer);
-        component.setExpanded(this.toolOutputExpanded);
-        if (!component.hasContent()) {
-            return;
-        }
-        if (this.streamingComponent) {
-            const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
-            if (streamingIndex >= 0) {
-                this.chatContainer.children.splice(streamingIndex, 0, component);
-                return;
-            }
-        }
-        this.chatContainer.addChild(component);
-    }
-""",),
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""            case "compaction_end": {
-                if (this.settingsManager.getShowTerminalProgress()) {
-""",
-        new=b"""            case "compaction_end": {
-                this.protectCompactionDraft();
-                if (this.settingsManager.getShowTerminalProgress()) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""    // UI helpers
-    // =========================================================================
-    clearEditor() {
-        this.editor.setText("");
-        this.ui.requestRender();
-    }
-""",
-        new=b"""    // UI helpers
-    // =========================================================================
-    protectCompactionDraft() {
-        this.releaseCompactionDraftGuard?.();
-        const editor = this.editor;
-        if (!editor?.getText() || !this.ui.addInputListener) {
-            return;
-        }
-        // Keep the current editor itself, including its cursor, undo history and
-        // paste buffers. Completion redraws and deferred cleanup may not clear
-        // unsent input, including when typing continues after compaction. Clears
-        // during keyboard handling remain intentional; async completion callbacks
-        // run after that scope closes. Emptying the draft releases protection.
-        // Nothing is copied to session history, diagnostics or the filesystem.
-        const ownSetText = Object.getOwnPropertyDescriptor(editor, "setText");
-        const setText = editor.setText;
-        let handlingInput = false;
-        let active = true;
-        const guardedSetText = function (text) {
-            if (text === "" && this.getText() !== "" && !handlingInput) {
-                return;
-            }
-            return setText.call(this, text);
-        };
-        editor.setText = guardedSetText;
-        let unsubscribe;
-        const release = () => {
-            if (!active) return;
-            active = false;
-            unsubscribe?.();
-            if (editor.setText === guardedSetText) {
-                if (ownSetText) Object.defineProperty(editor, "setText", ownSetText);
-                else delete editor.setText;
-            }
-            if (this.releaseCompactionDraftGuard === release) {
-                this.releaseCompactionDraftGuard = undefined;
-            }
-        };
-        this.releaseCompactionDraftGuard = release;
-        unsubscribe = this.ui.addInputListener(() => {
-            handlingInput = true;
-            queueMicrotask(() => {
-                handlingInput = false;
-                if (active && editor.getText() === "") release();
-            });
-        });
-    }
-    clearEditor() {
-        this.editor.setText("");
-        this.ui.requestRender();
-    }
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""    resetExtensionUI() {
-        if (this.extensionSelector) {
-""",
-        new=b"""    resetExtensionUI() {
-        this.releaseCompactionDraftGuard?.();
-        if (this.extensionSelector) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""    setCustomEditorComponent(factory) {
-        this.editorComponentFactory = factory;
-""",
-        new=b"""    setCustomEditorComponent(factory) {
-        this.releaseCompactionDraftGuard?.();
-        this.editorComponentFactory = factory;
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""    async handleOpenExternalEditor() {
-        const editorCmd = this.settingsManager.getExternalEditorCommand();
-""",
-        new=b"""    async handleOpenExternalEditor() {
-        this.releaseCompactionDraftGuard?.();
-        const editorCmd = this.settingsManager.getExternalEditorCommand();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""    stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()) {
-        this.disposeActiveSelector();
-""",
-        new=b"""    stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()) {
-        this.releaseCompactionDraftGuard?.();
-        this.disposeActiveSelector();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/compaction-summary-message.js",
-        preimage_sha256="87d366e0c6864cb969e9059ff437ebc7d103b0ab5b3f6ce8b9ec7249e99fd19a",
-        old=b"""    updateDisplay() {
-        this.clear();
-        const tokenStr = this.message.tokensBefore.toLocaleString();
-        const label = theme.fg("customMessageLabel", `\\x1b[1m[compaction]\\x1b[22m`);
-        this.addChild(new Text(label, 0, 0));
-        this.addChild(new Spacer(1));
-        if (this.expanded) {
-            const header = `**Compacted from ${tokenStr} tokens**\\n\\n`;
-            this.addChild(new Markdown(header + this.message.summary, 0, 0, this.markdownTheme, {
-                color: (text) => theme.fg("customMessageText", text),
-            }));
-        }
-        else {
-            this.addChild(new Text(theme.fg("customMessageText", `Compacted from ${tokenStr} tokens (`) +
-                theme.fg("dim", keyText("app.tools.expand")) +
-                theme.fg("customMessageText", " to expand)"), 0, 0));
-        }
-    }
-""",
-        new=b"""    setElapsedMs(elapsedMs) {
-        if (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0) {
-            return;
-        }
-        this.message.elapsedMs = elapsedMs;
-        this.updateDisplay();
-    }
-    updateDisplay() {
-        this.clear();
-        const tokenStr = this.message.tokensBefore.toLocaleString();
-        const elapsedMs = this.message.elapsedMs;
-        const elapsed = Number.isSafeInteger(elapsedMs) && elapsedMs >= 0
-            ? elapsedMs < 60000
-                ? `${(elapsedMs / 1000).toFixed(1)}s`
-                : `${Math.floor(elapsedMs / 60000)}m ${Math.floor((elapsedMs % 60000) / 1000)}s`
-            : undefined;
-        const timing = elapsed ? ` in ${elapsed}` : "";
-        const label = theme.fg("customMessageLabel", `\\x1b[1m[compaction]\\x1b[22m`);
-        this.addChild(new Text(label, 0, 0));
-        this.addChild(new Spacer(1));
-        if (this.expanded) {
-            const header = `**Compacted from ${tokenStr} tokens${timing}**\\n\\n`;
-            this.addChild(new Markdown(header + this.message.summary, 0, 0, this.markdownTheme, {
-                color: (text) => theme.fg("customMessageText", text),
-            }));
-        }
-        else {
-            this.addChild(new Text(theme.fg("customMessageText", `Compacted from ${tokenStr} tokens${timing} (`) +
-                theme.fg("dim", keyText("app.tools.expand")) +
-                theme.fg("customMessageText", " to expand)"), 0, 0));
-        }
-    }
-""",
-    ),
-)
-
-
-# The session owns the decision and durable commit; agent-core owns stream
-# cancellation and the otherwise forbidden continuation from an assistant.
-# Keep both sides byte-authenticated against the complete pinned SDK sources.
-STREAM_COMPACTION_PATCHES = (
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b'import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";\n',
-        new=b'import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";\n',
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
-        preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",
-        alternate_preimage_sha256=("af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",),
-        old=b"""    const contextEntries = [compaction];
-    let foundFirstKept = false;
-""",
-        new=b"""    const contextEntries = [compaction];
-    // One oversized interrupted turn remains whole in JSONL but cannot be a
-    // bounded recent tail. The Radiance checkpoint explicitly records this
-    // empty-tail projection; reloading follows the same committed boundary.
-    if (compaction.details?.contract === "radiance-prefix-compaction-v1" &&
-        compaction.details?.streamCompaction?.contract === "radiance-stream-compaction-v1" &&
-        compaction.details.streamCompaction.emptyRetainedTail === true) {
-        contextEntries.push(...path.slice(compactionIdx + 1));
-        return contextEntries;
-    }
-    let foundFirstKept = false;
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js",
-        preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
-        old=b"""        else if (!hasToolCalls) {
-            if (message.stopReason === "aborted") {
-""",
-        new=b"""        else if (message.stopReason === "aborted" && message.provider === "qwen-r9700" &&
-            message.api === "openai-completions" &&
-            message.model === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" &&
-            message.errorMessage === "Interrupted for automatic context compaction.") {
-            this.contentContainer.addChild(new Spacer(1));
-            this.contentContainer.addChild(new Text(theme.fg("dim", message.errorMessage), this.outputPad, 0));
-        }
-        else if (!hasToolCalls) {
-            if (message.stopReason === "aborted") {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js",
-        preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
-        old=b"""    isStreaming = false;
-    constructor(message,""",
-        new=b"""    isStreaming = false;
-    thinkingMarkdown = new Map();
-    thinkingFirstChunks = new WeakMap();
-    constructor(message,""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js",
-        preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
-        old=b"""    updateContent(message, isStreaming = this.isStreaming) {
-        this.lastMessage = message;
-        this.isStreaming = isStreaming;
-""",
-        new=b"""    [Symbol.for("pi.tui.renderChunks")](width) {
-        const renderChunks = this.contentContainer[Symbol.for("pi.tui.renderChunks")];
-        if (!renderChunks) return [this.render(width)];
-        const chunks = renderChunks.call(this.contentContainer, width).filter((rows) => rows.length > 0);
-        if (this.hasToolCalls || chunks.length === 0) return chunks;
-        if (chunks.length === 1) {
-            const rows = chunks[0].slice();
-            rows[0] = OSC133_ZONE_START + rows[0];
-            rows[rows.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + rows[rows.length - 1];
-            return [rows];
-        }
-        // A completed prefix retains its identity through the OSC 133 decoration.
-        // The final marker belongs to the changing tail.
-        const first = chunks[0];
-        let decorated = this.thinkingFirstChunks.get(first);
-        if (!decorated) {
-            const rows = first.slice();
-            rows[0] = OSC133_ZONE_START + rows[0];
-            decorated = Object.freeze(rows);
-            if (Object.isFrozen(first)) this.thinkingFirstChunks.set(first, decorated);
-        }
-        chunks[0] = decorated;
-        const last = chunks[chunks.length - 1].slice();
-        last[last.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + last[last.length - 1];
-        chunks[chunks.length - 1] = last;
-        return chunks;
-    }
-    updateContent(message, isStreaming = this.isStreaming) {
-        this.lastMessage = message;
-        this.isStreaming = isStreaming;
-        const previousThinking = this.thinkingMarkdown;
-        this.thinkingMarkdown = new Map();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js",
-        preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
-        old=b"""            else if (content.type === "thinking") {
-                const thinkingBlocks = [];
-""",
-        new=b"""            else if (content.type === "thinking") {
-                const thinkingStart = i;
-                const thinkingBlocks = [];
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js",
-        preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
-        old=b"""                    // Render each run of thinking blocks as one Markdown section.
-                    this.contentContainer.addChild(new Markdown(thinkingBlocks.join("\\n\\n"), this.outputPad, 0, this.markdownTheme, {
-                        color: (text) => theme.fg("thinkingText", text),
-                        italic: true,
-                    }, {
-                        transform: createMarkdownTransform("assistant-thinking", this.isStreaming, this.markdownTransformers),
-                    }));
-""",
-        new=b"""                    const text = thinkingBlocks.join("\\n\\n");
-                    const incremental = this.markdownTransformers.length === 0;
-                    let component = incremental ? previousThinking.get(thinkingStart) : undefined;
-                    if (component?.paddingX === this.outputPad && component.setStreamingText) {
-                        component.setStreamingText(text);
-                    } else {
-                        component = new Markdown(text, this.outputPad, 0, this.markdownTheme, {
-                            color: (text) => theme.fg("thinkingText", text),
-                            italic: true,
-                        }, incremental ? {
-                            streamingAppend: true,
-                        } : {
-                            transform: createMarkdownTransform("assistant-thinking", this.isStreaming, this.markdownTransformers),
-                        });
-                    }
-                    if (incremental) this.thinkingMarkdown.set(thinkingStart, component);
-                    this.contentContainer.addChild(component);
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    // Track last assistant message for auto-compaction check
-    _lastAssistantMessage = undefined;
-""",
-        new=b"""    // Track last assistant message for auto-compaction check
-    _lastAssistantMessage = undefined;
-    _streamCompactionStream = undefined;
-    _streamCompactionAttempt = undefined;
-    _streamCompactionResume = false;
-    _streamCompactionCancelledRun = false;
-    _syncStreamCompactionTranscript() {
-        const sessionFile = this.sessionManager.getSessionFile();
-        if (!sessionFile) throw new Error("Automatic stream compaction requires a persistent session transcript");
-        const file = openSync(sessionFile, "r");
-        try { fsyncSync(file); } finally { closeSync(file); }
-        const directory = openSync(dirname(sessionFile), "r");
-        try { fsyncSync(directory); } finally { closeSync(directory); }
-    }
-    _cancelStreamCompaction() {
-        const attempt = this._streamCompactionAttempt;
-        if (!attempt) return;
-        attempt.cancelled = true;
-        this._streamCompactionCancelledRun = true;
-        this._streamCompactionResume = false;
-        this._autoCompactionAbortController?.abort();
-    }
-    _canContinueStreamCompaction(attempt) {
-        const model = this.model;
-        return !attempt.cancelled && this.settingsManager.getCompactionSettings().enabled &&
-            model?.provider === attempt.provider && model?.id === attempt.model &&
-            model?.api === attempt.api && this.sessionManager.getSessionId() === attempt.sessionId;
-    }
-    _observeStreamCompaction(event) {
-        const message = event.message;
-        if (event.type === "message_start" && message?.role === "assistant") {
-            this._streamCompactionStream = {
-                signal: this.agent.signal, timestamp: message.timestamp,
-                provider: message.provider, model: message.model, api: message.api,
-                compactionId: getLatestCompactionEntry(this.sessionManager.getBranch())?.id,
-                sessionId: this.sessionManager.getSessionId(), promptTokens: undefined, outputTokens: -1,
-            };
-            return;
-        }
-        const stream = this._streamCompactionStream;
-        if (!stream || stream.signal !== this.agent.signal || message?.role !== "assistant" ||
-            message.timestamp !== stream.timestamp || message.provider !== stream.provider ||
-            message.model !== stream.model || message.api !== stream.api) return;
-        if (event.type === "message_end") {
-            const attempt = this._streamCompactionAttempt;
-            if (attempt?.stream === stream) {
-                // A natural stop that wins the final-token race has completed the
-                // task. Compact it, but do not produce a second answer. A tool
-                // draft that races cancellation must remain unexecuted.
-                attempt.completed = message.stopReason === "stop" &&
-                    !message.content.some((block) => block.type === "toolCall");
-                if (!attempt.completed && message.stopReason !== "error") {
-                    message.stopReason = "aborted";
-                    message.errorMessage = "Interrupted for automatic context compaction.";
-                }
-                attempt.finalMessage = message;
-            }
-            this._streamCompactionStream = undefined;
-            return;
-        }
-        if (event.type !== "message_update" || this._streamCompactionAttempt || stream.signal?.aborted) return;
-        const model = this.model;
-        const settings = this.settingsManager.getCompactionSettings();
-        if (!settings.enabled || model?.provider !== "qwen-r9700" || model?.api !== "openai-completions" ||
-            model?.id !== "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" ||
-            model.provider !== stream.provider || model.id !== stream.model || model.api !== stream.api ||
-            this.sessionManager.getSessionId() !== stream.sessionId ||
-            getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== stream.compactionId) return;
-        const usage = message.usage;
-        if (![usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite].every(
-            (value) => Number.isSafeInteger(value) && value >= 0,
-        )) return;
-        const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-        const tokens = promptTokens + usage.output;
-        if (promptTokens <= 0 || !Number.isSafeInteger(tokens) ||
-            (usage.totalTokens !== undefined && usage.totalTokens !== 0 && usage.totalTokens !== tokens) ||
-            (stream.promptTokens !== undefined && stream.promptTokens !== promptTokens) ||
-            usage.output < stream.outputTokens) return;
-        stream.promptTokens = promptTokens;
-        stream.outputTokens = usage.output;
-        const window = model.contextWindow;
-        const reserve = settings.reserveTokens;
-        if (!Number.isSafeInteger(window) || window <= 0 ||
-            !Number.isSafeInteger(reserve) || reserve < 0 || reserve >= window) return;
-        const threshold = Math.min(240000, window - reserve);
-        if (tokens < threshold) return;
-        this._streamCompactionAttempt = {
-            stream, provider: stream.provider, model: stream.model, api: stream.api,
-            sessionId: stream.sessionId, compactionId: stream.compactionId,
-            tokens, threshold, cancelled: false, persistedMessage: undefined,
-        };
-        // Never await session.abort()/waitForIdle() inside the awaited agent
-        // listener. The provider unwinds, message_end persists, and finishRun()
-        // shuts the stream down before _handlePostAgentRun starts compaction.
-        this.agent.abort();
-    }
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    _handleAgentEvent = async (event) => {
-        // When a user message starts, check if it's from either queue and remove it BEFORE emitting
-""",
-        new=b"""    _handleAgentEvent = async (event) => {
-        this._observeStreamCompaction(event);
-        // When a user message starts, check if it's from either queue and remove it BEFORE emitting
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""                this.sessionManager.appendMessage(event.message);
-            }
-            // Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
-""",
-        new=b"""                const recordPersistence = this.model?.provider === "qwen-r9700" &&
-                    (event.message.role === "assistant" || event.message.role === "toolResult");
-                const persistStartedAt = recordPersistence ? performance.now() : undefined;
-                this.sessionManager.appendMessage(event.message);
-                if (persistStartedAt !== undefined) {
-                    const elapsedMs = performance.now() - persistStartedAt;
-                    const key = Symbol.for("qwen-r9700:tool-cycle-persist:v1");
-                    if (Object.isExtensible(event.message) && !Object.hasOwn(event.message, key)) {
-                        Object.defineProperty(event.message, key, { value: elapsedMs });
-                    }
-                }
-                const attempt = this._streamCompactionAttempt;
-                if (attempt?.finalMessage === event.message) attempt.persistedMessage = event.message;
-            }
-            // Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
-""",
-        legacy=(b"""                this.sessionManager.appendMessage(event.message);
-                const attempt = this._streamCompactionAttempt;
-                if (attempt?.finalMessage === event.message) attempt.persistedMessage = event.message;
-            }
-            // Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
-""",),
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    async _runAgentPrompt(messages) {
-        this._isAgentRunActive = true;
-        try {
-            await this.agent.prompt(messages);
-            while (await this._handlePostAgentRun()) {
-                await this.agent.continue();
-            }
-""",
-        new=b"""    async _runAgentPrompt(messages) {
-        this._isAgentRunActive = true;
-        this._streamCompactionCancelledRun = false;
-        try {
-            await this.agent.prompt(messages);
-            while (await this._handlePostAgentRun()) {
-                const resumeInterruptedAfterCompaction = this._streamCompactionResume;
-                const pendingStreamCompaction = this._streamCompactionAttempt;
-                this._streamCompactionResume = false;
-                this._streamCompactionAttempt = undefined;
-                if (this._streamCompactionCancelledRun ||
-                    (pendingStreamCompaction && !this._canContinueStreamCompaction(pendingStreamCompaction))) break;
-                await this.agent.continue({ resumeInterruptedAfterCompaction });
-            }
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    async _handlePostAgentRun() {
-        const msg = this._lastAssistantMessage;
-        this._lastAssistantMessage = undefined;
-        if (!msg) {
-""",
-        new=b"""    async _handlePostAgentRun() {
-        const msg = this._lastAssistantMessage;
-        this._lastAssistantMessage = undefined;
-        const attempt = this._streamCompactionAttempt;
-        if (attempt) {
-            let continuationReady = false;
-            try {
-                if (this.agent.state.isStreaming || !attempt.persistedMessage ||
-                    attempt.persistedMessage !== msg || msg.stopReason === "error" ||
-                    !this._canContinueStreamCompaction(attempt) ||
-                    getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== attempt.compactionId) return false;
-                const willRetry = !attempt.completed;
-                const continued = await this._runAutoCompaction("threshold", willRetry, attempt);
-                const committed = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
-                if (!continued || !committed || committed === attempt.compactionId ||
-                    !this._canContinueStreamCompaction(attempt)) return false;
-                this._streamCompactionResume = willRetry;
-                continuationReady = true;
-                return true;
-            }
-            finally {
-                // Keep cancellation reachable until the awaiting prompt loop
-                // actually starts continuation, including its microtask gap.
-                if (!continuationReady) this._streamCompactionAttempt = undefined;
-            }
-        }
-        if (this._streamCompactionCancelledRun) return false;
-        if (!msg) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    async abort() {
-        this.abortRetry();
-""",
-        new=b"""    async abort() {
-        this._cancelStreamCompaction();
-        this.abortRetry();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    async _emitModelSelect(nextModel, previousModel, source) {
-        if (modelsAreEqual(previousModel, nextModel))
-""",
-        new=b"""    async _emitModelSelect(nextModel, previousModel, source) {
-        if (!modelsAreEqual(previousModel, nextModel)) this._cancelStreamCompaction();
-        if (modelsAreEqual(previousModel, nextModel))
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    abortCompaction() {
-        this._compactionAbortController?.abort();
-""",
-        new=b"""    abortCompaction() {
-        this._cancelStreamCompaction();
-        this._compactionAbortController?.abort();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    async _runAutoCompaction(reason, willRetry) {
-""",
-        new=b"""    async _runAutoCompaction(reason, willRetry, streamAttempt) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""            const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
-            const pathEntries = this.sessionManager.getBranch();
-            const preparation = prepareCompaction(pathEntries, settings);
-""",
-        new=b"""            if (streamAttempt) this._syncStreamCompactionTranscript();
-            const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
-            const pathEntries = this.sessionManager.getBranch();
-            const preparation = prepareCompaction(pathEntries, settings);
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""                    willRetry: false,
-                });
-                return false;
-            }
-            this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-            const newEntries = this.sessionManager.getEntries();
-""",
-        new=b"""                    willRetry: false,
-                });
-                return false;
-            }
-            this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-            // A streamed-task restart requires the checkpoint itself and its
-            // directory entry to be durable before context replacement/cleanup.
-            if (streamAttempt) this._syncStreamCompactionTranscript();
-            const newEntries = this.sessionManager.getEntries();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""            this._emit({ type: "compaction_start", reason });
-            this._autoCompactionAbortController = new AbortController();
-            started = true;
-""",
-        new=b"""            if (streamAttempt && !this._canContinueStreamCompaction(streamAttempt)) return false;
-            // Install cancellation before notifying the UI. Escape from a
-            // compaction_start listener must cancel this very attempt.
-            this._autoCompactionAbortController = new AbortController();
-            started = true;
-            this._emit({ type: "compaction_start", reason });
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""                    customInstructions: undefined,
-                    reason,
-                    willRetry,
-                    signal: this._autoCompactionAbortController.signal,
-""",
-        new=b"""                    customInstructions: undefined,
-                    reason,
-                    willRetry,
-                    ...(streamAttempt ? { streamCompaction: {
-                        contract: "radiance-stream-compaction-v1",
-                        tokens: streamAttempt.tokens, threshold: streamAttempt.threshold,
-                        interruptedMessageTimestamp: streamAttempt.persistedMessage.timestamp,
-                        completed: streamAttempt.completed,
-                    } } : {}),
-                    signal: this._autoCompactionAbortController.signal,
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""            if (this._autoCompactionAbortController.signal.aborted) {
-""",
-        new=b"""            if (this._autoCompactionAbortController.signal.aborted ||
-                (streamAttempt && !this._canContinueStreamCompaction(streamAttempt))) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""            if (willRetry) {
-                const messages = this.agent.state.messages;
-""",
-        new=b"""            if (streamAttempt) {
-                if (!this._canContinueStreamCompaction(streamAttempt)) return false;
-                // The committed context retains the interrupted assistant. Its
-                // private marker permits one explicit continuation from it;
-                // no user prompt, tool result, or successful stop is fabricated.
-                const last = this.agent.state.messages.at(-1);
-                if (willRetry && last?.role === "assistant") {
-                    if (last.stopReason !== "aborted" || last.provider !== streamAttempt.provider ||
-                        last.model !== streamAttempt.model || last.api !== streamAttempt.api ||
-                        last.timestamp !== streamAttempt.persistedMessage.timestamp) return false;
-                    last[Symbol.for("qwen-r9700:stream-compaction-interruption:v1")] = true;
-                }
-                return willRetry || this.agent.hasQueuedMessages();
-            }
-            if (willRetry) {
-                const messages = this.agent.state.messages;
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"""    setAutoCompactionEnabled(enabled) {
-        this.settingsManager.setCompactionEnabled(enabled);
-""",
-        new=b"""    setAutoCompactionEnabled(enabled) {
-        if (!enabled) this._cancelStreamCompaction();
-        this.settingsManager.setCompactionEnabled(enabled);
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-agent-core/dist/agent.js",
-        preimage_sha256="d84351e451b9fef40fe2532c446aca90d26a4be9038b2d77d3d45dd6eab21d41",
-        old=b"""    async continue() {
-""",
-        new=b"""    async continue(options = {}) {
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-agent-core/dist/agent.js",
-        preimage_sha256="d84351e451b9fef40fe2532c446aca90d26a4be9038b2d77d3d45dd6eab21d41",
-        old=b"""        if (lastMessage.role === "assistant") {
-            const queuedSteering = this.steeringQueue.drain();
-""",
-        new=b"""        const resumeInterruptedAfterCompaction = options.resumeInterruptedAfterCompaction === true &&
-            lastMessage.role === "assistant" && lastMessage.stopReason === "aborted" &&
-            lastMessage[Symbol.for("qwen-r9700:stream-compaction-interruption:v1")] === true &&
-            this._state.model.provider === "qwen-r9700" && this._state.model.api === "openai-completions" &&
-            this._state.model.id === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" &&
-            lastMessage.provider === this._state.model.provider && lastMessage.model === this._state.model.id &&
-            lastMessage.api === this._state.model.api;
-        if (resumeInterruptedAfterCompaction) {
-            // Consume the capability before starting another run. Ordinary
-            // continue() retains its assistant-tail rejection and queue policy.
-            delete lastMessage[Symbol.for("qwen-r9700:stream-compaction-interruption:v1")];
-            await this.runContinuation({ resumeInterruptedAfterCompaction: lastMessage });
-            return;
-        }
-        if (lastMessage.role === "assistant") {
-            const queuedSteering = this.steeringQueue.drain();
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-agent-core/dist/agent.js",
-        preimage_sha256="d84351e451b9fef40fe2532c446aca90d26a4be9038b2d77d3d45dd6eab21d41",
-        old=b"""    async runContinuation() {
-        await this.runWithLifecycle(async (signal) => {
-            await runAgentLoopContinue(this.createContextSnapshot(), this.createLoopConfig(), (event) => this.processEvents(event), signal, this.streamFunction);
-""",
-        new=b"""    async runContinuation(options = {}) {
-        await this.runWithLifecycle(async (signal) => {
-            await runAgentLoopContinue(this.createContextSnapshot(), this.createLoopConfig(options), (event) => this.processEvents(event), signal, this.streamFunction);
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-agent-core/dist/agent.js",
-        preimage_sha256="d84351e451b9fef40fe2532c446aca90d26a4be9038b2d77d3d45dd6eab21d41",
-        old=b"""            model: this._state.model,
-            reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
-""",
-        new=b"""            model: this._state.model,
-            resumeInterruptedAfterCompaction: options.resumeInterruptedAfterCompaction,
-            reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js",
-        preimage_sha256="3726c6ce2328a18723f1d47db59c387fbad4115ddc413cddedc7d858cd314215",
-        old=b"""export async function runAgentLoopContinue(context, config, emit, signal, streamFn) {
-    if (context.messages.length === 0) {
-        throw new Error("Cannot continue: no messages in context");
-    }
-    if (context.messages[context.messages.length - 1].role === "assistant") {
-        throw new Error("Cannot continue from message role: assistant");
-    }
-""",
-        new=b"""export async function runAgentLoopContinue(context, config, emit, signal, streamFn) {
-    if (context.messages.length === 0) {
-        throw new Error("Cannot continue: no messages in context");
-    }
-    const lastMessage = context.messages[context.messages.length - 1];
-    const interrupted = config.resumeInterruptedAfterCompaction;
-    const resumeInterruptedAfterCompaction = interrupted === lastMessage && lastMessage.role === "assistant" &&
-        lastMessage.stopReason === "aborted" && config.model.provider === "qwen-r9700" &&
-        config.model.api === "openai-completions" &&
-        config.model.id === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" &&
-        lastMessage.provider === config.model.provider && lastMessage.model === config.model.id &&
-        lastMessage.api === config.model.api;
-    if (lastMessage.role === "assistant" && !resumeInterruptedAfterCompaction) {
-        throw new Error("Cannot continue from message role: assistant");
-    }
-""",
-    ),
-)
-def with_window_relative_stream_limit(patch: FilePatch) -> FilePatch:
-    old = b"        const threshold = Math.min(240000, window - reserve);\n"
-    if old not in patch.new:
-        return patch
-    # Maintain the existing 240K ceiling on 253,792-token and smaller lanes.
-    # Larger contexts retain the same 13,792-token checkpoint reserve.
-    new = b"        const threshold = Math.min(window - reserve, Math.max(240000, window - 13792));\n"
-    previous = patch.new.replace(old, new)
-    # Only walk ancestry on a leaf change or when a measured update could
-    # actually interrupt this stream. Keep recording monotonic usage below the threshold.
-    ancestry = b"getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== stream.compactionId"
-    current = previous.replace(
-        b"sessionId: this.sessionManager.getSessionId(), promptTokens: undefined, outputTokens: -1,",
-        b"sessionId: this.sessionManager.getSessionId(), leafId: this.sessionManager.getLeafId(),\n"
-        b"                sameCompaction: true, promptTokens: undefined, outputTokens: -1,",
-    ).replace(
-        b"this.sessionManager.getSessionId() !== stream.sessionId ||\n            " + ancestry,
-        b"this.sessionManager.getSessionId() !== stream.sessionId",
-    ).replace(b"        const usage = message.usage;", b"""        const leafId = this.sessionManager.getLeafId();
-        if (leafId !== stream.leafId) {
-            stream.sameCompaction = getLatestCompactionEntry(this.sessionManager.getBranch())?.id === stream.compactionId;
-            stream.leafId = leafId;
-        }
-        if (!stream.sameCompaction) return;
-        const usage = message.usage;""").replace(
-        b"if (tokens < threshold) return;", b"if (tokens < threshold || " + ancestry + b") return;",
-    )
-    return replace(patch, new=current, legacy=(*patch.legacy, previous, patch.new))
-
-
-def allow_builtin_thinking_cache(patch: FilePatch) -> FilePatch:
-    old = b"const incremental = this.markdownTransformers.length === 0;"
-    if old not in patch.new:
-        return patch
-    new = b'const incremental = streamingMarkdownMode(this.markdownTransformers, "assistant-thinking") !== undefined;'
-    return replace(patch, new=patch.new.replace(old, new), legacy=(*patch.legacy, patch.new))
-
-
-PATCHES += tuple(allow_builtin_thinking_cache(with_window_relative_stream_limit(patch))
-                 for patch in STREAM_COMPACTION_PATCHES)
-
-PATCHES += tuple(
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=old,
-        new=new,
-    )
-    for old, new in (
-        (
-            b"        // Emit to extensions first\n        await this._emitExtensionEvent(event);\n",
-            b"""        let toolCycleDispatch;
-        if (event.type === "tool_execution_end" && this.model?.provider === "qwen-r9700" &&
-            Object.isExtensible(event.result)) {
-            const key = Symbol.for("qwen-r9700:tool-cycle-dispatch:v1");
-            if (!Object.hasOwn(event.result, key)) {
-                toolCycleDispatch = { extensionMs: undefined, subscriberMs: undefined };
-                Object.defineProperty(event.result, key, { value: toolCycleDispatch });
-            }
-        }
-        // Emit to extensions first
-        const extensionStartedAt = toolCycleDispatch ? performance.now() : undefined;
-        await this._emitExtensionEvent(event);
-        if (extensionStartedAt !== undefined) {
-            toolCycleDispatch.extensionMs = performance.now() - extensionStartedAt;
-        }
-""",
-        ),
-        (
-            b"""        if (!internalGuardRetry) {
-            this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
-        }
-""",
-            b"""        if (!internalGuardRetry) {
-            const subscriberStartedAt = toolCycleDispatch ? performance.now() : undefined;
-            this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
-            if (subscriberStartedAt !== undefined) {
-                toolCycleDispatch.subscriberMs = performance.now() - subscriberStartedAt;
-            }
-        }
-""",
-        ),
-    )
-)
-
-# Keep the live timer and the saved result tied to the same execution. In
-# parallel batches message events are emitted in call order, after all tools
-# finish, so their timestamps cannot measure the individual tool durations.
-PATCHES += tuple(
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js",
-        preimage_sha256="3726c6ce2328a18723f1d47db59c387fbad4115ddc413cddedc7d858cd314215",
-        old=old,
-        new=new,
-    )
-    for old, new in (
-        *(
-            (start, start + b"        const startedAt = performance.now();\n")
-            for start in (
-                b"async function failToolCallsFromTruncatedMessage(toolCalls, emit) {\n"
-                b"    const messages = [];\n    for (const toolCall of toolCalls) {\n",
-                b"    const finalizedCalls = [];\n"
-                b"    const messages = [];\n    for (const toolCall of toolCalls) {\n",
-                b"    const finalizedCalls = [];\n    for (const toolCall of toolCalls) {\n",
-            )
-        ),
-        *(
-            (end, end.replace(b"(finalized, emit)", b"(finalized, emit, startedAt)"))
-            for end in (
-                b"        };\n        await emitToolExecutionEnd(finalized, emit);\n        const toolResultMessage",
-                b"        }\n        await emitToolExecutionEnd(finalized, emit);\n        const toolResultMessage",
-                b"await emitToolExecutionEnd(finalized, emit);\n            finalizedCalls.push",
-                b"await emitToolExecutionEnd(finalized, emit);\n            return finalized;",
-            )
-        ),
-        (
-            b"        details: finalized.result.details,\n",
-            b"        details: finalized.result.details,\n"
-            b"        qwenToolElapsedMs: finalized.elapsedMs,\n",
-        ),
-    )
-)
-
-TOOL_END = b"""    await emit({
-        type: "tool_execution_end",
-        toolCallId: finalized.toolCall.id,
-        toolName: finalized.toolCall.name,
-"""
-AGENT_LOOP = "node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js"
-AGENT_LOOP_PREIMAGE = "3726c6ce2328a18723f1d47db59c387fbad4115ddc413cddedc7d858cd314215"
-TIMED_TOOL_END = (
-    b"async function emitToolExecutionEnd(finalized, emit, startedAt) {\n"
-    b"    finalized.elapsedMs = Math.round(performance.now() - startedAt);\n"
-    + TOOL_END + b"        result: { ...finalized.result, qwenToolElapsedMs: finalized.elapsedMs },\n"
-)
-
-PATCHES += (
-    FilePatch(
-        relative_path=AGENT_LOOP,
-        preimage_sha256=AGENT_LOOP_PREIMAGE,
-        old=b"async function emitToolExecutionEnd(finalized, emit) {\n" + TOOL_END + b"        result: finalized.result,\n",
-        new=b"""async function emitToolExecutionEnd(finalized, emit, startedAt) {
-    const totalMs = performance.now() - startedAt;
-    finalized.elapsedMs = Math.round(totalMs);
-    const result = { ...finalized.result, qwenToolElapsedMs: finalized.elapsedMs };
-    const phases = finalized.toolCycle;
-    Object.defineProperty(result, Symbol.for("qwen-r9700:tool-cycle-tool:v1"), {
-        value: Object.freeze({ ...phases, totalMs, outcome: phases?.outcome ?? (finalized.isError ? "error" : "success") }),
-    });
-""" + TOOL_END + b"        result,\n",
-        legacy=(TIMED_TOOL_END,),
-    ),
-)
-
-PATCHES += tuple(
-    FilePatch(relative_path=AGENT_LOOP, preimage_sha256=AGENT_LOOP_PREIMAGE, old=old, new=new)
-    for old, new in (
-        (
-            b'            await emit({ type: "turn_end", message, toolResults });\n',
-            b"""            let gateTiming;
-            if (message.provider === "qwen-r9700" && toolResults.length && Object.isExtensible(message)) {
-                const key = Symbol.for("qwen-r9700:tool-cycle-turn:v1");
-                if (!Object.hasOwn(message, key)) {
-                    gateTiming = { elapsedMs: undefined };
-                    Object.defineProperty(message, key, { value: gateTiming });
-                }
-            }
-            await emit({ type: "turn_end", message, toolResults });
-""",
-        ),
-        (
-            b"            const nextTurnSnapshot = await config.prepareNextTurn?.(nextTurnContext);\n",
-            b"""            const gateStartedAt = gateTiming ? performance.now() : undefined;
-            const nextTurnSnapshot = await config.prepareNextTurn?.(nextTurnContext);
-""",
-        ),
-        (
-            b"""            if (await config.shouldStopAfterTurn?.({
-                message,
-                toolResults,
-                context: currentContext,
-                newMessages,
-            })) {
-""",
-            b"""            const stopAfterTurn = await config.shouldStopAfterTurn?.({
-                message,
-                toolResults,
-                context: currentContext,
-                newMessages,
-            });
-            if (gateStartedAt !== undefined) {
-                gateTiming.elapsedMs = performance.now() - gateStartedAt;
-            }
-            if (stopAfterTurn) {
-""",
-        ),
-        (
-            b"    // Apply context transform if configured (AgentMessage[]",
-            b"    const contextStartedAt = performance.now();\n"
-            b"    // Apply context transform if configured (AgentMessage[]",
-        ),
-        (
-            b"    const llmMessages = await config.convertToLlm(messages);\n",
-            b"    const conversionStartedAt = performance.now();\n"
-            b"    const llmMessages = await config.convertToLlm(messages);\n"
-            b"    const conversionEndedAt = performance.now();\n",
-        ),
-        (
-            b"    const resolvedApiKey = (config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;\n",
-            b"    const authStartedAt = performance.now();\n"
-            b"    const resolvedApiKey = (config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;\n",
-        ),
-        (
-            b"    const response = await streamFunction(config.model, llmContext, {\n",
-            b"""    const contextReadyAt = performance.now();
-    Object.defineProperty(llmContext, Symbol.for("qwen-r9700:tool-cycle-prepare:v1"), {
-        value: Object.freeze({
-            transformMs: conversionStartedAt - contextStartedAt,
-            convertMs: conversionEndedAt - conversionStartedAt,
-            authMs: contextReadyAt - authStartedAt,
-            totalMs: contextReadyAt - contextStartedAt,
-            startedAt: contextStartedAt,
-            readyAt: contextReadyAt,
-        }),
-    });
-    const response = await streamFunction(config.model, llmContext, {
-""",
-        ),
-        (
-            b'            result: createErrorToolResult(`Tool call "${toolCall.name}" was not executed:',
-            b'            toolCycle: { outcome: "truncated" },\n'
-            b'            result: createErrorToolResult(`Tool call "${toolCall.name}" was not executed:',
-        ),
-        *(
-            (
-                declaration + b"                toolCall,\n                result: preparation.result,\n",
-                declaration + b"                toolCall,\n                toolCycle: preparation.toolCycle,\n"
-                b"                result: preparation.result,\n",
-            )
-            for declaration in (b"            finalized = {\n", b"            const finalized = {\n")
-        ),
-        (
-            b"""async function prepareToolCall(currentContext, assistantMessage, toolCall, config, signal) {
-    const tool = currentContext.tools?.find((t) => t.name === toolCall.name);
-    if (!tool) {
-        return {
-            kind: "immediate",
-            result: createErrorToolResult(`Tool ${toolCall.name} not found`),
-            isError: true,
-        };
-    }
-    try {
-        const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-        const validatedArgs = validateToolArguments(tool, preparedToolCall);
-        if (config.beforeToolCall) {
-            const beforeResult = await config.beforeToolCall({
-                assistantMessage,
-                toolCall,
-                args: validatedArgs,
-                context: currentContext,
-            }, signal);
-            if (signal?.aborted) {
-                return {
-                    kind: "immediate",
-                    result: createErrorToolResult("Operation aborted"),
-                    isError: true,
-                };
-            }
-            if (beforeResult?.block) {
-                const result = createErrorToolResult(beforeResult.reason || "Tool execution was blocked");
-                if (beforeResult.terminate === true) {
-                    result.terminate = true;
-                }
-                return {
-                    kind: "immediate",
-                    result,
-                    isError: true,
-                };
-            }
-        }
-        if (signal?.aborted) {
-            return {
-                kind: "immediate",
-                result: createErrorToolResult("Operation aborted"),
-                isError: true,
-            };
-        }
-        return {
-            kind: "prepared",
-            toolCall,
-            tool,
-            args: validatedArgs,
-        };
-    }
-    catch (error) {
-        return {
-            kind: "immediate",
-            result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
-            isError: true,
-        };
-    }
-}
-""",
-            b"""async function prepareToolCall(currentContext, assistantMessage, toolCall, config, signal) {
-    const startedAt = performance.now();
-    const toolCycle = {};
-    function finish(preparation, outcome) {
-        const readyAt = performance.now();
-        toolCycle.prepareMs = readyAt - startedAt;
-        if (outcome) toolCycle.outcome = outcome;
-        return { ...preparation, toolCycle, readyAt };
-    }
-    const tool = currentContext.tools?.find((t) => t.name === toolCall.name);
-    if (!tool) {
-        return finish({
-            kind: "immediate",
-            result: createErrorToolResult(`Tool ${toolCall.name} not found`),
-            isError: true,
-        }, "missing");
-    }
-    let failure = "invalid";
-    try {
-        const validatingAt = performance.now();
-        let validatedArgs;
-        try {
-            const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-            validatedArgs = validateToolArguments(tool, preparedToolCall);
-        }
-        finally {
-            toolCycle.validationMs = performance.now() - validatingAt;
-        }
-        failure = "error";
-        if (config.beforeToolCall) {
-            const beforeHookAt = performance.now();
-            let beforeResult;
-            try {
-                beforeResult = await config.beforeToolCall({
-                    assistantMessage,
-                    toolCall,
-                    args: validatedArgs,
-                    context: currentContext,
-                }, signal);
-            }
-            finally {
-                toolCycle.beforeHookMs = performance.now() - beforeHookAt;
-            }
-            if (signal?.aborted) {
-                return finish({
-                    kind: "immediate",
-                    result: createErrorToolResult("Operation aborted"),
-                    isError: true,
-                }, "aborted");
-            }
-            if (beforeResult?.block) {
-                const result = createErrorToolResult(beforeResult.reason || "Tool execution was blocked");
-                if (beforeResult.terminate === true) {
-                    result.terminate = true;
-                }
-                return finish({
-                    kind: "immediate",
-                    result,
-                    isError: true,
-                }, "blocked");
-            }
-        }
-        if (signal?.aborted) {
-            return finish({
-                kind: "immediate",
-                result: createErrorToolResult("Operation aborted"),
-                isError: true,
-            }, "aborted");
-        }
-        return finish({
-            kind: "prepared",
-            toolCall,
-            tool,
-            args: validatedArgs,
-        });
-    }
-    catch (error) {
-        return finish({
-            kind: "immediate",
-            result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
-            isError: true,
-        }, signal?.aborted ? "aborted" : failure);
-    }
-}
-""",
-        ),
-        (
-            b"""    let acceptingUpdates = true;
-    try {
-        const result = await prepared.tool.execute""",
-            b"""    let acceptingUpdates = true;
-    const executeStartedAt = performance.now();
-    const phases = prepared.toolCycle;
-    phases.dispatchWaitMs = executeStartedAt - prepared.readyAt;
-    const drainUpdates = async () => {
-        acceptingUpdates = false;
-        const drainStartedAt = performance.now();
-        phases.executeMs ??= drainStartedAt - executeStartedAt;
-        try {
-            await Promise.all(updateEvents);
-        }
-        finally {
-            phases.updatesDrainMs ??= performance.now() - drainStartedAt;
-        }
-    };
-    try {
-        const result = await prepared.tool.execute""",
-        ),
-        (
-            b"""        acceptingUpdates = false;
-        await Promise.all(updateEvents);
-        return { result, isError: false };
-    }
-    catch (error) {
-        acceptingUpdates = false;
-        await Promise.all(updateEvents);
-""",
-            b"""        await drainUpdates();
-        return { result, isError: false };
-    }
-    catch (error) {
-        await drainUpdates();
-""",
-        ),
-        (
-            b"""    if (config.afterToolCall) {
-        try {
-""",
-            b"""    if (config.afterToolCall) {
-        const resultHooksStartedAt = performance.now();
-        try {
-""",
-        ),
-        (
-            b"""            isError = true;
-        }
-    }
-    return {
-        toolCall: prepared.toolCall,
-""",
-            b"""            isError = true;
-        }
-        finally {
-            prepared.toolCycle.resultHooksMs = performance.now() - resultHooksStartedAt;
-        }
-    }
-    prepared.toolCycle.outcome = signal?.aborted ? "aborted" : isError ? "error" : "success";
-    return {
-        toolCall: prepared.toolCall,
-        toolCycle: prepared.toolCycle,
-""",
-        ),
-    )
-)
-
-
-PATCHES += (
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
-        preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",
-        alternate_preimage_sha256=("af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",),
-        old=b"""    appendMessage(message) {
-        const entry = {
-            type: "message",
-            id: generateId(this.byId),
-            parentId: this.leafId,
-            timestamp: new Date().toISOString(),
-            message,
-        };
-""",
-        new=b"""    appendMessage(message) {
-        const observation = message.role === "assistant" && message.provider === "qwen-r9700"
-            ? message[Symbol.for("qwen-r9700:tool-prefill:v1")] : undefined;
-        const receipt = observation ? this.getToolPrefillReceipt(observation) : undefined;
-        const entry = {
-            type: "message",
-            id: generateId(this.byId),
-            parentId: this.leafId,
-            timestamp: new Date().toISOString(),
-            message,
-            ...(receipt ? { qwenToolPrefill: receipt } : {}),
-        };
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
-        preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",
-        alternate_preimage_sha256=("af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",),
-        old=b"    /** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */\n",
-        new=b"""    /** Resolve the complete most recent tool batch in this selected branch. */
-    getToolPrefillReceipt(observation) {
-        const ids = observation?.toolCallIds;
-        const tokens = observation?.tokens;
-        if (!Array.isArray(ids) || ids.length < 1 || ids.length > 128 ||
-            !ids.every(id => typeof id === "string" && id.length > 0 && id.length <= 512) ||
-            new Set(ids).size !== ids.length || !Number.isSafeInteger(tokens) || tokens < 0) {
-            return undefined;
-        }
-        let entry = this.getLeafEntry();
-        let remaining = 512;
-        function previous(manager) {
-            while (entry && remaining-- > 0) {
-                const candidate = entry;
-                entry = candidate.parentId ? manager.getEntry(candidate.parentId) : undefined;
-                if (sessionEntryToContextMessages(candidate).length > 0) return candidate;
-            }
-            return undefined;
-        }
-        let toolResultEntryId;
-        for (let index = ids.length - 1; index >= 0; index--) {
-            const result = previous(this);
-            if (result?.type !== "message" || result.message?.role !== "toolResult" ||
-                result.message.toolCallId !== ids[index]) return undefined;
-            toolResultEntryId ??= result.id;
-        }
-        const owner = previous(this);
-        if (owner?.type !== "message" || owner.message?.role !== "assistant" ||
-            !Array.isArray(owner.message.content)) return undefined;
-        const calls = owner.message.content.filter(block => block?.type === "toolCall");
-        if (calls.length !== ids.length || calls.some((call, index) => call.id !== ids[index])) return undefined;
-        return { toolResultEntryId, tokens, batchSize: ids.length };
-    }
-    /** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
-""",
-    ),
-)
-
-PATCHES += tuple(
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=old,
-        new=new,
-    )
-    for old, new in (
-        (
-            b"    pendingTools = new Map();\n",
-            b"""    pendingTools = new Map();
-    completedToolCards = new Map();
-    toolResultCards = new WeakMap();
-    observedToolPrefills = new WeakSet();
-""",
-        ),
-        (
-            b"""            case "agent_start":
-                this.pendingTools.clear();
-""",
-            b"""            case "agent_start":
-                this.pendingTools.clear();
-                this.completedToolCards.clear();
-""",
-        ),
-        (
-            b"""            case "message_update":
-                if (this.streamingComponent && event.message.role === "assistant") {
-""",
-            b"""            case "message_update":
-                this.applyToolPrefill(event.assistantMessageEvent?.partial);
-                if (this.streamingComponent && event.message.role === "assistant") {
-""",
-        ),
-        (
-            b"""            case "message_end":
-                if (event.message.role === "user")
-""",
-            b"""            case "message_end":
-                if (event.message.role === "toolResult") {
-                    const card = this.completedToolCards.get(event.message.toolCallId);
-                    this.completedToolCards.delete(event.message.toolCallId);
-                    if (card) this.toolResultCards.set(event.message, card);
-                }
-                this.applyToolPrefill(event.message);
-                if (event.message.role === "user")
-""",
-        ),
-        (
-            b"""                    component.updateResult({ ...event.result, isError: event.isError });
-                    this.pendingTools.delete(event.toolCallId);
-""",
-            b"""                    component.updateResult({ ...event.result, isError: event.isError });
-                    this.completedToolCards.set(event.toolCallId, component);
-                    this.pendingTools.delete(event.toolCallId);
-""",
-        ),
-        (
-            b"""                this.pendingTools.clear();
-                this.ui.requestRender();
-                break;
-            case "agent_settled":
-""",
-            b"""                this.pendingTools.clear();
-                this.completedToolCards.clear();
-                this.ui.requestRender();
-                break;
-            case "agent_settled":
-""",
-        ),
-        (
-            b"""    renderSessionItems(items, options = {}) {
-        this.pendingTools.clear();
-""",
-            b"""    applyToolPrefill(message) {
-        if (message?.role !== "assistant" || message.provider !== "qwen-r9700") return;
-        const observation = message[Symbol.for("qwen-r9700:tool-prefill:v1")];
-        if (!observation || typeof observation !== "object" || this.observedToolPrefills.has(observation)) return;
-        this.observedToolPrefills.add(observation);
-        const receipt = this.sessionManager.getToolPrefillReceipt(observation);
-        if (!receipt) return;
-        const target = this.sessionManager.getEntry(receipt.toolResultEntryId)?.message;
-        const card = this.toolResultCards.get(target);
-        card?.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);
-    }
-    renderSessionItems(items, options = {}, prefillByResult) {
-        this.pendingTools.clear();
-        this.completedToolCards.clear();
-        this.toolResultCards = new WeakMap();
-        this.observedToolPrefills = new WeakSet();
-""",
-        ),
-        (
-            b"""                    component.updateResult(message);
-                    renderedPendingTools.delete(message.toolCallId);
-""",
-            b"""                    component.updateResult(message);
-                    this.toolResultCards.set(message, component);
-                    const receipt = prefillByResult?.get(message);
-                    if (receipt) component.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);
-                    renderedPendingTools.delete(message.toolCallId);
-""",
-        ),
-        (
-            b"""    renderSessionEntries(entries, options = {}) {
-        const items = entries.flatMap((entry) => {
-            if (entry.type === "custom") {
-                return [entry];
-            }
-            return sessionEntryToContextMessages(entry);
-        });
-        this.renderSessionItems(items, options);
-    }
-""",
-            b"""    renderSessionEntries(entries, options = {}) {
-        const toolResults = new Map();
-        const prefillByResult = new WeakMap();
-        const items = entries.flatMap((entry) => {
-            if (entry.type === "custom") return [entry];
-            const messages = sessionEntryToContextMessages(entry);
-            if (entry.type === "message" && entry.message.role === "toolResult" && messages[0]) {
-                toolResults.set(entry.id, messages[0]);
-            }
-            const receipt = entry.qwenToolPrefill;
-            if (entry.type === "message" && entry.message.role === "assistant" &&
-                entry.message.provider === "qwen-r9700" && receipt &&
-                Number.isSafeInteger(receipt.tokens) && receipt.tokens >= 0 &&
-                Number.isSafeInteger(receipt.batchSize) && receipt.batchSize > 0 && receipt.batchSize <= 128) {
-                const target = toolResults.get(receipt.toolResultEntryId);
-                if (target && !prefillByResult.has(target)) prefillByResult.set(target, receipt);
-            }
-            return messages;
-        });
-        this.renderSessionItems(items, options, prefillByResult);
-    }
-""",
-        ),
-    )
-)
-
-
-# Keep the previous aggregate-only patch byte-for-byte as an accepted upgrade
-# input. Each replacement still authenticates against the full stock SDK file.
-def add_tool_prefill_breakdown(patch: FilePatch) -> FilePatch:
-    if b"    getToolPrefillReceipt(observation) {" in patch.new:
-        changes = (
-            (b"getToolPrefillReceipt(observation) {", b"getToolPrefillReceipt(observation, parentId = this.leafId) {"),
-            (b"let entry = this.getLeafEntry();", b"let entry = parentId ? this.getEntry(parentId) : undefined;"),
-            (b"let toolResultEntryId;", b"const results = new Array(ids.length);"),
-            (b"toolResultEntryId ??= result.id;", b"results[index] = result.id;"),
-            (b"        return { toolResultEntryId, tokens, batchSize: ids.length };",
-             b"""        const receipt = { toolResultEntryId: results.at(-1), tokens, batchSize: ids.length };
-        const { toolTokens, sharedTokens } = observation;
-        if (!Array.isArray(toolTokens) || toolTokens.length !== ids.length ||
-            !Number.isSafeInteger(sharedTokens) || sharedTokens < 0 || sharedTokens > tokens) return receipt;
-        let left = tokens - sharedTokens;
-        const rows = [];
-        for (let index = 0; index < ids.length; index++) {
-            const row = toolTokens[index];
-            if (row?.toolCallId !== ids[index] || !Number.isSafeInteger(row.tokens) ||
-                row.tokens < 0 || row.tokens > left) return receipt;
-            left -= row.tokens;
-            rows.push({ toolCallId: ids[index], toolResultEntryId: results[index], tokens: row.tokens });
-        }
-        return left === 0 ? { ...receipt, toolTokens: rows, sharedTokens } : receipt;
-    }
-    static toolPrefillCards(receipt) {
-        if (!receipt.toolTokens) return [receipt];
-        return receipt.toolTokens.map((row, index) => ({
-            toolResultEntryId: row.toolResultEntryId, tokens: row.tokens, batchSize: 1,
-            ...(index === receipt.toolTokens.length - 1 ? { sharedTokens: receipt.sharedTokens } : {}),
-        }));"""),
-        )
-    elif b"    applyToolPrefill(message) {" in patch.new:
-        changes = (
-            (b"""        const target = this.sessionManager.getEntry(receipt.toolResultEntryId)?.message;
-        const card = this.toolResultCards.get(target);
-        card?.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);""",
-             b"""        for (const row of SessionManager.toolPrefillCards(receipt)) {
-            const target = this.sessionManager.getEntry(row.toolResultEntryId)?.message;
-            this.toolResultCards.get(target)?.setPrefilledTokens?.(row.tokens, row.batchSize, row.sharedTokens);
-        }"""),
-        )
-    elif b"if (receipt) component.setPrefilledTokens?." in patch.new:
-        changes = (
-            (b"component.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);",
-             b"component.setPrefilledTokens?.(receipt.tokens, receipt.batchSize, receipt.sharedTokens);"),
-        )
-    elif b"const prefillByResult = new WeakMap();" in patch.new:
-        changes = (
-            (b"""                const target = toolResults.get(receipt.toolResultEntryId);
-                if (target && !prefillByResult.has(target)) prefillByResult.set(target, receipt);""",
-             b"""                let verified = receipt;
-                if (receipt.toolTokens !== undefined || receipt.sharedTokens !== undefined) {
-                    // Bind persisted counts to the original consecutive tool batch on this branch.
-                    // Never follow arbitrary result entry IDs supplied by session data.
-                    if (!Array.isArray(receipt.toolTokens) || receipt.toolTokens.length !== receipt.batchSize) return messages;
-                    verified = this.sessionManager.getToolPrefillReceipt({
-                        ...receipt, toolCallIds: receipt.toolTokens.map(row => row?.toolCallId),
-                    }, entry.parentId);
-                    if (!verified?.toolTokens || verified.toolResultEntryId !== receipt.toolResultEntryId ||
-                        verified.toolTokens.some((row, index) =>
-                            row.toolResultEntryId !== receipt.toolTokens[index].toolResultEntryId)) return messages;
-                }
-                for (const row of SessionManager.toolPrefillCards(verified)) {
-                    const target = toolResults.get(row.toolResultEntryId);
-                    if (target && !prefillByResult.has(target)) prefillByResult.set(target, row);
-                }"""),
-        )
-    else:
-        return patch
-    new = patch.new
-    for old, replacement in changes:
-        if new.count(old) != 1:
-            raise ValueError("ambiguous per-tool prefill patch")
-        new = new.replace(old, replacement)
-    return replace(patch, new=new, legacy=(*patch.legacy, patch.new))
-
-
-PATCHES = tuple(add_tool_prefill_breakdown(patch) for patch in PATCHES)
-
-
-# The coding-agent modules here already have authenticated changes in this
-# patch group. Every transform below also reverses unambiguously to stock Pi.
-MERMAID = "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/mermaid.js"
-PATCHES += (
-    FilePatch(
-        relative_path=MERMAID,
-        preimage_sha256="da9ebc988b4fbda381f886acda210e4efeb0a894701fe630e1cbd7f0b5bd8bb7",
-        old=b"""export function createMermaidMarkdownTransformer(options) {
-    return (markdown, context) => {
-""",
-        new=b"""export function createMermaidMarkdownTransformer(options) {
-    const transform = (markdown, context) => {
-""",
-    ),
-    FilePatch(
-        relative_path=MERMAID,
-        preimage_sha256="da9ebc988b4fbda381f886acda210e4efeb0a894701fe630e1cbd7f0b5bd8bb7",
-        old=b"""            .join("");
-    };
-}
-""",
-        new=br"""            .join("");
-    };
-    builtinModes.set(transform, options.getMode);
-    return transform;
-}
-const builtinModes = new WeakMap();
-export function streamingMarkdownMode(transformers, source) {
-    if (transformers.length === 0) return "plain";
-    if (transformers.length !== 1 || !builtinModes.has(transformers[0])) return undefined;
-    if (source === "assistant-thinking" || builtinModes.get(transformers[0])() !== "streaming") return "plain";
-    return "mermaid";
-}
-export function streamingMermaidTransform(transform) {
-    return (text, width) => {
-        // Marked reassembles the raw paragraphs, ATX headings and blank separators
-        // byte-for-byte for this subset. Other syntax runs the exact transformer.
-        const plain = !/[\r\t]|(?:^|\n)(?!$|\n|\p{L}|#{1,6} )/u.test(text);
-        return plain ? text : transform(text, width);
-    };
-}
-""",
-    ),
-)
-ASSISTANT_RENDERER = "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js"
-ASSISTANT_RENDERER_PREIMAGE = "9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8"
-PATCHES += tuple(
-    FilePatch(relative_path=ASSISTANT_RENDERER,
-              preimage_sha256=ASSISTANT_RENDERER_PREIMAGE,
-              old=old, new=new)
-    for old, new in (
-        (b'import { createMarkdownTransform } from "./markdown-transform.js";\n',
-         b'import { createMarkdownTransform } from "./markdown-transform.js";\n'
-         b'import { streamingMarkdownMode, streamingMermaidTransform } from "./mermaid.js";\n'),
-        (b"        // Clear content container\n",
-         b"""        const previousText = this.streamingTextBlocks;
-        const textMode = isStreaming ? streamingMarkdownMode(this.markdownTransformers, "assistant") : undefined;
-        this.streamingTextBlocks = textMode === undefined ? undefined : new Map();
-        // Clear content container
-"""),
-        (b"""                this.contentContainer.addChild(new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
-                    transform: createMarkdownTransform("assistant", this.isStreaming, this.markdownTransformers),
-                }));
-""",
-         b"""                const text = content.text.trim();
-                let component = previousText?.get(i);
-                if (this.streamingTextBlocks && component?.paddingX === this.outputPad && component.options.streamMode === textMode) {
-                    component.setStreamingText(text);
-                } else {
-                    const transform = createMarkdownTransform("assistant", this.isStreaming, this.markdownTransformers);
-                    const options = textMode === undefined ? { transform } : {
-                        streamingAppend: true, streamMode: textMode,
-                        streamingTransform: textMode === "mermaid" ? streamingMermaidTransform(transform) : undefined,
-                    };
-                    component = new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, options);
-                }
-                this.streamingTextBlocks?.set(i, component);
-                this.contentContainer.addChild(component);
-"""),
-    )
-)
-
-
-def add_response_block_rendering(patch: FilePatch) -> FilePatch:
-    if patch.relative_path != ASSISTANT_RENDERER:
-        return patch
-    updated = patch.new
-    for old, new in (
-        (b"        this.thinkingMarkdown = new Map();\n",
-         b"""        this.thinkingMarkdown = new Map();
-        const radiance = message.provider === "qwen-r9700";
-        const answerBg = radiance ? answerBackground : undefined;
-        const thinkingBg = radiance ? thinkingBackground : undefined;
-        const responseMetrics = radiance ? message.qwenResponseMetrics : undefined;
-        const blockMetrics = new Map();
-        if (Array.isArray(responseMetrics?.blocks)) {
-            for (const block of responseMetrics.blocks) {
-                if (Number.isSafeInteger(block?.index) && block.index >= 0 &&
-                    block.index < message.content.length && validResponseMetrics(block)) {
-                    blockMetrics.set(block.index, block);
-                }
-            }
-        }
-"""),
-        (b"                            italic: true,\n",
-         b"                            italic: true,\n                            bgColor: thinkingBg,\n"),
-        (b"                    component = new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, options);\n",
-         b"""                    const style = answerBg ? { bgColor: answerBg } : undefined;
-                    component = new Markdown(text, this.outputPad, 0, this.markdownTheme, style, options);
-"""),
-        (b"                this.streamingTextBlocks?.set(i, component);\n                this.contentContainer.addChild(component);\n",
-         b"""                this.streamingTextBlocks?.set(i, component);
-                this.contentContainer.addChild(component);
-                this.addResponseMetrics(blockMetrics.get(i), answerBg);
-"""),
-        (b"                const thinkingBlocks = [];\n",
-         b"""                const thinkingBlocks = [];
-                const thinkingMetrics = [];
-"""),
-    ):
-        if old in updated:
-            updated = updated.replace(old, new)
-    if updated == patch.new:
-        return patch
-    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(add_response_block_rendering(patch) for patch in PATCHES)
-PATCHES += tuple(
-    FilePatch(relative_path=ASSISTANT_RENDERER, preimage_sha256=ASSISTANT_RENDERER_PREIMAGE,
-              old=old, new=new, legacy=tuple(legacy))
-    for old, new, *legacy in (
-        (b'const OSC133_ZONE_FINAL = "\\x1b]133;C\\x07";\n',
-         br'''const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
-function softenResponseBackground(ansi, strength, darkIndex, lightIndex) {
-    const rgb = /^\x1b\[48;2;(\d+);(\d+);(\d+)m$/.exec(ansi);
-    if (rgb) {
-        const [r, g, b] = rgb.slice(1).map(Number);
-        const base = (0.2126 * r + 0.7152 * g + 0.0722 * b) >= 128 ? 255 : 0;
-        const blend = (channel) => Math.round(base + (channel - base) * strength);
-        return `\x1b[48;2;${blend(r)};${blend(g)};${blend(b)}m`;
-    }
-    const indexed = /^\x1b\[48;5;(\d+)m$/.exec(ansi);
-    if (!indexed || Number(indexed[1]) < 16) return ansi;
-    const index = Number(indexed[1]);
-    const cube = [0, 95, 135, 175, 215, 255];
-    const offset = index - 16;
-    const light = index >= 232
-        ? index >= 244
-        : (0.2126 * cube[Math.floor(offset / 36)] + 0.7152 * cube[Math.floor(offset / 6) % 6] + 0.0722 * cube[offset % 6]) >= 128;
-    return `\x1b[48;5;${light ? lightIndex : darkIndex}m`;
-}
-function responseBackground(color, strength, darkIndex, lightIndex) {
-    let source;
-    let background;
-    return (text) => {
-        const ansi = theme.getBgAnsi(color);
-        if (ansi !== source) {
-            source = ansi;
-            background = softenResponseBackground(ansi, strength, darkIndex, lightIndex);
-        }
-        return `${background}${text}\x1b[49m`;
-    };
-}
-const answerBackground = responseBackground("customMessageBg", 0.5, 233, 254);
-const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);
-function validResponseMetrics(metrics) {
-    return Number.isFinite(metrics?.elapsedMs) && metrics.elapsedMs >= 0 &&
-        Number.isSafeInteger(metrics.tokens) && metrics.tokens >= 0;
-}
-''',
-         b'''const OSC133_ZONE_FINAL = "\\x1b]133;C\\x07";
-const answerBackground = (text) => theme.bg("customMessageBg", text);
-const thinkingBackground = (text) => theme.bg("toolPendingBg", text);
-function validResponseMetrics(metrics) {
-    return Number.isFinite(metrics?.elapsedMs) && metrics.elapsedMs >= 0 &&
-        Number.isSafeInteger(metrics.tokens) && metrics.tokens >= 0;
-}
-'''),
-        (b"    render(width) {\n",
-         b"""    addResponseMetrics(metrics, background, total = false) {
-        if (!validResponseMetrics(metrics)) return;
-        const elapsed = metrics.elapsedMs < 60000
-            ? `${(metrics.elapsedMs / 1000).toFixed(1)}s`
-            : `${Math.floor(metrics.elapsedMs / 60000)}m ${Math.floor(metrics.elapsedMs % 60000 / 1000)}s`;
-        const tokens = metrics.tokens.toLocaleString("en-GB");
-        const units = `${!total || metrics.estimated ? "~" : ""}${tokens} tok`;
-        const label = `${total ? "Total" : "Took"} ${elapsed} (${units})`;
-        if (total) this.contentContainer.addChild(new Spacer(1));
-        this.contentContainer.addChild(new Text(theme.fg("muted", label), this.outputPad, 0, background));
-    }
-    render(width) {
-"""),
-        (b"                        thinkingBlocks.push(thinking);\n",
-         b"""                        thinkingBlocks.push(thinking);
-                        thinkingMetrics.push(blockMetrics.get(i));
-"""),
-        (b'                    this.contentContainer.addChild(new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0));\n',
-         b'                    this.contentContainer.addChild(new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0, thinkingBg));\n'),
-        (b"                if (hasVisibleContentAfter) {\n",
-         b"""                if (thinkingMetrics.every(Boolean)) {
-                    const elapsedMs = thinkingMetrics.reduce((sum, item) => sum + item.elapsedMs, 0);
-                    const tokens = thinkingMetrics.reduce((sum, item) => sum + item.tokens, 0);
-                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg);
-                }
-                if (hasVisibleContentAfter) {
-"""),
-        (b"        // Check if incomplete/failed - show after partial content.\n",
-         b"""        if (!isStreaming && hasVisibleContent) this.addResponseMetrics(responseMetrics?.total, undefined, true);
-        // Check if incomplete/failed - show after partial content.
-"""),
-    )
-)
-
-
-def join_response_blocks(patch: FilePatch) -> FilePatch:
-    if patch.relative_path != ASSISTANT_RENDERER:
-        return patch
-    updated = patch.new.replace(b"        if (total) this.contentContainer.addChild(new Spacer(1));\n", b"")
-    updated = updated.replace(
-        b"this.addResponseMetrics(responseMetrics?.total, undefined, true);",
-        b"this.addResponseMetrics(responseMetrics?.total, answerBg, true);",
-    )
-    if updated == patch.new:
-        return patch
-    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(join_response_blocks(patch) for patch in PATCHES)
-
-
-def pad_response_blocks(patch: FilePatch) -> FilePatch:
-    if patch.relative_path != ASSISTANT_RENDERER:
-        return patch
-    updated = patch.new
-    for old, new in (
-        (b'const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);\n',
-         b'''const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);
-function responsePadding(background) {
-    let width, paint, rows;
-    return {
-        render(columns) {
-            const color = background("");
-            if (columns !== width || color !== paint) {
-                width = columns;
-                paint = color;
-                rows = Object.freeze([background(" ".repeat(columns))]);
-            }
-            return rows;
-        },
-    };
-}
-// Separate padding rows keep the Markdown's incremental rendering enabled.
-const answerPadding = responsePadding(answerBackground);
-const thinkingPadding = responsePadding(thinkingBackground);
-'''),
-        (b'        this.contentContainer.addChild(new Text(theme.fg("muted", label), this.outputPad, 0, background));\n',
-         b'''        this.contentContainer.addChild(background === thinkingBackground ? thinkingPadding : answerPadding);
-        this.contentContainer.addChild(new Text(theme.fg("muted", label), this.outputPad, 0, background));
-'''),
-        (b"        const responseMetrics = radiance ? message.qwenResponseMetrics : undefined;\n",
-         b"""        const responseMetrics = radiance ? message.qwenResponseMetrics : undefined;
-        const total = isStreaming ? undefined : responseMetrics?.total;
-        const lastAnswer = validResponseMetrics(total)
-            ? message.content.findLastIndex((block) => block.type === "text" && block.text.trim()) : -1;
-"""),
-        (b"""                this.streamingTextBlocks?.set(i, component);
-                this.contentContainer.addChild(component);
-                this.addResponseMetrics(blockMetrics.get(i), answerBg);
-""",
-         b"""                this.streamingTextBlocks?.set(i, component);
-                if (radiance) this.contentContainer.addChild(answerPadding);
-                this.contentContainer.addChild(component);
-                this.addResponseMetrics(blockMetrics.get(i), answerBg);
-                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, true);
-                if (radiance) this.contentContainer.addChild(answerPadding);
-"""),
-        (b"                if (hasVisibleContentAfter) {\n",
-         b"""                if (radiance) this.contentContainer.addChild(thinkingPadding);
-                if (hasVisibleContentAfter) {
-"""),
-        (b"""        if (!isStreaming && hasVisibleContent) this.addResponseMetrics(responseMetrics?.total, answerBg, true);
-        // Check if incomplete/failed - show after partial content.
-""",
-         b"        // Show incomplete or failed response notices after the rendered blocks.\n"),
-    ):
-        updated = updated.replace(old, new)
-    if updated == patch.new:
-        return patch
-    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(pad_response_blocks(patch) for patch in PATCHES)
-
-
-def swap_response_backgrounds(patch: FilePatch) -> FilePatch:
-    answer = b'const answerBackground = responseBackground("customMessageBg", 0.5, 233, 254);'
-    thinking = b'const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);'
-    if patch.relative_path != ASSISTANT_RENDERER or thinking not in patch.new:
-        return patch
-    black = br'''(text) => {
-    const color = theme.getColorMode() === "truecolor" ? "\x1b[48;2;0;0;0m" : "\x1b[48;5;16m";
-    return `${color}${text}\x1b[49m`;
-};'''
-    previous = patch.new.replace(thinking, b"const thinkingBackground = " + black)
-    updated = patch.new.replace(answer, b"const answerBackground = " + black).replace(
-        thinking, answer.replace(b"answerBackground", b"thinkingBackground", 1)
-    )
-    return replace(patch, new=updated, legacy=(previous, patch.new, *patch.legacy))
-
-
-PATCHES = tuple(swap_response_backgrounds(patch) for patch in PATCHES)
-
-
-def label_response_timing(patch: FilePatch) -> FilePatch:
-    old = b'''        const label = `${total ? "Total" : "Took"} ${elapsed} (${units})`;
-        this.contentContainer.addChild(background === thinkingBackground ? thinkingPadding : answerPadding);
-'''
-    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
-        return patch
-    new = b'''        const reasoning = background === thinkingBackground;
-        const kind = total ? "Total" : reasoning ? "Reasoning" : "Answer";
-        const label = `${kind} ${elapsed} (${units})`;
-        this.contentContainer.addChild(reasoning ? thinkingPadding : answerPadding);
-'''
-    return replace(patch, new=patch.new.replace(old, new), legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(label_response_timing(patch) for patch in PATCHES)
-
-
-def label_commentary(patch: FilePatch) -> FilePatch:
-    if patch.relative_path != ASSISTANT_RENDERER:
-        return patch
-    updated = patch.new
-    for old, new in (
-        (b"    addResponseMetrics(metrics, background, total = false) {\n",
-         b"    addResponseMetrics(metrics, background, kind) {\n"),
-        (b'''        const units = `${!total || metrics.estimated ? "~" : ""}${tokens} tok`;
-        const reasoning = background === thinkingBackground;
-        const kind = total ? "Total" : reasoning ? "Reasoning" : "Answer";
-''',
-         b'''        const units = `${kind !== "Total" || metrics.estimated ? "~" : ""}${tokens} tok`;
-        const reasoning = background === thinkingBackground;
-'''),
-        (b"        const total = isStreaming ? undefined : responseMetrics?.total;\n",
-         b'''        const hasToolCalls = message.content.some((block) => block.type === "toolCall");
-        const total = isStreaming ? undefined : responseMetrics?.total;
-'''),
-        (b"""                this.addResponseMetrics(blockMetrics.get(i), answerBg);
-                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, true);
-""",
-         b'''                this.addResponseMetrics(blockMetrics.get(i), answerBg, hasToolCalls ? "Commentary" : "Answer");
-                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, "Total");
-'''),
-        (b"                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg);\n",
-         b'                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg, "Reasoning");\n'),
-    ):
-        updated = updated.replace(old, new)
-    if updated == patch.new:
-        return patch
-    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(label_commentary(patch) for patch in PATCHES)
-
-
-def label_turn_totals(patch: FilePatch) -> FilePatch:
-    old = b'        const label = `${kind} ${elapsed} (${units})`;\n'
-    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
-        return patch
-    new = """        let counts = units;
-        if (kind === "Total") {
-            counts += " generated";
-            if (Number.isSafeInteger(metrics.prefilledTokens) && metrics.prefilledTokens >= 0) {
-                const prefilled = metrics.prefilledTokens.toLocaleString("en-GB");
-                counts += ` · ${metrics.prefillEstimated ? "~" : ""}${prefilled} tok prefilled`;
-            }
-        }
-        const label = `${kind} ${elapsed} (${counts})`;
-""".encode("utf-8")
-    return replace(patch, new=patch.new.replace(old, new), legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(label_turn_totals(patch) for patch in PATCHES)
-
-
-def render_exact_response_counts(patch: FilePatch) -> FilePatch:
-    if patch.relative_path != ASSISTANT_RENDERER:
-        return patch
+def import_stop_footer(patch: FilePatch) -> FilePatch:
     updated = patch.new.replace(
-        b'        const units = `${kind !== "Total" || metrics.estimated ? "~" : ""}${tokens} tok`;\n',
-        b'''        const estimated = kind === "Total" ? metrics.estimated : metrics.exact !== true;
-        const units = `${estimated ? "~" : ""}${tokens} tok`;
-''',
-    ).replace(
-        b'                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg, "Reasoning");\n',
-        b'''                    const exact = thinkingMetrics.every((item) => item.exact === true);
-                    this.addResponseMetrics({ elapsedMs, tokens, exact }, thinkingBg, "Reasoning");
-''',
+        b'import { AssistantMessageComponent, markDeletedContext } from "./components/assistant-message.js";',
+        b'import { AssistantMessageComponent, formatStoppedResponse, markDeletedContext, styleStoppedResponse } from "./components/assistant-message.js";',
     )
-    if updated == patch.new:
-        return patch
-    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
 
 
-PATCHES = tuple(render_exact_response_counts(patch) for patch in PATCHES)
-
-
-def trim_finished_turn_padding(patch: FilePatch) -> FilePatch:
-    old = b'''                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, "Total");
-                if (radiance) this.contentContainer.addChild(answerPadding);
-'''
-    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
-        return patch
-    new = b'''                if (i === lastAnswer) {
-                    // The next message or the editor already supplies its own padding.
-                    this.addResponseMetrics(total, answerBg, "Total");
-                } else if (radiance) this.contentContainer.addChild(answerPadding);
-'''
-    return replace(patch, new=patch.new.replace(old, new), legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(trim_finished_turn_padding(patch) for patch in PATCHES)
-
-
-def mark_streaming_scrollback_sources(patch: FilePatch) -> FilePatch:
-    if patch.relative_path != ASSISTANT_RENDERER:
-        return patch
-    updated = patch.new
-    for old, new in (
-        (b"    addResponseMetrics(metrics, background, kind) {\n",
-         b'''    markScrollbackSource(component, block, text, streaming) {
-        if (!streaming && !this.scrollbackSourceKeys) return;
-        this.scrollbackSourceKeys ??= new Map();
-        let key = this.scrollbackSourceKeys.get(block);
-        if (!key) {
-            key = {};
-            this.scrollbackSourceKeys.set(block, key);
-        }
-        component[Symbol.for("pi.tui.scrollbackSource")] = { key, text, streaming };
-    }
-    addResponseMetrics(metrics, background, kind) {
-'''),
-        (b"                this.streamingTextBlocks?.set(i, component);\n",
-         b'''                this.streamingTextBlocks?.set(i, component);
-                this.markScrollbackSource(component, `answer:${i}`, text, isStreaming);
-'''),
-        (b"                    if (incremental) this.thinkingMarkdown.set(thinkingStart, component);\n",
-         b'''                    if (incremental) this.thinkingMarkdown.set(thinkingStart, component);
-                    this.markScrollbackSource(component, `thinking:${thinkingStart}`, text, isStreaming);
-'''),
-    ):
-        updated = updated.replace(old, new)
-    if updated == patch.new:
-        return patch
-    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
-
-
-PATCHES = tuple(mark_streaming_scrollback_sources(patch) for patch in PATCHES)
-
-
-def format_combined_turn_total(patch: FilePatch) -> FilePatch:
-    old = """        let counts = units;
-        if (kind === "Total") {
-            counts += " generated";
-            if (Number.isSafeInteger(metrics.prefilledTokens) && metrics.prefilledTokens >= 0) {
-                const prefilled = metrics.prefilledTokens.toLocaleString("en-GB");
-                counts += ` · ${metrics.prefillEstimated ? "~" : ""}${prefilled} tok prefilled`;
+def render_stop_entry(patch: FilePatch) -> FilePatch:
+    updated = patch.new.replace(
+        b"        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);\n",
+        b"""        if (entry.customType === "qwen-turn-stopped") {
+            const label = formatStoppedResponse(entry.data);
+            if (label !== undefined) {
+                const footer = new Text(styleStoppedResponse(label), this.outputPad, 0);
+                footer.isStoppedResponseFooter = true;
+                this.chatContainer.addChild(new Spacer(1));
+                this.chatContainer.addChild(footer);
+                this.ui.requestRender();
             }
+            return;
         }
-        const label = `${kind} ${elapsed} (${counts})`;
-""".encode("utf-8")
-    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
-        return patch
-    new = """        let label = `${kind} ${elapsed} · ${units}`;
-        if (kind === "Total") {
-            const prefilled = metrics.prefilledTokens;
-            const combined = Number.isSafeInteger(prefilled) && prefilled >= 0 ? metrics.tokens + prefilled : undefined;
-            if (Number.isSafeInteger(combined)) {
-                const total = `${metrics.estimated || metrics.prefillEstimated ? "~" : ""}${combined.toLocaleString("en-GB")}`;
-                const generated = `${estimated ? "~" : ""}${tokens}`;
-                const prefillCount = `${metrics.prefillEstimated ? "~" : ""}${prefilled.toLocaleString("en-GB")}`;
-                label = `Total ${elapsed} · ${total} tok (${generated} generated · ${prefillCount} prefilled)`;
-            } else {
-                label = `Total ${elapsed} · ${units} generated`;
-            }
-        }
-""".encode("utf-8")
-    previous = new.replace("${elapsed} · ${units}`".encode(), b"${elapsed} (${units})`", 1)
-    # The formatting can already be installed without scrollback tracking.
-    formatted_legacy = tuple(variant.replace(old, new) for variant in patch.legacy if old in variant)
-    return replace(patch, new=patch.new.replace(old, new),
-                   legacy=(patch.new.replace(old, previous), patch.new, *formatted_legacy, *patch.legacy))
+        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
+""",
+    )
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
 
 
-PATCHES = tuple(format_combined_turn_total(patch) for patch in PATCHES)
-PATCHES += tuple(
-    FilePatch(relative_path=ASSISTANT_RENDERER, preimage_sha256=ASSISTANT_RENDERER_PREIMAGE,
-              old=old, new=new)
+def pad_standalone_stop_entry(patch: FilePatch) -> FilePatch:
+    updated = patch.new.replace(
+        b"new Text(styleStoppedResponse(label), this.outputPad, 0)",
+        b"new Text(styleStoppedResponse(label), this.outputPad, 1)",
+    )
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
+
+
+EDITOR_STOP_PATCHES = tuple(
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=old,
+        new=new,
+    )
     for old, new in (
-        (b"    invalidate() {\n",
-         b'''    get endsWithTurnTotal() {
-        const message = this.lastMessage;
-        return !this.isStreaming && !this.hasToolCalls && message?.provider === "qwen-r9700" &&
-            message.stopReason === "stop" && validResponseMetrics(message.qwenResponseMetrics?.total) &&
-            message.content.findLast((block) => (block.type === "text" && block.text.trim()) ||
-                (block.type === "thinking" && block.thinking.trim()))?.type === "text";
-    }
-    invalidate() {
-'''),
-        (b"        if (hasVisibleContent) {\n            this.contentContainer.addChild(new Spacer(1));\n",
-         b"        if (hasVisibleContent && !radiance) {\n            this.contentContainer.addChild(new Spacer(1));\n"),
-        (b"                const hasVisibleContentAfter = message.content\n",
-         b"                const hasVisibleContentAfter = !radiance && message.content\n"),
-        (b"                if (this.hideThinkingBlock) {\n",
-         b"""                if (radiance) this.contentContainer.addChild(thinkingPadding);
-                if (this.hideThinkingBlock) {
+        (b"""        this.defaultEditor.onEscape = () => {
+            if (this.session.isStreaming) {
+                this.restoreQueuedMessagesToEditor({ abort: true });
+""", b"""        this.defaultEditor.onEscape = () => {
+            if (this.session.isStreaming) {
+                this.restoreQueuedMessagesToEditor();
+                this.session.abortFromEditor();
 """),
-        (b'''        // Length stops can happen before a tool call is complete, so surface them here too.
-        const hasToolCalls = message.content.some((c) => c.type === "toolCall");
-        this.hasToolCalls = hasToolCalls;
-''',
-         b'''        // Length stops can happen before a tool call is complete, so surface them here too.
-        this.hasToolCalls = hasToolCalls;
-'''),
+        (b"""                this.defaultEditor.onEscape = () => {
+                    this.session.abortCompaction();
+                };
+""", b"""                this.defaultEditor.onEscape = () => {
+                    this.session.abortCompactionFromEditor();
+                };
+"""),
+        (b"""                if (event.aborted) {
+                    if (event.reason === "manual") {
+                        this.showError("Compaction cancelled");
+                    }
+                    else {
+                        this.showStatus("Auto-compaction cancelled");
+                    }
+                }
+""", b"""                if (event.aborted) {
+                    this.showStatus("Compaction cancelled");
+                }
+"""),
+        (b"""                    if (this.streamingMessage.stopReason === "aborted") {
+                        const retryAttempt = this.session.retryAttempt;
+""", b"""                    if (this.streamingMessage.stopReason === "aborted" &&
+                        this.streamingMessage.provider === "qwen-r9700" &&
+                        formatStoppedResponse(this.streamingMessage.qwenResponseMetrics?.total) !== undefined) {
+                        errorMessage = "Tool call cancelled";
+                    }
+                    else if (this.streamingMessage.stopReason === "aborted") {
+                        const retryAttempt = this.session.retryAttempt;
+"""),
+        (b"""                            if (message.stopReason === "aborted") {
+                                const retryAttempt = this.session.retryAttempt;
+""", b"""                            if (message.stopReason === "aborted" && message.provider === "qwen-r9700" &&
+                                formatStoppedResponse(message.qwenResponseMetrics?.total) !== undefined) {
+                                errorMessage = "Tool call cancelled";
+                            }
+                            else if (message.stopReason === "aborted") {
+                                const retryAttempt = this.session.retryAttempt;
+"""),
     )
 )
 
-INTERACTIVE_STREAM_RENDER = b"""                    this.streamingMessage = event.message;
-                    const update = event.message.provider === "qwen-r9700" ? event.assistantMessageEvent : undefined;
-                    if (update?.type === "usage_update") {
-                        this.ui.requestRender(); // Refresh the footer without rebuilding message or tool components.
-                        break;
-                    }
-                    if (update?.type !== "toolcall_delta" && update?.type !== "toolcall_end") {
-                        this.streamingComponent.updateContent(this.streamingMessage, true);
-                    }
-                    const index = update?.contentIndex;
-                    const changed = Number.isSafeInteger(index) && index >= 0 && index < this.streamingMessage.content.length
-                        ? [this.streamingMessage.content[index]] : this.streamingMessage.content;
-                    for (const content of changed) {
-                        if (content.type === "toolCall") {
+def cancel_pending_backend_prompt(patch: FilePatch) -> FilePatch:
+    anchor = b"""        this.defaultEditor.onEscape = () => {
+            if (this.session.isStreaming) {
 """
-INTERACTIVE_STREAM_RENDER_WITH_COUNTS = INTERACTIVE_STREAM_RENDER.replace(
-    b"                        this.ui.requestRender(); // Refresh the footer without rebuilding message or tool components.\n",
-    b"""                        if (update[Symbol.for("qwen-r9700:generated-block-tokens:v1")]) {
-                            this.streamingComponent.updateContent(this.streamingMessage, true);
-                        }
-                        this.ui.requestRender();
-""",
-)
-PATCHES += (
+    updated = patch.new.replace(anchor, b"""        this.defaultEditor.onEscape = () => {
+            if (this.pendingBackendPrompt) {
+                this.pendingBackendPrompt.controller.abort();
+                return;
+            }
+            if (this.session.isStreaming) {
+""")
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
+
+
+BACKEND_STARTUP_EDITOR_PATCHES = tuple(
     FilePatch(
         relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
         preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""                    this.streamingMessage = event.message;
-                    this.streamingComponent.updateContent(this.streamingMessage, true);
-                    for (const content of this.streamingMessage.content) {
-                        if (content.type === "toolCall") {
-""",
-        new=INTERACTIVE_STREAM_RENDER_WITH_COUNTS.replace(
-            b"                    if (update?.type === \"usage_update\") {\n",
-            b"""                    if (update?.type === "usage_update") {
-                        for (const preview of update[Symbol.for("qwen-r9700:tool-argument-previews:v1")] ?? []) {
-                            const tool = this.pendingTools.get(preview.id);
-                            if (tool?.toolName === preview.name) tool.setArgumentPreview(preview.text);
-                        }
-""",
-        ),
-        legacy=(INTERACTIVE_STREAM_RENDER, INTERACTIVE_STREAM_RENDER_WITH_COUNTS),
-    ),
-)
-
-
-PATCHES += tuple(
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=old, new=new, legacy=tuple(legacy),
+        old=old,
+        new=new,
     )
-    for old, new, *legacy in (
-        (b"""                                const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
-                                    showImages: this.settingsManager.getShowImages(),
-""",
-         b"""                                const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
-                                    compactSpacing: this.useCompactToolSpacing(event.message.provider),
-                                    showImages: this.settingsManager.getShowImages(),
-""",
-         b"""                                const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
-                                    compactSpacing: event.message.provider === "qwen-r9700",
-                                    showImages: this.settingsManager.getShowImages(),
+    for old, new in (
+        (b"""            // Normal message submission
+            // First, move any pending bash components to chat
+""", b"""            // Normal message submission
+            if (!await this.waitForManagedBackend(text)) return;
+            // First, move any pending bash components to chat
 """),
-        (b"""                    component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
-                        showImages: this.settingsManager.getShowImages(),
-""",
-         b"""                    component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
-                        compactSpacing: this.useCompactToolSpacing(this.session.model?.provider),
-                        showImages: this.settingsManager.getShowImages(),
-""",
-         b"""                    component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
-                        compactSpacing: this.session.model?.provider === "qwen-r9700",
-                        showImages: this.settingsManager.getShowImages(),
-"""),
-        (b"""                        const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
-                            showImages: this.settingsManager.getShowImages(),
-""",
-         b"""                        const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
-                            compactSpacing: this.useCompactToolSpacing(message.provider),
-                            showImages: this.settingsManager.getShowImages(),
-""",
-         b"""                        const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
-                            compactSpacing: message.provider === "qwen-r9700",
-                            showImages: this.settingsManager.getShowImages(),
-"""),
-        (b"""                if (textContent) {
-                    if (this.chatContainer.children.length > 0) {
-                        this.chatContainer.addChild(new Spacer(1));
-                    }
-                    const skillBlock = parseSkillBlock(textContent);
-""",
-         b"""                if (textContent) {
-                    const skillBlock = parseSkillBlock(textContent);
-                    const previous = this.chatContainer.children.at(-1);
-                    if (previous && (previous === this.lastStatusText || skillBlock ||
-                        (previous instanceof AssistantMessageComponent && previous.endsWithTurnTotal) ||
-                        this.session.model?.provider !== "qwen-r9700")) {
-                        this.chatContainer.addChild(new Spacer(1));
-                    }
-""",
-         b"""                if (textContent) {
-                    const skillBlock = parseSkillBlock(textContent);
-                    const previous = this.chatContainer.children.at(-1);
-                    if (previous && (previous === this.lastStatusText || skillBlock ||
-                        this.session.model?.provider !== "qwen-r9700")) {
-                        this.chatContainer.addChild(new Spacer(1));
-                    }
-""",
-         b"""                if (textContent) {
-                    const skillBlock = parseSkillBlock(textContent);
-                    if (this.chatContainer.children.length > 0 &&
-                        (skillBlock || this.session.model?.provider !== "qwen-r9700")) {
-                        this.chatContainer.addChild(new Spacer(1));
-                    }
-"""),
-        (b"    addMessageToChat(message, options) {\n",
-         b"""    useCompactToolSpacing(provider) {
-        if (provider !== "qwen-r9700") return false;
-        // An assistant message containing only tool calls has no visible rows.
-        const previous = this.chatContainer.children.findLast((child) =>
-            !(child instanceof AssistantMessageComponent && child.contentContainer.children.length === 0));
-        return !(previous instanceof ToolExecutionComponent);
-    }
-    addMessageToChat(message, options) {
-"""),
-    )
-)
-
-
-PATCHES += tuple(
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=old, new=new, legacy=tuple(legacy),
-    )
-    for old, new, *legacy in (
-        (b"""                                    component.updateArgs(content.arguments);
-                                }
-                            }
-""",
-         b"""                                    const committed = update?.type === "toolcall_end" ||
-                                        (update?.type === "toolcall_delta" && Boolean(update.delta));
-                                    component.updateArgs(content.arguments, committed);
-                                }
-                            }
-                            if (update?.type === "toolcall_end") {
-                                this.pendingTools.get(content.id)?.setCallTiming(this.toolCallTiming(event.message, content.id));
-                            }
-""",
-         b"""                                    component.updateArgs(content.arguments);
-                                }
-                            }
-                            if (update?.type === "toolcall_end") {
-                                this.pendingTools.get(content.id)?.setCallTiming(this.toolCallTiming(event.message, content.id));
-                            }
-"""),
-        (b"                    this.streamingComponent.updateContent(this.streamingMessage, false);\n",
-         b"""                    if (this.streamingMessage.provider === "qwen-r9700") {
-                        for (const [id, component] of this.pendingTools) {
-                            component.setCallTiming(this.toolCallTiming(this.streamingMessage, id));
-                        }
-                    }
-                    this.streamingComponent.updateContent(this.streamingMessage, false);
-"""),
-        (b"""                        this.chatContainer.addChild(component);
-                        if (message.stopReason === "aborted" || message.stopReason === "error") {
-""",
-         b"""                        this.chatContainer.addChild(component);
-                        component.setCallTiming(this.toolCallTiming(message, content.id));
-                        if (message.stopReason === "aborted" || message.stopReason === "error") {
-"""),
-        (b"    /** Extract text content from a user message */\n",
-         b"""    toolCallTiming(message, id) {
-        const toolCalls = message.provider === "qwen-r9700" ? message.qwenResponseMetrics?.toolCalls : undefined;
-        return Array.isArray(toolCalls) ? toolCalls.find((call) => call?.id === id) : undefined;
-    }
-    /** Extract text content from a user message */
-"""),
-        (b"""        this.renderProjectTrustWarningIfNeeded();
-        // Show compaction info if session was compacted
-        const allEntries = this.sessionManager.getEntries();
-        const compactionCount = allEntries.filter((e) => e.type === "compaction").length;
-        if (compactionCount > 0) {
-            const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-            this.showStatus(`Session compacted ${times}`);
+        (b"""    updatePendingMessagesDisplay() {
+        this.pendingMessagesContainer.clear();
+        const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
+""", b"""    async waitForManagedBackend(text) {
+        const backend = globalThis[Symbol.for("coherence.pi.managed-backend")];
+        const session = this.session;
+        const model = session.model;
+        if (!backend?.supports(model) || this.isExtensionCommand(text)) return true;
+        if (this.pendingBackendPrompt) {
+            this.editor.setText(text);
+            return false;
+        }
+        const pending = { text, controller: new AbortController() };
+        this.pendingBackendPrompt = pending;
+        this.updatePendingMessagesDisplay();
+        this.ui.requestRender();
+        const current = () => session === this.session && model === session.model &&
+            backend === globalThis[Symbol.for("coherence.pi.managed-backend")];
+        try {
+            await backend.preparePrompt(model, pending.controller.signal);
+            pending.controller.signal.throwIfAborted();
+            return current();
+        }
+        catch (error) {
+            if (current()) {
+                if (!this.editor.getText()) this.editor.setText(text);
+                if (error?.name !== "AbortError") this.showError(error.message ?? String(error));
+            }
+            return false;
+        }
+        finally {
+            this.pendingBackendPrompt = undefined;
+            this.updatePendingMessagesDisplay();
+            this.ui.requestRender();
         }
     }
-    renderProjectTrustWarningIfNeeded() {
-""",
-         b"""        this.renderProjectTrustWarningIfNeeded();
-    }
-    renderProjectTrustWarningIfNeeded() {
+    updatePendingMessagesDisplay() {
+        this.pendingMessagesContainer.clear();
+        if (this.pendingBackendPrompt && !this.pendingBackendPrompt.controller.signal.aborted) {
+            this.pendingMessagesContainer.addChild(new Spacer(1));
+            this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", "Waiting for backend \xc2\xb7 Esc to cancel"), 1, 0));
+            const preview = this.pendingBackendPrompt.text.split("\\n", 1)[0];
+            this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", preview), 1, 0));
+        }
+        const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
+"""),
+        (b"""                await this.session.prompt(initialMessage, { images: initialImages });
+""", b"""                if (await this.waitForManagedBackend(initialMessage)) {
+                    await this.session.prompt(initialMessage, { images: initialImages });
+                }
+"""),
+        (b"""                    await this.session.prompt(message);
+""", b"""                    if (await this.waitForManagedBackend(message)) {
+                        await this.session.prompt(message);
+                    }
 """),
     )
 )
 
 
-PATCHES += (
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
-        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
-        old=b"    _bindExtensionCore(runner) {\n",
-        new=b"""    _bindExtensionCore(runner) {
-        runner.getQwenToolSettingsFn = () => ({
-            autoResizeImages: this.settingsManager.getImageAutoResize(),
-            commandPrefix: this.settingsManager.getShellCommandPrefix(),
-            shellPath: this.settingsManager.getShellPath(),
-            defaultTools: this.settingsManager.getDefaultTools(),
-        });
-""",
-    ),
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
-        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
-        old=b"""            get cwd() {
-                runner.assertActive();
-                return runner.cwd;
-            },
-""",
-        new=b"""            get cwd() {
-                runner.assertActive();
-                return runner.cwd;
-            },
-            getQwenToolSettings: () => {
-                runner.assertActive();
-                return runner.getQwenToolSettingsFn?.();
-            },
-""",
-    ),
+# Preserve the ordering used to authenticate whole pinned files and reverse
+# the same patches from adjacent SDK authenticators.
+PATCHES = (
+    *radiance.CACHE_REUSE_PREVIEW_PATCHES,
+    *session.AUTO_COMPACTION_PATCHES,
+    *radiance.COMPACTION_HISTORY_PATCHES,
+    *presentation.RETRY_STATUS_PATCHES,
+    *(session.respect_editor_interruption(patch) for patch in session.CONTEXT_AND_TOOL_CONTINUATION_PATCHES),
+    *presentation.WORKING_AND_COMPACTION_STATUS_PATCHES,
+    *(render_stop_entry(patch) for patch in radiance.COMPACTION_TIMING_RECEIPT_PATCHES),
+    *presentation.COMPACTION_EDITOR_AND_SUMMARY_PATCHES,
+    *presentation.COMPACTION_TRANSCRIPT_PATCHES,
+    *presentation.STOCK_COMPACTION_PROGRESS_PATCHES,
+    *radiance.STREAM_COMPACTION_TRANSCRIPT_PATCHES,
+    *presentation.INTERRUPTED_STREAM_PRESENTATION_PATCHES,
+    *presentation.ASSISTANT_STREAMING_PATCHES,
+    *(session.respect_editor_interruption(patch) for patch in radiance.STREAM_COMPACTION_GATE_PATCHES),
+    *radiance.TOOL_CYCLE_DISPATCH_PATCHES,
+    *session.TOOL_EXECUTION_TIMING_PATCHES,
+    *radiance.TOOL_CYCLE_PATCHES,
+    FilePatch(radiance.AGENT_LOOP, radiance.AGENT_LOOP_PREIMAGE, *AGENT_LOOP_SHELL_ERROR),
+    *radiance.TOOL_PREFILL_PATCHES,
+    *presentation.MERMAID_PATCHES,
+    *(presentation.render_stopped_responses(radiance.exclude_message_prefill_from_total(patch))
+      for patch in presentation.ASSISTANT_RESPONSE_PATCHES),
+    *radiance.STREAM_USAGE_PATCHES,
+    *presentation.TOOL_AND_USER_CARD_PATCHES,
+    *presentation.TOOL_CALL_CARD_PATCHES,
+    *presentation.TOOL_TRANSCRIPT_BOUNDARY_PATCHES,
+    *presentation.PROJECT_TRUST_WARNING_PATCHES,
+    *session.EXTENSION_TOOL_SETTINGS_PATCHES,
+    *(import_stop_footer(patch) for patch in presentation.DELETED_CONTEXT_PATCHES),
+    *presentation.CONTEXT_CARD_SOURCE_PATCHES,
+    *session.BASH_RESULT_SOURCE_PATCHES,
+    *radiance.QUERY_CARD_SOURCE_PATCHES,
+    *presentation.MODEL_DISPLAY_PATCHES,
+    *radiance.QUERY_PREFILL_PROVENANCE_PATCHES,
+    *presentation.USER_PREFILL_CARD_PATCHES,
+    *session.RADIANCE_EDITOR_INTERRUPTION_PATCHES,
+    *(cancel_pending_backend_prompt(patch) for patch in EDITOR_STOP_PATCHES),
+    *BACKEND_STARTUP_EDITOR_PATCHES,
+    *presentation.TERMUX_MOSH_VIEWPORT_PATCHES,
+    *terminal_output.INTERACTIVE_OUTPUT_PATCHES,
+    *terminal_output.STARTUP_OUTPUT_PATCHES,
+    *terminal_output.ALT_OUTPUT_PATCHES,
+    *model_switch.PATCHES,
 )
-
-
-def sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+PATCHES = tuple(presentation.share_radiance_transcript(radiance.share_response_receipts(patch)) for patch in PATCHES)
+PATCHES = tuple(presentation.space_transcript_notices(patch) for patch in PATCHES)
+PATCHES = tuple(session.share_editor_compaction_cancellation(patch) for patch in PATCHES)
+PATCHES = tuple(session.timestamp_editor_stops(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.render_compaction_at_checkpoint(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.remove_transcript_separators(patch) for patch in PATCHES)
+PATCHES = tuple(pad_standalone_stop_entry(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.render_turn_breakdown(patch) for patch in PATCHES)
+PATCHES = tuple(radiance.render_query_overhead(patch) for patch in PATCHES)
+PATCHES += presentation.TRANSCRIPT_SPACER_PATCHES
+PATCHES += journal.PATCHES
+PATCHES = tuple(journal.use_destination_context_estimate(patch) for patch in PATCHES)
+PATCHES = tuple(control_paths.show_terminal_receipts(patch) for patch in PATCHES)
+PATCHES += control_paths.PATCHES
+PATCHES = transcript_history.integrate(PATCHES)
+PATCHES = tuple(radiance.render_completed_tool_batch(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.compact_turn_breakdown(patch) for patch in PATCHES)
 
 
 def stable_read(path: Path) -> tuple[bytes, os.stat_result]:
@@ -2962,9 +323,19 @@ def classify(data: bytes, patches: FilePatch | tuple[FilePatch, ...]) -> str:
     candidate = data
     applied = 0
     legacy_applied = 0
+    restored = 0
     for patch in patches:
         old_count = candidate.count(patch.old)
         new_count = candidate.count(patch.new)
+        legacy = matching_legacy(candidate, patch) if new_count == 0 or patch.old == patch.new else ()
+        if len(legacy) == 1:
+            candidate = candidate.replace(legacy[0], patch.old)
+            legacy_applied += 1
+            continue
+        # A retired patch accepts the stock statement as its finished state.
+        if patch.old == patch.new and new_count == 1 and not legacy:
+            restored += 1
+            continue
         # A replacement can retain its original statement as a suffix. Reverse
         # the entire unique replacement first; the complete preimage digest
         # below still rejects an extra original statement or any other change.
@@ -2972,20 +343,15 @@ def classify(data: bytes, patches: FilePatch | tuple[FilePatch, ...]) -> str:
             candidate = candidate.replace(patch.new, patch.old)
             applied += 1
             continue
-        legacy = matching_legacy(candidate, patch)
-        if new_count == 0 and len(legacy) == 1:
-            candidate = candidate.replace(legacy[0], patch.old)
-            legacy_applied += 1
-            continue
         if old_count == 1 and new_count == 0 and not legacy:
             continue
         raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
     if sha256(candidate) not in next(iter(preimages)):
         raise PatchError(f"file differs from both pinned patch states: {patches[0].relative_path}")
+    if applied + restored == len(patches) and legacy_applied == 0:
+        return "patched"
     if applied == 0 and legacy_applied == 0:
         return "unpatched"
-    if applied == len(patches) and legacy_applied == 0:
-        return "patched"
     return "partial"
 
 
@@ -3028,16 +394,18 @@ def run(root: Path, *, apply: bool) -> None:
     for relative_path, file_patches in grouped.items():
         patches = tuple(file_patches)
         path = root / relative_path
-        data, details = stable_read(path)
+        original_data, details = stable_read(path)
+        data = remove_retired_prefill_backfill(original_data, relative_path)
         state = classify(data, patches)
-        if state != "patched":
+        if state != "patched" or data != original_data:
             if not apply:
                 raise PatchError(f"pre-continuation compaction patch is absent: {path}")
             updated = data
             for patch in patches:
-                if patch.new in updated:
+                has_replacement = patch.new in updated
+                legacy = matching_legacy(updated, patch) if not has_replacement or patch.old == patch.new else ()
+                if has_replacement and not legacy:
                     continue
-                legacy = matching_legacy(updated, patch)
                 original = legacy[0] if len(legacy) == 1 else patch.old
                 updated = updated.replace(original, patch.new)
             atomic_write(path, updated, details)

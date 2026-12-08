@@ -7,6 +7,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { TASK_PLAN_ENTRY, applyTaskPlanAction, replayTaskPlan } from "../integrations/pi/qwen-task-plan.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 test("installed Pi auto-compacts a tool continuation with a bullet marker and visible stage updates", {
@@ -43,6 +44,7 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
   const headings = ["Goal", "Current Authoritative State", "Constraints & Invariants", "Progress", "Measurements & Evidence", "Key Decisions",
     "Rejected / Failed Approaches", "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
   const checkpoint = headings.map((heading) => `### ${heading}\nSynthetic fixture.`).join("\n\n");
+  const planGoal = "Restore the structured goal on immediate continuation.";
   let summaries = 0, ordinaryRequests = 0;
   const events = [], messages = [], notices = [], requests = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -68,10 +70,14 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
   });
   const modelRuntime = { getModel: () => model, getAvailableSnapshot: () => [model], hasConfiguredAuth: () => true,
     isUsingOAuth: () => false, getAuth: async () => ({ auth: { apiKey: "fixture" }, env: {} }),
-    streamSimple: () => {
+    streamSimple: (_selected, context) => {
       ordinaryRequests++;
       assert.ok(ordinaryRequests <= 2, "unexpected continuation loop");
       const first = ordinaryRequests === 1;
+      if (!first) {
+        assert.ok(JSON.stringify(context.messages).includes(planGoal));
+        assert.equal(context.messages.at(-1).role, "toolResult");
+      }
       const message = { role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
         content: first ? [{ type: "toolCall", id: "fixture-call", name: "lookup", arguments: {} }] : [{ type: "text", text: "Synthetic task complete." }],
         stopReason: first ? "toolUse" : "stop",
@@ -86,7 +92,10 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
       return stream;
     } };
   const sessionManager = SessionManager.create(agentDir, join(agentDir, "sessions"));
-  sessionManager.appendMessage({ role: "user", content: "Earlier synthetic request.", timestamp: Date.now() - 2 });
+  const source = sessionManager.appendMessage({ role: "user", content: "Earlier synthetic request.", timestamp: Date.now() - 2 });
+  sessionManager.appendCustomEntry(TASK_PLAN_ENTRY, applyTaskPlanAction(replayTaskPlan([]), { action: "create", goal: planGoal,
+    goalSourceEntryIds: [source], steps: [{ title: "Finish after reading the fixture." }],
+  }, sessionManager.getBranch()));
   sessionManager.appendMessage({ role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now() - 1,
     content: [{ type: "text", text: "Earlier synthetic answer. ".repeat(100) }], stopReason: "stop",
     usage: { input: 100, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 200,
@@ -111,6 +120,7 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
     assert.equal(entries.length, 1);
     assert.ok(entries[0].summary.startsWith(`${checkpoint}\n\n`), "the validated checkpoint is preserved before deterministic continuity evidence");
     assert.ok(entries[0].summary.includes(entries[0].details.continuity.packet.text));
+    assert.ok(!entries[0].summary.includes(planGoal));
     assert.equal(entries[0].details.continuity.appendedToSummary, true);
     assert.ok(entries[0].details.continuity.packet.sourceIds.every((id) => sessionManager.getBranch().some((entry) => entry.id === id)),
       "continuity provenance names entries on the selected branch");
