@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import install, { activeNativePriorityChat, nativeAnswerOwner, radianceRequestOwnership, PRIORITY_ENTRY, savedPriority, sendPriority } from "../integrations/pi/qwen-radiance-priority.mjs";
+import { registerPiBackend } from "../integrations/pi/pi-backends.mjs";
+import { nativeChatId } from "../integrations/pi/qwen-native-telemetry.mjs";
+import { getStockCompactionProgress, installStockCompaction } from "../integrations/pi/qwen-stock-compaction.mjs";
+
+function fixture(t, overrides = {}) {
+  const env = process.env.QWEN_RADIANCE_CACHE_ABI;
+  process.env.QWEN_RADIANCE_CACHE_ABI = "a".repeat(64);
+  t.after(() => { if (env === undefined) delete process.env.QWEN_RADIANCE_CACHE_ABI; else process.env.QWEN_RADIANCE_CACHE_ABI = env; });
+  const entries = [], commands = new Map(), events = new Map(), sent = [], notices = [], timers = new Map();
+  let timerId = 0;
+  const ctx = { idle: true, chat: { id: "b".repeat(64), generation: "c".repeat(64) },
+    model: { id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate", provider: "qwen-r9700",
+      api: "openai-completions", baseUrl: "http://127.0.0.1:8012/v1" },
+    sessionManager: { getEntries: () => entries }, isIdle: () => ctx.idle,
+    ui: { notify: (text, kind) => notices.push({ text, kind }) } };
+  const pi = { registerCommand: (key, value) => commands.set(key, value),
+    on: (key, value) => events.set(key, [...events.get(key) ?? [], value]),
+    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }) };
+  install(pi, { identity: (context) => ({ ...context.chat }),
+    send: async (_ctx, chat, update) => { sent.push({ chat, ...update }); return { applied: true, priority: update.priority }; },
+    every: (cb, ms) => { assert.equal(ms, 10_000); timers.set(++timerId, cb); return timerId; },
+    clear: (id) => timers.delete(id), ...overrides });
+  const event = async (key, value = {}) => { for (const fn of events.get(key) ?? []) await fn(value, ctx); };
+  const command = (value = "") => commands.get("priority").handler(value, ctx);
+  t.after(() => event("session_shutdown"));
+  return { ctx, pi, entries, sent, notices, timers, event, command };
+}
+
+test("default zero has no control requests, heartbeats or prompt/history changes", async (t) => {
+  const f = fixture(t);
+  await f.event("session_start");
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Chat priority: 0/);
+  await f.event("agent_start");
+  await f.event("agent_settled");
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.entries, []);
+});
+
+test("another backend can carry the same answer-priority lifecycle over its own transport", async (t) => {
+  const f = fixture(t, { supports: ({ model }) => model.provider === "third-provider" });
+  f.ctx.model = { provider: "third-provider", id: "third-model" };
+  await f.command("1");
+  await f.event("agent_start");
+  await f.event("agent_settled");
+  assert.deepEqual(f.sent.map(({ priority, active }) => [priority, active]), [[1, false], [1, true], [1, false]]);
+});
+
+function nativeFixture(t, { advertised = true, register = true, conflict = false } = {}) {
+  const model = { id: "native/example+priority", provider: "native-priority-fixture", api: "openai-completions",
+    baseUrl: "http://127.0.0.1:18100/v1" };
+  if (register) t.after(registerPiBackend({ provider: model.provider, api: model.api, baseUrl: model.baseUrl,
+    capabilities: () => ({ telemetry: "native-stats", compaction: "stock", answerPriority: "native-lease" }) }));
+  const requests = [];
+  const f = fixture(t, { fetcher: async (url, options) => {
+    assert.equal(url.origin, new URL(model.baseUrl).origin);
+    assert.equal(url.pathname, "/v1/chat/scheduling");
+    assert.equal(url.searchParams.get("model"), model.id);
+    assert.equal(options.redirect, "error");
+    assert.equal(options.headers.get("Authorization"), "Bearer example-key");
+    assert.equal(options.headers.get("X-Test-Header"), "value");
+    const update = options.body && JSON.parse(options.body);
+    requests.push({ method: options.method ?? "GET", update });
+    if (options.method === "POST") {
+      if (conflict && update.active && update.priority > 0) return new Response(null, { status: 409 });
+      return Response.json({ applied: true, priority: update.priority });
+    }
+    return advertised ? Response.json({ schema: "urn:qwen-r9700:chat-scheduling:v1", max_priority: 1,
+      tool_grace_seconds: 2, request_ownership: true })
+      : new Response(null, { status: 404 });
+  } });
+  f.ctx.model = model;
+  f.ctx.mode = "tui";
+  f.ctx.sessionManager.getSessionFile = () => "/private/native-fixture.jsonl";
+  f.ctx.sessionManager.getSessionId = () => "native-fixture";
+  f.ctx.modelRegistry = { getApiKeyAndHeaders: async (selected) => {
+    assert.deepEqual(selected, model);
+    return { ok: true, apiKey: "example-key", headers: { "X-Test-Header": "value" } };
+  } };
+  return { ...f, model, requests, chatId: nativeChatId(f.ctx) };
+}
+
+test("native priority uses authenticated control and scopes stock compaction to the whole answer", async (t) => {
+  const f = nativeFixture(t);
+  installStockCompaction(f.pi, { schedule: () => 1, unschedule() {} });
+  await f.event("session_start");
+  await f.command("2");
+  assert.deepEqual(f.requests, []);
+  assert.match(f.notices.at(-1).text, /\[0\|1\]/);
+
+  await f.command("1");
+  assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "POST"]);
+  const idle = f.requests.at(-1).update;
+  assert.deepEqual(Object.keys(idle).sort(), ["active", "answer", "chat_id", "client", "priority", "sequence"]);
+  assert.equal(idle.chat_id, f.chatId);
+  assert.equal(idle.active, false);
+  assert.equal(savedPriority(f.ctx, f.chatId), 1);
+
+  await f.event("agent_start");
+  const active = f.requests.at(-1).update;
+  assert.equal(active.active, true);
+  assert.notEqual(active.answer, idle.answer);
+  const abort = new AbortController();
+  await f.event("session_before_compact", { signal: abort.signal });
+  const progress = getStockCompactionProgress(f.ctx);
+  progress.begin(f.model);
+  const summary = progress.payload({ stream: true });
+  assert.match(summary.session_id, new RegExp(`^pi-compaction-${f.chatId}-[a-f0-9-]{36}$`));
+  assert.equal(summary.coherence_answer, active.answer);
+  assert.notEqual(summary.session_id, `coherence-${f.chatId}`);
+  abort.abort();
+
+  await f.event("agent_end");
+  assert.equal(f.requests.at(-1).update.active, true);
+  f.ctx.model = { ...f.model, id: "replacement-model", baseUrl: "http://127.0.0.1:18101/v1" };
+  await f.event("model_select", { model: f.ctx.model });
+  assert.deepEqual(f.requests.at(-1).update, { ...active, active: false, sequence: active.sequence + 1 });
+  assert.equal(activeNativePriorityChat(f.ctx, f.model), undefined);
+});
+
+test("an old native API leaves saved priority inactive and continues serving ordinary requests", async (t) => {
+  const f = nativeFixture(t, { advertised: false });
+  f.pi.appendEntry(PRIORITY_ENTRY, { chat_id: f.chatId, priority: 1 });
+  await f.event("agent_start");
+  await f.event("agent_settled");
+  assert.deepEqual(f.requests.map(({ method }) => method), ["GET"]);
+  assert.deepEqual(f.notices, []);
+  assert.equal(f.timers.size, 0);
+  assert.equal(activeNativePriorityChat(f.ctx, f.model), undefined);
+  await f.command("0");
+  assert.match(f.notices.at(-1).text, /no confirmed answer-priority endpoint/);
+  assert.equal(savedPriority(f.ctx, f.chatId), 1);
+  assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "GET"]);
+});
+
+test("two native windows on the same chat keep independent answer leases", async (t) => {
+  const first = nativeFixture(t);
+  const second = nativeFixture(t, { register: false, conflict: true });
+  for (const f of [first, second]) {
+    f.pi.appendEntry(PRIORITY_ENTRY, { chat_id: f.chatId, priority: 1 });
+    await f.event("agent_start");
+  }
+  assert.equal(first.chatId, second.chatId);
+  assert.equal(activeNativePriorityChat(first.ctx, first.model), first.chatId);
+  assert.equal(activeNativePriorityChat(second.ctx, second.model), undefined);
+  assert.notEqual(nativeAnswerOwner(first.ctx, first.model), nativeAnswerOwner(second.ctx, second.model));
+  assert.equal(second.requests.at(-1).update.priority, 0);
+  assert.equal(second.requests.at(-1).update.active, true);
+  assert.equal(second.timers.size, 1);
+});
+
+test("priority is saved per chat and owns the whole answer including tools", async (t) => {
+  const f = fixture(t);
+  await f.command("1");
+  assert.equal(f.sent[0].active, false, "idle priority has no GPU reservation");
+  assert.deepEqual(f.entries, [{ type: "custom", customType: PRIORITY_ENTRY, data: { priority: 1, chat_id: f.ctx.chat.id } }]);
+  await f.event("agent_start");
+  const answer = f.sent.at(-1).answer;
+  assert.equal(f.sent.at(-1).active, true);
+  await f.event("turn_end");
+  await f.event("tool_execution_start");
+  await f.event("tool_execution_end");
+  await f.event("agent_end");
+  assert.equal(f.sent.length, 2, "per-tool and recovery boundaries cannot release ownership");
+  for (const tick of f.timers.values()) tick();
+  await new Promise(setImmediate);
+  assert.equal(f.sent.at(-1).answer, answer);
+  assert.equal(f.sent.at(-1).active, true);
+  await f.event("agent_settled");
+  assert.equal(f.sent.at(-1).active, false);
+  assert.equal(f.timers.size, 0);
+  assert.equal(savedPriority(f.ctx), 1);
+  await f.event("agent_start");
+  assert.notEqual(f.sent.at(-1).answer, answer);
+  assert.equal(f.sent.at(-1).priority, 1);
+});
+
+test("priority two command applies while generating and can be removed immediately", async (t) => {
+  const f = fixture(t);
+  f.ctx.idle = false;
+  await f.event("agent_start");
+  const inFlight = radianceRequestOwnership(f.ctx, f.ctx.chat);
+  await f.command("2");
+  assert.equal(f.sent.at(-1).active, true);
+  assert.equal(f.sent.at(-1).priority, 2);
+  assert.equal(f.sent.at(-1).answer, inFlight.qwen_answer);
+  assert.equal(f.timers.size, 1);
+  await f.command("0");
+  assert.equal(f.sent.at(-1).priority, 0);
+  assert.equal(f.timers.size, 1, "keep the running answer valid for a later priority increase");
+  assert.equal(savedPriority(f.ctx), 0);
+});
+
+test("legacy requests share an answer across tools and compaction, with a new nonce for each request", async (t) => {
+  const first = fixture(t);
+  const second = fixture(t, { send: async (_ctx, _chat, update) => {
+    if (update.active && update.priority) throw new Error("this chat has an active answer in another Pi window");
+    return { applied: true, priority: update.priority };
+  } });
+  for (const f of [first, second]) {
+    f.pi.appendEntry(PRIORITY_ENTRY, { chat_id: f.ctx.chat.id, priority: 1 });
+    await f.event("agent_start");
+  }
+  const initial = radianceRequestOwnership(first.ctx, first.ctx.chat);
+  await first.event("tool_execution_end");
+  first.ctx.chat.generation = "9".repeat(64);
+  const continuation = radianceRequestOwnership(first.ctx, first.ctx.chat);
+  const competitor = radianceRequestOwnership(second.ctx, second.ctx.chat);
+  assert.equal(initial.qwen_answer, first.sent.at(-1).answer);
+  assert.equal(continuation.qwen_answer, initial.qwen_answer);
+  assert.notEqual(competitor.qwen_answer, initial.qwen_answer);
+  assert.equal(new Set([initial, continuation, competitor].map(({ qwen_request_nonce }) => qwen_request_nonce)).size, 3);
+  assert.match(second.notices.at(-1).text, /another Pi window/);
+  await first.event("agent_settled");
+  assert.equal(radianceRequestOwnership(first.ctx, first.ctx.chat).qwen_answer, undefined);
+});
+
+test("switching chats releases old ownership and compaction does not change answer identity", async (t) => {
+  const f = fixture(t);
+  await f.command("1");
+  await f.event("agent_start");
+  const before = f.sent.at(-1);
+  f.ctx.chat.generation = "e".repeat(64);
+  await f.command("2");
+  assert.equal(f.sent.at(-1).answer, before.answer);
+  assert.equal(f.sent.at(-1).chat.id, before.chat.id);
+  f.ctx.chat = { id: "f".repeat(64), generation: "e".repeat(64) };
+  f.entries.length = 0;
+  await f.event("session_switch");
+  assert.equal(f.sent.at(-1).chat.id, before.chat.id);
+  assert.equal(f.sent.at(-1).active, false);
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Chat priority: 0/);
+});
+
+test("unsupported backend or lost control request is visible and does not persist success", async (t) => {
+  const f = fixture(t, { send: async () => { throw new Error("backend unavailable"); } });
+  await f.command("2");
+  assert.match(f.notices.at(-1).text, /Priority change was not confirmed: backend unavailable/);
+  assert.equal(savedPriority(f.ctx), 0);
+  assert.equal(f.entries.length, 0);
+  for (const invalid of ["-1", "3", "2 extra", "1.0", "true"]) await f.command(invalid);
+  assert.match(f.notices.at(-1).text, /Usage:/);
+});
+
+test("resume retains the setting, while a fork with copied entries starts at zero", async (t) => {
+  const f = fixture(t);
+  await f.command("2");
+  await f.event("session_start");
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Chat priority: 2/);
+  f.ctx.chat.id = "f".repeat(64);
+  await f.event("session_switch");
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Chat priority: 0/);
+});
+
+test("an ambiguous timeout is followed by an ordered correction to the prior setting", async (t) => {
+  const sent = [];
+  const f = fixture(t, { send: async (_ctx, _chat, update) => {
+    sent.push(update);
+    if (update.sequence === 1) throw new Error("response timed out after submission");
+    return { applied: true, priority: update.priority };
+  } });
+  await f.command("2");
+  await new Promise(setImmediate);
+  assert.deepEqual(sent.map((v) => [v.sequence, v.priority]), [[1, 2], [2, 0]]);
+  assert.equal(savedPriority(f.ctx), 0);
+  assert.match(f.notices.at(-1).text, /not confirmed/);
+});
+
+test("overlapping commands persist the setting each request actually confirmed", async (t) => {
+  const f = fixture(t);
+  await Promise.all([f.command("1"), f.command("2"), f.command("0")]);
+  assert.deepEqual(f.sent.map((v) => v.priority), [1, 2, 0]);
+  assert.deepEqual(f.entries.map((v) => v.data.priority), [1, 2, 0]);
+});
+
+test("a slow heartbeat cannot run after the ordered answer release", async (t) => {
+  const sent = [];
+  let unblock;
+  const f = fixture(t, { send: async (_ctx, _chat, update) => {
+    if (update.active && update.sequence === 2) await new Promise((resolve) => { unblock = resolve; });
+    sent.push(update);
+    return { applied: true, priority: update.priority };
+  } });
+  await f.command("1");
+  await f.event("agent_start");
+  for (const tick of f.timers.values()) tick();
+  await new Promise(setImmediate);
+  const release = f.event("agent_settled");
+  await new Promise(setImmediate);
+  assert.equal(sent.length, 2);
+  unblock(); await release;
+  assert.deepEqual(sent.map((v) => [v.sequence, v.active]), [[1, false], [1, true], [2, true], [3, false]]);
+});
+
+test("HTTP control uses the selected Pi port and carries no inference contents", async (t) => {
+  const f = fixture(t);
+  const old = process.env.QWEN_RADIANCE_BRIDGE_URL;
+  delete process.env.QWEN_RADIANCE_BRIDGE_URL;
+  t.after(() => { if (old === undefined) delete process.env.QWEN_RADIANCE_BRIDGE_URL; else process.env.QWEN_RADIANCE_BRIDGE_URL = old; });
+  const update = { client: "d".repeat(32), answer: "e".repeat(32), sequence: 1, priority: 2, active: true };
+  let seen;
+  await sendPriority(f.ctx, f.ctx.chat, update, async (url, options) => {
+    seen = { url: String(url), body: JSON.parse(options.body) };
+    return { ok: true, json: async () => ({ applied: true, priority: 2 }) };
+  });
+  assert.equal(seen.url, "http://127.0.0.1:8012/qwen-radiance/priority");
+  assert.deepEqual(seen.body, { ...update, chat_id: f.ctx.chat.id, abi: "a".repeat(64) });
+  process.env.QWEN_RADIANCE_BRIDGE_URL = "http://127.0.0.1:18080/qwen-radiance/control";
+  await sendPriority(f.ctx, f.ctx.chat, update, async (url, options) => {
+    seen = { url: String(url), body: JSON.parse(options.body) };
+    return new Response(JSON.stringify({ applied: true, priority: 2 }));
+  });
+  assert.equal(seen.url, process.env.QWEN_RADIANCE_BRIDGE_URL);
+  assert.deepEqual(seen.body, { operation: "priority", chat: f.ctx.chat, update });
+});
