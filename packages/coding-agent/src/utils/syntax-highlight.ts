@@ -123,84 +123,55 @@ function getScopeFormatter(scope: string, theme: HighlightTheme): HighlightForma
 	return undefined;
 }
 
-function getActiveFormatter(scopes: Array<string | undefined>, theme: HighlightTheme): HighlightFormatter | undefined {
-	for (let i = scopes.length - 1; i >= 0; i--) {
-		const scope = scopes[i];
-		if (!scope) {
-			continue;
-		}
-		const formatter = getScopeFormatter(scope, theme);
-		if (formatter) {
-			return formatter;
-		}
-	}
-	return theme.default;
-}
-
-function isSpanOpenTagStart(html: string, index: number): boolean {
-	if (!html.startsWith("<span", index)) {
-		return false;
-	}
-	const nextChar = html[index + "<span".length];
-	return nextChar === ">" || nextChar === " " || nextChar === "\t" || nextChar === "\n" || nextChar === "\r";
-}
-
 export function renderHighlightedHtml(html: string, theme: HighlightTheme = {}): string {
 	let output = "";
-	let textBuffer = "";
-	const scopes: Array<string | undefined> = [];
+	let decoded = "";
+	let start = 0;
+	const formatters: Array<HighlightFormatter | undefined> = [theme.default];
 
-	const flushText = () => {
-		if (!textBuffer) {
-			return;
+	const flushText = (end: number) => {
+		const text = decoded + html.slice(start, end);
+		decoded = "";
+		if (!text) return;
+		const formatter = formatters.at(-1);
+		if (!formatter) {
+			output += text;
+		} else if (!text.includes("\n")) {
+			output += formatter(text);
+		} else {
+			output += text
+				.split("\n")
+				.map((line) => (line ? formatter(line) : line))
+				.join("\n");
 		}
-		const formatter = getActiveFormatter(scopes, theme);
-		output += formatter
-			? textBuffer
-					.split("\n")
-					.map((line) => (line ? formatter(line) : line))
-					.join("\n")
-			: textBuffer;
-		textBuffer = "";
 	};
 
-	let index = 0;
-	while (index < html.length) {
-		if (isSpanOpenTagStart(html, index)) {
-			const tagEndIndex = html.indexOf(">", index + 5);
-			if (tagEndIndex !== -1) {
-				flushText();
-				const tag = html.slice(index, tagEndIndex + 1);
-				const scope = getScopeFromSpanTag(tag);
-				scopes.push(scope);
-				index = tagEndIndex + 1;
-				continue;
+	// The intervening source is usually plain text. Copy it in slices and
+	// resolve the effective formatter only when the scope changes.
+	const markup = /<span(?=[> \t\n\r])[^>]*>|<\/span>|&/g;
+	for (let match = markup.exec(html); match; match = markup.exec(html)) {
+		const tag = match[0];
+		if (tag === "&") {
+			const entity = decodeHtmlEntityAt(html, match.index);
+			if (entity) {
+				decoded += html.slice(start, match.index) + entity.text;
+				start = match.index + entity.length;
+				markup.lastIndex = start;
 			}
-		}
-
-		if (html.startsWith(SPAN_CLOSE, index)) {
-			flushText();
-			if (scopes.length > 0) {
-				scopes.pop();
-			}
-			index += SPAN_CLOSE.length;
 			continue;
 		}
 
-		if (html[index] === "&") {
-			const decoded = decodeHtmlEntityAt(html, index);
-			if (decoded) {
-				textBuffer += decoded.text;
-				index += decoded.length;
-				continue;
-			}
+		flushText(match.index);
+		start = markup.lastIndex;
+		if (tag === SPAN_CLOSE) {
+			if (formatters.length > 1) formatters.pop();
+		} else {
+			const scope = getScopeFromSpanTag(tag);
+			formatters.push((scope && getScopeFormatter(scope, theme)) || formatters.at(-1));
 		}
-
-		textBuffer += html[index];
-		index++;
 	}
 
-	flushText();
+	flushText(html.length);
 	return output;
 }
 

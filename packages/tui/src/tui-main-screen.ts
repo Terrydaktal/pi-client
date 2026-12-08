@@ -329,14 +329,13 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return targetScreenRow - currentScreenRow;
 		};
 
-		let { lines, chunks, reusedPrefix, sources, cards, outputRootSnapshot } = prepareScreenFrame(
+		let { prefixSource, tail, chunks, reusedPrefix, sources, cards, outputRootSnapshot } = prepareScreenFrame(
 			this,
 			width,
 			height,
 			scrollbackPins,
 		);
-		let newLines = reusedPrefix > 0 ? lines.slice(0, reusedPrefix) : [];
-		const tail = lines.slice(reusedPrefix);
+		let newLines = reusedPrefix > 0 && prefixSource ? prefixSource.slice(0, reusedPrefix) : [];
 		// A terminal displaying OSC 7501 ends Pi’s program status on a new shell prompt marker.
 		const visibleTail = this.terminal.programStatusActive
 			? tail.map((line) => line.replace(OSC133_ZONE_PREFIX, ""))

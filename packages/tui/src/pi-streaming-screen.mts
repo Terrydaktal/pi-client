@@ -457,7 +457,7 @@ export function planScrollbackUpdate(previous: ScrollbackCards | undefined, curr
 
 export function prepareScreenFrame(tui: RenderScreen, width: number, height: number, pins?: ScrollbackPins) {
   if (tui.hasOverlayEntries) {
-	return { lines: tui.render(width), chunks: undefined, reusedPrefix: 0, sources: undefined };
+	return { prefixSource: undefined, tail: tui.render(width), chunks: undefined, reusedPrefix: 0, sources: undefined };
   }
 
   const sameSize = tui.previousWidth === width && tui.previousHeight === height;
@@ -500,13 +500,13 @@ export function prepareScreenFrame(tui: RenderScreen, width: number, height: num
 	reusedPrefix = commonPrefix(chunks, tui.previousRenderChunks, limit);
   }
 
-  const lines = reusedPrefix ? previousLines.slice(0, reusedPrefix) : [];
+  const tail: string[] = [];
   let row = 0;
   for (const chunk of rendered) {
 	for (let i = Math.max(0, reusedPrefix - row); i < chunk.length; i++) {
-	  lines.push(chunk[i]);
+	  tail.push(chunk[i]);
 	}
 	row += chunk.length;
   }
-  return { lines, chunks, reusedPrefix, sources, cards, outputRootSnapshot: frame.outputRootSnapshot };
+  return { prefixSource: previousLines, tail, chunks, reusedPrefix, sources, cards, outputRootSnapshot: frame.outputRootSnapshot };
 }

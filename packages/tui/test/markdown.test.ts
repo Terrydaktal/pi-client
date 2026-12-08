@@ -52,6 +52,11 @@ describe("Markdown component", () => {
 				{ source: "source", availableWidth: 76 },
 				{ source: "source", availableWidth: 56 },
 			]);
+			assert.deepStrictEqual(
+				markdown.render(80).map((line) => stripAnsi(line).trim()),
+				["source 76"],
+			);
+			assert.strictEqual(calls.length, 2, "reuses the previous width during a resize");
 
 			markdown.setText("updated");
 			assert.deepStrictEqual(
@@ -79,6 +84,27 @@ describe("Markdown component", () => {
 				},
 			};
 		}
+
+		it("keeps streamed code rows identical when later text changes earlier highlighting", () => {
+			const codeTheme: MarkdownTheme = {
+				...defaultMarkdownTheme,
+				highlightCode: (code) =>
+					code.split("\n").map((line) => (code.includes("*/") ? chalk.green(line) : chalk.red(line))),
+			};
+			const open = ["```ts\n/*\n", "a long comment to wrap across rows\n".repeat(140)].join("");
+			const continued = `${open}still a comment\n`;
+			const closed = [continued, "*/\n```"].join("");
+			const markdown = new Markdown(open, 1, 0, codeTheme, undefined, { streamingAppend: true });
+			markdown.render(27);
+			for (const [source, width] of [
+				[continued, 27],
+				[closed, 27],
+				[closed, 41],
+			] as const) {
+				markdown.setStreamingText(source);
+				assert.deepStrictEqual(markdown.render(width), new Markdown(source, 1, 0, codeTheme).render(width));
+			}
+		});
 
 		it("highlights a code block once across streamed text and resizes, and again after invalidate", () => {
 			const calls: string[] = [];

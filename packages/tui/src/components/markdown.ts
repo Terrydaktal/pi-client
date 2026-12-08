@@ -341,6 +341,9 @@ export class Markdown implements Component {
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
+	// A width can recur during a resize or when the scrollbar takes a column.
+	// Keep that layout through a burst of frames without retaining it permanently.
+	private previousWidth?: { width: number; lines: WeakRef<string[]> };
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
@@ -352,6 +355,9 @@ export class Markdown implements Component {
 	private blocks?: WeakRef<Map<string, RenderedBlock>>;
 	// Highlighted code of the block being rendered, only set while renderBlock runs.
 	private blockHighlightedCode?: Map<string, string[]>;
+	// An open fence may need to be highlighted again as its grammar changes.
+	// A line with the same styling can still reuse its wrapped, padded rows.
+	private streamingCodeRows?: { width: number; rows: Map<string, readonly string[]> };
 
 	private streamingRows?: StreamingMarkdownRows;
 	private standardChunks?: { lines: string[]; chunks: RenderChunks };
@@ -400,6 +406,8 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.previousWidth = undefined;
+		this.streamingCodeRows = undefined;
 		this.streamingRows = undefined;
 		this.standardChunks = undefined;
 		this.scrollbackTableRender = undefined;
@@ -431,10 +439,21 @@ export class Markdown implements Component {
 		if (this.canStreamRows()) {
 			return this[renderChunks](width).flat();
 		}
-		// Check cache
-		if (this.cachedLines && this.cachedText === this.text && this.cachedWidth === width) {
-			return this.cachedLines;
+		let previousWidth: typeof this.previousWidth;
+		if (this.cachedLines && this.cachedText === this.text) {
+			if (this.cachedWidth === width) return this.cachedLines;
+			if (this.cachedWidth !== undefined) {
+				previousWidth = { width: this.cachedWidth, lines: new WeakRef(this.cachedLines) };
+			}
+			const reused = this.previousWidth?.width === width ? this.previousWidth.lines.deref() : undefined;
+			if (reused) {
+				this.previousWidth = previousWidth;
+				this.cachedWidth = width;
+				this.cachedLines = reused;
+				return reused;
+			}
 		}
+		this.previousWidth = previousWidth;
 
 		// Calculate available width for content (subtract horizontal padding)
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
@@ -558,21 +577,28 @@ export class Markdown implements Component {
 				? this.renderTable(token as Tokens.Table, contentWidth, nextTokenType, undefined, tableLayout)
 				: this.renderToken(token, contentWidth, nextTokenType);
 		const tokenLines = rendered.flatMap((line) => (isImageLine(line) ? line.split("\n") : [line]));
+		let previousCodeRows: Map<string, readonly string[]> | undefined;
+		let codeRows: Map<string, readonly string[]> | undefined;
+		if (this.canStreamRows() && token.type === "code" && tokenLines.length >= 128) {
+			previousCodeRows = this.streamingCodeRows?.width === width ? this.streamingCodeRows.rows : undefined;
+			codeRows = new Map();
+			this.streamingCodeRows = { width, rows: codeRows };
+		}
 		for (const line of tokenLines) {
 			if (isImageLine(line)) {
 				lines.push(line);
 				continue;
 			}
-			for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-				const lineWithMargins = leftMargin + wrappedLine + rightMargin;
-				if (bgFn) {
-					lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
-				} else {
-					// No background - just pad to width
-					const paddingNeeded = Math.max(0, width - visibleWidth(lineWithMargins));
-					lines.push(lineWithMargins + " ".repeat(paddingNeeded));
-				}
-			}
+			const rows =
+				codeRows?.get(line) ??
+				previousCodeRows?.get(line) ??
+				wrapTextWithAnsi(line, contentWidth).map((wrappedLine) => {
+					const withMargins = leftMargin + wrappedLine + rightMargin;
+					if (bgFn) return applyBackgroundToLine(withMargins, width, bgFn);
+					return withMargins + " ".repeat(Math.max(0, width - visibleWidth(withMargins)));
+				});
+			if (codeRows && codeRows.size < 2048) codeRows.set(line, rows);
+			for (const row of rows) lines.push(row);
 		}
 		this.blockHighlightedCode = undefined;
 		flattenLines(lines);
