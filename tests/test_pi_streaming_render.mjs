@@ -120,7 +120,7 @@ async function checkResponseCards(provider) {
   component.updateContent(partial, true);
   const streaming = component[renderChunks](80);
   const [reasoningBg, answerBg] = theme.getColorMode() === "truecolor"
-    ? ["\x1b[48;2;23;20;28m", "\x1b[48;2;0;0;0m"]
+    ? ["\x1b[48;2;29;24;43m", "\x1b[48;2;0;0;0m"]
     : ["\x1b[48;5;233m", "\x1b[48;5;16m"];
   const assertRows = (rows, expected) => {
     assert.deepEqual(strip(rows), expected.map(([content]) => content));
@@ -304,8 +304,10 @@ for (const provider of transcriptProviders) {
     { skip: !installed }, () => checkStoppedResponse(provider));
 }
 
-test("delete and undelete styling restores original prompt, reasoning, answer and tool colours on replay", { skip: !installed }, async () => {
-  const { Container, markdownTheme, theme } = await modules();
+test("delete and undelete styling restores original prompt, reasoning, answer and tool colours on replay", { skip: !installed }, async (t) => {
+  const { Container, markdownTheme, theme, setCapabilities, resetCapabilitiesCache } = await modules();
+  setCapabilities({ images: null, trueColor: theme.getColorMode() === "truecolor", hyperlinks: true });
+  t.after(resetCapabilitiesCache);
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
   const provider = "qwen-r9700";
@@ -2525,8 +2527,10 @@ test("assistant streaming stays in normal scrollback with stock terminal output"
   assert.deepEqual(incremental.writes, baseline.writes);
 });
 
-test("structural Markdown updates preserve written scrollback and refresh the visible answer", { skip: !installed }, async () => {
-  const { AssistantMessageComponent, Text, TuiMainScreen, markdownTheme } = await modules();
+test("structural Markdown updates preserve written scrollback and refresh the visible answer", { skip: !installed }, async (t) => {
+  const { AssistantMessageComponent, Text, TuiMainScreen, markdownTheme, theme, setCapabilities, resetCapabilitiesCache } = await modules();
+  setCapabilities({ images: null, trueColor: theme.getColorMode() === "truecolor", hyperlinks: true });
+  t.after(resetCapabilitiesCache);
   const writes = [];
   const terminal = { columns: 72, rows: 20, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
   const ui = new TuiMainScreen(terminal);
