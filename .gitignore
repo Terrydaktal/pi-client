@@ -44,6 +44,8 @@ plans/
 collect.sh
 
 # Pi client generated files and private state
+qwen-operating.local.md
+qwen-recovery.local.json
 __pycache__/
 *.py[cod]
 .pytest_cache/

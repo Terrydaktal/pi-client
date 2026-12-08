@@ -2,11 +2,11 @@
 // synthetic in-memory provider and number tool. No network or live transcript.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { AUTHORIZED_CHATS, CONTROL, RADIANCE_MODEL } from "../integrations/pi/qwen-searchtool-recovery.mjs";
+import { CONTROL, RADIANCE_MODEL } from "../integrations/pi/qwen-searchtool-recovery.mjs";
 
 const sessionId = "00000000-0000-4000-8000-000000000001";
 
@@ -25,9 +25,20 @@ test(`installed Pi handles ${failureCase} with hidden, bounded recovery`, {
   const globalRecovery = failureCase.startsWith("radiance-");
   const exhausted = failureCase === "radiance-exhaustion";
   const cwd = agentDir;
+  const configPath = join(agentDir, "qwen-recovery.local.json");
+  const configEnvironment = ["PI_CODING_AGENT_DIR", "PI_QWEN_RECOVERY_CONFIG"];
+  const previous = Object.fromEntries(configEnvironment.map((name) => [name, process.env[name]]));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_QWEN_RECOVERY_CONFIG;
+  t.after(() => {
+    for (const name of configEnvironment) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+  });
   if (!globalRecovery) {
-    AUTHORIZED_CHATS.set(sessionId, { name: "lookup", label: "Lookup", statusKey: "lookup-recovery", project: cwd });
-    t.after(() => AUTHORIZED_CHATS.delete(sessionId));
+    writeFileSync(configPath, JSON.stringify([{ sessionId, project: cwd, name: "lookup", label: "Lookup" }]));
   }
   const model = { id: globalRecovery ? RADIANCE_MODEL : "fixture", name: "In-memory number lookup", provider: "qwen-r9700", api: "openai-completions",
     baseUrl: "http://fixture.invalid/v1", reasoning: true, input: ["text"], contextWindow: 253792, maxTokens: 1024,
@@ -128,7 +139,6 @@ test(`installed Pi handles ${failureCase} with hidden, bounded recovery`, {
     }
   } finally {
     unsubscribe(); session.dispose();
-    rmSync(agentDir, { recursive: true, force: true });
   }
 });
 }

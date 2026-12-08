@@ -655,7 +655,7 @@ test("Windows SSH redirect guard blocks Windows ssh/scp in run_shell_command wit
     true,
   );
   assert.equal(
-    isWindowsSshShellCommand("run_shell_command", { command: 'scp /tmp/a.ps1 "alex example"@192.0.2.10:"C:/Example Files/Demo/"' }),
+    isWindowsSshShellCommand("run_shell_command", { command: 'scp /tmp/a.ps1 "alex example"@192.0.2.10:"C:/Program Files/Pi Fixture/"' }),
     true,
   );
   assert.equal(isWindowsSshShellCommand("run_shell_command", { command: "ssh linuxbox 'ls -la /tmp && uname -a'" }), false);

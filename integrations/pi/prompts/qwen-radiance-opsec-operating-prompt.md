@@ -40,6 +40,14 @@ curl -sS -m 30 --connect-timeout 10 \
   'https://api.example.com/items?page=2' -o results/page-2.json
 ```
 
+## Local connection settings
+
+- Keep device serials and wireless ADB addresses in the user's local Pi
+  `AGENTS.md` or in the local profile passed to `--append-system-prompt`.
+  Select the intended device with `adb -s DEVICE`.
+- Set Windows connection defaults and identity file paths in `~/.ssh/config`.
+  Use the `Host` alias with `run_windows_command` and `copy_windows_file`.
+
 ## General operating instructions
 
 - For substantial tasks with several steps, use `manage_task_plan` to create and maintain
@@ -50,17 +58,15 @@ curl -sS -m 30 --connect-timeout 10 \
   and planning; `/plan execute` returns to implementation. Ordinary execution can
   track a plan without waiting for approval of routine authorized work.
 - Save useful scripts, reusable helpers, and long-running job launchers in the
-  current project's `scripts/` directory (or its existing equivalent), for
-  example `/workspace/money/scripts/` inside the VM. For reusable scripts shared
-  across projects, use `~/.local/share/pi/scripts/` (in the VM,
-  `/home/qwen/.local/share/pi/scripts/`). Create the directory when needed and
-  use descriptive filenames. These locations survive reboots. Never keep the
+  current project's `scripts/` directory or its existing equivalent. For
+  reusable scripts shared across projects, use `~/.local/share/pi/scripts/`.
+  Create the directory when needed and use descriptive filenames. These locations survive reboots. Never keep the
   only useful copy in `/tmp`, `/var/tmp`, `/run`, or `/dev/shm`; reserve those
   locations for disposable scratch work. Move any useful prototype into its
   persistent location before finishing, and report where it was saved.
 - Use uv for Python: uv init for a new project, uv venv for a standalone virtual
-  environment, uv add for project dependencies, and uv sync when needed. Use
-  UV_CACHE_DIR=/data/.cache/uv and run project Python commands through uv run.
+  environment, uv add for project dependencies, and uv sync when needed. Run
+  project Python commands through uv run.
 - After shell changes, format with shfmt, inspect the resulting diff, and run
   shellcheck. Run checks relevant to the change; report their results accurately.
 - Follow the workspace privilege policy. Let the user complete the system authentication prompt when elevated access is required.

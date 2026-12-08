@@ -109,6 +109,33 @@ can still race with the final replacement.
 Use the [filesystem search guide](SEARCH_WRAPPERS.md) for filename and content
 searches.
 
+## Local configuration
+
+With Pi's context discovery enabled, put device and machine-specific context
+in `~/.pi/agent/AGENTS.md` or under `PI_CODING_AGENT_DIR` if set. For example,
+supply the ADB serial or wireless `HOST:PORT` your Android workflow uses.
+
+Coherence's Radiance launcher disables context discovery. For that launcher,
+copy the profile's operating prompt to a user-owned `qwen-operating.local.md`,
+append your local device instructions, and pass
+`-- --append-system-prompt /absolute/path/to/qwen-operating.local.md` to the
+launcher. The local file supplies both the profile guidance and your additions.
+
+The Windows command and copy tools accept a `Host` alias from `~/.ssh/config`.
+Set `HostName`, `User`, `Port`, and `IdentityFile` there, then pass the alias as
+`host`. OpenSSH applies those settings when Pi omits user and port. Explicit
+tool arguments and previously successful user or port values for that host can
+override the corresponding OpenSSH defaults.
+
+Radiance announcement recovery works without configuration. To enable broader
+structured-output recovery for selected sessions, copy
+[`qwen-recovery.example.json`](../integrations/pi/qwen-recovery.example.json)
+to `~/.pi/agent/qwen-recovery.local.json`, or to the same filename under
+`PI_CODING_AGENT_DIR`. To use a different file, set `PI_QWEN_RECOVERY_CONFIG` to
+its absolute path. Replace the example `sessionId` and absolute `project` with
+your own values. You can set the optional `name`, `label`, and `statusKey` for
+each session. Restart Pi or run `/reload` while idle to apply changes.
+
 ## Maintain the client
 
 The client manifest selects separate operating prompts for the

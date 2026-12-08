@@ -189,9 +189,9 @@ export function installWindowsSsh(pi, { Type, Text, ...deps } = {}) {
       "Use mode 'screenshot' without a script to inspect the active desktop. Use mode 'desktop' for scripts that need the logged-in user's desktop.",
     ],
     parameters: Type.Object({
-      host: Type.String({ minLength: 1, description: "Remote Windows host IP, hostname, or SSH config alias" }),
-      user: Type.Optional(Type.String({ minLength: 1, description: "SSH username (spaces allowed, e.g. 'alex example'); remembers last successful user per host when omitted" })),
-      port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535, description: "SSH port (default 22)" })),
+      host: Type.String({ minLength: 1, description: "Remote Windows host IP, hostname, or Host alias from ~/.ssh/config" }),
+      user: Type.Optional(Type.String({ minLength: 1, description: "SSH username (spaces allowed). Omit to use OpenSSH defaults or the last successful user for this host" })),
+      port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535, description: "SSH port. Omit to use OpenSSH defaults or the last successful port for this host" })),
       job_action: Type.Optional(Type.Union(JOB_ACTIONS.map((action) => Type.Literal(action)), { description: "Inspect, read output, wait for, cancel, list, or prune detached jobs on this host." })),
       job_id: Type.Optional(Type.String({ pattern: "^pi-[a-f0-9]{12}$",
         description: "Detached job identifier. Supply with mode background or daemon to reserve a known launch handle, or with a job action to reconnect to it. Reusing a launch ID does not start another runner." })),
@@ -230,9 +230,9 @@ export function installWindowsSsh(pi, { Type, Text, ...deps } = {}) {
       `Use ${TOOL_COPY_WINDOWS_FILE} for all binary and text file transfers to/from Windows hosts; never transfer files via cmd /c type over SSH.`,
     ],
     parameters: Type.Object({
-      host: Type.String({ minLength: 1, description: "Remote Windows host IP, hostname, or SSH config alias" }),
-      user: Type.Optional(Type.String({ minLength: 1, description: "SSH username (spaces allowed, e.g. 'alex example'); remembers last successful user per host when omitted" })),
-      port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535, description: "SSH port (default 22)" })),
+      host: Type.String({ minLength: 1, description: "Remote Windows host IP, hostname, or Host alias from ~/.ssh/config" }),
+      user: Type.Optional(Type.String({ minLength: 1, description: "SSH username (spaces allowed). Omit to use OpenSSH defaults or the last successful user for this host" })),
+      port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535, description: "SSH port. Omit to use OpenSSH defaults or the last successful port for this host" })),
       direction: Type.Union([Type.Literal("upload"), Type.Literal("download")], {
         description: "'upload' copies local_path to remote_path; 'download' copies remote_path to local_path",
       }),

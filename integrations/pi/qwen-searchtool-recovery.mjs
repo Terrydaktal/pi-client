@@ -1,39 +1,53 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { checkpointModel, piBackendFor } from "./pi-backends.mjs";
 
-export const SESSION_ID = "01940001-0000-7000-8000-000000000001";
-export const PROJECT = "/home/example/projects/recovery-1";
 export const CONTROL = "qwen-searchtool-recovery-v1";
 export const MAX_RECOVERIES = 2;
 export const RADIANCE_MODEL = checkpointModel;
 
-export const AUTHORIZED_CHATS = new Map([
-  ["01940001-0000-7000-8000-000000000001", {
-    name: "searchtool",
-    label: "Searchtool",
-    project: PROJECT,
-    statusKey: "searchtool-recovery",
-  }],
-  ["01940003-0000-7000-8000-000000000003", {
-    name: "money",
-    label: "Money",
-    project: "/home/example/projects/recovery-3",
-    statusKey: "money-recovery",
-  }],
-  ["01940002-0000-7000-8000-000000000002", {
-    name: "money",
-    label: "Money",
-    project: "/home/example/projects/recovery-3",
-    statusKey: "money-recovery",
-  }],
-  ["01940004-0000-7000-8000-000000000004", {
-    name: "moneychat",
-    label: "Moneychat",
-    project: "/home/example/projects/recovery-4",
-    statusKey: "moneychat-recovery",
-  }],
-]);
+function loadAuthorizedChats() {
+  const override = process.env.PI_QWEN_RECOVERY_CONFIG;
+  if (override && !isAbsolute(override)) {
+    throw new Error("PI_QWEN_RECOVERY_CONFIG must name an absolute file path");
+  }
+  const home = homedir();
+  const configuredAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = configuredAgentDir?.startsWith("~/")
+    ? join(home, configuredAgentDir.slice(2))
+    : configuredAgentDir || join(home, ".pi", "agent");
+  const configPath = override || join(agentDir, "qwen-recovery.local.json");
+  let contents;
+  try {
+    contents = readFileSync(configPath, "utf8");
+  } catch (error) {
+    if (!override && error?.code === "ENOENT") return new Map();
+    throw error;
+  }
+
+  let entries;
+  try {
+    entries = JSON.parse(contents);
+  } catch {
+    throw new Error("Local Qwen recovery config contains invalid JSON");
+  }
+  if (!Array.isArray(entries)) throw new Error("Local Qwen recovery config must be an array of sessions");
+
+  const chats = new Map();
+  const nonempty = (value) => typeof value === "string" && value.trim() !== "";
+  const identifier = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]+$/.test(value);
+  for (const [index, entry] of entries.entries()) {
+    const { sessionId, project, name = "task", label = "Qwen", statusKey = `${name}-recovery` } = entry ?? {};
+    if (!nonempty(sessionId) || !nonempty(project) || !isAbsolute(project) ||
+        !identifier(name) || !nonempty(label) || !identifier(statusKey) || chats.has(sessionId)) {
+      throw new Error(`Invalid or duplicate session at index ${index} in the local Qwen recovery config`);
+    }
+    chats.set(sessionId, { name, label, project, statusKey });
+  }
+  return chats;
+}
 
 export function instructionFor(chat) {
   const name = typeof chat === "string" ? chat : chat?.name ?? "task";
@@ -46,7 +60,6 @@ export function instructionFor(chat) {
     "give the final answer. Do not perform anything awaiting user approval.";
 }
 
-export const INSTRUCTION = instructionFor("searchtool");
 const PROTOCOL_ERROR = /(?:Qwen|Provider)[^\n]{0,100}(?:tool[- ]call|tool protocol|structured[- ]outcome|JSON[- ]outcome)[^\n]{0,150}(?:incomplete|invalid|violation|rejected|integrity)|Stream ended without finish_reason/i;
 const ACTION = "(?:read(?:ing)?|inspect(?:ing)?|check(?:ing)?|search(?:ing)?|look(?:ing)? (?:up|at|through)|" +
   "fetch(?:ing)?|extract(?:ing)?|run(?:ning)?|execut(?:e|ing)|test(?:ing)?|edit(?:ing)?|writ(?:e|ing)|" +
@@ -59,11 +72,11 @@ const ANNOUNCEMENT = new RegExp("(?:^|[.!?]\\s+|\\n)\\s*(?:(?:now|next)[,:]?\\s+
   "(?:(?:now|first|then|also|just)\\s+){0,2}" + ACTION + "\\b[^\\n]{0,450}[:.]$", "i");
 const SHORT_ANNOUNCEMENT = /(?:^|[.!?]\s+|\n)\s*(?:(?:now|next)[,:]?\s+)?(?:reading|inspecting|checking|searching|fetching|running|executing|testing|editing|updating|implementing|applying|verifying|validating|opening|building|fixing|querying|patching|compiling)\s+[^\n]{1,450}:$/i;
 
-export function getAuthorizedChat(ctx) {
+function getAuthorizedChat(ctx, authorizedChats) {
   if (ctx?.model?.provider !== "qwen-r9700" || ctx.model.api !== "openai-completions") return undefined;
   const sessionId = ctx?.sessionManager?.getSessionId?.();
   if (!sessionId) return undefined;
-  const chat = AUTHORIZED_CHATS.get(sessionId);
+  const chat = authorizedChats.get(sessionId);
   if (!chat) return undefined;
   try {
     const cwd = realpathSync(ctx.cwd);
@@ -78,12 +91,8 @@ export function getAuthorizedChat(ctx) {
   return undefined;
 }
 
-function inScope(ctx) {
-  return Boolean(getRecoveryChat(ctx));
-}
-
-export function getRecoveryChat(ctx) {
-  const legacy = getAuthorizedChat(ctx);
+function getRecoveryChat(ctx, authorizedChats) {
+  const legacy = getAuthorizedChat(ctx, authorizedChats);
   if (legacy) return legacy;
   if (!piBackendFor(ctx?.model)?.toolAnnouncementRecovery ||
       !ctx.sessionManager?.getSessionId?.()) return undefined;
@@ -159,6 +168,8 @@ export function recoveryKind(message) {
 }
 
 export default function installSearchtoolRecovery(pi) {
+  const authorizedChats = loadAuthorizedChats();
+  const recoveryChatFor = (ctx) => getRecoveryChat(ctx, authorizedChats);
   let attempts = 0;
   let recovering = false;
   let pending;
@@ -172,7 +183,7 @@ export default function installSearchtoolRecovery(pi) {
   }
   function restore(ctx) {
     reset();
-    const chat = getRecoveryChat(ctx);
+    const chat = recoveryChatFor(ctx);
     if (!chat) return;
     const calls = new Map();
     for (const entry of latestTurnEntries(ctx.sessionManager)) {
@@ -195,15 +206,15 @@ export default function installSearchtoolRecovery(pi) {
   pi.on("session_switch", (_event, ctx) => restore(ctx));
   pi.on("session_tree", (_event, ctx) => restore(ctx));
   pi.on("input", (event, ctx) => {
-    if (inScope(ctx) && event.source !== "extension" && !ctx.isIdle()) userQueued = true;
+    if (recoveryChatFor(ctx) && event.source !== "extension" && !ctx.isIdle()) userQueued = true;
   });
   pi.on("message_start", (event, ctx) => {
-    if (inScope(ctx) && event.message?.role === "user") reset();
+    if (recoveryChatFor(ctx) && event.message?.role === "user") reset();
     if (event.message?.role === "assistant") pending = undefined;
   });
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
-    const chat = getRecoveryChat(ctx);
+    const chat = recoveryChatFor(ctx);
     if (!chat || message?.role !== "assistant" || message.provider !== ctx.model.provider ||
         message.model !== ctx.model.id || message.api !== ctx.model.api) return;
     pending = recoveryKind(message);
@@ -224,12 +235,12 @@ export default function installSearchtoolRecovery(pi) {
     }
   });
   pi.on("tool_call", (event, ctx) => {
-    if (inScope(ctx) && blockedIds.has(event.toolCallId)) {
+    if (recoveryChatFor(ctx) && blockedIds.has(event.toolCallId)) {
       return { block: true, reason: "This exact tool call already completed before automatic recovery. Use its existing result; it was not executed again." };
     }
   });
   pi.on("tool_result", (event, ctx) => {
-    if (inScope(ctx) && !event.isError) {
+    if (recoveryChatFor(ctx) && !event.isError) {
       completed.add(fingerprint(event.toolName, event.input));
       recovering = false;
     }
@@ -237,7 +248,7 @@ export default function installSearchtoolRecovery(pi) {
   pi.on("agent_end", (event, ctx) => {
     const reason = pending;
     pending = undefined;
-    const chat = getRecoveryChat(ctx);
+    const chat = recoveryChatFor(ctx);
     if (!chat || !reason || userQueued || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
     // Inspect the settled run's final response, never an intermediate streaming
     // colon or a response superseded by another tool/model step.

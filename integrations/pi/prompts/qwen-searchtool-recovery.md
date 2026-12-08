@@ -1,25 +1,13 @@
 # Radiance chat automatic continuation
 
-`scripts/pi-remote-qwen-radiance` enables recovery from omitted tool announcements
-for every chat using its Radiance model, regardless of session ID or working
-directory. The earlier, broader repair of malformed structured output and
-reasoning-only stops remains enabled for these sessions:
+The Pi client enables recovery from omitted tool announcements for every session
+on a supported Radiance model. Locally listed sessions can also recover from
+malformed structured output and reasoning-only stops. For those sessions, the
+configured ID must match the session ID. The configured project directory must
+match both Pi's current directory and the directory recorded for the session.
+See Local configuration in the Pi client guide for setup instructions.
 
-- `/home/example/projects/recovery-1` (session `01940001-0000-7000-8000-000000000001`)
-- `/home/example/projects/recovery-3` (session `01940003-0000-7000-8000-000000000003` or `01940002-0000-7000-8000-000000000002`)
-- `/home/example/projects/recovery-4` (session `01940004-0000-7000-8000-000000000004`)
-
-That broader repair independently requires the listed directory to match Pi's
-context and session header, with the corresponding session ID. Ordinary
-announcement recovery instead checks the Radiance model and Qwen provider/API.
-Restart Pi through the Radiance launcher to enable this in previously excluded
-projects. An existing Pi window that already loaded this extension can use
-`/reload` while idle.
-
-The launcher explicitly loads `qwen-searchtool-recovery.mjs` because its
-`--no-extensions` flag disables normal discovery. The dependency is checked
-before any remote startup. The backend, tokenizer, model, tool schemas, sampling,
-and snapshot ABI are unchanged. No old transcript or snapshot was edited.
+Restart Pi or run `/reload` while idle after changing the recovery configuration.
 
 ## Behaviour
 
@@ -38,7 +26,7 @@ and snapshot ABI are unchanged. No old transcript or snapshot was edited.
 - Recovery is bounded to two continuations per real user message. The model
   creates the complete call; no command or tool arguments are fabricated.
 - The previously enabled structured-output and reasoning-only recovery follows
-  the same bound within its existing session scope.
+  the same bound within the sessions configured locally.
 - Earlier text/reasoning stays in history. Failed partial tool entries cannot
   dispatch. The extension avoids Pi's older error-retry path, which removes the
   failed message. It does not hide the original failure or restart successful
@@ -64,24 +52,12 @@ and snapshot ABI are unchanged. No old transcript or snapshot was edited.
 - Recovery uses a temporary working message; it does not pin a footer status.
   After two attempts a warning reports that recovery stopped.
 
-This is a client continuation mechanism, distinct from the isolated parser and
-generation-grammar candidates in `experiments/radiance-public`. It does not
-claim to fix every malformed generation or prove backend numerical equivalence.
-
 ## Validation
 
 ```bash
-node --test tests/test_searchtool_recovery.mjs tests/test_searchtool_recovery_sdk.mjs
-shellcheck scripts/pi-radiance-launch-helper
-shfmt -d scripts/pi-radiance-launch-helper
+node --test tests/test_searchtool_recovery_suffix.mjs tests/test_searchtool_recovery_sdk.mjs
 ```
 
-Tests exercise actual Pi 0.84.2 scheduling with a synthetic provider and number
-lookup tool, including a new Radiance session outside the older scope, inline
-commands, shorthand announcements, bare trailing colons, and repeated failure that exhausts the
-budget. They verify earlier output survives, completed tool calls do not execute
-twice, the provider prefix remains intact, and only the genuine user's prompt
-is saved with role `user`. Saved-history checks read only transcripts created by
-the tests. No network request, GPU generation, real search or private user-session
-action is executed by these tests. A launcher dry run from a temporary project
-also verifies that recovery is enabled outside the older directory list.
+The tests use a synthetic provider and number lookup tool. They cover a locally
+configured session, a new Radiance session, announcement wording, the retry
+budget, preservation of earlier output, and duplicate tool call prevention.
