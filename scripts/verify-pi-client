@@ -23,5 +23,6 @@ if [[ -z ${QWEN_TEST_PWSH:-} ]] && command -v pwsh >/dev/null; then
 	QWEN_TEST_PWSH=$(command -v pwsh)
 	export QWEN_TEST_PWSH
 fi
-env HOME="$fixture/home" XDG_STATE_HOME="$fixture/state" XDG_CACHE_HOME="$fixture/cache" XDG_CONFIG_HOME="$fixture/config" \
-	node --test --test-concurrency=2 "$@" tests/test_*.mjs
+export HOME="$fixture/home" XDG_STATE_HOME="$fixture/state" XDG_CACHE_HOME="$fixture/cache" XDG_CONFIG_HOME="$fixture/config"
+python3 -m unittest discover -s tests
+node --test --test-concurrency=2 "$@" tests/test_*.mjs
