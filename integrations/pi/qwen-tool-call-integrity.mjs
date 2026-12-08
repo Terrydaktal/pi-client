@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { managedShellSyntaxError } from "./qwen-shell-policy.mjs";
 import { isDeepStrictEqual } from "node:util";
 
 const STATUS_KEY = "qwen-tool-call-integrity";
@@ -87,29 +87,6 @@ function strictArguments(raw) {
 	}
 }
 
-function validateBashSyntax(command) {
-	if (typeof command !== "string") return "bash command was not a string";
-	if (command.includes("\0")) return "bash command contained a NUL byte";
-	const result = spawnSync("/bin/bash", ["--noprofile", "--norc", "-n"], {
-		input: command,
-		encoding: "utf8",
-		env: { LANG: "C", LC_ALL: "C", PATH: "/usr/bin:/bin" },
-		timeout: 2000,
-		maxBuffer: 64 * 1024,
-		stdio: ["pipe", "ignore", "pipe"],
-	});
-	if (result.error !== undefined) {
-		return result.error.code === "ETIMEDOUT"
-			? "bash syntax validation timed out"
-			: "bash syntax validation could not run";
-	}
-	if (result.status !== 0) return "bash command has incomplete or invalid shell syntax";
-	if (typeof result.stderr === "string" && result.stderr.trim().length > 0) {
-		return "bash command produced a syntax warning, such as an unfinished heredoc";
-	}
-	return undefined;
-}
-
 function validateRawToolProtocol(message) {
 	const tokenIds = message?.[RAW_COMPLETION_TOKEN_IDS];
 	if (!Array.isArray(tokenIds)) return "provider did not expose the requested raw completion token IDs";
@@ -146,7 +123,7 @@ function validateRawToolProtocol(message) {
 	return undefined;
 }
 
-function validateToolCalls(message, records, streamFault) {
+function validateToolCalls(message, records, streamFault, shellPath) {
 	if (streamFault !== undefined) return streamFault;
 	if (message.stopReason !== "toolUse") return "tool calls did not end with toolUse";
 
@@ -171,8 +148,11 @@ function validateToolCalls(message, records, streamFault) {
 		if (!isDeepStrictEqual(parsed.value, block.arguments)) {
 			return "Pi's repaired tool arguments differed from the exact emitted JSON";
 		}
-        if (["bash", "run_shell_command"].includes(block.name)) {
-			const syntaxError = validateBashSyntax(parsed.value.command);
+		if (["bash", "run_shell_command"].includes(block.name) &&
+			(parsed.value.command !== undefined || parsed.value.job_action === undefined)) {
+			const syntaxError = managedShellSyntaxError(parsed.value.command, {
+				id: message.model, provider: message.provider, api: message.api,
+			}, shellPath);
 			if (syntaxError !== undefined) return syntaxError;
 		}
 	}
@@ -330,7 +310,7 @@ export default function qwenToolCallIntegrity(pi) {
 
 		if (violation === undefined) {
 			try {
-				violation = validateToolCalls(message, records, streamFault);
+				violation = validateToolCalls(message, records, streamFault, ctx.getQwenToolSettings?.()?.shellPath);
 			} catch {
 				violation = "tool-call integrity validation failed internally";
 			}

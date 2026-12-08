@@ -15,12 +15,18 @@ import {
     unlinkSync,
     writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parentPort, Worker, workerData } from "node:worker_threads";
 import { canonicalToolName, toolNamesMatch } from "./qwen-tool-names.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
+import {
+    TOOL_COPY_WINDOWS_FILE,
+    TOOL_RUN_WINDOWS_COMMAND,
+    WINDOWS_SSH_REDIRECT_REASON,
+    isWindowsSshShellCommand,
+} from "./qwen-windows-ssh-policy.mjs";
 
-const TARGET_PROVIDER = "qwen-r9700";
 const MAX_CONTEXT_BYTES_ENV = "QWEN_PI_TOOL_RESULT_MAX_BYTES";
 const OUTPUT_DIR_ENV = "QWEN_PI_TOOL_RESULT_DIR";
 const FIXED_SLOT_RESUME_ENV = "QWEN_PI_FIXED_SLOT_RESUME";
@@ -64,23 +70,27 @@ const BATCH_GUIDANCE = "qwen-independent-tool-batching-v1";
 // returned to the model, so condensation never discards evidence.
 export const DEFAULT_MAX_CONTEXT_BYTES = 8 * 1024;
 export const TOOL_OUTPUT_GUIDANCE = `${GUIDANCE_MARKER}
-- Keep command output small at its source. Prefer search_file_contents with a narrow path, literal: true for exact text, context: 0 and limit: 50. Use find_files for filename discovery, jq projections or selected keys, focused line ranges, and focused tests.
+- Bound read-only inspection output at its source. Prefer search_file_contents with a narrow path, literal: true for exact text, context: 0 and limit: 50. Use find_files for filename discovery, jq projections or selected keys, focused line ranges, and focused tests.
 - For advanced shell searches use rg -l -F when only filenames are needed, repeated -g flags to exclude irrelevant directories before scanning, and an explicit timeout. Piping recursive grep through grep -v and head bounds displayed results but does not prune traversal. Include relevant ignored build files explicitly when the task requires them.
 - Do not dump whole files, recursive trees, unbounded searches, complete logs, or full test suites when a targeted query answers the question.
-- For potentially large commands, obtain counts first and request bounded sections or matched diagnostic blocks.
+- For read-only queries, obtain counts first and request bounded sections or matched diagnostic blocks.
+- For mutating commands, remote commands, builds and tests, keep stderr and exit status visible. Avoid piping their output through strings, grep, head or tail, redirecting diagnostics to /dev/null, or masking failures with || true. Let the tool retain large logs, then inspect them with ${REHYDRATE_TOOL_NAME}.
+- Use run_shell_command mode:background for a job you intend to monitor or cancel. Foreground exit status is the shell's status; shell jobs started with & may outlive it. For readiness, use a short, timeout-bounded status probe.
 - Oversized tool results are retained as immutable SHA-256-addressed archives. Use ${REHYDRATE_TOOL_NAME} with a literal pattern or tight start_line/end_line range for exact follow-up evidence; a digest-only call returns only a small preview.`;
 
 const UNBOUNDED_ROOT_FIND_PATTERN =
-    /(?:^|[\s;&|()])(?:\/(?:usr\/)?bin\/)?find\s+\/(?=\s|$)/;
+    /(?:^|[\n;&|()])\s*(?:command\s+)?(?:\/(?:usr\/)?bin\/)?find\s+(?:\/|'\/'|"\/")(?=\s|$)/;
 const UNBOUNDED_ROOT_FIND_REASON =
     "Refusing an unbounded find / scan. Search a known bounded root such as the working directory or the relevant package/state directory, and narrow by name or pattern.";
 
 export function isUnboundedRootFind(toolName, input) {
-    return (
-        toolNamesMatch(toolName, "bash") &&
-        typeof input?.command === "string" &&
-        UNBOUNDED_ROOT_FIND_PATTERN.test(input.command)
+    if (!toolNamesMatch(toolName, "bash") || typeof input?.command !== "string") return false;
+    const command = input.command.replace(
+        /\\[^\n]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g,
+        value => ["/", "find", "/bin/find", "/usr/bin/find"].includes(value.slice(1, -1))
+            ? value.slice(1, -1) : "@",
     );
+    return UNBOUNDED_ROOT_FIND_PATTERN.test(command);
 }
 
 function monotonicNow() {
@@ -91,7 +101,7 @@ function sha256(data) {
     return createHash("sha256").update(data).digest("hex");
 }
 
-function configuredMaxBytes() {
+export function toolResultContextMaxBytes() {
     const parsed = Number(process.env[MAX_CONTEXT_BYTES_ENV] ?? DEFAULT_MAX_CONTEXT_BYTES);
     return Number.isSafeInteger(parsed) && parsed >= 1024 && parsed <= 16_384
         ? parsed
@@ -119,18 +129,23 @@ function ensureDirectory(path) {
     }
 }
 
-function retainedBashText(event, inlineText) {
-    const path = event.details?.fullOutputPath;
-    const truncation = event.details?.truncation;
+function isShellResult(name) {
+    return toolNamesMatch(name, "bash") || name === TOOL_RUN_WINDOWS_COMMAND;
+}
+
+function retainedShellText(event, inlineText) {
+    const { fullOutputPath, truncation, qwenShellOutput: capture } = event.details ?? {};
+    const path = capture ? capture.textPath : fullOutputPath;
     if (
-        !toolNamesMatch(event.toolName, "bash") ||
+        !isShellResult(event.toolName) ||
+        (event.toolName === TOOL_RUN_WINDOWS_COMMAND && !capture) ||
         truncation?.truncated !== true ||
         typeof path !== "string" ||
         !isAbsolute(path) ||
         !Number.isSafeInteger(truncation.totalBytes) ||
         !Number.isSafeInteger(truncation.outputBytes) ||
         truncation.outputBytes < 0 ||
-        truncation.totalBytes <= truncation.outputBytes ||
+        (capture ? truncation.totalBytes < 0 : truncation.totalBytes <= truncation.outputBytes) ||
         typeof truncation.content !== "string" ||
         Buffer.byteLength(truncation.content, "utf8") !== truncation.outputBytes ||
         !inlineText.startsWith(truncation.content)
@@ -139,12 +154,26 @@ function retainedBashText(event, inlineText) {
     }
     let descriptor;
     try {
+        if (capture) {
+            // Only the sanitized sibling of this invocation's raw log can
+            // become the searchable transcript. Never archive raw terminal bytes.
+            const directory = dirname(path);
+            if (capture.version !== 1 || capture.rawPath !== fullOutputPath ||
+                fullOutputPath !== join(directory, "raw.log") || path !== join(directory, "transcript.txt") ||
+                dirname(directory) !== resolve(tmpdir()) || !/^pi-shell-[A-Za-z0-9]{6}$/.test(basename(directory)) ||
+                capture.textBytes !== truncation.totalBytes || !/^[a-f0-9]{64}$/.test(capture.sha256)) return inlineText;
+            const raw = lstatSync(fullOutputPath);
+            if (!raw.isFile() || raw.nlink !== 1 || raw.uid !== process.getuid() || (raw.mode & 0o077) !== 0) return inlineText;
+            const parent = lstatSync(directory);
+            if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o777) !== 0o700) return inlineText;
+        }
         const before = lstatSync(path);
         if (
             !before.isFile() ||
             before.isSymbolicLink() ||
             (typeof process.getuid === "function" && before.uid !== process.getuid()) ||
             (before.mode & 0o002) !== 0 ||
+            (capture && (before.size !== capture.textBytes || before.nlink !== 1 || (before.mode & 0o077) !== 0)) ||
             realpathSync(path) !== path
         ) {
             return inlineText;
@@ -154,7 +183,8 @@ function retainedBashText(event, inlineText) {
         if (before.dev !== opened.dev || before.ino !== opened.ino) return inlineText;
         // Pi measures decoded UTF-8 bytes and the visible tail. Match both
         // before accepting another file as this tool's complete output.
-        const text = new TextDecoder().decode(readFileSync(descriptor));
+        const data = readFileSync(descriptor);
+        const text = capture ? data.toString("utf8") : new TextDecoder().decode(data);
         const after = fstatSync(descriptor);
         const current = lstatSync(path);
         if (
@@ -164,7 +194,8 @@ function retainedBashText(event, inlineText) {
             before.mtimeMs !== after.mtimeMs ||
             before.ctimeMs !== after.ctimeMs ||
             Buffer.byteLength(text, "utf8") !== truncation.totalBytes ||
-            !(text.endsWith(truncation.content) || text.endsWith("\n") && text.slice(0, -1).endsWith(truncation.content))
+            (capture ? sha256(data) !== capture.sha256 :
+                !(text.endsWith(truncation.content) || text.endsWith("\n") && text.slice(0, -1).endsWith(truncation.content)))
         ) {
             return inlineText;
         }
@@ -277,25 +308,30 @@ function retainText(text, root) {
     }
 
     const temporary = join(prefixDirectory, `.${digest}.${process.pid}.${randomUUID()}.tmp`);
-    const descriptor = openSync(temporary, "wx", 0o400);
+    let created = false;
     try {
-        writeFileSync(descriptor, data);
-        fsyncSync(descriptor);
-    } finally {
-        closeSync(descriptor);
-    }
-    try {
-        linkSync(temporary, path);
-        fsyncDirectory(prefixDirectory);
-    } catch (error) {
-        if (error?.code !== "EEXIST") throw error;
-    } finally {
+        const descriptor = openSync(temporary, "wx", 0o400);
+        created = true;
         try {
-            unlinkSync(temporary);
-        } catch (error) {
-            if (error?.code !== "ENOENT") throw error;
+            writeFileSync(descriptor, data);
+            fsyncSync(descriptor);
+        } finally {
+            closeSync(descriptor);
         }
-        fsyncDirectory(prefixDirectory);
+        try {
+            linkSync(temporary, path);
+        } catch (error) {
+            if (error?.code !== "EEXIST") throw error;
+        }
+    } finally {
+        if (created) {
+            try {
+                unlinkSync(temporary);
+            } catch (error) {
+                if (error?.code !== "ENOENT") throw error;
+            }
+            fsyncDirectory(prefixDirectory);
+        }
     }
     chmodSync(path, 0o400);
     authenticateArchive(path, digest, data.length);
@@ -411,18 +447,55 @@ export function inspectText(text, bytes = Buffer.byteLength(text, "utf8")) {
     };
 }
 
-function formatBytes(bytes) {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+function statusFor(event, text) {
+    if (!isShellResult(event.toolName)) return event.isError ? "error" : "success";
+    const job = shellJobReceipt(event);
+    if (job) return Number.isInteger(job.exit_code) ? String(job.exit_code) : job.status;
+    if (!event.isError) return "0";
+    const exit = event.details?.shellExit;
+    if (exit?.outcome === "aborted") return "cancelled";
+    if (exit?.outcome === "timeout") return exit.timeoutKind === "idle" ? "timed out without output" : "timed out";
+    if (exit?.outcome === "signaled") return exit.signal ?? "signaled";
+    if (exit?.outcome === "exited" && Number.isInteger(exit.code)) return String(exit.code);
+    // Older SDKs only expose their error footer. Ordinary stdout cannot supply status.
+    const footer = text.trimEnd().split("\n").at(-1);
+    const exited = /^Command exited with code (-?\d+)$/.exec(footer);
+    if (exited) return exited[1];
+    if (footer === "Command aborted") return "cancelled";
+    if (/^Command timed out after \d+(?:\.\d+)? seconds$/.test(footer)) return "timed out";
+    return "error";
 }
 
-function statusFor(event, text) {
-    if (!toolNamesMatch(event.toolName, "bash")) return event.isError ? "error" : "success";
-    const exited = text.match(/Command exited with code\s+(-?\d+)/i);
-    if (exited) return exited[1];
-    if (/Command (aborted|timed out)/i.test(text)) return "cancelled";
-    return event.isError ? "error" : "0";
+function shellJobReceipt(event) {
+    if (!isShellResult(event.toolName)) return;
+    const job = event.details;
+    if (!/^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|pi-[a-f0-9]{12})$/i.test(job?.job_id ?? "") ||
+        !["starting", "running", "cancelling", "completed", "failed", "cancelled", "timeout", "idle_timeout",
+            "signaled", "lost", "existing", "unknown", "not_launched"].includes(job.status)) return;
+    const result = {
+        job_id: job.job_id,
+        status: job.status,
+        exit_code: Number.isSafeInteger(job.exit_code) ? job.exit_code : null,
+    };
+    for (const key of ["stdout_bytes", "stderr_bytes", "next_stdout_offset", "next_stderr_offset"]) {
+        if (Number.isSafeInteger(job[key]) && job[key] >= 0) result[key] = job[key];
+    }
+    if (typeof job.has_more === "boolean") result.has_more = job.has_more;
+    return result;
+}
+
+function unavailableSummary(event, text, maxBytes) {
+    const job = shellJobReceipt(event);
+    const header = [
+        job && JSON.stringify(job),
+        `[${String(event.toolName).slice(0, 64)} output clipped because its archive could not be saved]`,
+        `Exit status: ${statusFor(event, text)}`,
+    ].filter(Boolean).join("\n") + "\n\n";
+    const body = Buffer.from(text);
+    const remaining = maxBytes - Buffer.byteLength(header);
+    let start = Math.max(0, body.length - Math.max(0, remaining));
+    while (start < body.length && (body[start] & 0xc0) === 0x80) start++;
+    return header + body.subarray(start).toString("utf8");
 }
 
 function encodedBytes(value) {
@@ -489,33 +562,18 @@ function prioritizedSignals(signals, blocks) {
 }
 
 export function buildCondensedSummary(
-    { archive, durationMs, inspection, status, toolName },
+    { archive, durationMs, inspection, status, toolName, job },
     maxBytes,
 ) {
     const duration = Number.isFinite(durationMs) ? `${(durationMs / 1000).toFixed(2)} s` : "unavailable";
-    // Keep the original excerpt budget. Shortening the header should remove
-    // tokens from subsequent prefill without changing the selected evidence.
-    const previousHeader = [
-        `[${toolName} output condensed for model context]`,
-        `Record schema: ${LIVE_ARCHIVE_SCHEMA}`,
-        `Exit status: ${status}`,
-        `Original size: ${inspection.lines} lines / ${inspection.bytes} bytes (${formatBytes(inspection.bytes)})`,
-        `Archive SHA-256: ${archive.sha256}`,
-        `Content-addressed archive: ${archive.path}`,
-        "Semantic summary: absent; the exact archive is authoritative.",
-        `Do not infer omitted content. Before depending on it, call ${REHYDRATE_TOOL_NAME} with this SHA-256 and a literal pattern or tight start_line/end_line range.`,
-    ].join("\n");
-    const durationLine = `Duration: ${duration}`;
-    const previousBytes = encodedBytes(previousHeader);
-    const withDuration = previousBytes + 1 + encodedBytes(durationLine);
-    const reservedHeaderBytes = withDuration + 230 + 8 <= maxBytes ? withDuration : previousBytes;
     const metadata = [
+        ...(job ? [JSON.stringify(job)] : []),
         `[${toolName} output condensed for model context]`,
         `Exit status: ${status} · ${inspection.lines} lines / ${inspection.bytes} bytes · ${duration}`,
         `For omitted lines use ${REHYDRATE_TOOL_NAME}(sha256="${archive.sha256}").`,
     ].join("\n");
     const separatorBytes = encodedBytes("\n\n") * 4;
-    const remaining = maxBytes - Math.max(encodedBytes(metadata), reservedHeaderBytes) - separatorBytes;
+    const remaining = maxBytes - encodedBytes(metadata) - separatorBytes;
     if (remaining < 220) {
         throw new Error(`configured condensation budget is too small for authenticated metadata and tail: ${maxBytes}`);
     }
@@ -555,9 +613,9 @@ function textContent(content) {
 
 function condenseResult({ event, contentText, startedAt, maxBytes, archiveRoot }) {
     const readStartedAt = monotonicNow();
-    const exactText = retainedBashText(event, contentText);
+    const exactText = retainedShellText(event, contentText);
     const bytes = Buffer.byteLength(exactText, "utf8");
-    if (bytes <= maxBytes) return undefined;
+    if (bytes <= maxBytes && !(event.details?.qwenShellOutput && exactText !== contentText)) return undefined;
     const inspectStartedAt = monotonicNow();
     const inspection = inspectText(exactText, bytes);
     const archiveStartedAt = monotonicNow();
@@ -569,6 +627,7 @@ function condenseResult({ event, contentText, startedAt, maxBytes, archiveRoot }
         inspection,
         status: statusFor(event, contentText),
         toolName: event.toolName,
+        job: shellJobReceipt(event),
     }, maxBytes);
     return { archive, summary, timing: {
         readFullResultMs: inspectStartedAt - readStartedAt,
@@ -655,7 +714,7 @@ function archiveWorker() {
 export function toolOutputGuidedPrompt(systemPrompt, ctx) {
     if (
         process.env[FIXED_SLOT_RESUME_ENV] === "1" ||
-        ctx?.model?.provider !== TARGET_PROVIDER ||
+        !piBackendFor(ctx?.model)?.toolOutputGuidance ||
         systemPrompt.includes(GUIDANCE_MARKER)
     ) {
         return systemPrompt;
@@ -664,7 +723,7 @@ export function toolOutputGuidedPrompt(systemPrompt, ctx) {
 }
 
 export function batchGuidanceMessage(ctx) {
-    if (ctx?.model?.provider !== TARGET_PROVIDER || process.env[FIXED_SLOT_RESUME_ENV] === "1") return;
+    if (!piBackendFor(ctx?.model)?.toolOutputGuidance || process.env[FIXED_SLOT_RESUME_ENV] === "1") return;
     const entries = ctx.sessionManager?.buildContextEntries?.();
     if (!entries || entries.some((entry) => entry.type === "custom_message" && entry.customType === BATCH_GUIDANCE)) return;
     // Appending alongside the next request preserves the existing system prefix.
@@ -690,15 +749,23 @@ export default function qwenToolOutputCondense(pi) {
     });
 
     pi.on("tool_execution_update", (event) => {
-        if (toolNamesMatch(event.toolName, "bash") &&
+        if (isShellResult(event.toolName) &&
             event.partialResult?.details?.truncation?.totalBytes >= BACKGROUND_ARCHIVE_BYTES) {
             condenseInBackground.warm();
         }
     });
 
     pi.on("tool_call", (event) => {
-        if (!isUnboundedRootFind(event.toolName, event.input)) return undefined;
-        return { block: true, reason: UNBOUNDED_ROOT_FIND_REASON };
+        if (isUnboundedRootFind(event.toolName, event.input)) {
+            return { block: true, reason: UNBOUNDED_ROOT_FIND_REASON };
+        }
+        if (isWindowsSshShellCommand(event.toolName, event.input)) {
+            const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+            if (!active || active.includes(TOOL_RUN_WINDOWS_COMMAND) || active.includes(TOOL_COPY_WINDOWS_FILE)) {
+                return { block: true, reason: WINDOWS_SSH_REDIRECT_REASON };
+            }
+        }
+        return undefined;
     });
 
     pi.on("tool_result", async (event) => {
@@ -712,15 +779,16 @@ export default function qwenToolOutputCondense(pi) {
         const contentText = textContent(event.content);
         if (contentText === undefined) return undefined;
 
+        const maxBytes = toolResultContextMaxBytes();
         try {
-            const maxBytes = configuredMaxBytes();
-            const { fullOutputPath, truncation } = event.details ?? {};
+            const { fullOutputPath, truncation, shellExit, qwenShellOutput } = event.details ?? {};
             const request = {
-                event: { toolName: event.toolName, isError: event.isError, details: { fullOutputPath, truncation } },
+                event: { toolName: event.toolName, isError: event.isError,
+                    details: { fullOutputPath, truncation, shellExit, qwenShellOutput, ...shellJobReceipt(event) } },
                 contentText, startedAt, maxBytes, archiveRoot: process.env[OUTPUT_DIR_ENV],
             };
             const large = Buffer.byteLength(contentText, "utf8") >= BACKGROUND_ARCHIVE_BYTES ||
-                (toolNamesMatch(event.toolName, "bash") && truncation?.truncated === true &&
+                (isShellResult(event.toolName) && truncation?.truncated === true &&
                     truncation.totalBytes >= BACKGROUND_ARCHIVE_BYTES);
             const result = large ? await condenseInBackground.run(request) : condenseResult(request);
             if (!result) return undefined;
@@ -742,7 +810,11 @@ export default function qwenToolOutputCondense(pi) {
             return { content: [{ type: "text", text: summary }], details };
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            process.stderr.write(`pi-remote-qwen: tool-result condensation failed open: ${message}\n`);
+            process.stderr.write(`pi-remote-qwen: tool-result archive unavailable: ${message}\n`);
+            if (Buffer.byteLength(contentText, "utf8") > maxBytes) {
+                return { content: [{ type: "text", text: unavailableSummary(event, contentText, maxBytes) }],
+                    details: { ...event.details, qwenToolResultArchiveUnavailable: true } };
+            }
             return undefined;
         }
     });

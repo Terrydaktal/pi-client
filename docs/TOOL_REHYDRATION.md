@@ -13,19 +13,31 @@ remain unchanged.
 ## Archive and source contract
 
 Oversized text-only results are saved before their compact context view is
-returned. The default inline budget is 8 KiB. Archives use SHA-256 names under
+returned. If publication fails, Pi sends a bounded tail with an unavailable
+notice and no archive digest. Background job headers preserve the reported state,
+exit code and output offsets in either case. The default inline budget is 8 KiB.
+Archives use SHA-256 names under
 `$XDG_STATE_HOME/qwen-r9700/pi-tool-results`, falling back to
 `~/.local/state/qwen-r9700/pi-tool-results`. `QWEN_PI_TOOL_RESULT_DIR` selects an
 absolute alternative; writer and reader normalize it identically. Symlinked
 archive paths are rejected. Directories are owned mode `0700`, payloads owned
 mode `0400` with one link after publication or interrupted-publication recovery.
 
-The retained text is the exact available tool result. For Pi's truncated Bash
-results, the writer can retain the complete backing output instead: it checks
-the actual truncation metadata, byte counts, displayed tail and file identity.
+The retained text is the exact available tool result. For truncated Linux or Windows command results,
+the writer validates the capture metadata, byte count, file identity and digest
+before retaining the complete sanitized transcript. Older Pi Bash captures
+supply a backing file whose displayed tail and byte counts are checked.
 Arbitrary `fullOutputPath` fields cannot replace a tool's returned text. If a
 tool or an upstream exception omits that metadata, the writer retains the text
 it actually received, not an invented reconstruction of hidden command output.
+
+Large command captures use private `pi-shell-*` directories in the system
+temporary directory. The raw log holds the exact bytes from the pipes. The
+sanitized transcript is assembled in bounded chunks and carries a digest for
+archive validation. Finalization removes the per-stream staging files. The raw
+log and sanitized transcript remain available until the system temporary-file
+policy removes the directory. Rehydration reads the independently retained
+archive.
 
 The reader verifies permissions, file identity and SHA-256 before returning
 text. The optional `QWEN_PI_TOOL_TURN_ARCHIVE_ROOT` also supports historical
@@ -63,10 +75,10 @@ Rehydrated results are marked untrusted data and are excluded from condensation,
 preventing recursive rehydrate/condense calls. A missing, unsafe or corrupt
 archive produces an error. Malformed JSON errors do not quote archived contents.
 
-The output cap does not cap the archive read: authentication currently reads and
-hashes the full payload synchronously. Very large archives can therefore take
-longer than their small returned excerpts suggest. Cancellation is checked before
-retrieval; it does not interrupt an in-progress synchronous filesystem read.
+Every retrieval verifies the SHA-256 of the complete file. Live text archives
+are streamed while the reader counts lines and collects the requested rows.
+Historical JSON archives are decoded as documents before selecting lines.
+Large reads run in a worker and can be cancelled while queued or running.
 
 ## Audit and verification
 

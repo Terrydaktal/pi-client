@@ -180,6 +180,19 @@ test("case-folded matches retain their correct position after expanding Unicode 
   assert.ok(!textOf(result).includes("\uFFFD"));
 });
 
+test("literal matching preserves final sigma and budgets the actual UTF-8 match", async (t) => {
+  const sigma = fixture(t, "reported code: ΟΣ\n");
+  assert.deepEqual((await sigma.call({ pattern: "Σ" })).details.selectedLines, [1]);
+
+  const match = "K".repeat(200);
+  const kelvin = fixture(t, ("x".repeat(400) + match + "\n").repeat(140));
+  const result = await kelvin.call({ pattern: "k".repeat(200), context: 0, max_lines: 200 });
+  const rows = textOf(result).split("\n").filter((line) => /^\d+: /.test(line));
+  assert.ok(rows.length > 0 && rows.length < 140);
+  assert.ok(rows.every((line) => line.includes(match)));
+  assert.ok(Buffer.byteLength(textOf(result)) <= 32768);
+});
+
 test("line and byte budget combinations preserve matching anchors without changing the archive", async (t) => {
   const matches = [6, 57, 300];
   const body = Array.from({ length: 320 }, (_, index) => matches.includes(index + 1)
