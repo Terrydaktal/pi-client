@@ -14,6 +14,7 @@ from pathlib import Path
 from pi_client_manifest import MANIFEST, PACKAGE, load_client_manifest, patch_sources
 
 SCHEMA = "coherence.pi.installed-build.v1"
+SOURCE_RECEIPT = "pi-source-build.json"
 SKIP = {"node_modules", "tests", "test", "target", "artifacts", "captures", ".git"}
 MAX_FILES = 4096
 MAX_DIRECTORIES = 2048
@@ -102,7 +103,7 @@ def sdk_inventory(runtime):
     return files, identity.hexdigest()
 
 
-def build_manifest(runtime, patch_root):
+def build_manifest(runtime, patch_root, *, require_source=False):
     client = load_client_manifest(patch_root)
     package = runtime / "node_modules/@earendil-works/pi-coding-agent"
     metadata = json.loads(stable_read(package / "package.json", limit=1024 * 1024))
@@ -119,13 +120,28 @@ def build_manifest(runtime, patch_root):
     patches = []
     for source in patch_sources(client):
         patches.append(source_identity(patch_root / source))
-    return {"schema": SCHEMA, "package": PACKAGE, "version": metadata["version"],
-            "entry_point": "dist/cli.js", "sdk_fingerprint": identity,
-            "client_manifest": source_identity(patch_root / MANIFEST),
-            "sdk_files": files, "patches": patches, "patches_verified": True}
+    result = {"schema": SCHEMA, "package": PACKAGE, "version": metadata["version"],
+              "entry_point": "dist/cli.js", "sdk_fingerprint": identity,
+              "client_manifest": source_identity(patch_root / MANIFEST),
+              "sdk_files": files, "patches": patches, "patches_verified": True}
+    receipt = runtime / SOURCE_RECEIPT
+    if receipt.is_symlink() or receipt.exists():
+        result["source_build"] = source_identity(receipt)
+    elif require_source:
+        raise ValueError("source-built Pi SDK is missing its build receipt")
+    return result
 
 
 def verify_patches(runtime, patch_root):
+    receipt = runtime / SOURCE_RECEIPT
+    if receipt.exists():
+        metadata = json.loads(stable_read(receipt, limit=64 * 1024))
+        if not isinstance(metadata, dict) or metadata.get("legacy_patches") is not True:
+            raise ValueError("source build did not apply the configured legacy Pi patches")
+        subprocess.run([sys.executable, str(patch_root / "scripts/pi-build-from-source"),
+                        "--verify", "--stage", str(runtime)], check=True, timeout=30,
+                       stdin=subprocess.DEVNULL)
+        return
     for name in load_client_manifest(patch_root)["sdk"]["patchers"]:
         subprocess.run([sys.executable, str(patch_root / "scripts" / ("patch-pi-" + name)),
                         "--check", str(runtime)], check=True, timeout=30,
@@ -169,12 +185,13 @@ def main(argv=None):
     parser.add_argument("--runtime", type=Path, required=True, help="npm installation root containing node_modules")
     parser.add_argument("--patch-root", type=Path, required=True, help="project or packaged release containing scripts/patch-pi-*")
     parser.add_argument("--verify-patches", action="store_true", help="also execute all patch checkers with --check")
+    parser.add_argument("--source", action="store_true", help="require the runtime to contain a source build receipt")
     args = parser.parse_args(argv)
     try:
         runtime = args.runtime.resolve(strict=True)
         patch_root = args.patch_root.resolve(strict=True)
-        expected = build_manifest(runtime, patch_root)
-        if args.apply or args.verify_patches:
+        expected = build_manifest(runtime, patch_root, require_source=args.source)
+        if args.apply or args.verify_patches or args.source:
             verify_patches(runtime, patch_root)
             if build_manifest(runtime, patch_root) != expected:
                 raise ValueError("Pi installation or patch sources changed during verification")

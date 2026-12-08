@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
@@ -13,12 +15,14 @@ from unittest.mock import patch
 from pi_test_support import PiTestCase, ROOT
 
 SCRIPT = ROOT / "scripts/pi-build-manifest"
+SOURCE_BUILDER = ROOT / "scripts/pi-build-from-source"
 loader = importlib.machinery.SourceFileLoader("pi_build_manifest", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 manifest = importlib.util.module_from_spec(spec)
 sys.path.insert(0, str(SCRIPT.parent))
 try:
     loader.exec_module(manifest)
+    source_builder = runpy.run_path(str(SOURCE_BUILDER))
 finally:
     sys.path.pop(0)
 
@@ -59,6 +63,56 @@ def run(installation, *arguments):
 
 
 class PiBuildManifestTests(PiTestCase):
+    def test_source_overlay_merges_disjoint_edits_and_reports_overlap(self) -> None:
+        directory = self.temporary_directory()
+        original = directory / "stock.js"
+        compiled = directory / "source.js"
+        patched = directory / "legacy.js"
+        base = b"const first = 1;\n\nconst middle = 2;\n\nconst last = 3;\n"
+        original.write_bytes(base)
+        compiled.write_bytes(base.replace(b"first = 1", b"first = 10"))
+        patched.write_bytes(base.replace(b"last = 3", b"last = 30"))
+        merge = source_builder["merge_artifact"]
+        assert merge("pi-coding-agent/dist/cli.js", compiled, original, patched) == (
+            base.replace(b"first = 1", b"first = 10").replace(b"last = 3", b"last = 30")
+        )
+        compiled.write_bytes(base.replace(b"last = 3", b"last = 31"))
+        with self.assertRaisesRegex(ValueError, r"overlap.*pi-coding-agent/dist/cli\.js"):
+            merge("pi-coding-agent/dist/cli.js", compiled, original, patched)
+
+    def test_source_check_rejects_stale_workspace_receipt(self) -> None:
+        installation = install_fixture(self.temporary_directory())
+        runtime, patch_root, package = installation
+        shutil.copy2(SOURCE_BUILDER, patch_root / "scripts")
+        shutil.copy2(ROOT / "scripts/pi_client_manifest.py", patch_root / "scripts")
+        for relative in ("package-lock.json", "integrations/pi/package.json", "integrations/pi/package-lock.json",
+                         "integrations/pi/provenance.json"):
+            (patch_root / relative).write_text("{}\n")
+        source = patch_root / "packages/coding-agent/src/cli.ts"
+        source.parent.mkdir(parents=True)
+        source.write_text("export const fixture = true;\n")
+        for name in ("package.json", "package-lock.json"):
+            (runtime / name).write_text("{}\n")
+        for name in source_builder["WORKSPACES"].keys() - {"pi-coding-agent"}:
+            dependency = package.parent / name
+            (dependency / "dist").mkdir(parents=True)
+            (dependency / "package.json").write_text("{}\n")
+        receipt = {
+            "schema": source_builder["SCHEMA"],
+            "legacy_patches": True,
+            "artifact_fingerprint": source_builder["artifact_fingerprint"](runtime),
+            **source_builder["source_identity"](patch_root, CLIENT, True),
+        }
+        (runtime / manifest.SOURCE_RECEIPT).write_text(json.dumps(receipt))
+
+        assert run(installation, "--source", "--apply").returncode == 0
+        assert run(installation, "--source", "--check").returncode == 0
+        source.write_text("export const fixture = false;\n")
+        result = run(installation, "--source", "--check")
+        assert result.returncode == 2
+        assert "workspace_fingerprint" in result.stderr
+        assert run(installation, "--check").returncode == 0
+
     def test_apply_records_exact_fingerprint_and_verified_patch_sources(self) -> None:
         installation = install_fixture(self.temporary_directory())
         runtime, patch_root, package = installation

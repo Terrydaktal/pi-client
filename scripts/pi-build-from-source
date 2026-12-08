@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Build an installed Pi SDK from the editable upstream workspaces."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from pi_client_manifest import CLIENT_DIR, MANIFEST, load_client_manifest, patch_sources
+
+
+WORKSPACES = {
+    "pi-agent-core": "agent",
+    "pi-ai": "ai",
+    "pi-client": "client",
+    "pi-coding-agent": "coding-agent",
+    "pi-protocol": "protocol",
+    "pi-telemetry": "telemetry",
+    "pi-tui": "tui",
+}
+ROOT_INPUTS = (".npmrc", "package.json", "package-lock.json", "tsconfig.base.json", "tsconfig.json")
+MODEL_DATA = Path("ai/src/providers/data")
+RECEIPT = "pi-source-build.json"
+SCHEMA = "coherence.pi.source-build.v1"
+SCOPE = Path("node_modules/@earendil-works")
+
+
+def ignore(directory, names):
+    ignored = {".git", "node_modules", "dist", "coverage"}.intersection(names)
+    if Path(directory).parts[-3:] == ("ai", "src", "providers"):
+        ignored.add("data")
+    return ignored
+
+
+def workspace_files(directory):
+    for entry in directory.iterdir():
+        if entry.name in ignore(directory, (entry.name,)):
+            continue
+        if entry.is_dir():
+            yield from workspace_files(entry)
+        elif entry.is_file():
+            yield entry
+
+
+def file_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fingerprint(files):
+    digest = hashlib.sha256()
+    for name, path in sorted(files):
+        digest.update(f"{name}\0{file_hash(path)}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def workspace_fingerprint(root):
+    files = [root / name for name in ROOT_INPUTS if (root / name).is_file()]
+    files.extend(workspace_files(root / "packages"))
+    return fingerprint((path.relative_to(root).as_posix(), path) for path in files)
+
+
+def patch_fingerprint(root, client, apply_legacy):
+    inputs = [Path("scripts/pi-build-from-source"), MANIFEST]
+    inputs.extend(CLIENT_DIR / name for name in ("package.json", "package-lock.json", "provenance.json"))
+    if apply_legacy:
+        inputs.extend(patch_sources(client))
+    return fingerprint((name.as_posix(), root / name) for name in inputs)
+
+
+def run(*args):
+    subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
+
+
+def npm_install(directory):
+    run("npm", "--prefix", directory, "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+
+
+def tree(directory):
+    return {path.relative_to(directory): path for path in directory.rglob("*") if path.is_file()}
+
+
+def merge_artifact(relative, compiled, stock, legacy):
+    """Keep source changes and apply the remaining legacy diff to the same base."""
+    source_bytes = compiled.read_bytes() if compiled else None
+    stock_bytes = stock.read_bytes() if stock else None
+    legacy_bytes = legacy.read_bytes() if legacy else None
+    if legacy_bytes == stock_bytes or source_bytes == legacy_bytes:
+        return source_bytes
+    if source_bytes == stock_bytes:
+        return legacy_bytes
+    if None not in (source_bytes, stock_bytes, legacy_bytes):
+        merged = subprocess.run(
+            ["git", "merge-file", "-p", "--", compiled, stock, legacy],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if merged.returncode == 0:
+            return merged.stdout
+    raise ValueError(f"source edits overlap a legacy SDK patch in {relative}; port that patch to the source")
+
+
+def overlay_dist(scope, build, original):
+    for package, workspace in WORKSPACES.items():
+        destination = scope / package / "dist"
+        source_package = build / "packages" / workspace
+        emitted = source_package / "dist"
+        if not emitted.is_dir():
+            raise ValueError(f"Pi workspace build did not emit {emitted}")
+        shutil.copy2(source_package / "package.json", destination.parent / "package.json")
+        if original is None:
+            shutil.rmtree(destination)
+            shutil.copytree(emitted, destination)
+            continue
+        legacy = tree(destination)
+        source = tree(emitted)
+        stock = tree(original / package)
+        for path in sorted(legacy.keys() | source.keys() | stock.keys()):
+            current = legacy.get(path)
+            compiled = source.get(path)
+            merged = merge_artifact(f"{package}/dist/{path}", compiled, stock.get(path), current)
+            target = destination / path
+            if merged is None:
+                target.unlink(missing_ok=True)
+                continue
+            if current is None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            if current is None or merged != current.read_bytes():
+                target.write_bytes(merged)
+            if compiled is not None:
+                shutil.copymode(compiled, target)
+
+
+def artifact_fingerprint(stage):
+    files = [stage / name for name in ("package.json", "package-lock.json")]
+    for name in WORKSPACES:
+        directory = stage / SCOPE / name / "dist"
+        if not directory.is_dir() or directory.is_symlink() or directory.parent.is_symlink():
+            raise ValueError(f"Pi workspace output is missing: {directory}")
+        files.append(directory.parent / "package.json")
+        files.extend(tree(directory).values())
+    return fingerprint((path.relative_to(stage).as_posix(), path) for path in files)
+
+
+def source_commit(root):
+    commit = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--verify", "HEAD"], check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    return commit.stdout.strip() if commit.returncode == 0 else None
+
+
+def source_identity(root, client, legacy):
+    return {
+        "workspace_fingerprint": workspace_fingerprint(root),
+        "workspace_lock_sha256": file_hash(root / "package-lock.json"),
+        "release_inputs_fingerprint": patch_fingerprint(root, client, legacy),
+    }
+
+
+def build_runtime(root, stage, client, legacy):
+    identity = source_identity(root, client, legacy)
+    if stage.is_symlink() or (stage.exists() and (not stage.is_dir() or any(stage.iterdir()))):
+        raise ValueError(f"source build requires an empty staging directory: {stage}")
+    stage.mkdir(parents=True, exist_ok=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copy2(root / CLIENT_DIR / name, stage / name)
+    npm_install(stage)
+
+    with TemporaryDirectory(prefix="pi-sdk-compile-") as scratch:
+        build = Path(scratch) / "workspace"
+        build.mkdir()
+        for name in ROOT_INPUTS:
+            if (root / name).is_file():
+                shutil.copy2(root / name, build / name)
+        shutil.copytree(root / "packages", build / "packages", ignore=ignore)
+        if workspace_fingerprint(build) != identity["workspace_fingerprint"]:
+            raise ValueError("Pi workspace inputs changed during the staging copy")
+
+        scope = stage / SCOPE
+        # The lock authenticates the released provider catalog, which upstream
+        # generates separately from the TypeScript workspaces.
+        shutil.copytree(scope / "pi-ai/dist/providers/data", build / "packages" / MODEL_DATA)
+        npm_install(build)
+        run("npm", "--prefix", build, "run", "build:offline")
+
+        original = None
+        if legacy:
+            original = Path(scratch) / "stock"
+            for name in WORKSPACES:
+                shutil.copytree(scope / name / "dist", original / name)
+            for name in client["sdk"]["patchers"]:
+                script = root / "scripts" / f"patch-pi-{name}"
+                run(sys.executable, script, "--apply", stage)
+            # Check the full legacy postimage while it is still exact.
+            for name in client["sdk"]["patchers"]:
+                run(sys.executable, root / "scripts" / f"patch-pi-{name}", "--check", stage)
+        overlay_dist(scope, build, original)
+
+    if source_identity(root, client, legacy) != identity:
+        raise ValueError("Pi inputs changed during the source build")
+    receipt = {
+        "schema": SCHEMA,
+        "commit": source_commit(root),
+        "legacy_patches": legacy,
+        "artifact_fingerprint": artifact_fingerprint(stage),
+        **identity,
+    }
+    with (stage / RECEIPT).open("x", encoding="utf-8") as stream:
+        json.dump(receipt, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
+def verify_runtime(root, stage, client):
+    path = stage / RECEIPT
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Pi source build receipt is missing: {path}")
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA or type(receipt.get("legacy_patches")) is not bool:
+        raise ValueError(f"invalid Pi source build receipt: {path}")
+    for key, value in source_identity(root, client, receipt["legacy_patches"]).items():
+        if receipt.get(key) != value:
+            raise ValueError(f"installed Pi does not match these build inputs: {key}")
+    if receipt.get("artifact_fingerprint") != artifact_fingerprint(stage):
+        raise ValueError("installed Pi SDK artifacts differ from the source build receipt")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", type=Path, required=True, help="empty destination for the npm runtime")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--verify", action="store_true", help="verify an existing source build against this checkout")
+    action.add_argument("--no-legacy-patches", action="store_true", help="emit workspace source without legacy SDK patches")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    stage = args.stage.absolute()
+    try:
+        client = load_client_manifest(root)
+        if args.verify:
+            verify_runtime(root, stage, client)
+        else:
+            build_runtime(root, stage, client, not args.no_legacy_patches)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"pi-build-from-source: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

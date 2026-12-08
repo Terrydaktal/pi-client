@@ -1,16 +1,22 @@
 # Pi client
 
+This is a source fork of Pi v0.84.2. Edit the CLI and interactive mode in
+`packages/coding-agent/src/`, the model providers in `packages/ai/src/`,
+and the terminal UI in `packages/tui/src/`.
+
 This repository owns the shared Pi interface, local tools, task plans, tool-result archives, and client-side telemetry and compaction. Coherence supplies the managed model registry and backend lifecycle. The separate web, archive, and session-search repos supply their existing Pi extensions.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
+| `packages/` | Editable Pi workspaces and their upstream tests |
 | `integrations/pi/client-manifest.json` | Pinned Pi SDK, extension order, operating prompts, and release inputs |
 | `integrations/pi/` | Extensions for the footer and streaming UI, file and shell tools, plans, archive recovery, compaction, and model telemetry |
 | `integrations/pi/search-wrappers/` | Source snapshots of the grep2rg and find2fd dependencies |
 | `scripts/patch-pi-*` | Version-specific patches applied to the pinned SDK |
-| `scripts/pi-build-manifest` | Verifies the SDK patches and records the installed build |
+| `scripts/pi-build-from-source` | Builds a staged SDK from the editable workspaces |
+| `scripts/pi-build-manifest` | Checks and records installed SDK build inputs and output |
 | `scripts/pi-client-inventory` | Prints the files required for a desktop or Opsec release |
 | `scripts/pi-session-history` | Finds and links Pi session files by project |
 | `tools/sync_search_wrappers.py` | Refreshes the pinned search-wrapper sources from their owning repositories |
@@ -18,7 +24,25 @@ This repository owns the shared Pi interface, local tools, task plans, tool-resu
 
 ## Develop and package
 
-Run `scripts/verify-pi-client` from the checkout. The SDK-backed tests use the installed patched Pi 0.84.2 SDK. Set `QWEN_TEST_PI_ROOT` to the runtime's `node_modules/@earendil-works` directory to test a different installation.
+Build and verify a disposable runtime after editing the TypeScript source.
+
+```sh
+stage=$(mktemp -d)
+scripts/pi-build-from-source --stage "$stage"
+scripts/pi-build-manifest --source --apply --runtime "$stage" --patch-root "$PWD"
+QWEN_TEST_PI_ROOT="$stage/node_modules/@earendil-works" scripts/verify-pi-client
+```
+
+The build takes runtime dependencies and the generated provider catalog from
+the pinned package lock. It compiles the workspaces from this checkout and
+applies compatible legacy SDK changes during staging. If a source edit
+overlaps a legacy change, the build reports the affected file. Port that
+change into its TypeScript module before removing the corresponding patch.
+
+Coherence's `scripts/install-pi-coding-agent` builds and activates this
+runtime for the normal launchers. The installer checks whether the current
+workspaces and patch inputs match the installed build before reusing it.
+Building and running the offline suite require no inference backend.
 
 ```sh
 scripts/pi-client-inventory --profile desktop
@@ -35,3 +59,6 @@ See the [Pi client guide](docs/PI.md) for session controls, timing receipts,
 and local tools. The [filesystem search guide](docs/SEARCH_WRAPPERS.md) covers
 search filters and bundled engines. See [Task plans](docs/PLAN_MODE.md) and
 [Tool-result rehydration](docs/TOOL_REHYDRATION.md) for their contracts.
+
+The inherited Pi workspaces retain the [MIT license](LICENSE). Original
+Coherence client additions retain their [Apache 2.0 notice](LICENSE.client).
