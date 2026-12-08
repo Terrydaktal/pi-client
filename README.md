@@ -31,4 +31,7 @@ The Windows command and copy tools use `~/Dev/pi-windows-tools`. Set `PI_WINDOWS
 
 Coherence uses this checkout for its Pi builds and tests. On the workstation, it selects the source through its local `.pi-client-source` file or `COHERENCE_PI_CLIENT_ROOT`. Hosted verification uses the exact commit configured by Coherence. Session files and other user state live outside both source repos.
 
-See [Task plans](docs/PLAN_MODE.md) and [Tool-result rehydration](docs/TOOL_REHYDRATION.md) for their contracts.
+See the [Pi client guide](docs/PI.md) for session controls, timing receipts,
+and local tools. The [filesystem search guide](docs/SEARCH_WRAPPERS.md) covers
+search filters and bundled engines. See [Task plans](docs/PLAN_MODE.md) and
+[Tool-result rehydration](docs/TOOL_REHYDRATION.md) for their contracts.

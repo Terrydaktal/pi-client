@@ -101,6 +101,5 @@ are blocked in this mode. If the latest saved snapshot is invalid, use
 `/plan clear` to recover in read-only mode and `/plan execute` when ready.
 
 The gate checks Pi tool dispatch; it is not an operating-system sandbox. Enter
-`/plan execute` before implementation or verification commands. See
-[Coherence's compaction guide](../../../tasks/vllm-coherence/docs/COMPACTION_MEMORY.md) for the bounded handoff of plans,
-file snapshots and historical execution reminders.
+`/plan execute` before implementation or verification commands. The client
+guide describes how plans survive [compaction and recovery](PI.md#compaction-and-recovery).
