@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { checkpointModel, piBackendFor } from "./pi-backends.mjs";
 
 export const SESSION_ID = "01940001-0000-7000-8000-000000000001";
 export const PROJECT = "/home/example/projects/recovery-1";
 export const CONTROL = "qwen-searchtool-recovery-v1";
 export const MAX_RECOVERIES = 2;
-export const RADIANCE_MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate";
+export const RADIANCE_MODEL = checkpointModel;
 
 export const AUTHORIZED_CHATS = new Map([
   ["01940001-0000-7000-8000-000000000001", {
@@ -84,8 +85,8 @@ function inScope(ctx) {
 export function getRecoveryChat(ctx) {
   const legacy = getAuthorizedChat(ctx);
   if (legacy) return legacy;
-  if (ctx?.model?.provider !== "qwen-r9700" || ctx.model.api !== "openai-completions" ||
-      ctx.model.id !== RADIANCE_MODEL || !ctx.sessionManager?.getSessionId?.()) return undefined;
+  if (!piBackendFor(ctx?.model)?.toolAnnouncementRecovery ||
+      !ctx.sessionManager?.getSessionId?.()) return undefined;
   // Every Radiance session gets announcement recovery, including a new session
   // in an existing project. The legacy protocol-repair allowlist stays separate.
   return { name: "task", label: "Qwen", statusKey: "qwen-recovery", announcementsOnly: true };
@@ -100,6 +101,26 @@ function canonical(value) {
 }
 function fingerprint(name, input) {
   return createHash("sha256").update(JSON.stringify([name, canonical(input)])).digest("hex");
+}
+
+function isUserEntry(entry) {
+  return entry.type === "message" && entry.message?.role === "user";
+}
+
+function latestTurnEntries(sessionManager) {
+  if (!sessionManager.getLeafEntry || !sessionManager.getEntry) {
+    const branch = sessionManager.getBranch();
+    return branch.slice(branch.findLastIndex(isUserEntry) + 1);
+  }
+  // Follow the active branch from its leaf so older turns and their tool
+  // arguments are never materialized or hashed during session restore.
+  const entries = [];
+  let entry = sessionManager.getLeafEntry();
+  while (entry && !isUserEntry(entry)) {
+    entries.push(entry);
+    entry = entry.parentId ? sessionManager.getEntry(entry.parentId) : undefined;
+  }
+  return entries.reverse();
 }
 
 export function recoveryKind(message) {
@@ -154,9 +175,8 @@ export default function installSearchtoolRecovery(pi) {
     const chat = getRecoveryChat(ctx);
     if (!chat) return;
     const calls = new Map();
-    for (const entry of ctx.sessionManager.getBranch()) {
+    for (const entry of latestTurnEntries(ctx.sessionManager)) {
       const message = entry.type === "message" ? entry.message : undefined;
-      if (message?.role === "user") { reset(); calls.clear(); }
       if (entry.type === "custom_message" && entry.customType === CONTROL) attempts += 1;
       if (message?.role === "assistant") {
         for (const call of message.content ?? []) {

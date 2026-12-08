@@ -5,7 +5,7 @@ for every chat using its Radiance model, regardless of session ID or working
 directory. The earlier, broader repair of malformed structured output and
 reasoning-only stops remains enabled for these sessions:
 
-- `/home/example/projects/recovery-5` (session `01940001-0000-7000-8000-000000000001`)
+- `/home/example/projects/recovery-1` (session `01940001-0000-7000-8000-000000000001`)
 - `/home/example/projects/recovery-3` (session `01940003-0000-7000-8000-000000000003` or `01940002-0000-7000-8000-000000000002`)
 - `/home/example/projects/recovery-4` (session `01940004-0000-7000-8000-000000000004`)
 
