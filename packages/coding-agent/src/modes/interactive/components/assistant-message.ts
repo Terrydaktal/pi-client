@@ -303,6 +303,7 @@ export class AssistantMessageComponent extends Container {
 
 	private thinkingMarkdown = new Map<number, Markdown>();
 	private thinkingFirstChunks = new WeakMap<readonly string[], string[]>();
+	private turnTotalFooter?: Text;
 	private declare replayedTurnTotal: ResponseTurnMetrics | undefined;
 	private declare contextMessageExcluded: boolean | undefined;
 	private declare contextThinkingExcluded: boolean | undefined;
@@ -414,7 +415,7 @@ export class AssistantMessageComponent extends Container {
 		background: Background,
 		kind: string,
 		deleted = false,
-	): void {
+	): Text | undefined {
 		if (!validResponseMetrics(metrics)) return;
 		const stopped = kind === "Stopped";
 		const reasoning = background === thinkingBackground;
@@ -429,6 +430,10 @@ export class AssistantMessageComponent extends Container {
 		const footer = new Text(color, this.outputPad, 0, background);
 		if (deleted) markDeletedContext(footer);
 		this.contentContainer.addChild(footer);
+		return footer;
+	}
+	get endsWithTurnTotal(): boolean {
+		return this.turnTotalFooter !== undefined && this.contentContainer.children.at(-1) === this.turnTotalFooter;
 	}
 	override render(width: number): readonly string[] {
 		const lines = super.render(width);
@@ -528,6 +533,7 @@ export class AssistantMessageComponent extends Container {
 		this.streamingTextBlocks = textMode === undefined ? undefined : new Map();
 		// Clear content container
 		this.contentContainer.clear();
+		this.turnTotalFooter = undefined;
 		const previousSlots = this.markdownSlots;
 		this.markdownSlots = [];
 		const markdownBlock = (kind: MarkdownSlot["kind"], text: string, create: () => Markdown): Markdown => {
@@ -580,8 +586,7 @@ export class AssistantMessageComponent extends Container {
 				this.contentContainer.addChild(component);
 				this.addResponseMetrics(blockMetrics.get(i), answerBg, hasToolCalls ? "Commentary" : "Answer", deleted);
 				if (i === lastAnswer) {
-					// The next message or the editor supplies the blank row after Total.
-					this.addResponseMetrics(total, answerBg, "Total");
+					this.turnTotalFooter = this.addResponseMetrics(total, answerBg, "Total");
 				} else if (i !== lastStoppedBlock) this.contentContainer.addChild(deleted ? deletedPadding : answerPadding);
 			} else if (content.type === "thinking") {
 				const thinkingStart = i;

@@ -4560,6 +4560,13 @@ export class InteractiveMode {
 		this.chatContainer.addChild(component);
 	}
 
+	private addGapAfterTurnTotal(): void {
+		const previous = this.chatContainer.children.at(-1);
+		if (previous instanceof AssistantMessageComponent && previous.endsWithTurnTotal) {
+			this.chatContainer.addChild(new Spacer(1));
+		}
+	}
+
 	private addMessageToChat(
 		message: AgentMessage,
 		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
@@ -4616,6 +4623,7 @@ export class InteractiveMode {
 				);
 				component.compactionEntryId = (message as CompactionSummaryMessage).compactionEntryId;
 				component.setExpanded(this.toolOutputExpanded);
+				this.addGapAfterTurnTotal();
 				this.chatContainer.addChild(component);
 				break;
 			}
@@ -4637,6 +4645,7 @@ export class InteractiveMode {
 			case "user": {
 				const textContent = this.getUserMessageText(message);
 				if (textContent) {
+					this.addGapAfterTurnTotal();
 					const skillInvocation = parseSkillBlock(textContent);
 					const addUserMessageComponent = (component: UserMessageComponent | SkillInvocationMessageComponent) => {
 						component.userMessageSource = message;

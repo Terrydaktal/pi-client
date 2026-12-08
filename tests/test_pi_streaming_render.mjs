@@ -125,7 +125,8 @@ async function checkResponseCards(provider) {
   const assertRows = (rows, expected) => {
     assert.deepEqual(strip(rows), expected.map(([content]) => content));
     for (const [index, [content, background]] of expected.entries()) {
-      assert.ok(rows[index].includes(background), `background of row ${index} (${content || "padding"})`);
+      if (background === undefined) assert.equal(rows[index], "", "the separator sits outside both cards");
+      else assert.ok(rows[index].includes(background), `background of row ${index} (${content || "padding"})`);
     }
   };
   const reasoningRows = [
@@ -153,7 +154,6 @@ async function checkResponseCards(provider) {
   ];
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { getEditorTheme } = await load("pi-coding-agent/dist/modes/interactive/theme/theme.js");
-  const { UserMessageComponent } = await load("pi-coding-agent/dist/modes/interactive/components/user-message.js");
   const widgets = new Container();
   InteractiveMode.prototype.renderWidgetContainer(widgets, new Map(), true, true);
   const editor = new Editor({ terminal: { rows: 24 } }, getEditorTheme());
@@ -161,17 +161,20 @@ async function checkResponseCards(provider) {
   assert.deepEqual(beforeEditor.slice(-3), [totalLabel, "", "─".repeat(80)],
     "the editor supplies the single blank row after Total");
   assertRows(completed, completedRows);
-  const nextPrompt = new UserMessageComponent("Next prompt.", markdownTheme);
-  assertRows([...completed, ...nextPrompt.render(80)].slice(-4), [
-    [totalLabel, answerBg], ["", theme.getBgAnsi("userMessageBg")],
-    ["Next prompt.", theme.getBgAnsi("userMessageBg")], ["", theme.getBgAnsi("userMessageBg")],
-  ]);
+  const { makeMode } = await toolCardFixture();
+  const transcript = makeMode(provider);
+  transcript.chatContainer.addChild(component);
+  transcript.addMessageToChat({ role: "user", content: "Next prompt." });
+  const userBg = theme.getBgAnsi("userMessageBg");
+  const nextPromptRows = [["", undefined], ["", userBg], ["Next prompt.", userBg], ["", userBg]];
+  assertRows(transcript.chatContainer[renderChunks](80).flat().slice(-5), [[totalLabel, answerBg], ...nextPromptRows]);
   const wrapped = component[renderChunks](45).flat();
   const wrappedTotal = strip(wrapped).findIndex(row => row.startsWith("Total "));
   assert.ok(wrappedTotal >= 0 && wrappedTotal < wrapped.length - 1, "the Total spans multiple rows");
   const wrappedBeforeEditor = strip([...wrapped, ...widgets.render(45), editor.render(45)[0]]);
   assert.ok(wrappedBeforeEditor.at(-3));
   assert.deepEqual(wrappedBeforeEditor.slice(-2), ["", "─".repeat(45)]);
+  assertRows(transcript.chatContainer[renderChunks](45).flat().slice(wrapped.length), nextPromptRows);
   const reopened = new AssistantMessageComponent(JSON.parse(JSON.stringify(final)), false, markdownTheme);
   assertRows(reopened.render(80), completedRows);
   reopened.setHideThinkingBlock(true);
@@ -653,7 +656,7 @@ test("exact query prefill appears inside the sent prompt and survives replay", {
 });
 
 test("live and reopened transcripts keep compaction in order with message prefill and answer totals", { skip: !installed }, async (t) => {
-  const { Container, markdownTheme, AssistantMessageComponent } = await modules();
+  const { Container, markdownTheme, AssistantMessageComponent, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { SessionManager } = await load("pi-coding-agent/dist/core/session-manager.js");
   const provider = "qwen-r9700";
@@ -679,7 +682,7 @@ test("live and reopened transcripts keep compaction in order with message prefil
       getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
       getRegisteredToolDefinition: (name) => ({ name }),
     });
-    const rowsOf = (mode) => mode.chatContainer[renderChunks](180).flat();
+    const rowsOf = (mode, width = 180) => mode.chatContainer[renderChunks](width).flat();
     const plain = (row) => stripVTControlCharacters(row).trim();
     const checkpointRows = (mode) => rowsOf(mode).map(plain).filter((row) =>
       row === "Retained answer before compaction." || row === "[compaction]" || row.startsWith("Compacted from ") ||
@@ -700,7 +703,18 @@ test("live and reopened transcripts keep compaction in order with message prefil
       content: [{ type: "toolCall", id: toolCallId, name: "fixture", arguments: {} }] });
     manager.appendMessage({ role: "toolResult", toolCallId, toolName: "fixture", content: [text("Tool result.")], isError: false });
     receive([queued, 123], [zero, 88]);
-    answer("Retained answer before compaction.");
+    const retainedTotal = "Total 7.0s (overhead 7.0s) · 30 tok generated";
+    answer("Retained answer before compaction.", { elapsedMs: 7000, tokens: 30 });
+    const assertCompactionGap = (mode, width) => {
+      const rows = rowsOf(mode, width);
+      const total = rows.findIndex(row => plain(row).startsWith(retainedTotal));
+      const card = rows.findIndex(row => plain(row) === "[compaction]");
+      assert.ok(total >= 0 && total < card - 2);
+      assert.equal(rows.slice(total, card - 2).map(plain).join(" "), `${retainedTotal} · 2025-10-25 23:59:58`);
+      assert.equal(rows[card - 2], "", "one neutral row separates the total and compaction card");
+      assert.equal(plain(rows[card - 1]), "");
+      assert.ok(rows[card - 1].includes(theme.getBgAnsi("customMessageBg")), "the card keeps its colored top padding");
+    };
     const result = { summary: "Fixture summary.", firstKeptEntryId: toolUseId, tokensBefore: 200, details: { elapsedMs: 43 } };
     const compactionId = manager.appendCompaction(result.summary, result.firstKeptEntryId, result.tokensBefore, result.details);
     const beforeCompletion = await readFile(manager.getSessionFile());
@@ -710,16 +724,13 @@ test("live and reopened transcripts keep compaction in order with message prefil
     assert.deepEqual(liveCheckpoint.slice(0, 2), ["Retained answer before compaction.", "[compaction]"]);
     assert.equal(liveCheckpoint.length, 3, "one completion card appears in the live transcript");
     assert.match(liveCheckpoint[2], /^Compacted from 200 tokens in 43ms /);
-    const liveRows = rowsOf(live);
-    const tail = liveRows.findIndex((row) => plain(row) === "Retained answer before compaction.");
-    const checkpoint = liveRows.findIndex((row) => plain(row) === "[compaction]");
-    const padding = liveRows.slice(tail + 1, checkpoint);
-    assert.deepEqual(padding.map(plain), ["", ""]);
-    assert.ok(padding.every((row) => /\x1b\[48[;:]/.test(row)), "only the two cards' colored edges separate their text");
+    assertCompactionGap(live, 180);
+    assertCompactionGap(live, 64);
     assert.deepEqual(await readFile(manager.getSessionFile()), beforeCompletion);
     const beforeReceipt = makeMode(SessionManager.open(manager.getSessionFile()));
     beforeReceipt.renderInitialMessages();
     assert.deepEqual(checkpointRows(beforeReceipt), liveCheckpoint);
+    assertCompactionGap(beforeReceipt, 64);
 
     const timingId = manager.appendCustomEntry("qwen-radiance-compaction-timing-v1", { compactionEntryId: compactionId, elapsedMs: 2200 });
     await live.handleEvent({ type: "entry_appended", entry: manager.getEntry(timingId) });
@@ -775,6 +786,7 @@ test("live and reopened transcripts keep compaction in order with message prefil
     const expected = [
       "Total 40.4s (overhead 40.4s) · 2,731 tok generated",
       "Total 1.1s (overhead 1.1s) · 5 tok generated",
+      retainedTotal,
       "Total 2.2s (overhead 2.2s) · 25 tok (20 generated · 5 prefilled)",
       "Total 3.3s (overhead 3.3s) · 13 tok (9 generated · 4 prefilled)",
       "Total 1.9s (overhead 1.9s) · 8 tok generated",
@@ -789,7 +801,8 @@ test("live and reopened transcripts keep compaction in order with message prefil
     assert.deepEqual(totals(full), expected);
     const savedRows = rowsOf(full).map(plain);
     const firstTotal = savedRows.indexOf(expected[0]);
-    assert.deepEqual(savedRows.slice(firstTotal, firstTotal + 3), [expected[0], "", "Prompt with a late receipt."]);
+    assert.deepEqual(savedRows.slice(firstTotal, firstTotal + 4), [expected[0], "", "", "Prompt with a late receipt."]);
+    assert.equal(rowsOf(full)[firstTotal + 1], "", "the separator remains outside the prompt with a saved receipt");
     assert.match(stripVTControlCharacters(full.chatContainer.render(100).join("\n")), /Message · 4 tok prefilled/);
     const stoppedRows = mode => mode.chatContainer[renderChunks](180).flat().map(plain).filter(row => row.startsWith("Stopped "));
     const expectedStops = [
@@ -821,6 +834,7 @@ test("live and reopened transcripts keep compaction in order with message prefil
     const mode = makeMode(reopened);
     mode.renderInitialMessages();
     assert.deepEqual(checkpointRows(mode), [...checkpointRows(live), "Answer after compaction."]);
+    assertCompactionGap(mode, 180);
     assert.equal(modelContext[0].role, "compactionSummary");
     assert.deepEqual(reopened.buildSessionContext().messages, modelContext);
     assert.deepEqual(totals(mode), expected.slice(2));
@@ -844,7 +858,7 @@ test("live and reopened transcripts keep compaction in order with message prefil
   }
 });
 
-test("transcript blocks preserve colored padding without neutral gaps", { skip: !installed }, async () => {
+test("transcript blocks preserve colored padding and separate prompts after Total", { skip: !installed }, async () => {
   const { Container, markdownTheme, Text, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const provider = "qwen-r9700";
@@ -866,11 +880,12 @@ test("transcript blocks preserve colored padding without neutral gaps", { skip: 
   const plain = (row) => stripVTControlCharacters(row).trim();
   const rowsOf = (mode) => mode.chatContainer[renderChunks](80).flat();
   const bareBlank = (row) => plain(row) === "" && !/\x1b\[48[;:]/.test(row);
-  const assertPromptPadding = (mode, notice, footerPadding = 0) => {
+  const assertPromptPadding = (mode, notice, footerPadding = 0, gapAfterTotal = false) => {
     const rows = rowsOf(mode);
     const index = rows.findIndex((row) => plain(row) === notice);
     assert.ok(index >= 0, `the previous answer produced ${notice}`);
-    const prompt = index + 1 + footerPadding;
+    const gap = index + 1;
+    const prompt = gap + footerPadding + Number(gapAfterTotal);
     if (footerPadding) {
       const background = terminalCells(rows[index]).find(cell => cell.text.trim()).background;
       const paddingCells = terminalCells(rows[index + 1]);
@@ -880,7 +895,8 @@ test("transcript blocks preserve colored padding without neutral gaps", { skip: 
     }
     assert.deepEqual(rows.slice(prompt, prompt + 2).map(plain), ["", user.content]);
     assert.ok(rows[prompt].includes(theme.getBgAnsi("userMessageBg")), "the prompt supplies its own colored top row");
-    assert.ok(!rows.some(bareBlank), "the transcript contains no uncolored spacer rows");
+    assert.deepEqual(rows.filter(bareBlank), gapAfterTotal ? [""] : []);
+    if (gapAfterTotal) assert.equal(rows[gap], "", "the gap appears before the colored prompt card");
   };
   for (const [message, notice, padding = 0] of [[final, "Total 1.2s (overhead 1.2s) · 2 tok generated"], [aborted, "Operation aborted"],
     [stopped, "Stopped 1.4s (overhead 1.4s)", 1], [failed, `Error: ${failed.errorMessage}`]]) {
@@ -890,11 +906,11 @@ test("transcript blocks preserve colored padding without neutral gaps", { skip: 
     await live.handleEvent({ type: "message_end", message: { ...message } });
     assert.equal(plain(rowsOf(live).at(-1 - padding)), notice);
     await live.handleEvent({ type: "message_start", message: user });
-    assertPromptPadding(live, notice, padding);
+    assertPromptPadding(live, notice, padding, message === final);
 
     const reopened = makeMode();
     reopened.renderSessionItems(JSON.parse(JSON.stringify([message, user])));
-    assertPromptPadding(reopened, notice, padding);
+    assertPromptPadding(reopened, notice, padding, message === final);
   }
 
   const live = makeMode();
