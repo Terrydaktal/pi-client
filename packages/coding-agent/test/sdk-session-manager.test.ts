@@ -25,7 +25,7 @@ describe("createAgentSession session manager defaults", () => {
 		}
 	});
 
-	it("uses agentDir for the default persisted session path", async () => {
+	it("stores persisted sessions in the project by default", async () => {
 		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeTruthy();
 
@@ -35,8 +35,7 @@ describe("createAgentSession session manager defaults", () => {
 			model: model!,
 		});
 
-		const safePath = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-		const expectedSessionDir = join(agentDir, "sessions", safePath);
+		const expectedSessionDir = join(cwd, ".pi", "sessions");
 		const sessionDir = session.sessionManager.getSessionDir();
 		const sessionFile = session.sessionManager.getSessionFile();
 

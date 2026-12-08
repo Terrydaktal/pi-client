@@ -58,7 +58,7 @@ function hasSessionWithId(root: string, sessionId: string): boolean {
 	return false;
 }
 
-async function runCli(args: string[]): Promise<{ code: number | null; agentDir: string }> {
+async function runCli(args: string[]): Promise<{ code: number | null; projectDir: string }> {
 	const tempRoot = createTempDir();
 	const agentDir = join(tempRoot, "agent");
 	const projectDir = join(tempRoot, "project");
@@ -79,7 +79,7 @@ async function runCli(args: string[]): Promise<{ code: number | null; agentDir: 
 		child.on("close", resolvePromise);
 	});
 
-	return { code, agentDir };
+	return { code, projectDir };
 }
 
 function args(overrides: Partial<Args>): Args {
@@ -119,7 +119,7 @@ describe("--session-id", () => {
 		const result = await runCli(["--session-id", "read-only-help", "--help"]);
 
 		expect(result.code).toBe(0);
-		expect(hasSessionWithId(join(result.agentDir, "sessions"), "read-only-help")).toBe(false);
+		expect(hasSessionWithId(join(result.projectDir, ".pi", "sessions"), "read-only-help")).toBe(false);
 	});
 
 	it("creates missing IDs and reopens existing IDs in process", async () => {

@@ -1,9 +1,11 @@
 import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, type TokensList } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
+import { type RenderChunks, RENDER_CHUNKS as renderChunks } from "../pi-streaming-screen.mts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, cjkPunctuationRegex, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { StreamingMarkdownRows } from "./pi-streaming-markdown.mts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -286,6 +288,8 @@ export interface MarkdownTheme {
 }
 
 export interface MarkdownOptions {
+	streamingAppend?: boolean;
+	streamingTransform?: (text: string, width: number) => string;
 	/** Preserve source list markers instead of normalizing them. */
 	preserveOrderedListMarkers?: boolean;
 	/** Preserve source backslash escapes instead of normalizing escaped punctuation. */
@@ -296,6 +300,19 @@ export interface MarkdownOptions {
 	renderLatex?: boolean;
 }
 
+export type TableWidths = ReadonlyMap<string, number[]>;
+interface ScrollbackTableInfo {
+	row: number;
+	widths: number[];
+}
+interface ScrollbackTables {
+	columnWidths?: TableWidths;
+	tables: Map<string, ScrollbackTableInfo>;
+}
+interface ScrollbackTableLayout {
+	row: number;
+	widths?: number[];
+}
 interface InlineStyleContext {
 	applyText: (text: string) => string;
 	stylePrefix: string;
@@ -336,6 +353,16 @@ export class Markdown implements Component {
 	// Highlighted code of the block being rendered, only set while renderBlock runs.
 	private blockHighlightedCode?: Map<string, string[]>;
 
+	private streamingRows?: StreamingMarkdownRows;
+	private standardChunks?: { lines: string[]; chunks: RenderChunks };
+	private transformedStreamingText = "";
+	private scrollbackTableRender?: {
+		text: string;
+		width: number;
+		columnWidths?: TableWidths;
+		rows: readonly string[];
+		tables: Map<string, ScrollbackTableInfo>;
+	};
 	constructor(
 		text: string,
 		paddingX: number,
@@ -357,6 +384,11 @@ export class Markdown implements Component {
 		this.clearRenderCache();
 	}
 
+	// Appends are checked when rendered, so replacing or truncating the
+	// source also works. setText() explicitly invalidates both caches.
+	setStreamingText(text: string): void {
+		this.text = text;
+	}
 	invalidate(): void {
 		this.clearRenderCache();
 		// The theme may have changed, which changes every styled line and the default style's prefix.
@@ -368,9 +400,37 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.streamingRows = undefined;
+		this.standardChunks = undefined;
+		this.scrollbackTableRender = undefined;
+		this.defaultStylePrefix = undefined;
+	}
+	canStreamRows() {
+		return this.options.streamingAppend === true && !this.options.transform && this.paddingY === 0;
+	}
+	[renderChunks](width: number): RenderChunks {
+		if (!this.canStreamRows()) {
+			const lines = this.render(width);
+			if (this.standardChunks?.lines !== lines) {
+				this.standardChunks = { lines, chunks: [Object.freeze(lines.slice())] };
+			}
+			return this.standardChunks.chunks;
+		}
+		this.streamingRows ??= new StreamingMarkdownRows(this);
+		if (!this.options.streamingTransform) return this.streamingRows.render(this.text, width);
+		if (this.cachedText !== this.text || this.cachedWidth !== width) {
+			const availableWidth = Math.max(1, width - this.paddingX * 2);
+			this.transformedStreamingText = this.options.streamingTransform(this.text, availableWidth);
+			this.cachedText = this.text;
+			this.cachedWidth = width;
+		}
+		return this.streamingRows.render(this.transformedStreamingText, width);
 	}
 
-	render(width: number): readonly string[] {
+	render(width: number): string[] {
+		if (this.canStreamRows()) {
+			return this[renderChunks](width).flat();
+		}
 		// Check cache
 		if (this.cachedLines && this.cachedText === this.text && this.cachedWidth === width) {
 			return this.cachedLines;
@@ -391,22 +451,46 @@ export class Markdown implements Component {
 			return result;
 		}
 
-		// Replace tabs with 3 spaces for consistent rendering
-		const normalizedText = text.replace(/\t/g, "   ");
+		const result = this.renderMarkdownTokens(this.lexMarkdown(text), width);
+		this.cachedText = this.text;
+		this.cachedWidth = width;
+		this.cachedLines = result;
+		return result;
+	}
+	createStreamingContinuation(text: string): Markdown {
+		const Constructor = this.constructor as typeof Markdown;
+		return new Constructor(text, this.paddingX, this.paddingY, this.theme, this.defaultTextStyle, this.options);
+	}
 
-		// Parse markdown to HTML-like tokens
+	lexMarkdown(text: string): TokensList {
+		const normalizedText = text.replace(/\t/g, "   ");
 		const cached = this.cachedTokens?.deref();
-		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
-		if (!tokens) {
-			tokens = markdownParser.lexer(normalizedText);
-			trimPartialClosingFences(tokens);
-			removeHtmlCommentBlocks(tokens);
-			this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
+		if (cached?.source === normalizedText) return cached.tokens;
+		const tokens = markdownParser.lexer(normalizedText);
+		trimPartialClosingFences(tokens);
+		removeHtmlCommentBlocks(tokens);
+		this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
+		return tokens;
+	}
+	renderScrollbackTables(text: string, width: number, columnWidths?: TableWidths) {
+		const previous = this.scrollbackTableRender;
+		if (previous?.text === text && previous.width === width && previous.columnWidths === columnWidths) {
+			return previous;
 		}
+		const contentWidth = Math.max(1, width - this.paddingX * 2);
+		const transform = this.canStreamRows() ? this.options.streamingTransform : this.options.transform;
+		const tokens = this.lexMarkdown(transform?.(text, contentWidth) ?? text);
+		const tables = new Map<string, ScrollbackTableInfo>();
+		const rows = Object.freeze(this.renderMarkdownTokens(tokens, width, { columnWidths, tables }));
+		this.scrollbackTableRender = { text, width, columnWidths, tables, rows };
+		return this.scrollbackTableRender;
+	}
+	renderMarkdownTokens(tokens: readonly Token[], width: number, scrollbackTables?: ScrollbackTables): string[] {
+		const contentWidth = Math.max(1, width - this.paddingX * 2);
 
 		// A reference link resolves through a definition anywhere in the text, so blocks with the same source can render
 		// differently; such texts are rare in practice and render without reusing blocks.
-		const reuseBlocks = Object.keys(tokens.links).length === 0;
+		const reuseBlocks = !("links" in tokens) || Object.keys((tokens as TokensList).links).length === 0;
 		const previousBlocks = this.blocks?.deref();
 		const blocks = new Map<string, RenderedBlock>();
 		this.blocks = new WeakRef(blocks);
@@ -414,12 +498,25 @@ export class Markdown implements Component {
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
 			const nextTokenType = tokens[i + 1]?.type;
-			const reused = reuseBlocks ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
+			const tableKey =
+				scrollbackTables && token.type === "table" ? `${i}:${token.raw.split("\n", 2).join("\n")}` : undefined;
+			const tableLayout: ScrollbackTableLayout | undefined = tableKey
+				? { row: 0, widths: scrollbackTables?.columnWidths?.get(tableKey) }
+				: undefined;
+			const reused =
+				reuseBlocks && !tableLayout ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
 			const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
 			if (block.width !== width || block.nextTokenType !== nextTokenType) {
-				this.renderBlock(block, token, nextTokenType, width, contentWidth);
+				this.renderBlock(block, token, nextTokenType, width, contentWidth, tableLayout);
 			}
-			if (reuseBlocks) blocks.set(token.raw, block);
+			if (tableKey && tableLayout?.widths) {
+				scrollbackTables?.tables.set(tableKey, {
+					row: this.paddingY + contentLines.length,
+					widths: tableLayout.widths,
+				});
+			} else if (reuseBlocks) {
+				blocks.set(token.raw, block);
+			}
 			for (const line of block.lines) {
 				contentLines.push(line);
 			}
@@ -438,11 +535,6 @@ export class Markdown implements Component {
 		// Combine top padding, content, and bottom padding
 		const result = emptyLines.concat(contentLines, emptyLines);
 
-		// Update cache
-		this.cachedText = this.text;
-		this.cachedWidth = width;
-		this.cachedLines = result;
-
 		return result.length > 0 ? result : [""];
 	}
 
@@ -453,6 +545,7 @@ export class Markdown implements Component {
 		nextTokenType: string | undefined,
 		width: number,
 		contentWidth: number,
+		tableLayout?: ScrollbackTableLayout,
 	): void {
 		this.blockHighlightedCode = block.highlightedCode;
 		const leftMargin = " ".repeat(this.paddingX);
@@ -460,9 +553,11 @@ export class Markdown implements Component {
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const lines: string[] = [];
 		// Image lines skip wrapping, so split them here: hard breaks after an image must stay separate rows.
-		const tokenLines = this.renderToken(token, contentWidth, nextTokenType).flatMap((line) =>
-			isImageLine(line) ? line.split("\n") : [line],
-		);
+		const rendered =
+			tableLayout && token.type === "table"
+				? this.renderTable(token as Tokens.Table, contentWidth, nextTokenType, undefined, tableLayout)
+				: this.renderToken(token, contentWidth, nextTokenType);
+		const tokenLines = rendered.flatMap((line) => (isImageLine(line) ? line.split("\n") : [line]));
 		for (const line of tokenLines) {
 			if (isImageLine(line)) {
 				lines.push(line);
@@ -1004,6 +1099,7 @@ export class Markdown implements Component {
 		availableWidth: number,
 		nextTokenType?: string,
 		styleContext?: InlineStyleContext,
+		scrollbackLayout?: ScrollbackTableLayout,
 	): string[] {
 		const lines: string[] = [];
 		const numCols = token.header.length;
@@ -1116,6 +1212,13 @@ export class Markdown implements Component {
 			}
 		}
 
+		if (scrollbackLayout) {
+			const retained = scrollbackLayout.widths;
+			if (retained?.length === numCols && retained.reduce((total, width) => total + width, 0) <= availableForCells) {
+				columnWidths = retained;
+			}
+			scrollbackLayout.widths = columnWidths;
+		}
 		// Render top border
 		const topBorderCells = columnWidths.map((w) => "─".repeat(w));
 		lines.push(`┌─${topBorderCells.join("─┬─")}─┐`);

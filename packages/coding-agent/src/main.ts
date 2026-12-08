@@ -70,7 +70,6 @@ import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
-import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
@@ -305,6 +304,10 @@ async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: 
 	}
 
 	const localSessions = await SessionManager.list(cwd, sessionDir);
+	if (sessionArg === "last") {
+		const latest = localSessions[0];
+		return latest ? { type: "local", path: latest.path } : { type: "not_found", arg: sessionArg };
+	}
 	const localMatch = localSessions.find((s) => s.id.startsWith(sessionArg));
 
 	if (localMatch) {
@@ -432,6 +435,9 @@ export async function createSessionManager(
 
 	if (parsed.session) {
 		const resolved = await resolveSessionPath(parsed.session, cwd, sessionDir);
+		if (parsed.session === "last" && resolved.type === "not_found") {
+			return SessionManager.create(cwd, sessionDir);
+		}
 
 		switch (resolved.type) {
 			case "path":
@@ -1040,10 +1046,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 
 	if (appMode === "rpc") {
+		const { runRpcMode } = await import("./modes/rpc/rpc-mode.ts");
 		printTimings();
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
+		const { InteractiveMode } = await import("./modes/interactive/interactive-mode.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
 			migratedProviders,
 			startupDiagnostics,
@@ -1065,8 +1073,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			// Give the TUI's stdin handler a brief chance to consume terminal query replies
 			// (Kitty keyboard protocol, device attributes, cell size) before restoring the terminal.
 			await new Promise((resolve) => setTimeout(resolve, 150));
-			interactiveMode.stop();
+			const outputDrained = await interactiveMode.stop();
 			await runtime.dispose();
+			if (outputDrained === false) process.exit(1);
 			stopThemeWatcher();
 			printTimings();
 			if (process.stdout.writableLength > 0) {
@@ -1081,6 +1090,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		printTimings();
 		await interactiveMode.run();
 	} else {
+		const { runPrintMode } = await import("./modes/print-mode.ts");
 		printTimings();
 		const exitCode = await runPrintMode(runtime, {
 			mode: toPrintOutputMode(appMode),

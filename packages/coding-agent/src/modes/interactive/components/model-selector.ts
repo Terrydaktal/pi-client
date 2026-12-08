@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ModelRuntime } from "../../../core/model-runtime.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
-import { getDistinctModelName, getModelSelectorSearchText } from "../model-search.ts";
+import { getDistinctModelName, getModelDisplayId, getModelSelectorSearchText } from "../model-search.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText, keyHint } from "./keybinding-hints.ts";
@@ -360,7 +360,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		} else {
 			const selected = this.filteredModels[this.selectedIndex];
 			this.listContainer.addChild(new Spacer(1));
-			this.listContainer.addChild(new Text(theme.fg("muted", `  Model Name: ${selected.model.name}`), 0, 0));
+			const name = getModelDisplayId(selected.model, selected.model.name);
+			this.listContainer.addChild(new Text(theme.fg("muted", `  Model Name: ${name}`), 0, 0));
 		}
 		if (this.refreshStatusMessage) {
 			this.listContainer.addChild(new Spacer(1));
@@ -371,6 +372,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	handleInput(keyData: string): void {
+		if (this.closed) return;
 		const kb = getKeybindings();
 		const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.filteredModels.length, MAX_VISIBLE);
 		if (kb.matches(keyData, "tui.input.tab")) {
@@ -431,7 +433,12 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private handleSelect(model: Model<any>): void {
+		if (this.closed) return;
 		this.dispose();
+		this.refreshStatusMessage = `Selecting ${model.name || model.id}...`;
+		this.refreshStatusSuccess = false;
+		this.updateList();
+		this.tui.requestRender();
 		this.onSelectCallback(model);
 	}
 

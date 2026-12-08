@@ -65,6 +65,8 @@ export interface CompactionSummaryMessage {
 	role: "compactionSummary";
 	summary: string;
 	tokensBefore: number;
+	elapsedMs?: number;
+	compactionEntryId?: string;
 	timestamp: number;
 }
 
@@ -119,11 +121,15 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
+	elapsedMs?: number,
+	compactionEntryId?: string,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
+		...(elapsedMs !== undefined ? { elapsedMs } : {}),
+		...(compactionEntryId !== undefined ? { compactionEntryId } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }

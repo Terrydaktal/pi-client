@@ -1,11 +1,12 @@
 import type { Component } from "../tui.ts";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { type AnsiWrapState, applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 /**
  * Text component - displays multi-line text with word wrapping
  */
 export class Text implements Component {
 	private text: string;
+	streamingWrapState?: AnsiWrapState & { paddedRows?: string[] };
 	private paddingX: number; // Left/right padding
 	private paddingY: number; // Top/bottom padding
 	private customBgFn?: (text: string) => string;
@@ -33,6 +34,7 @@ export class Text implements Component {
 
 	setCustomBgFn(customBgFn?: (text: string) => string): void {
 		this.customBgFn = customBgFn;
+		if (this.streamingWrapState) this.streamingWrapState = {};
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
@@ -44,6 +46,7 @@ export class Text implements Component {
 	}
 
 	invalidate(): void {
+		if (this.streamingWrapState) this.streamingWrapState = {};
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
@@ -64,7 +67,6 @@ export class Text implements Component {
 			return result;
 		}
 
-		// Replace tabs with 3 spaces
 		const normalizedText = this.text.replace(/\t/g, "   ");
 
 		// Reduce margins when necessary so content and padding fit within the available width.
@@ -72,14 +74,15 @@ export class Text implements Component {
 		const contentWidth = Math.max(1, width - paddingX * 2);
 
 		// Wrap text (this preserves ANSI codes but does NOT pad)
-		const wrappedLines = wrapTextWithAnsi(normalizedText, contentWidth);
-
-		// Add margins and background to each line
+		const state = this.streamingWrapState;
+		const wrappedLines = wrapTextWithAnsi(normalizedText, contentWidth, state);
+		// Wrapped rows in the unchanged prefix already have the right padding.
+		const from = state?.paddedRows ? (state.reusedRows ?? 0) : 0;
 		const leftMargin = " ".repeat(paddingX);
 		const rightMargin = " ".repeat(paddingX);
-		const contentLines: string[] = [];
-
-		for (const line of wrappedLines) {
+		const contentLines = from ? (state?.paddedRows?.slice(0, from) ?? []) : [];
+		for (let i = from; i < wrappedLines.length; i++) {
+			const line = wrappedLines[i];
 			// Add margins
 			const lineWithMargins = leftMargin + line + rightMargin;
 
@@ -94,6 +97,7 @@ export class Text implements Component {
 			}
 		}
 
+		if (state) state.paddedRows = contentLines;
 		// Add top/bottom padding (empty lines)
 		const emptyLine = " ".repeat(width);
 		const emptyLines: string[] = [];

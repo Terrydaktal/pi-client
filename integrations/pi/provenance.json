@@ -1,0 +1,11 @@
+{
+  "package": "@earendil-works/pi-coding-agent",
+  "version": "1.8.0",
+  "repository": "https://github.com/earendil-works/pi.git",
+  "tag": "v1.8.0",
+  "tagCommit": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+  "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.8.0.tgz",
+  "tarballSha1": "510c76f32e26bfffe91f18b82f3dd3c036504b63",
+  "tarballIntegrity": "sha512-0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==",
+  "attestation": "https://registry.npmjs.org/-/npm/v1/attestations/@earendil-works%2fpi-coding-agent@1.8.0"
+}

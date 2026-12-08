@@ -79,10 +79,11 @@ export function createWriteToolDefinition(
 
 				// Write the file contents.
 				await ops.writeFile(absolutePath, content);
-				throwIfAborted();
 
 				return {
-					content: [{ type: "text", text: `Successfully wrote to ${path}` }],
+					content: [
+						{ type: "text", text: `Successfully wrote ${Buffer.byteLength(content, "utf8")} bytes to ${path}` },
+					],
 					details: undefined,
 				};
 			});

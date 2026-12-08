@@ -82,17 +82,16 @@ describe("InteractiveMode.showStatus", () => {
 		const fakeThis: any = {
 			chatContainer: new Container(),
 			ui: { requestRender: vi.fn() },
-			lastStatusSpacer: undefined,
 			lastStatusText: undefined,
 		};
 
 		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_ONE");
-		expect(fakeThis.chatContainer.children).toHaveLength(2);
+		expect(fakeThis.chatContainer.children).toHaveLength(1);
 		expect(renderLastLine(fakeThis.chatContainer)).toContain("STATUS_ONE");
 
 		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_TWO");
 		// second status updates the previous line instead of appending
-		expect(fakeThis.chatContainer.children).toHaveLength(2);
+		expect(fakeThis.chatContainer.children).toHaveLength(1);
 		expect(renderLastLine(fakeThis.chatContainer)).toContain("STATUS_TWO");
 		expect(renderLastLine(fakeThis.chatContainer)).not.toContain("STATUS_ONE");
 	});
@@ -101,20 +100,19 @@ describe("InteractiveMode.showStatus", () => {
 		const fakeThis: any = {
 			chatContainer: new Container(),
 			ui: { requestRender: vi.fn() },
-			lastStatusSpacer: undefined,
 			lastStatusText: undefined,
 		};
 
 		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_ONE");
-		expect(fakeThis.chatContainer.children).toHaveLength(2);
+		expect(fakeThis.chatContainer.children).toHaveLength(1);
 
 		// Something else gets added to the chat in between status updates
 		fakeThis.chatContainer.addChild({ render: () => ["OTHER"], invalidate: () => {} });
-		expect(fakeThis.chatContainer.children).toHaveLength(3);
+		expect(fakeThis.chatContainer.children).toHaveLength(2);
 
 		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_TWO");
-		// adds spacer + text
-		expect(fakeThis.chatContainer.children).toHaveLength(5);
+		// Adds a new status after the intervening content.
+		expect(fakeThis.chatContainer.children).toHaveLength(3);
 		expect(renderLastLine(fakeThis.chatContainer)).toContain("STATUS_TWO");
 	});
 });
@@ -126,8 +124,6 @@ describe("InteractiveMode.showManagedToolStatus", () => {
 		const fakeThis: any = {
 			chatContainer: new Container(),
 			ui: { requestRender: vi.fn() },
-			managedToolStatusStarted: false,
-			lastStatusSpacer: undefined,
 			lastStatusText: undefined,
 		};
 		const showManagedToolStatus = (InteractiveMode as any).prototype.showManagedToolStatus;
@@ -136,7 +132,7 @@ describe("InteractiveMode.showManagedToolStatus", () => {
 		showManagedToolStatus.call(fakeThis, { type: "info", message: "rg downloading" });
 		showManagedToolStatus.call(fakeThis, { type: "warning", message: "rg failed" });
 
-		expect(fakeThis.chatContainer.children).toHaveLength(4);
+		expect(fakeThis.chatContainer.children).toHaveLength(3);
 		expect(normalizeRenderedOutput(fakeThis.chatContainer)).toBe(
 			"fd downloading\n rg downloading\n Warning: rg failed",
 		);

@@ -4,6 +4,22 @@ export interface ModelSearchItem {
 	name?: string;
 }
 
+export function getModelDisplayId(model: Pick<ModelSearchItem, "id" | "provider">, fallback?: string): string;
+export function getModelDisplayId(
+	model: Pick<ModelSearchItem, "id" | "provider"> | null | undefined,
+	fallback?: string,
+): string | undefined;
+export function getModelDisplayId(
+	model: Pick<ModelSearchItem, "id" | "provider"> | null | undefined,
+	fallback = model?.id,
+): string | undefined {
+	// Keep the underlying ID for requests, saved sessions and cache reuse.
+	if (model?.provider === "qwen-r9700" && model.id === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate") {
+		return "qwen3.8-27b-uncensored-mxfp4";
+	}
+	return fallback;
+}
+
 export function getModelSearchText(item: ModelSearchItem): string {
 	const { id, provider } = item;
 	const name = item.name ? ` ${item.name}` : "";

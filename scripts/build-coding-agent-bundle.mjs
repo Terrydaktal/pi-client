@@ -159,6 +159,7 @@ const mainResult = await build({
 	entryNames: "[name]",
 	entryPoints: {
 		"cli-runtime": join(codingAgentDistDir, "cli.js"),
+		main: join(codingAgentDistDir, "main.js"),
 		index: join(codingAgentDistDir, "index.js"),
 		"rpc-entry": join(codingAgentDistDir, "rpc-entry.js"),
 	},

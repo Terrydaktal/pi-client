@@ -65,7 +65,7 @@ describe("ToolExecutionComponent parity", () => {
 		expect(component.render(120).join("\n")).toBe(rendered);
 	});
 
-	test("stacks custom call and result renderers like the old implementation", () => {
+	test("shows canonical arguments with a custom result renderer", () => {
 		const toolDefinition: ToolDefinition = {
 			...createBaseToolDefinition(),
 			renderCall: () => new Text("custom call", 0, 0),
@@ -75,13 +75,13 @@ describe("ToolExecutionComponent parity", () => {
 		const component = new ToolExecutionComponent(
 			"custom_tool",
 			"tool-1",
-			{},
+			{ input: "sample" },
 			{},
 			toolDefinition,
 			createFakeTui(),
 			process.cwd(),
 		);
-		expect(stripAnsi(component.render(120).join("\n"))).toContain("custom call");
+		expect(stripAnsi(component.render(120).join("\n"))).toContain('{"input":"sample"}');
 
 		component.updateResult(
 			{
@@ -93,11 +93,12 @@ describe("ToolExecutionComponent parity", () => {
 		);
 
 		const rendered = stripAnsi(component.render(120).join("\n"));
-		expect(rendered).toContain("custom call");
+		expect(rendered).toContain('{"input":"sample"}');
+		expect(rendered).not.toContain("custom call");
 		expect(rendered).toContain("custom result");
 	});
 
-	test("self-rendered empty tool rows take no layout space", () => {
+	test("an empty self-rendered result adds no rows to the canonical call", () => {
 		const toolDefinition: ToolDefinition = {
 			...createBaseToolDefinition(),
 			renderShell: "self",
@@ -114,7 +115,8 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
-		expect(component.render(120)).toEqual([]);
+		const pending = component.render(120).map(stripAnsi);
+		expect(pending.join("\n")).toContain("custom_tool");
 
 		component.updateResult(
 			{
@@ -125,7 +127,7 @@ describe("ToolExecutionComponent parity", () => {
 			false,
 		);
 
-		expect(component.render(120)).toEqual([]);
+		expect(component.render(120).map(stripAnsi)).toEqual(pending);
 	});
 
 	test("uses built-in rendering for built-in overrides without custom renderers", () => {
@@ -211,7 +213,10 @@ describe("ToolExecutionComponent parity", () => {
 			process.cwd(),
 		);
 		component.setExpanded(true);
-		component.updateResult({ ...result, isError: false }, false);
+		component.updateResult(
+			{ ...result, details: JSON.parse(JSON.stringify(result.details ?? null)), isError: false },
+			false,
+		);
 
 		const rendered = stripAnsi(component.render(200).join("\n"));
 		expect(rendered.match(/Full output:/g)?.length ?? 0).toBe(1);
@@ -316,7 +321,7 @@ describe("ToolExecutionComponent parity", () => {
 			process.cwd(),
 		);
 		const rendered = stripAnsi(component.render(120).join("\n"));
-		expect(rendered).toContain("read src/example.ts");
+		expect(rendered).toContain('{"path":"src/example.ts","offset":null,"limit":null}');
 		expect(rendered).not.toContain("src/example.ts:");
 	});
 
@@ -338,11 +343,12 @@ describe("ToolExecutionComponent parity", () => {
 		component.updateResult({ content: [{ type: "text", text: "hello" }], details: undefined, isError: false }, false);
 		component.setExpanded(true);
 		const rendered = stripAnsi(component.render(120).join("\n"));
-		expect(rendered).toContain("override call");
+		expect(rendered).toContain('{"path":"notes.txt"}');
+		expect(rendered).not.toContain("override call");
 		expect(rendered).toContain("hello");
 	});
 
-	test("inherits missing built-in call renderer slot from the built-in tool", () => {
+	test("renders canonical read arguments with a result-only override", () => {
 		const overrideDefinition: ToolDefinition = {
 			...createBaseToolDefinition("read"),
 			renderResult: () => new Text("override result", 0, 0),
@@ -364,7 +370,7 @@ describe("ToolExecutionComponent parity", () => {
 		expect(rendered).toContain("override result");
 	});
 
-	test("uses custom renderers for built-in overrides that reuse built-in definition parameters", () => {
+	test("uses custom result renderers for overrides that reuse built-in definition parameters", () => {
 		const builtInDefinition = createReadToolDefinition(process.cwd());
 		const component = new ToolExecutionComponent(
 			"read",
@@ -381,12 +387,12 @@ describe("ToolExecutionComponent parity", () => {
 		);
 		component.updateResult({ content: [{ type: "text", text: "hello" }], details: undefined, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
-		expect(rendered).toContain("override call");
+		expect(rendered).toContain('{"path":"README.md"}');
 		expect(rendered).toContain("override result");
-		expect(rendered).not.toContain("read README.md");
+		expect(rendered).not.toContain("override call");
 	});
 
-	test("uses custom renderers for built-in overrides that reuse wrapped built-in tool parameters", () => {
+	test("uses custom result renderers for overrides that reuse wrapped built-in tool parameters", () => {
 		const builtInTool = createReadTool(process.cwd());
 		const component = new ToolExecutionComponent(
 			"read",
@@ -404,20 +410,18 @@ describe("ToolExecutionComponent parity", () => {
 		);
 		component.updateResult({ content: [{ type: "text", text: "hello" }], details: undefined, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
-		expect(rendered).toContain("wrapped override call");
+		expect(rendered).toContain('{"path":"README.md"}');
+		expect(rendered).not.toContain("wrapped override call");
 		expect(rendered).toContain("wrapped override result");
 	});
 
-	test("shares renderer state across custom call and result slots", () => {
-		type RenderState = { token?: string };
+	test("keeps custom result renderer state across updates", () => {
+		type RenderState = { updates?: number };
 		const toolDefinition: ToolDefinition<any, unknown, RenderState> = {
 			...createBaseToolDefinition(),
-			renderCall: (_args, _theme, context) => {
-				context.state.token ??= "shared-token";
-				return new Text(`custom call ${context.state.token}`, 0, 0);
-			},
 			renderResult: (_result, _options, _theme, context) => {
-				return new Text(`custom result ${context.state.token}`, 0, 0);
+				context.state.updates = (context.state.updates ?? 0) + 1;
+				return new Text(`custom result ${context.state.updates}`, 0, 0);
 			},
 		};
 
@@ -431,9 +435,9 @@ describe("ToolExecutionComponent parity", () => {
 			process.cwd(),
 		);
 		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
-		const rendered = stripAnsi(component.render(120).join("\n"));
-		expect(rendered).toContain("custom call shared-token");
-		expect(rendered).toContain("custom result shared-token");
+		expect(stripAnsi(component.render(120).join("\n"))).toContain("custom result 1");
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+		expect(stripAnsi(component.render(120).join("\n"))).toContain("custom result 2");
 	});
 
 	test("exposes args in render result context", () => {
@@ -458,7 +462,7 @@ describe("ToolExecutionComponent parity", () => {
 		expect(rendered).toContain("arg:bar");
 	});
 
-	test("shows arguments in the fallback call header", () => {
+	test("shows full canonical arguments with the fallback call renderer", () => {
 		const longValue = "x".repeat(200);
 		const component = new ToolExecutionComponent(
 			"custom_tool",
@@ -470,19 +474,11 @@ describe("ToolExecutionComponent parity", () => {
 			process.cwd(),
 		);
 
+		const expected = JSON.stringify({ query: "pi", long: longValue, text: "line one\nline two" });
 		const collapsed = stripAnsi(component.render(300).join("\n"));
-		expect(collapsed).toContain('custom_tool query="pi" long="xxx');
-		expect(collapsed).toContain("...");
-		expect(collapsed).not.toContain(longValue);
-
+		expect(collapsed).toContain(expected);
 		component.setExpanded(true);
-		const expanded = stripAnsi(component.render(300).join("\n"));
-		expect(expanded).toContain("  query: pi");
-		expect(expanded).toContain(longValue);
-		const expandedLines = expanded.split("\n").map((line) => line.trimEnd());
-		const textLine = expandedLines.findIndex((line) => line.endsWith("  text: line one"));
-		expect(textLine).toBeGreaterThan(-1);
-		expect(expandedLines[textLine + 1]).toMatch(/^\s+ {4}line two$/);
+		expect(stripAnsi(component.render(300).join("\n"))).toContain(expected);
 	});
 
 	test("collapses fallback results until expanded", () => {
@@ -575,13 +571,29 @@ describe("ToolExecutionComponent parity", () => {
 		component.updateArgs(final);
 		const next = stripAnsi(component.render(120).join("\n"));
 		expect(renderCalls - callsBefore).toBe(2);
-		expect(next).toContain("201 total");
+		expect(next).toContain("const tail = 2;");
 		expect(next).toBe(
 			stripAnsi(new ToolExecutionComponent("write", "t", final, {}, write, tui, ".").render(120).join("\n")),
 		);
 		// Rendering again without new arguments does not run the renderer.
 		component.render(120);
 		expect(renderCalls - callsBefore).toBe(2);
+	});
+
+	test.each([
+		{ name: "bash", args: (text: string) => ({ command: text }) },
+		{ name: "write", args: (text: string) => ({ path: "preview.txt", content: text }) },
+	])("preserves $name preview rows when appends split CRLF or rewrite the prefix", ({ name, args }) => {
+		const create = (text: string) =>
+			new ToolExecutionComponent(name, "updated-preview", args(text), {}, undefined, createFakeTui(), process.cwd());
+		const streamed = create("");
+		for (const text of ["first\r", "first\r\n\tπ\x1b", "first\r\n\tπ\x1b\x07 next", "corrected\n\tπ\u202e"]) {
+			streamed.updateArgs(args(text));
+			const fresh = create(text);
+			for (const width of [19, 80]) {
+				expect(streamed.render(width)).toEqual(fresh.render(width));
+			}
+		}
 	});
 
 	test("trims trailing blank display lines from read results", () => {
@@ -689,41 +701,31 @@ describe("ToolExecutionComponent parity", () => {
 			title: "SKILL.md",
 			path: join(process.cwd(), "attio", "SKILL.md"),
 			content: "---\nname: attio\ndescription: CRM helper\n---\n\n# Hidden skill instructions",
-			compact: "[skill] attio",
 			hidden: "Hidden skill instructions",
-			absent: "read skill attio",
 		},
 		{
 			title: "AGENTS.md",
 			path: join(process.cwd(), ".pi", "AGENTS.md"),
 			content: "Hidden resource instructions",
-			compact: "read resource .pi/AGENTS.md",
 			hidden: "Hidden resource instructions",
-			absent: undefined,
 		},
 		{
 			title: "AGENTS.override.md",
 			path: join(process.cwd(), ".pi", "AGENTS.override.md"),
 			content: "Hidden override instructions",
-			compact: "read resource .pi/AGENTS.override.md",
 			hidden: "Hidden override instructions",
-			absent: undefined,
 		},
 		{
 			title: "outside AGENTS.md",
 			path: resolve(process.cwd(), "..", "AGENTS.md"),
 			content: "Hidden outside resource instructions",
-			compact: `read resource ${resolve(process.cwd(), "..", "AGENTS.md").replace(/\\/g, "/")}`,
 			hidden: "Hidden outside resource instructions",
-			absent: undefined,
 		},
 		{
 			title: "Pi documentation",
 			path: getReadmePath(),
 			content: "Hidden docs content",
-			compact: "read docs README.md",
 			hidden: "Hidden docs content",
-			absent: undefined,
 		},
 	] as const) {
 		test(`renders ${scenario.title} read results compactly until expanded`, () => {
@@ -742,11 +744,8 @@ describe("ToolExecutionComponent parity", () => {
 			);
 
 			const collapsed = stripAnsi(component.render(120).join("\n"));
-			expect(collapsed).toContain(scenario.compact);
+			expect(collapsed).toContain(JSON.stringify({ path: scenario.path }));
 			expect(collapsed).not.toContain(scenario.hidden);
-			if (scenario.absent) {
-				expect(collapsed).not.toContain(scenario.absent);
-			}
 
 			component.setExpanded(true);
 			const expanded = stripAnsi(component.render(120).join("\n"));
@@ -755,10 +754,10 @@ describe("ToolExecutionComponent parity", () => {
 	}
 
 	for (const scenario of [
-		{ title: "SKILL.md", path: join(process.cwd(), "attio", "SKILL.md"), compact: "[skill] attio:120-329" },
-		{ title: "Pi documentation", path: getReadmePath(), compact: "read docs README.md:120-329" },
+		{ title: "SKILL.md", path: join(process.cwd(), "attio", "SKILL.md") },
+		{ title: "Pi documentation", path: getReadmePath() },
 	] as const) {
-		test(`shows the read line range in compact ${scenario.title} reads before the expand hint`, () => {
+		test(`shows the exact offset and limit of compact ${scenario.title} reads`, () => {
 			const component = new ToolExecutionComponent(
 				"read",
 				`tool-compact-range-${scenario.title}`,
@@ -770,8 +769,7 @@ describe("ToolExecutionComponent parity", () => {
 			);
 
 			const collapsed = stripAnsi(component.render(120).join("\n"));
-			expect(collapsed).toContain(scenario.compact);
-			expect(collapsed.indexOf(":120-329")).toBeLessThan(collapsed.indexOf("to expand"));
+			expect(collapsed).toContain('"offset":120,"limit":210');
 		});
 	}
 });

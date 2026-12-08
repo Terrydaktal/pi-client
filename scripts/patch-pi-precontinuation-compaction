@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Apply and authenticate Pi session, chat rendering, and Radiance patches."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import stat
+import sys
+import tempfile
+from contextlib import suppress
+from dataclasses import replace
+from pathlib import Path
+
+# Adjacent authenticators and tests use runpy, which leaves the caller's import
+# path in place. Load these same-directory helpers from either entry point.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import pi_control_path_patch as control_paths
+    import pi_model_switch_patch as model_switch
+    import pi_precontinuation_presentation_patch as presentation
+    import pi_precontinuation_session_patch as session
+    import pi_radiance_precontinuation_patch as radiance
+    import pi_transcript_history_patch as transcript_history
+    import pi_session_journal_patch as journal
+    import pi_terminal_output_patch as terminal_output
+    from pi_precontinuation_patch_types import FilePatch, sha256
+    from pi_radiance_precontinuation_patch import remove_retired_prefill_backfill
+    from pi_shell_result_patch import AGENT_LOOP_SHELL_ERROR
+finally:
+    sys.path.pop(0)
+
+
+class PatchError(RuntimeError):
+    """The runtime is absent, unsafe, or does not match the pinned patch ABI."""
+
+
+def import_stop_footer(patch: FilePatch) -> FilePatch:
+    updated = patch.new.replace(
+        b'import { AssistantMessageComponent, markDeletedContext } from "./components/assistant-message.js";',
+        b'import { AssistantMessageComponent, formatStoppedResponse, markDeletedContext, styleStoppedResponse } from "./components/assistant-message.js";',
+    )
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
+
+
+def render_stop_entry(patch: FilePatch) -> FilePatch:
+    updated = patch.new.replace(
+        b"        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);\n",
+        b"""        if (entry.customType === "qwen-turn-stopped") {
+            const label = formatStoppedResponse(entry.data);
+            if (label !== undefined) {
+                const footer = new Text(styleStoppedResponse(label), this.outputPad, 0);
+                footer.isStoppedResponseFooter = true;
+                this.chatContainer.addChild(new Spacer(1));
+                this.chatContainer.addChild(footer);
+                this.ui.requestRender();
+            }
+            return;
+        }
+        const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
+""",
+    )
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
+
+
+def pad_standalone_stop_entry(patch: FilePatch) -> FilePatch:
+    updated = patch.new.replace(
+        b"new Text(styleStoppedResponse(label), this.outputPad, 0)",
+        b"new Text(styleStoppedResponse(label), this.outputPad, 1)",
+    )
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
+
+
+EDITOR_STOP_PATCHES = tuple(
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=old,
+        new=new,
+    )
+    for old, new in (
+        (b"""        this.defaultEditor.onEscape = () => {
+            if (this.session.isStreaming) {
+                this.restoreQueuedMessagesToEditor({ abort: true });
+""", b"""        this.defaultEditor.onEscape = () => {
+            if (this.session.isStreaming) {
+                this.restoreQueuedMessagesToEditor();
+                this.session.abortFromEditor();
+"""),
+        (b"""                this.defaultEditor.onEscape = () => {
+                    this.session.abortCompaction();
+                };
+""", b"""                this.defaultEditor.onEscape = () => {
+                    this.session.abortCompactionFromEditor();
+                };
+"""),
+        (b"""                if (event.aborted) {
+                    if (event.reason === "manual") {
+                        this.showError("Compaction cancelled");
+                    }
+                    else {
+                        this.showStatus("Auto-compaction cancelled");
+                    }
+                }
+""", b"""                if (event.aborted) {
+                    this.showStatus("Compaction cancelled");
+                }
+"""),
+        (b"""                    if (this.streamingMessage.stopReason === "aborted") {
+                        const retryAttempt = this.session.retryAttempt;
+""", b"""                    if (this.streamingMessage.stopReason === "aborted" &&
+                        this.streamingMessage.provider === "qwen-r9700" &&
+                        formatStoppedResponse(this.streamingMessage.qwenResponseMetrics?.total) !== undefined) {
+                        errorMessage = "Tool call cancelled";
+                    }
+                    else if (this.streamingMessage.stopReason === "aborted") {
+                        const retryAttempt = this.session.retryAttempt;
+"""),
+        (b"""                            if (message.stopReason === "aborted") {
+                                const retryAttempt = this.session.retryAttempt;
+""", b"""                            if (message.stopReason === "aborted" && message.provider === "qwen-r9700" &&
+                                formatStoppedResponse(message.qwenResponseMetrics?.total) !== undefined) {
+                                errorMessage = "Tool call cancelled";
+                            }
+                            else if (message.stopReason === "aborted") {
+                                const retryAttempt = this.session.retryAttempt;
+"""),
+    )
+)
+
+def cancel_pending_backend_prompt(patch: FilePatch) -> FilePatch:
+    anchor = b"""        this.defaultEditor.onEscape = () => {
+            if (this.session.isStreaming) {
+"""
+    updated = patch.new.replace(anchor, b"""        this.defaultEditor.onEscape = () => {
+            if (this.pendingBackendPrompt) {
+                this.pendingBackendPrompt.controller.abort();
+                return;
+            }
+            if (this.session.isStreaming) {
+""")
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy)) if updated != patch.new else patch
+
+
+BACKEND_STARTUP_EDITOR_PATCHES = tuple(
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=old,
+        new=new,
+    )
+    for old, new in (
+        (b"""            // Normal message submission
+            // First, move any pending bash components to chat
+""", b"""            // Normal message submission
+            if (!await this.waitForManagedBackend(text)) return;
+            // First, move any pending bash components to chat
+"""),
+        (b"""    updatePendingMessagesDisplay() {
+        this.pendingMessagesContainer.clear();
+        const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
+""", b"""    async waitForManagedBackend(text) {
+        const backend = globalThis[Symbol.for("coherence.pi.managed-backend")];
+        const session = this.session;
+        const model = session.model;
+        if (!backend?.supports(model) || this.isExtensionCommand(text)) return true;
+        if (this.pendingBackendPrompt) {
+            this.editor.setText(text);
+            return false;
+        }
+        const pending = { text, controller: new AbortController() };
+        this.pendingBackendPrompt = pending;
+        this.updatePendingMessagesDisplay();
+        this.ui.requestRender();
+        const current = () => session === this.session && model === session.model &&
+            backend === globalThis[Symbol.for("coherence.pi.managed-backend")];
+        try {
+            await backend.preparePrompt(model, pending.controller.signal);
+            pending.controller.signal.throwIfAborted();
+            return current();
+        }
+        catch (error) {
+            if (current()) {
+                if (!this.editor.getText()) this.editor.setText(text);
+                if (error?.name !== "AbortError") this.showError(error.message ?? String(error));
+            }
+            return false;
+        }
+        finally {
+            this.pendingBackendPrompt = undefined;
+            this.updatePendingMessagesDisplay();
+            this.ui.requestRender();
+        }
+    }
+    updatePendingMessagesDisplay() {
+        this.pendingMessagesContainer.clear();
+        if (this.pendingBackendPrompt && !this.pendingBackendPrompt.controller.signal.aborted) {
+            this.pendingMessagesContainer.addChild(new Spacer(1));
+            this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", "Waiting for backend \xc2\xb7 Esc to cancel"), 1, 0));
+            const preview = this.pendingBackendPrompt.text.split("\\n", 1)[0];
+            this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", preview), 1, 0));
+        }
+        const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
+"""),
+        (b"""                await this.session.prompt(initialMessage, { images: initialImages });
+""", b"""                if (await this.waitForManagedBackend(initialMessage)) {
+                    await this.session.prompt(initialMessage, { images: initialImages });
+                }
+"""),
+        (b"""                    await this.session.prompt(message);
+""", b"""                    if (await this.waitForManagedBackend(message)) {
+                        await this.session.prompt(message);
+                    }
+"""),
+    )
+)
+
+
+# Preserve the ordering used to authenticate whole pinned files and reverse
+# the same patches from adjacent SDK authenticators.
+PATCHES = (
+    *radiance.CACHE_REUSE_PREVIEW_PATCHES,
+    *session.AUTO_COMPACTION_PATCHES,
+    *radiance.COMPACTION_HISTORY_PATCHES,
+    *presentation.RETRY_STATUS_PATCHES,
+    *(session.respect_editor_interruption(patch) for patch in session.CONTEXT_AND_TOOL_CONTINUATION_PATCHES),
+    *presentation.WORKING_AND_COMPACTION_STATUS_PATCHES,
+    *(render_stop_entry(patch) for patch in radiance.COMPACTION_TIMING_RECEIPT_PATCHES),
+    *presentation.COMPACTION_EDITOR_AND_SUMMARY_PATCHES,
+    *presentation.COMPACTION_TRANSCRIPT_PATCHES,
+    *presentation.STOCK_COMPACTION_PROGRESS_PATCHES,
+    *radiance.STREAM_COMPACTION_TRANSCRIPT_PATCHES,
+    *presentation.INTERRUPTED_STREAM_PRESENTATION_PATCHES,
+    *presentation.ASSISTANT_STREAMING_PATCHES,
+    *(session.respect_editor_interruption(patch) for patch in radiance.STREAM_COMPACTION_GATE_PATCHES),
+    *radiance.TOOL_CYCLE_DISPATCH_PATCHES,
+    *session.TOOL_EXECUTION_TIMING_PATCHES,
+    *radiance.TOOL_CYCLE_PATCHES,
+    FilePatch(radiance.AGENT_LOOP, radiance.AGENT_LOOP_PREIMAGE, *AGENT_LOOP_SHELL_ERROR),
+    *radiance.TOOL_PREFILL_PATCHES,
+    *presentation.MERMAID_PATCHES,
+    *(presentation.render_stopped_responses(radiance.exclude_message_prefill_from_total(patch))
+      for patch in presentation.ASSISTANT_RESPONSE_PATCHES),
+    *radiance.STREAM_USAGE_PATCHES,
+    *presentation.TOOL_AND_USER_CARD_PATCHES,
+    *presentation.TOOL_CALL_CARD_PATCHES,
+    *presentation.TOOL_TRANSCRIPT_BOUNDARY_PATCHES,
+    *presentation.PROJECT_TRUST_WARNING_PATCHES,
+    *session.EXTENSION_TOOL_SETTINGS_PATCHES,
+    *(import_stop_footer(patch) for patch in presentation.DELETED_CONTEXT_PATCHES),
+    *presentation.CONTEXT_CARD_SOURCE_PATCHES,
+    *session.BASH_RESULT_SOURCE_PATCHES,
+    *radiance.QUERY_CARD_SOURCE_PATCHES,
+    *presentation.MODEL_DISPLAY_PATCHES,
+    *radiance.QUERY_PREFILL_PROVENANCE_PATCHES,
+    *presentation.USER_PREFILL_CARD_PATCHES,
+    *session.RADIANCE_EDITOR_INTERRUPTION_PATCHES,
+    *(cancel_pending_backend_prompt(patch) for patch in EDITOR_STOP_PATCHES),
+    *BACKEND_STARTUP_EDITOR_PATCHES,
+    *presentation.TERMUX_MOSH_VIEWPORT_PATCHES,
+    *terminal_output.INTERACTIVE_OUTPUT_PATCHES,
+    *terminal_output.STARTUP_OUTPUT_PATCHES,
+    *terminal_output.ALT_OUTPUT_PATCHES,
+    *model_switch.PATCHES,
+)
+PATCHES = tuple(presentation.share_radiance_transcript(radiance.share_response_receipts(patch)) for patch in PATCHES)
+PATCHES = tuple(presentation.space_transcript_notices(patch) for patch in PATCHES)
+PATCHES = tuple(session.share_editor_compaction_cancellation(patch) for patch in PATCHES)
+PATCHES = tuple(session.timestamp_editor_stops(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.render_compaction_at_checkpoint(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.remove_transcript_separators(patch) for patch in PATCHES)
+PATCHES = tuple(pad_standalone_stop_entry(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.render_turn_breakdown(patch) for patch in PATCHES)
+PATCHES = tuple(radiance.render_query_overhead(patch) for patch in PATCHES)
+PATCHES += presentation.TRANSCRIPT_SPACER_PATCHES
+PATCHES += journal.PATCHES
+PATCHES = tuple(journal.use_destination_context_estimate(patch) for patch in PATCHES)
+PATCHES = tuple(control_paths.show_terminal_receipts(patch) for patch in PATCHES)
+PATCHES += control_paths.PATCHES
+PATCHES = transcript_history.integrate(PATCHES)
+PATCHES = tuple(radiance.render_completed_tool_batch(patch) for patch in PATCHES)
+PATCHES = tuple(presentation.compact_turn_breakdown(patch) for patch in PATCHES)
+
+
+def stable_read(path: Path) -> tuple[bytes, os.stat_result]:
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise PatchError(f"cannot inspect {path}: {exc}") from exc
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise PatchError(f"not a single-link regular file: {path}")
+    if before.st_uid != os.getuid() or before.st_mode & 0o022:
+        raise PatchError(f"unsafe ownership or mode: {path}")
+    try:
+        data = path.read_bytes()
+        after = path.lstat()
+    except OSError as exc:
+        raise PatchError(f"cannot read {path}: {exc}") from exc
+    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise PatchError(f"file changed while it was read: {path}")
+    return data, before
+
+
+def matching_legacy(data: bytes, patch: FilePatch) -> tuple[bytes, ...]:
+    matches = tuple(legacy for legacy in patch.legacy if data.count(legacy) == 1)
+    # A legacy version can extend a prior replacement. The contained variant
+    # comes from the same occurrence, and the full preimage still authenticates it.
+    return tuple(legacy for legacy in matches
+                 if not any(legacy != other and legacy in other for other in matches))
+
+
+def classify(data: bytes, patches: FilePatch | tuple[FilePatch, ...]) -> str:
+    if isinstance(patches, FilePatch):
+        patches = (patches,)
+    preimages = {
+        frozenset((patch.preimage_sha256, *patch.alternate_preimage_sha256))
+        for patch in patches
+    }
+    relative_paths = {patch.relative_path for patch in patches}
+    if len(preimages) != 1 or len(relative_paths) != 1:
+        raise PatchError("grouped patches disagree about their file or preimage")
+    candidate = data
+    applied = 0
+    legacy_applied = 0
+    restored = 0
+    for patch in patches:
+        old_count = candidate.count(patch.old)
+        new_count = candidate.count(patch.new)
+        legacy = matching_legacy(candidate, patch) if new_count == 0 or patch.old == patch.new else ()
+        if len(legacy) == 1:
+            candidate = candidate.replace(legacy[0], patch.old)
+            legacy_applied += 1
+            continue
+        # A retired patch accepts the stock statement as its finished state.
+        if patch.old == patch.new and new_count == 1 and not legacy:
+            restored += 1
+            continue
+        # A replacement can retain its original statement as a suffix. Reverse
+        # the entire unique replacement first; the complete preimage digest
+        # below still rejects an extra original statement or any other change.
+        if new_count == 1:
+            candidate = candidate.replace(patch.new, patch.old)
+            applied += 1
+            continue
+        if old_count == 1 and new_count == 0 and not legacy:
+            continue
+        raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
+    if sha256(candidate) not in next(iter(preimages)):
+        raise PatchError(f"file differs from both pinned patch states: {patches[0].relative_path}")
+    if applied + restored == len(patches) and legacy_applied == 0:
+        return "patched"
+    if applied == 0 and legacy_applied == 0:
+        return "unpatched"
+    return "partial"
+
+
+def atomic_write(path: Path, data: bytes, source: os.stat_result) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, stat.S_IMODE(source.st_mode))
+        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def validate_root(root: Path) -> None:
+    if not root.is_absolute():
+        raise PatchError("runtime root must be absolute")
+    try:
+        details = root.lstat()
+    except OSError as exc:
+        raise PatchError(f"cannot inspect runtime root {root}: {exc}") from exc
+    if not stat.S_ISDIR(details.st_mode) or details.st_uid != os.getuid():
+        raise PatchError(f"runtime root is not an owned real directory: {root}")
+
+
+def run(root: Path, *, apply: bool) -> None:
+    validate_root(root)
+    grouped: dict[str, list[FilePatch]] = {}
+    for patch in PATCHES:
+        grouped.setdefault(patch.relative_path, []).append(patch)
+    for relative_path, file_patches in grouped.items():
+        patches = tuple(file_patches)
+        path = root / relative_path
+        original_data, details = stable_read(path)
+        data = remove_retired_prefill_backfill(original_data, relative_path)
+        state = classify(data, patches)
+        if state != "patched" or data != original_data:
+            if not apply:
+                raise PatchError(f"pre-continuation compaction patch is absent: {path}")
+            updated = data
+            for patch in patches:
+                has_replacement = patch.new in updated
+                legacy = matching_legacy(updated, patch) if not has_replacement or patch.old == patch.new else ()
+                if has_replacement and not legacy:
+                    continue
+                original = legacy[0] if len(legacy) == 1 else patch.old
+                updated = updated.replace(original, patch.new)
+            atomic_write(path, updated, details)
+            data, _ = stable_read(path)
+            if classify(data, patches) != "patched":
+                raise PatchError(f"failed to authenticate patched file: {path}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--apply", action="store_true")
+    action.add_argument("--check", action="store_true")
+    parser.add_argument("runtime", type=Path)
+    arguments = parser.parse_args()
+    try:
+        run(arguments.runtime, apply=arguments.apply)
+    except PatchError as exc:
+        parser.exit(2, f"patch-pi-precontinuation-compaction: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

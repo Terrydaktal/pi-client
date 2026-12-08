@@ -7,7 +7,7 @@ import {
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
-import { isKeyRelease } from "./keys.ts";
+import { isKeyRelease, matchesKey } from "./keys.ts";
 import {
 	getLayoutBoxesAt,
 	getScrollbarGeometry,
@@ -18,6 +18,7 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { captureLayoutOutput, type LayoutOutputSnapshot } from "./pi-streaming-screen.mts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
@@ -167,6 +168,7 @@ interface SearchHighlightRange {
 }
 
 export interface TuiAltScreenOptions {
+	termuxMoshViewport?: boolean;
 	/**
 	 * Logical lines moved for each mouse-wheel event (default: 1). `"auto"` accelerates fast wheel
 	 * spins on terminals that send one event per notch. Alt+wheel moves five times as far.
@@ -225,6 +227,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private imageProtocol: ImageProtocol = null;
 	private savedCapabilities?: TerminalCapabilities;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
+	get canReuseLayoutOutput(): boolean {
+		return !this.hasOverlayEntries && !this.activeSearch && !this.uploadedKittyImages.size;
+	}
 	private selectionAnchor?: SelectionPoint;
 	private selectionFocus?: SelectionPoint;
 	private selectionGranularity: SelectionGranularity = "character";
@@ -252,6 +257,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		y: number;
 	};
 	private readonly wheelScroll: WheelScrollAccelerator;
+	previousLayoutOutput?: LayoutOutputSnapshot;
+	private readonly termuxMosh: boolean;
+	private readonly reportMoshReadingAnchor: boolean;
 	private readonly mouseEnabled: boolean;
 	private readonly searchMatchStyle: (text: string) => string;
 	private readonly searchCurrentMatchStyle: (text: string) => string;
@@ -278,8 +286,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
 		this.flashes = new AltScreenFlashContainer(() => this.requestRender());
-		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
+		this.termuxMosh =
+			process.env.MOSH_NATIVE_TERMUX === "1" && !process.env.TMUX && !process.env.STY && !process.env.ZELLIJ;
+		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? (this.termuxMosh ? 5 : 1));
 		this.mouseEnabled = options.mouse ?? true;
+		this.reportMoshReadingAnchor =
+			this.termuxMosh && options.termuxMoshViewport === true && process.env.MOSH_VIEWPORT_ANCHOR === "1";
 		this.searchMatchStyle = options.searchMatchStyle ?? ((text) => `\x1b[4m${text}\x1b[24m`);
 		this.searchCurrentMatchStyle = options.searchCurrentMatchStyle ?? ((text) => `\x1b[1;7m${text}\x1b[22;27m`);
 		this.searchNavigationButtonStyle = options.searchNavigationButtonStyle ?? ((text) => text);
@@ -382,7 +394,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const term = process.env.TERM?.toLowerCase() ?? "";
 		// Multiplexers can lag when every pointer movement is forwarded. Button-motion
 		// tracking preserves clicks, wheel events, selections, and scrollbar dragging.
+		// Mosh forwards one mouse mode. Termux handles 1002, but ignores 1003.
 		const mouseSequence =
+			this.termuxMosh ||
 			process.env.TMUX !== undefined ||
 			process.env.ZELLIJ !== undefined ||
 			process.env.STY !== undefined ||
@@ -391,7 +405,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				? ENABLE_BUTTON_MOTION_MOUSE
 				: ENABLE_ALL_MOTION_MOUSE;
 		this.terminal.write(
-			`${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}${this.mouseEnabled ? mouseSequence : ""}\x1b[2J\x1b[H\x1b[?25l`,
+			`${ENTER_ALT_SCREEN}${this.reportMoshReadingAnchor ? "\x1b[>3;0+z" : ""}${DISABLE_AUTOWRAP}${this.mouseEnabled ? mouseSequence : ""}\x1b[2J\x1b[H\x1b[?25l`,
 		);
 	}
 
@@ -405,7 +419,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.flashes.dispose();
 		if (!this.altScreenActive) return;
 		this.terminal.write(
-			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
+			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${this.reportMoshReadingAnchor ? "\x1b[>3;0+z" : ""}${END_SYNCHRONIZED_OUTPUT}`,
 		);
 		this.uploadedKittyImages.clear();
 	}
@@ -769,6 +783,25 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 		}
 		if (this.shouldDeferViewportInput()) return undefined;
+		if (this.termuxMosh) {
+			const page = matchesKey(data, "shift+pageUp") ? -1 : matchesKey(data, "shift+pageDown") ? 1 : 0;
+			if (page) {
+				if (!isRelease) this.scrollBy(page * Math.max(1, this.getPrimaryScrollView().viewportHeight - 2));
+				return { consume: true };
+			}
+			const home = matchesKey(data, "home");
+			const end = matchesKey(data, "end");
+			if (home || end) {
+				// At the live prompt, Home and End still edit a nonempty draft.
+				const editor = this.focusedComponent as (Component & { getText?(): string }) | null;
+				if (this.isFollowingOutput && editor?.getText?.()) return undefined;
+				if (!isRelease) {
+					if (home) this.scrollToTop();
+					else this.scrollToBottom();
+				}
+				return { consume: true };
+			}
+		}
 		if (keybindings.matches(data, "tui.altScreen.pageUp")) {
 			if (!isRelease) {
 				this.scrollBy(-Math.max(1, this.getPrimaryScrollView().viewportHeight - PAGE_SCROLL_OVERLAP));
@@ -1710,9 +1743,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const requestViewRender = () => this.requestViewRender();
 		const reusableOutput = this.contentChanged ? undefined : this.currentLayout?.renderCache;
 		this.contentChanged = false;
-		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput);
+		let nextLayout = captureLayoutOutput(this, width, height, () =>
+			renderLayoutFrame(root, width, height, requestViewRender, reusableOutput),
+		);
 		if (this.refreshSearch(nextLayout)) {
-			nextLayout = renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache);
+			nextLayout = captureLayoutOutput(this, width, height, () =>
+				renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache),
+			);
 		}
 		// Resolve fake cursors before highlighting and compositing, which only track SGR codes
 		let screen = this.resolveFakeCursors(nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, "")));
@@ -1803,6 +1840,21 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			buffer += this.getShowHardwareCursor() ? "\x1b[?25h" : "\x1b[?25l";
 		} else {
 			buffer += "\x1b[?25l";
+		}
+		if (this.reportMoshReadingAnchor) {
+			// In this mode every row belongs to one scroll view. A height-only shrink
+			// keeps its top row while detached. Fixed overlays and gestures can move it.
+			const anchored =
+				!this.layoutRoot &&
+				!this.implicitScrollView.isFollowingEnd &&
+				!this.hasOverlayEntries &&
+				!this.activeSearch &&
+				!this.flashes.hasEntries &&
+				!this.scrollbarDrag &&
+				!this.selectionPressActive &&
+				!this.getSelectionBounds() &&
+				!screen.some(isImageLine);
+			buffer += anchored ? "\x1b[>3;1+z" : "\x1b[>3;0+z";
 		}
 		buffer += END_SYNCHRONIZED_OUTPUT;
 		this.terminal.write(buffer);

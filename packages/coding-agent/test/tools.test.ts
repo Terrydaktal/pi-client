@@ -269,7 +269,11 @@ describe("Coding Agent Tools", () => {
 				{ requestRender() {} } as TUI,
 				testDir,
 			);
-			component.updateResult({ ...result, isError: false });
+			component.updateResult({
+				...result,
+				details: JSON.parse(JSON.stringify(result.details ?? null)),
+				isError: false,
+			});
 			const warning = "[text-only does not support images; it saw a placeholder instead]";
 			expect(stripVTControlCharacters(component.render(120).join("\n"))).toContain(warning);
 			component.setExpanded(true);

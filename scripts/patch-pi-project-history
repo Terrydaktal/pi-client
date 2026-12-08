@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501
+"""Apply and authenticate Pi's project-local session-history patch."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import runpy
+import stat
+import tempfile
+from contextlib import suppress
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+
+class PatchError(RuntimeError):
+    """The runtime is absent, unsafe, or does not match the pinned patch ABI."""
+
+
+@dataclass(frozen=True)
+class FilePatch:
+    relative_path: str
+    preimage_sha256: str
+    old: bytes
+    new: bytes
+    followup: tuple[bytes, bytes] | None = None
+
+
+PATCHES = (
+    FilePatch(
+        relative_path=("node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js"),
+        preimage_sha256="af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",
+        old=b"""/**
+ * Compute the default session directory for a cwd.
+ * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/.
+ */
+function getDefaultSessionDirPath(cwd, agentDir = getDefaultAgentDir()) {
+    const resolvedCwd = resolvePath(cwd);
+    const resolvedAgentDir = resolvePath(agentDir);
+    const safePath = `--${resolvedCwd.replace(/^[/\\\\]/, "").replace(/[/\\\\:]/g, "-")}--`;
+    return join(resolvedAgentDir, "sessions", safePath);
+}
+export function getDefaultSessionDir(cwd, agentDir = getDefaultAgentDir()) {
+    const sessionDir = getDefaultSessionDirPath(cwd, agentDir);
+    if (!existsSync(sessionDir)) {
+        mkdirSync(sessionDir, { recursive: true });
+    }
+    return sessionDir;
+}
+""",
+        new=b"""/**
+ * Compute the default session directory for a cwd.
+ * Sessions live with the project so every Pi model shares the same history.
+ */
+function getDefaultSessionDirPath(cwd, agentDir = getDefaultAgentDir()) {
+    // Keep the public agentDir argument compatible while making history model-neutral.
+    void agentDir;
+    return join(resolvePath(cwd), ".pi", "sessions");
+}
+export function getDefaultSessionDir(cwd, agentDir = getDefaultAgentDir()) {
+    const sessionDir = getDefaultSessionDirPath(cwd, agentDir);
+    if (!existsSync(sessionDir)) {
+        mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    }
+    return sessionDir;
+}
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/main.js",
+        preimage_sha256="5b340ce4b2030da40421d8a7940337f0568a927b0c2c981156733b4e067b9486",
+        old=b"""    // Try to match as session ID in current project first
+    const localSessions = await SessionManager.list(cwd, sessionDir);
+    const localMatch = localSessions.find((s) => s.id === sessionArg) ?? localSessions.find((s) => s.id.startsWith(sessionArg));
+""",
+        followup=(
+            b"""    if (parsed.session) {
+        const resolved = await resolveSessionPath(parsed.session, cwd, sessionDir);
+        switch (resolved.type) {
+""",
+            b"""    if (parsed.session) {
+        const resolved = await resolveSessionPath(parsed.session, cwd, sessionDir);
+        if (parsed.session === "last" && resolved.type === "not_found") {
+            return SessionManager.create(cwd, sessionDir);
+        }
+        switch (resolved.type) {
+""",
+        ),
+        new=b"""    // Try to match as session ID in current project first
+    const localSessions = await SessionManager.list(cwd, sessionDir);
+    if (sessionArg === "last") {
+        const latest = localSessions[0];
+        return latest ? { type: "local", path: latest.path } : { type: "not_found", arg: sessionArg };
+    }
+    const localMatch = localSessions.find((s) => s.id === sessionArg) ?? localSessions.find((s) => s.id.startsWith(sessionArg));
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/cli/args.js",
+        preimage_sha256="13ee8bfc62e177bce016f58ea563ecc275b715ed38015755d5fb0c0814dfb1fa",
+        old=b"""  --session <path|id>            Use specific session file or partial UUID
+""",
+        new=b"""  --session <path|id|last>       Use a session, partial UUID, or newest project session
+""",
+        followup=(
+            b"TUI mode: regular (default) or fullscreen",
+            b"TUI mode: regular or fullscreen (default on direct Termux Mosh sessions)",
+        ),
+    ),
+)
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def stable_read(path: Path) -> tuple[bytes, os.stat_result]:
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise PatchError(f"cannot inspect {path}: {exc}") from exc
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise PatchError(f"not a single-link regular file: {path}")
+    if before.st_uid != os.getuid() or before.st_mode & 0o022:
+        raise PatchError(f"unsafe ownership or mode: {path}")
+    try:
+        data = path.read_bytes()
+        after = path.lstat()
+    except OSError as exc:
+        raise PatchError(f"cannot read {path}: {exc}") from exc
+    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise PatchError(f"file changed while it was read: {path}")
+    return data, before
+
+
+@lru_cache(maxsize=1)
+def compaction_patch_api() -> dict[str, object] | None:
+    path = Path(__file__).with_name("patch-pi-precontinuation-compaction")
+    if not path.is_file():
+        return None
+    return runpy.run_path(str(path), run_name="project_history_known_compaction_patch")
+
+
+def without_known_compaction_projection(data: bytes, patch: FilePatch) -> bytes:
+    if patch.relative_path not in {
+        "node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
+        "node_modules/@earendil-works/pi-coding-agent/dist/main.js",
+    }:
+        return data
+    api = compaction_patch_api()
+    if api is None:
+        return data
+    known = tuple(item for item in api["PATCHES"] if item.relative_path == patch.relative_path)
+    if not known:
+        return data
+    # Authenticate the complete neighboring patch group, then reverse its exact
+    # known additions for the independent project-history full-file check.
+    try:
+        api["classify"](data, known)
+    except api["PatchError"] as exc:
+        raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}") from exc
+    for item in known:
+        for replacement in (item.new, *item.legacy):
+            if replacement in data:
+                data = data.replace(replacement, item.old)
+                break
+    return data
+
+
+def classify(data: bytes, patch: FilePatch) -> str:
+    data = without_known_compaction_projection(data, patch)
+    has_followup = False
+    if patch.followup:
+        old, new = patch.followup
+        if data.count(new) == 1:
+            data = data.replace(new, old)
+            has_followup = True
+        elif data.count(old) != 1:
+            raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
+    old_count = data.count(patch.old)
+    new_count = data.count(patch.new)
+    if old_count == 1 and new_count == 0 and not has_followup and sha256(data) == patch.preimage_sha256:
+        return "unpatched"
+    if new_count == 1:
+        candidate = data.replace(patch.new, patch.old)
+        if sha256(candidate) == patch.preimage_sha256:
+            return "patched" if not patch.followup or has_followup else "partial"
+    raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
+
+
+def atomic_write(path: Path, data: bytes, source: os.stat_result) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, stat.S_IMODE(source.st_mode))
+        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def validate_root(root: Path) -> None:
+    if not root.is_absolute():
+        raise PatchError("runtime root must be absolute")
+    try:
+        details = root.lstat()
+    except OSError as exc:
+        raise PatchError(f"cannot inspect runtime root {root}: {exc}") from exc
+    if not stat.S_ISDIR(details.st_mode) or details.st_uid != os.getuid():
+        raise PatchError(f"runtime root is not an owned real directory: {root}")
+
+
+def run(root: Path, *, apply: bool) -> None:
+    validate_root(root)
+    for patch in PATCHES:
+        path = root / patch.relative_path
+        data, details = stable_read(path)
+        state = classify(data, patch)
+        if state != "patched":
+            if not apply:
+                raise PatchError(f"project-history patch is absent: {path}")
+            updated = data.replace(patch.old, patch.new) if state == "unpatched" else data
+            if patch.followup:
+                old, new = patch.followup
+                updated = updated.replace(old, new)
+            atomic_write(path, updated, details)
+            data, _ = stable_read(path)
+            if classify(data, patch) != "patched":
+                raise PatchError(f"failed to authenticate patched file: {path}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--apply", action="store_true")
+    action.add_argument("--check", action="store_true")
+    parser.add_argument("runtime", type=Path)
+    arguments = parser.parse_args()
+    try:
+        run(arguments.runtime, apply=arguments.apply)
+    except PatchError as exc:
+        parser.exit(2, f"patch-pi-project-history: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

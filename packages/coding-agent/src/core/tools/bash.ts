@@ -67,6 +67,7 @@ const bashOutputSchema = Type.Object({
 export type BashToolOutput = Static<typeof bashOutputSchema>;
 
 export interface BashToolDetails {
+	shellExit?: { code: number | null; signal?: string; outcome: "exited" | "signaled" | "aborted" | "timeout" };
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
 	/** Why the full output could not be saved to a temp file, when it could not. */
@@ -95,7 +96,7 @@ export interface BashOperations {
 			timeout?: number;
 			env?: NodeJS.ProcessEnv;
 		},
-	) => Promise<{ exitCode: number | null }>;
+	) => Promise<{ exitCode: number | null; exitSignal?: string }>;
 }
 
 /**
@@ -180,22 +181,29 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				// Handle shell spawn errors and wait for the process to terminate without hanging
 				// on inherited stdio handles held by detached descendants.
 				const exitCode = await waitForChildProcess(child);
+				const exitSignal = child.signalCode ?? undefined;
 				if (signal?.aborted) {
-					throw new Error("aborted");
+					throw Object.assign(new Error("aborted"), { exitCode, exitSignal });
 				}
 				// A signal-killed shell has no exit code. Use the standard shell convention so
 				// callers do not mistake the termination for a successful command.
 				const signalCode = child.signalCode;
 				const resolvedExitCode = exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
 				if (timedOut) {
-					throw new ShellTimeoutError(
-						timeout,
-						exitedBeforeDeadlineAfterMs !== undefined
-							? { exitCode: resolvedExitCode, afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10 }
-							: undefined,
+					throw Object.assign(
+						new ShellTimeoutError(
+							timeout,
+							exitedBeforeDeadlineAfterMs !== undefined
+								? {
+										exitCode: resolvedExitCode,
+										afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10,
+									}
+								: undefined,
+						),
+						{ exitCode, exitSignal },
 					);
 				}
-				return { exitCode: resolvedExitCode };
+				return { exitCode: resolvedExitCode, exitSignal };
 			} finally {
 				if (child.pid) untrackDetachedChildPid(child.pid);
 				if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -262,6 +270,12 @@ export interface BashToolOptions {
 	exposeSessionEnvironment?: boolean;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
+	/** Delegate execution after Pi applies the command prefix, cwd, env and spawn hook. */
+	executePrepared?: (
+		context: BashSpawnContext,
+		signal: AbortSignal | undefined,
+		onUpdate: Parameters<ShellToolDefinition["execute"]>[3],
+	) => ReturnType<ShellToolDefinition["execute"]>;
 }
 
 export type BashRenderState = {
@@ -279,6 +293,8 @@ export interface ShellToolConfig {
 	promptGuidelines?: readonly string[];
 	tempFilePrefix: string;
 }
+
+type ShellToolDefinition = ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState>;
 
 export function createShellToolDefinition(
 	cwd: string,
@@ -313,6 +329,7 @@ export function createShellToolDefinition(
 				exposeSessionEnvironment,
 				ctx,
 			);
+			if (options?.executePrepared) return options.executePrepared(spawnContext, signal, onUpdate);
 			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix });
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
@@ -405,6 +422,7 @@ export function createShellToolDefinition(
 
 			try {
 				let exitCode: number | null;
+				let exitSignal: string | undefined;
 				try {
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
 						onData: handleData,
@@ -412,30 +430,45 @@ export function createShellToolDefinition(
 						timeout,
 						env: spawnContext.env,
 					});
-					exitCode = result.exitCode;
+					({ exitCode, exitSignal } = result);
 				} catch (err) {
 					const snapshot = await finishOutput();
-					const { text } = formatOutput(snapshot, "");
-					if (err instanceof Error && err.message === "aborted") {
-						throw new Error(appendStatus(text, "Command aborted"));
-					}
-					if (err instanceof Error && err.message.startsWith("timeout:")) {
-						const timeoutSecs = err.message.split(":")[1];
-						let status = `Command timed out after ${timeoutSecs} seconds`;
+					const { text, details } = formatOutput(snapshot, "");
+					const aborted = err instanceof Error && err.message === "aborted";
+					if (aborted || (err instanceof Error && err.message.startsWith("timeout:"))) {
+						const interruption = err as Error & { exitCode?: number | null; exitSignal?: string };
+						const shellExit = {
+							code: interruption.exitCode ?? null,
+							signal: interruption.exitSignal,
+							outcome: aborted ? "aborted" : "timeout",
+						} as const;
+						let status = aborted
+							? "Command aborted"
+							: `Command timed out after ${err.message.split(":")[1]} seconds`;
 						if (err instanceof ShellTimeoutError && err.shellExit) {
 							// Both facts matter: the command's real result, and that its background processes
 							// were still writing output when the timeout hit (#11613).
 							status += `. The shell exited with code ${err.shellExit.exitCode} after ${err.shellExit.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
 						}
-						throw new Error(appendStatus(text, status));
+						throw Object.assign(new Error(appendStatus(text, status), { cause: err }), {
+							shellResultDetails: { ...details, shellExit },
+						});
 					}
 					throw err;
 				}
 
 				const snapshot = await finishOutput();
 				const { text: outputText, details } = formatOutput(snapshot);
+				const shellExit = {
+					code: exitSignal ? null : exitCode,
+					signal: exitSignal,
+					outcome: exitSignal || exitCode === null ? "signaled" : "exited",
+				} as const;
+				const resultDetails = { ...details, shellExit };
 				if (exitCode === null) {
-					throw new Error(appendStatus(outputText, "Command terminated without an exit code"));
+					throw Object.assign(new Error(appendStatus(outputText, "Command terminated without an exit code")), {
+						shellResultDetails: resultDetails,
+					});
 				}
 				const wallTimeSeconds = Math.round((performance.now() - startedAt) / 100) / 10;
 				const fullOutput = await output.readFullOutput(STRUCTURED_OUTPUT_MAX_BYTES);
@@ -453,13 +486,23 @@ export function createShellToolDefinition(
 				};
 				if (exitCode !== 0) {
 					return {
-						content: [{ type: "text", text: appendStatus(outputText, `Command exited with code ${exitCode}`) }],
-						details,
+						content: [
+							{
+								type: "text",
+								text: appendStatus(
+									outputText,
+									exitSignal
+										? `Command terminated by signal ${exitSignal}`
+										: `Command exited with code ${exitCode}`,
+								),
+							},
+						],
+						details: resultDetails,
 						structuredContent,
 						isError: true,
 					};
 				}
-				return { content: [{ type: "text", text: outputText }], details, structuredContent };
+				return { content: [{ type: "text", text: outputText }], details: resultDetails, structuredContent };
 			} finally {
 				clearUpdateTimer();
 			}

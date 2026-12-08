@@ -1,0 +1,461 @@
+import { execFile, spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { piBackendFor } from "./pi-backends.mjs";
+import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
+import { BACKEND_OPERATION_EVENT, formatUnavailableStatus, managedBackendKey, requireRadianceConnection } from "./qwen-radiance-connection.mjs";
+
+const exec = promisify(execFile);
+const connectionReady = "COHERENCE_QWEN4_CONNECTION_READY";
+const connectionState = "COHERENCE_QWEN4_CONNECTION_STATE ";
+const statusKey = "qwen-model-switch";
+const handoffKey = Symbol.for("coherence.qwen4.connection-handoff");
+
+const replacesSession = (reason) => reason === "new" || reason === "resume" || reason === "reload";
+const keepBackend = { keepBackend: true };
+
+function takeHandoff(handoff) {
+  const pending = handoff.pending;
+  if (!pending) return;
+  handoff.pending = undefined;
+  clearTimeout(pending.timer);
+  return pending.connection;
+}
+
+function retainConnection(handoff, connection, timeoutMs, releaseOptions) {
+  const pending = { connection };
+  pending.timer = setTimeout(() => {
+    if (handoff.pending !== pending) return;
+    handoff.pending = undefined;
+    handoff.draining = Promise.resolve(handoff.draining).then(() => connection.release(releaseOptions)).catch(() => {});
+  }, timeoutMs);
+  pending.timer.unref?.();
+  handoff.pending = pending;
+}
+
+const backend = (model) => piBackendFor(model)?.managedBackend;
+const service = (model) => piBackendFor(model)?.managedConnection === "systemd-fleet";
+const label = (model) => piBackendFor(model)?.managedLabel ?? model.name ?? model.id;
+const otherModelActive = (error) => typeof error.reason === "string" && error.reason.endsWith("-active");
+
+function errorText(error) {
+  const detail = error?.stderr?.trim() || error?.message || String(error);
+  return detail.split("\n").slice(-3).join(" · ").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 700);
+}
+
+function connectService(launcher, reuseExisting, startIfIdle, onState, model) {
+  const args = ["--backend-profile", backend(model), "--backend-connection"];
+  if (reuseExisting) args.push("--reuse-existing");
+  else if (startIfIdle) args.push("--start-if-idle");
+  const child = spawn(launcher, args, { stdio: ["pipe", "pipe", "pipe"] });
+  let diagnostics = "", output = "", released = false, busyReason;
+  child.stdin.on("error", () => {}); // The launcher may exit before Pi closes its pipe.
+  child.stderr.setEncoding("utf8").on("data", (data) => { diagnostics = (diagnostics + data).slice(-4096); });
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const ready = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdout.setEncoding("utf8").on("data", (data) => {
+      const lines = (output + data).split("\n");
+      output = lines.pop().slice(-4096);
+      for (const line of lines) {
+        if (line === connectionReady) resolve();
+        if (!line.startsWith(connectionState)) continue;
+        try {
+          const state = JSON.parse(line.slice(connectionState.length));
+          if (state.state === "busy") busyReason = state.reason;
+          if (state.state === "starting") onState(state.reason);
+        } catch { /* A malformed status is never readiness or permission to switch. */ }
+      }
+    });
+    void closed.then((code) => {
+      reject(Object.assign(new Error(diagnostics.trim() || `${label(model)} connection exited (${code ?? "signal"})`), {
+        reason: code === 75 ? busyReason : undefined,
+      }));
+    });
+  });
+  return {
+    ready,
+    closed,
+    async release(options) {
+      if (!released) {
+        released = true;
+        child.stdin.end(options?.keepBackend ? "keep-backend\n" : undefined);
+      }
+      await closed;
+    },
+  };
+}
+
+function awaitStartup(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+async function serviceHealthy(signal, model) {
+  try {
+    const options = () => {
+      const timeout = AbortSignal.timeout(2000);
+      return { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "error" };
+    };
+    const expectedContext = piBackendFor(model)?.contextWindow ?? model.contextWindow;
+    const [health, models] = await Promise.all([
+      fetch(new URL("/health", model.baseUrl), options()), fetch(`${model.baseUrl}/models`, options()),
+    ]);
+    await health.body?.cancel();
+    if (!models.ok) {
+      await models.body?.cancel();
+      return false;
+    }
+    const data = (await readCacheReusePreviewResult(models, { maxBytes: 65536 }))?.data;
+    if (!Array.isArray(data) || data.length !== 1 || data[0]?.id !== model.id ||
+        !(expectedContext > 0) || data[0].max_model_len !== expectedContext ||
+        (model.contextWindow !== undefined && model.contextWindow !== expectedContext)) return false;
+    if (health.ok) return true;
+    if (health.status !== 503) return false;
+    const url = new URL("/health", model.baseUrl);
+    url.searchParams.set("model", model.id);
+    const scoped = await fetch(url, options());
+    if (scoped.status !== 503) {
+      await scoped.body?.cancel();
+      return scoped.ok;
+    }
+    const readiness = await readCacheReusePreviewResult(scoped, { includeErrors: true });
+    if (readiness?.model === model.id && (readiness.status === "cold" || readiness.status === "parked")) return "cold";
+    return false;
+  } catch { return false; }
+}
+
+async function waitForQwen38(model, maxWaitMs = 30_000) {
+  const until = performance.now() + maxWaitMs;
+  do {
+    try {
+      await requireRadianceConnection(model, { maxWaitMs: 1500 });
+      return;
+    } catch (error) {
+      if (performance.now() >= until) throw error;
+    }
+    await delay(300);
+  } while (true);
+}
+
+export default function installModelSwitch(pi, {
+  launcher = process.env.QWEN_PI_SERVICE_LAUNCHER ?? process.env.QWEN_PI_QWEN4_LAUNCHER,
+  helper = process.env.QWEN_PI_MODEL_BACKEND,
+  restarting = Boolean(process.env.QWEN_PI_RESTART_RESTORE),
+  startupBackend = process.env.QWEN_PI_STARTUP_BACKEND,
+  available = process.env.QWEN_PI_SERVICE_PROFILES && JSON.parse(process.env.QWEN_PI_SERVICE_PROFILES),
+  startupFromResident = process.env.QWEN_PI_STARTUP_FROM_RESIDENT === "1",
+  startupIfIdle = process.env.QWEN_PI_STARTUP_IF_IDLE === "1",
+  newSessionAuto = process.env.QWEN_PI_NEW_SESSION_AUTO === "1",
+  legacyModel = process.env.QWEN_PI_LEGACY_MODEL,
+  probeResident = async (signal) => {
+    const { stdout } = await exec("/usr/bin/python3", [helper, "current", "--host",
+      process.env.QWEN_RADIANCE_CACHE_HOST ?? "ai", "--timeout", "1.2"], { signal, timeout: 1500, maxBuffer: 65536 });
+    return JSON.parse(stdout);
+  },
+  reuseExisting = process.env.QWEN_PI_REUSE_EXISTING === "1",
+  background = process.env.QWEN_PI_BACKGROUND_BACKEND === "1",
+  handoff,
+  handoffTimeoutMs = 30_000,
+  requestQwen38 = () => {
+    const request = process.env.QWEN_PI_QWEN38_REQUEST;
+    if (request) writeFileSync(request, "", { flag: "a", mode: 0o600 });
+  },
+  connect = connectService,
+  healthy = serviceHealthy,
+  requireQwen38 = requireRadianceConnection,
+  readyQwen38 = waitForQwen38,
+  startQwen38 = () => exec("/usr/bin/python3", [helper, "qwen38", "--host", "ai"], {
+    maxBuffer: 65536,
+  }),
+} = {}) {
+  if (!launcher || !helper) return;
+  // Pi reloads extension modules when the session changes. The connector belongs to the process.
+  handoff ??= globalThis[handoffKey] ??= {};
+  let current;
+  let connecting;
+  let shuttingDown = false;
+  let starting;
+  let status;
+  let pendingPrompt;
+  let automaticModel = startupIfIdle;
+  let shutdownRelease;
+
+  const supportsService = (model) => service(model) && (!available || Object.hasOwn(available, backend(model)));
+
+  async function readResident(signal) {
+    try { return await probeResident(signal); }
+    catch { signal?.throwIfAborted(); }
+  }
+
+  async function newSessionModel(runtime) {
+    if (!newSessionAuto) return;
+    const report = await readResident();
+    const candidate = report?.backend;
+    if (candidate === "qwen38" && legacyModel) {
+      const model = runtime.getModel(...legacyModel.split("/"));
+      if (backend(model) === candidate) return model;
+    }
+    if (typeof candidate === "string" && available && Object.hasOwn(available, candidate)) {
+      const profile = available[candidate];
+      if (!report.model || (report.model.provider === profile.provider && report.model.modelId === profile.modelId)) {
+        const model = runtime.getModel(profile.provider, profile.modelId);
+        if (backend(model) === candidate) return model;
+      }
+    }
+    const fallback = available?.qwen4;
+    const model = fallback && runtime.getModel(fallback.provider, fallback.modelId);
+    if (backend(model) !== "qwen4") throw new Error("The default Qwen4 model is unavailable on this launcher.");
+    return model;
+  }
+
+  function setStatus(model, text, gpuDeferred = false) {
+    status = { backend: backend(model), text, gpuDeferred };
+  }
+
+  function nativeStatus(model, { apiAvailable = false } = {}) {
+    if (model && status?.backend !== backend(model)) return undefined;
+    if (status?.gpuDeferred) return apiAvailable ? undefined : formatUnavailableStatus({ failure_kind: "gpu_busy" });
+    return status?.text;
+  }
+
+  function detach() {
+    const old = current;
+    current = undefined;
+    return old;
+  }
+
+  async function release(options) {
+    await detach()?.release(options);
+  }
+
+  function own(lease) {
+    current = lease;
+    void lease.closed.then(() => { if (current === lease) detach(); });
+  }
+
+  function requireServiceProfile(model) {
+    if (!supportsService(model)) throw new Error(`${label(model)} is unavailable on this launcher`);
+  }
+
+  async function openService(model, attachOnly, startIfIdle, signal) {
+    requireServiceProfile(model);
+    const existing = current;
+    if (existing?.backend === backend(model)) {
+      if (await healthy(signal, model) && current === existing && !shuttingDown) return;
+      signal?.throwIfAborted();
+      if (current === existing) await release(startIfIdle || attachOnly ? keepBackend : undefined);
+    }
+    signal?.throwIfAborted();
+    if (shuttingDown) throw new Error("Pi is closing");
+    if (background) setStatus(model, attachOnly ? "Waiting for backend API" : "Starting backend");
+    const connection = connect(launcher, attachOnly, startIfIdle, (stage) => {
+      if (stage === "connecting") setStatus(model, "Opening SSH tunnel");
+      if (stage === "checking-gpu") setStatus(model, "Checking GPU availability");
+      if (stage === "waiting-for-api") setStatus(model, "Waiting for backend API");
+    }, model);
+    const lease = {
+      backend: backend(model), closed: connection.closed, release: (options) => connection.release(options),
+    };
+    connecting = lease;
+    try {
+      await connection.ready;
+      if (shuttingDown) throw new Error("Pi is closing");
+      const previous = current;
+      own(lease);
+      setStatus(model, undefined);
+      await previous?.release();
+    } catch (error) {
+      await lease.release(shutdownRelease);
+      throw error;
+    } finally {
+      if (connecting === lease) connecting = undefined;
+    }
+  }
+
+  async function activateService(model, attachOnly = false, startIfIdle = false, signal) {
+    while (starting) {
+      const existing = starting;
+      const same = existing.backend === backend(model);
+      try {
+        await awaitStartup(existing.promise, signal);
+        if (same) return;
+      } catch (error) {
+        signal?.throwIfAborted();
+        const retryAfterAttach = startIfIdle && existing.attachOnly;
+        if (same && !retryAfterAttach && (attachOnly || startIfIdle || !existing.startIfIdle || !otherModelActive(error))) throw error;
+      }
+    }
+    signal?.throwIfAborted();
+    const attempt = { backend: backend(model), startIfIdle, attachOnly };
+    attempt.promise = openService(model, attachOnly, startIfIdle, signal).catch((error) => {
+      const gpuDeferred = error.reason === "gpu-busy";
+      const text = otherModelActive(error) ? "Another model is active · use /model to switch"
+        : error.reason === "operation-in-progress" || error.reason === "backend-transition" ? "Backend operation in progress"
+          : gpuDeferred || attachOnly ? "Backend offline" : "Backend start failed";
+      setStatus(model, text, gpuDeferred);
+      throw error;
+    }).finally(() => {
+      if (starting === attempt) starting = undefined;
+    });
+    starting = attempt;
+    await awaitStartup(attempt.promise, signal);
+  }
+
+  async function requireNative(model, { signal } = {}) {
+    requireServiceProfile(model);
+    const lease = current;
+    const target = backend(model);
+    const readiness = lease?.backend === target && await healthy(signal, model);
+    if (readiness === "cold" && automaticModel) {
+      // A parked API accepts the first generation request and loads its weights on demand.
+      const report = await readResident(signal);
+      signal?.throwIfAborted();
+      if (!(report?.backend === target || (report?.backend === null && report.configured_backend === target))) {
+        throw new Error(`Cannot verify the GPU is available for ${label(model)}. Use /model to switch.`);
+      }
+    }
+    if (!readiness || current !== lease || shuttingDown) {
+      signal?.throwIfAborted();
+      throw new Error(`${label(model)} is unavailable. Wait for backend readiness, then retry.`);
+    }
+    signal?.throwIfAborted();
+  }
+
+  async function preparePrompt(model, cancelled) {
+    if (shuttingDown) throw new Error("Pi is closing");
+    const pending = new AbortController();
+    const signal = AbortSignal.any([cancelled, pending.signal]);
+    pendingPrompt = pending;
+    try {
+      if (service(model)) {
+        await activateService(model, reuseExisting, automaticModel && !reuseExisting, signal);
+        setStatus(model, undefined);
+      } else if (piBackendFor(model)?.managedConnection === "radiance-legacy") {
+        const options = { signal, maxWaitMs: reuseExisting ? 6000 : 360_000, waitForStartup: !reuseExisting };
+        requestQwen38();
+        try { await requireQwen38(model, options); }
+        catch (error) {
+          if (reuseExisting || automaticModel || error.reason !== "other_model_active") throw error;
+          signal.throwIfAborted();
+          pi.events?.emit(BACKEND_OPERATION_EVENT, "Switching to Qwen3.8");
+          const starting = startQwen38().finally(() => pi.events?.emit(BACKEND_OPERATION_EVENT, undefined));
+          await awaitStartup(starting, signal);
+          await requireQwen38(model, { ...options, maxWaitMs: 30_000, waitForHandover: true });
+        }
+      }
+      signal.throwIfAborted();
+    } catch (error) {
+      if (signal.aborted && !shuttingDown) {
+        const transition = starting?.backend === backend(model) ? starting.promise : undefined;
+        if (transition) {
+          setStatus(model, "Prompt cancelled · backend connection still in progress");
+          const show = (text) => {
+            if (!shuttingDown && !pendingPrompt && status?.backend === backend(model)) setStatus(model, text);
+          };
+          void transition.then(() => show("Backend ready · cancelled prompt discarded"),
+            () => show(`${nativeStatus(model) ?? "Backend connection failed"} · cancelled prompt discarded`));
+        }
+      }
+      throw error;
+    } finally {
+      if (pendingPrompt === pending) pendingPrompt = undefined;
+    }
+  }
+
+  const controls = {
+    supports: (model) => background && Boolean(backend(model)), preparePrompt, requireNative, newSessionModel,
+    nativeStatus,
+    startNative: (model, { signal } = {}) => activateService(model, false, true, signal),
+  };
+  globalThis[managedBackendKey] = controls;
+
+  pi.on("before_model_select", async ({ model, previousModel }, ctx) => {
+    pendingPrompt?.abort();
+    const next = backend(model);
+    if (!next) return;
+    const target = label(model);
+    ctx.ui?.setStatus?.(statusKey, `Switching to ${target}`);
+    try {
+      if (shuttingDown) throw new Error("Pi is closing");
+      if (service(model)) await activateService(model);
+      else {
+        requestQwen38();
+        try { await readyQwen38(model, 0); }
+        catch {
+          await startQwen38();
+          await readyQwen38(model);
+        }
+        await release();
+      }
+      automaticModel = false;
+    } catch (error) {
+      if (service(previousModel) && backend(previousModel) !== next && !shuttingDown) {
+        try { await activateService(previousModel, true); }
+        catch (restore) {
+          return { error: `${target} switch failed. ${errorText(error)} · ${label(previousModel)} recovery failed. ${errorText(restore)}` };
+        }
+      }
+      return { error: `${target} switch failed. ${errorText(error)}` };
+    } finally {
+      if (!shuttingDown) ctx.ui?.setStatus?.(statusKey, undefined);
+    }
+  });
+
+  pi.on("model_select", async ({ model }) => { if (current?.backend !== backend(model)) await release(); });
+  pi.on("session_start", async ({ reason }, ctx) => {
+    if (process.env.QWEN_PI_LOCAL_REPORT_ONLY === "1") return;
+    const replacing = replacesSession(reason);
+    const model = ctx.model;
+    if (reason === "new") automaticModel = newSessionAuto;
+    else if (reason === "reload") automaticModel = handoff.automaticModel ?? automaticModel;
+    else if (reason !== "startup") automaticModel = false;
+    if (!replacing && (reason !== "startup" || !(startupBackend === backend(model) || restarting || background))) return;
+    const previous = replacing ? takeHandoff(handoff) : undefined;
+    if (!supportsService(model)) {
+      await previous?.release(reason === "new" ? keepBackend : undefined);
+      if (reason === "new" && automaticModel && backend(model) === "qwen38") requestQwen38();
+      return;
+    }
+    if (previous?.backend === backend(model)) own(previous);
+    else await previous?.release(reason === "new" ? keepBackend : undefined);
+    if (background) {
+      setStatus(model, reuseExisting ? "Waiting for backend API" : "Starting backend");
+      void Promise.resolve(handoff.draining).then(() => activateService(model, reuseExisting, !reuseExisting)).then(() => {
+        setStatus(model, undefined);
+      }, () => {});
+      return;
+    }
+    ctx.ui?.setStatus?.(statusKey, `Connecting to ${label(model)}`);
+    try {
+      await handoff.draining;
+      await activateService(model, reuseExisting, (reason === "new" || automaticModel || startupFromResident) && !reuseExisting);
+    } catch (error) {
+      if (!shuttingDown) ctx.ui?.notify?.(`${label(model)} connection failed. ${errorText(error)}`, "error");
+    } finally {
+      if (!shuttingDown) ctx.ui?.setStatus?.(statusKey, undefined);
+    }
+  });
+  pi.on("session_shutdown", async ({ reason } = {}) => {
+    shuttingDown = true;
+    if (reason === "reload") handoff.automaticModel = automaticModel;
+    if (reason === "new") shutdownRelease = keepBackend;
+    pendingPrompt?.abort();
+    if (globalThis[managedBackendKey] === controls) delete globalThis[managedBackendKey];
+    const abandoned = takeHandoff(handoff);
+    // Restart also shuts down the SDK with reason "quit".
+    const readyRelease = reason === "quit" ? keepBackend : shutdownRelease;
+    if (replacesSession(reason) && current) {
+      retainConnection(handoff, detach(), handoffTimeoutMs, shutdownRelease);
+    } else {
+      await Promise.all([release(readyRelease), handoff.draining]);
+    }
+    await Promise.all([connecting?.release(shutdownRelease), abandoned?.release(readyRelease)]);
+  });
+}

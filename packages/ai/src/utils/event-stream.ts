@@ -70,9 +70,18 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	}
 
 	async *[Symbol.asyncIterator](): AsyncIterator<T> {
+		let consumed = 0;
 		while (true) {
 			if (this.queue.length > 0) {
-				yield this.queue.dequeue()!;
+				const value = this.queue.dequeue()!;
+				// Yield to terminal input during a large burst of provider events.
+				if (++consumed % 256 === 0) {
+					await new Promise<void>((resolve) => {
+						if (typeof setImmediate === "function") setImmediate(resolve);
+						else setTimeout(resolve, 0);
+					});
+				}
+				yield value;
 			} else if (this.done) {
 				return;
 			} else {

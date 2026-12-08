@@ -5,6 +5,12 @@
 	"type": "module",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
+	"browser": {
+		"./src/api/qwen-prefix-lineage.mjs": false,
+		"./src/api/qwen-transport-diagnostics.mjs": false,
+		"./dist/api/qwen-prefix-lineage.mjs": false,
+		"./dist/api/qwen-transport-diagnostics.mjs": false
+	},
 	"sideEffects": [
 		"./dist/compat.js",
 		"./dist/images.js",
@@ -74,7 +80,7 @@
 		"generate-model-catalog": "node catalog/generate.ts --strict --json-only --json-output ../../.artifacts/model-catalog",
 		"check:model-data": "node scripts/check-model-data.ts",
 		"build": "npm run generate-models && npm run build:offline",
-		"build:offline": "npm run check:model-data && tsc -p tsconfig.build.json && node ../../scripts/package-files.mjs clean dist/providers/data && node ../../scripts/package-files.mjs copy src/providers/data dist/providers",
+		"build:offline": "npm run check:model-data && tsc -p tsconfig.build.json && node ../../scripts/package-files.mjs clean dist/providers/data && node ../../scripts/package-files.mjs copy src/providers/data dist/providers && node ../../scripts/package-files.mjs copy ../../integrations/pi/qwen-prefix-lineage.mjs ../../integrations/pi/qwen-transport-diagnostics.mjs dist/api",
 		"test": "vitest --run",
 		"prepublishOnly": "npm run clean && npm run build"
 	},

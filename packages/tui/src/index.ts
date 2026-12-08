@@ -113,6 +113,15 @@ export { type RenderLatexOptions, renderLatex } from "./latex.ts";
 // Native platform integration
 export { getNativeClipboard, type NativeClipboard } from "./native-platform.ts";
 export { oklabToOkhslLightness } from "./oklab.ts";
+export {
+	EDITOR_ONLY_INPUT,
+	RENDER_CHUNKS,
+	type RenderChunks,
+	SCROLLBACK_SOURCE,
+	SCROLLBACK_TOOL,
+	type ScrollbackReceipt,
+	type ScrollbackSource,
+} from "./pi-streaming-screen.mts";
 // Program resume reporting (OSC 7577)
 export {
 	formatProgramResume,

@@ -7,7 +7,7 @@
  */
 
 import { Box, Container, Spacer, Text } from "@earendil-works/pi-tui";
-import { renderDiff } from "../../../modes/interactive/components/diff.ts";
+import { DiffText } from "../../../modes/interactive/components/diff.ts";
 import type { Theme } from "../../../modes/interactive/theme/theme.ts";
 import type { ToolDefinition } from "../../extensions/types.ts";
 import type { EditToolDetails } from "../edit.ts";
@@ -84,14 +84,13 @@ function formatEditCall(args: RenderableEditArgs | undefined, theme: Theme, cwd:
 	const pathDisplay = renderToolPath(str(args?.file_path ?? args?.path), theme, cwd);
 	return `${theme.fg("toolTitle", theme.bold("edit"))} ${pathDisplay}`;
 }
-function formatEditResult(
-	args: RenderableEditArgs | undefined,
+function buildEditResult(
 	preview: EditPreview | undefined,
 	result: EditToolResultLike,
 	theme: Theme,
 	isError: boolean,
-): string | undefined {
-	const rawPath = str(args?.file_path ?? args?.path);
+	padding: number,
+): Text | DiffText | undefined {
 	const previewDiff = preview && !("error" in preview) ? preview.diff : undefined;
 	const previewError = preview && "error" in preview ? preview.error : undefined;
 	if (isError) {
@@ -102,12 +101,12 @@ function formatEditResult(
 		if (!errorText || errorText === previewError) {
 			return undefined;
 		}
-		return theme.fg("error", errorText);
+		return new Text(theme.fg("error", errorText), padding, 0);
 	}
 
 	const resultDiff = result.details?.diff;
 	if (resultDiff && resultDiff !== previewDiff) {
-		return renderDiff(resultDiff, { filePath: rawPath ?? undefined });
+		return new DiffText(resultDiff, padding);
 	}
 
 	return undefined;
@@ -145,9 +144,11 @@ function buildEditCallComponent(
 	}
 
 	const body =
-		"error" in component.preview ? theme.fg("error", component.preview.error) : renderDiff(component.preview.diff);
+		"error" in component.preview
+			? new Text(theme.fg("error", component.preview.error), 0, 0)
+			: new DiffText(component.preview.diff, 0);
 	component.addChild(new Spacer(1));
-	component.addChild(new Text(body, 0, 0));
+	component.addChild(body);
 	return component;
 }
 function setEditPreview(
@@ -187,7 +188,7 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 			component.previewPending = true;
 			const requestKey = argsKey;
 			void computeEditsDiff(previewInput.path, previewInput.edits, context.cwd).then((preview) => {
-				if (component.previewArgsKey === requestKey) {
+				if (component.previewPending && component.previewArgsKey === requestKey) {
 					setEditPreview(component, preview, requestKey);
 					context.invalidate();
 				}
@@ -233,20 +234,14 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 			}
 		}
 
-		const output = formatEditResult(
-			context.args as RenderableEditArgs | undefined,
-			callComponent?.preview,
-			typedResult,
-			theme,
-			context.isError,
-		);
+		const output = buildEditResult(callComponent?.preview, typedResult, theme, context.isError, context.outputPad);
 		const component = (context.lastComponent as Container | undefined) ?? new Container();
 		component.clear();
 		if (!output) {
 			return component;
 		}
 		component.addChild(new Spacer(1));
-		component.addChild(new Text(output, context.outputPad, 0));
+		component.addChild(output);
 		return component;
 	},
 };

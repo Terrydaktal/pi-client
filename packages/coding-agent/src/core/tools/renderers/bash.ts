@@ -17,12 +17,25 @@ import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 const BASH_PREVIEW_LINES = 5;
 export const BASH_UPDATE_THROTTLE_MS = 100;
-function formatShellCall(args: { command?: string; timeout?: number } | undefined, prompt: string): string {
+type ShellCallArgs = { command?: string; timeout?: number; idle_timeout?: number; cwd?: string };
+
+function formatShellCall(args: ShellCallArgs | undefined, prompt: string): string {
 	const command = str(args?.command);
-	const timeout = args?.timeout as number | undefined;
-	const timeoutSuffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
+	const settings = [];
+	if (typeof args?.cwd === "string") {
+		const cwd = JSON.stringify(args.cwd).replace(
+			/[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+			(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+		);
+		settings.push(`cwd ${cwd}`);
+	}
+	if (typeof args?.timeout === "number")
+		settings.push(args.timeout === 0 ? "wall timeout off" : `timeout ${args.timeout}s`);
+	if (typeof args?.idle_timeout === "number")
+		settings.push(args.idle_timeout === 0 ? "idle timeout off" : `idle timeout ${args.idle_timeout}s`);
+	const suffix = settings.length ? theme.fg("muted", ` (${settings.join(", ")})`) : "";
 	const commandDisplay = command === null ? invalidArgText(theme) : command ? command : theme.fg("toolOutput", "...");
-	return theme.fg("toolTitle", theme.bold(`${prompt} ${commandDisplay}`)) + timeoutSuffix;
+	return theme.fg("toolTitle", theme.bold(`${prompt} ${commandDisplay}`)) + suffix;
 }
 function rebuildBashResultRenderComponent(
 	component: Container,
@@ -36,7 +49,9 @@ function rebuildBashResultRenderComponent(
 ): void {
 	component.clear();
 
-	let output = getTextOutput(result as any, showImages).trim();
+	let output = getTextOutput(result as any, showImages)
+		.replace(/^(?:[ \t]*\r?\n)+/, "")
+		.replace(/(?:\r?\n[ \t]*)+$/, "");
 	const truncation = result.details?.truncation;
 	const fullOutputPath = result.details?.fullOutputPath;
 	const fullOutputError = result.details?.fullOutputError;
@@ -100,7 +115,7 @@ export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, a
 		renderCall(args, _theme, context) {
 			startToolTimer(context);
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatShellCall(args as { command?: string; timeout?: number } | undefined, prompt));
+			text.setText(formatShellCall(args as ShellCallArgs | undefined, prompt));
 			return text;
 		},
 		renderResult(result, options, _theme, context) {

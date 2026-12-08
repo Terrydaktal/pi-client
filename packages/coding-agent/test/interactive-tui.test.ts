@@ -1,9 +1,13 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
 import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "@earendil-works/pi-tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
+import { type FullscreenExitOutput, SettingsManager, type TuiMode } from "../src/core/settings-manager.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -18,6 +22,7 @@ import {
 	InteractiveMode,
 } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { stripAnsi } from "../src/utils/ansi.ts";
 
 const clipboardMocks = vi.hoisted(() => ({
 	copyToClipboard: vi.fn<(text: string) => Promise<void>>(),
@@ -366,6 +371,7 @@ describe("InteractiveMode copy confirmation", () => {
 type RenderSessionEntriesContext = {
 	renderer: ReturnType<typeof createInteractiveTui>;
 	renderSessionItems: (items: unknown[]) => void;
+	sessionManager: { getBranch: () => unknown[] };
 };
 
 describe("InteractiveMode transcript rebuild", () => {
@@ -380,7 +386,11 @@ describe("InteractiveMode transcript rebuild", () => {
 			fullscreenCopyOnSelect: false,
 		});
 		ui.addChild(new Text("alpha\nbeta\ngamma\ndelta", 0, 0));
-		const context: RenderSessionEntriesContext = { renderer: ui, renderSessionItems: vi.fn() };
+		const context: RenderSessionEntriesContext = {
+			renderer: ui,
+			renderSessionItems: vi.fn(),
+			sessionManager: { getBranch: () => [] },
+		};
 		const { renderSessionEntries } = InteractiveMode.prototype as unknown as {
 			renderSessionEntries(this: RenderSessionEntriesContext, entries: unknown[]): void;
 		};
@@ -429,6 +439,39 @@ type InteractiveModePrototype = {
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrototype;
 
 describe("clear-on-shrink status spacing", () => {
+	it.each(["regular", "fullscreen"] as const)(
+		"shows a standalone spinner for the built-in %s editor",
+		async (tuiMode) => {
+			const previousKeybindings = getKeybindings();
+			const directory = mkdtempSync(join(tmpdir(), "pi-status-row-"));
+			vi.stubEnv("PI_CODING_AGENT_DIR", directory);
+			const runtime = {
+				setBeforeSessionInvalidate: vi.fn(),
+				setRebindSession: vi.fn(),
+				session: {
+					settingsManager: SettingsManager.inMemory(),
+					sessionManager: { getCwd: () => directory },
+					resourceLoader: { getThemes: () => ({ themes: [] }) },
+				},
+			} as unknown as AgentSessionRuntime;
+			const mode = new InteractiveMode(runtime, { tuiMode, terminal: new RecordingTerminal(20, 10) });
+			const interactive = mode as unknown as {
+				defaultEditor: Component;
+				statusContainer: Component;
+				showWorkingStatusIndicator(): void;
+			};
+			try {
+				interactive.showWorkingStatusIndicator();
+				expect(stripAnsi(interactive.statusContainer.render(20)[1] ?? "").trim()).toBe("⠋ Working");
+				expect(stripAnsi(interactive.defaultEditor.render(20)[0] ?? "")).toBe("─".repeat(20));
+			} finally {
+				await mode.stop();
+				setKeybindings(previousKeybindings);
+				rmSync(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it.each([true, false])("routes every status through the editor opt-in (%s)", (embedWorkingStatus) => {
 		initTheme("dark");
 		const tui = { requestRender: vi.fn() } as unknown as TUI;

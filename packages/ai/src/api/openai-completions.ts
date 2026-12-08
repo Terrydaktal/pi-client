@@ -16,6 +16,7 @@ import type {
 	AssistantMessage,
 	CacheRetention,
 	ChatTemplateKwargValue,
+	Context,
 	ImageContent,
 	JsonValue,
 	Message,
@@ -57,6 +58,7 @@ import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import {
 	getDeclaredTools,
+	normalizeContext,
 	resolveTranscript,
 	resolveTranscriptTools,
 	type TranscriptContext,
@@ -84,6 +86,7 @@ import {
 	parseOpenAIReasoningDetail,
 } from "./openai-completions-reasoning.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
+import { usesExactPromptBudget } from "./qwen-radiance.ts";
 import {
 	buildBaseOptions,
 	clampThinkingBudgetToAnswerRoom,
@@ -91,6 +94,41 @@ import {
 	thinkingBudgetForLevel,
 } from "./simple-options.ts";
 import { transformMessages } from "./transform-messages.ts";
+
+type CompletionUsage = {
+	prompt_tokens?: number;
+	completion_tokens?: number;
+	prompt_cache_hit_tokens?: number;
+	cached_tokens?: number;
+	reasoning_tokens?: number;
+	prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+	completion_tokens_details?: { reasoning_tokens?: number };
+};
+
+type CompletionChoice = ChatCompletionChunk.Choice & {
+	token_ids?: unknown;
+	usage?: CompletionUsage;
+	delta: ChatCompletionChunk.Choice.Delta & {
+		reasoning_content?: string;
+		reasoning?: string;
+		reasoning_text?: string;
+	};
+};
+
+type CompletionChunk = Omit<ChatCompletionChunk, "choices" | "usage"> & {
+	usage?: CompletionUsage;
+	choices: CompletionChoice[];
+	error?: { message?: unknown };
+	prompt_progress?: unknown;
+};
+
+type CompletionParams = OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming & {
+	thinking_token_budget?: number;
+	return_progress?: boolean;
+};
+
+const RAW_COMPLETION_TOKEN_IDS = Symbol.for("qwen-r9700:raw-completion-token-ids:v1");
+const TERMINAL_OUTPUT_TOKENS = Symbol.for("qwen-r9700:terminal-output-tokens:v1");
 
 /**
  * Check if conversation messages contain tool calls or tool results.
@@ -219,7 +257,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 	const normalizedContext = resolveTranscript(context, getCompat(model).supportsMidConvoSystemMessages);
 
 	(async () => {
-		const output: AssistantMessage = {
+		const output: AssistantMessage & { [RAW_COMPLETION_TOKEN_IDS]?: number[] } = {
 			role: "assistant",
 			content: [],
 			api: model.api,
@@ -257,7 +295,31 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			}
 		};
 
+		let transportModule: typeof import("./qwen-transport-diagnostics.mjs") | undefined;
+		let transport: ReturnType<NonNullable<typeof transportModule>["createTransportDiagnostics"]> | undefined;
+		let prefixLineage: ReturnType<typeof import("./qwen-prefix-lineage.mjs").createPrefixLineage> | undefined;
 		try {
+			if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
+				transportModule = await import("./qwen-transport-diagnostics.mjs");
+				const isQwen = model.provider === "qwen-r9700";
+				transport = transportModule?.createTransportDiagnostics({
+					fetch: options?.fetch,
+					signal: options?.signal,
+					allowWholePromptToolPrefill: isQwen,
+					retryLocalConnect: isQwen,
+				});
+				if (isQwen) {
+					const lineageModule: typeof import("./qwen-prefix-lineage.mjs") = await import(
+						"./qwen-prefix-lineage.mjs"
+					);
+					prefixLineage = lineageModule.createPrefixLineage({
+						context,
+						sessionId: options?.sessionId,
+						fetch: transport?.fetch ?? options?.fetch,
+					});
+				}
+				transport?.instrumentProvider(output, context);
+			}
 			const apiKey = getClientApiKey(model.provider, options?.apiKey, options?.headers);
 			const compat = getCompat(model);
 			const grammarToolInputProperties = createGrammarToolInputProperties(
@@ -272,11 +334,12 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				apiKey,
 				options?.headers,
 				options?.identity,
-				options?.fetch,
+				prefixLineage?.fetch ?? transport?.fetch ?? options?.fetch,
 				cacheSessionId,
 				compat,
 			);
-			let params = buildParams(
+			transport?.mark("conversionStart");
+			let params: CompletionParams = buildParams(
 				model,
 				normalizedContext,
 				options,
@@ -284,25 +347,48 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				cacheRetention,
 				grammarToolInputProperties,
 			);
+			transport?.mark("conversionEnd");
+			prefixLineage?.converted(params);
+			transport?.mark("payloadHooksStart");
+			transport?.bindPayload(params, {
+				exposeTiming: model.provider === "qwen-r9700" || model.provider === "qwen4-r9700",
+			});
 			const nextParams = await options?.onPayload?.(params, model);
+			transport?.mark("payloadHooksEnd");
 			if (nextParams !== undefined) {
-				params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
+				params = nextParams as CompletionParams;
+			}
+			options?.signal?.throwIfAborted();
+			if (usesExactPromptBudget(model)) {
+				// Radiance derives output space from the exact tokenized prompt.
+				// Apply after payload hooks so ordinary/tool continuations and
+				// native summaries cannot reintroduce fixed or estimated caps.
+				params = { ...params };
+				delete params.max_tokens;
+				delete params.max_completion_tokens;
+				delete params.thinking_token_budget;
 			}
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
+			transport?.mark("wireObservationStart");
+			prefixLineage?.wire(params);
+			transport?.trackToolPrefill(params);
+			transport?.trackQueryPrefill(params);
+			transport?.mark("sdkDispatch");
 			const { data: openaiStream, response } = await retryProviderRequest(
 				() => client.chat.completions.create(params, requestOptions).withResponse(),
 				{
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
-					onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
 				},
 			);
+			transport?.mark("responseHookStart");
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			transport?.mark("responseHookEnd");
 			stream.push({ type: "start", partial: output });
 
 			// Stream state of a tool call, kept off the content block so it never reaches partials: JSON arguments, or
@@ -372,7 +458,30 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 							});
 						}
 					} else {
-						Object.assign(block, input.arguments.finish());
+						if (
+							model.provider === "qwen-r9700" &&
+							(output.stopReason === "toolUse" ||
+								output.stopReason === "stop" ||
+								output.stopReason === "pending")
+						) {
+							// The local provider must emit a complete JSON object before any tool can run.
+							let args: unknown;
+							try {
+								args = JSON.parse(input.arguments.text);
+							} catch {
+								throw new Error(
+									"Provider tool-call integrity server error: the stream ended before a complete JSON argument object was emitted",
+								);
+							}
+							if (typeof args !== "object" || args === null || Array.isArray(args)) {
+								throw new Error(
+									"Provider tool-call integrity server error: final tool arguments were not a JSON object",
+								);
+							}
+							block.arguments = args as ToolCall["arguments"];
+						} else {
+							Object.assign(block, input.arguments.finish());
+						}
 					}
 					stream.push({
 						type: "toolcall_end",
@@ -459,8 +568,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				return { block, state };
 			};
 
-			for await (const chunk of openaiStream) {
-				await options?.onProviderStreamEvent?.(chunk, model);
+			for await (const frame of openaiStream) {
+				await options?.onProviderStreamEvent?.(frame, model);
+				const chunk = frame as CompletionChunk;
 				if (!chunk || typeof chunk !== "object") continue;
 
 				// OpenAI documents ChatCompletionChunk.id as the unique chat completion identifier,
@@ -470,16 +580,95 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					output.responseModel ||= chunk.model;
 				}
 				if (chunk.usage) {
-					output.usage = parseChunkUsage(chunk.usage, model);
+					output.usage = parseChunkUsage(
+						chunk.usage,
+						model,
+						model.provider === "qwen-r9700" ? output.usage : undefined,
+					);
 				}
 
-				const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
-				if (!choice) continue;
-
+				if (chunk.error !== undefined) {
+					const providerMessage =
+						typeof chunk.error?.message === "string" && chunk.error.message.length > 0
+							? chunk.error.message.slice(0, 1024)
+							: "provider returned an unspecified streaming error";
+					throw new Error(`Provider streaming error: ${providerMessage}`);
+				}
+				transport?.observeToolPrefill(output, chunk);
+				transport?.observeQueryPrefill(output, chunk);
+				prefixLineage?.responseId(chunk.id);
+				const choice: CompletionChoice | undefined = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
+				transport?.chunk(choice, output, chunk);
+				if (params.return_progress === true && chunk.prompt_progress) {
+					const progressUpdate = transport?.promptProgressUpdate(output, chunk, choice);
+					if (progressUpdate) stream.push(progressUpdate);
+				}
+				if (
+					typeof chunk.id === "string" &&
+					chunk.id &&
+					chunk.id === output.responseId &&
+					Array.isArray(chunk.choices)
+				) {
+					const terminalChoice =
+						chunk.choices.length === 1 &&
+						choice?.index === 0 &&
+						["stop", "length", "tool_calls"].includes(choice.finish_reason ?? "");
+					const finalUsage = chunk.choices.length === 0 && Object.hasOwn(output, TERMINAL_OUTPUT_TOKENS);
+					const count = chunk.usage?.completion_tokens;
+					const validCount = typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+					if (terminalChoice || (finalUsage && validCount)) {
+						// Keep the matching terminal choice even if usage comes in the next frame.
+						Object.defineProperty(output, TERMINAL_OUTPUT_TOKENS, {
+							value: validCount ? count : undefined,
+							configurable: true,
+						});
+					}
+				}
+				// Buffered structured arguments can carry usage with an empty delta.
+				// Forward that progress without inventing text or executing the tool.
+				if (
+					chunk.usage &&
+					choice &&
+					!choice.delta?.content &&
+					!choice.delta?.reasoning_content &&
+					!choice.delta?.reasoning &&
+					!choice.delta?.reasoning_text &&
+					!choice.delta?.tool_calls?.length
+				) {
+					stream.push({ type: "usage_update", partial: output });
+				}
+				if (!choice) {
+					// Continuous-usage chunks deliberately have no choice. Forward
+					// their updated partial so progress consumers do not freeze
+					// while a provider buffers an incomplete structured tool call.
+					if (chunk.usage) {
+						stream.push(
+							transport?.generatedBlockUsageUpdate?.(output, chunk, toolCallBlocksByIndex) ?? {
+								type: "usage_update",
+								partial: output,
+							},
+						);
+					}
+					continue;
+				}
+				if (choice.token_ids != null) {
+					if (
+						!Array.isArray(choice.token_ids) ||
+						!choice.token_ids.every((token) => Number.isSafeInteger(token) && token >= 0)
+					) {
+						throw new Error("Provider returned malformed raw completion token IDs");
+					}
+					output[RAW_COMPLETION_TOKEN_IDS] ??= [];
+					for (const token of choice.token_ids) output[RAW_COMPLETION_TOKEN_IDS].push(token);
+				}
 				// Fallback: some providers (e.g., Moonshot) return usage
 				// in choice.usage instead of the standard chunk.usage
-				if (!chunk.usage && (choice as any).usage) {
-					output.usage = parseChunkUsage((choice as any).usage, model);
+				if (!chunk.usage && choice.usage) {
+					output.usage = parseChunkUsage(
+						choice.usage,
+						model,
+						model.provider === "qwen-r9700" ? output.usage : undefined,
+					);
 				}
 
 				if (isOpenRouter) {
@@ -581,13 +770,28 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 
 							let delta = "";
 							const input = state.input;
-							if (toolCall.function?.arguments && input.kind === "json") {
-								delta = toolCall.function.arguments;
-								block.arguments = input.arguments.append(delta);
-							} else if (toolCall.custom?.input && input.kind === "custom") {
-								delta =
-									appendGrammarToolInputJsonDelta(input.buffer, input.property, toolCall.custom.input) ?? "";
-								block.arguments = { [input.property]: input.buffer.input };
+							let parseStartedAt =
+								toolCall.function?.arguments || toolCall.custom?.input ? transport?.clock() : undefined;
+							try {
+								if (toolCall.function?.arguments && input.kind === "json") {
+									delta = toolCall.function.arguments;
+									const snapshot =
+										parseStartedAt === undefined ||
+										transport?.previewToolArguments(
+											block,
+											parseStartedAt,
+											input.arguments.text.length + delta.length,
+										);
+									block.arguments = input.arguments.append(delta, snapshot);
+									if (!snapshot) parseStartedAt = undefined;
+								} else if (toolCall.custom?.input && input.kind === "custom") {
+									delta =
+										appendGrammarToolInputJsonDelta(input.buffer, input.property, toolCall.custom.input) ??
+										"";
+									block.arguments = { [input.property]: input.buffer.input };
+								}
+							} finally {
+								if (parseStartedAt !== undefined) transport?.argumentParse(parseStartedAt);
 							}
 							stream.push({
 								type: "toolcall_delta",
@@ -598,11 +802,24 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 						}
 					}
 				}
+				const blockUsageUpdate = transport?.generatedBlockUsageUpdate?.(output, chunk, toolCallBlocksByIndex);
+				if (blockUsageUpdate) stream.push(blockUsageUpdate);
+				const toolPreview = transport?.toolArgumentPreviewUpdate?.(output, chunk, toolCallBlocksByIndex);
+				if (toolPreview) stream.push(toolPreview);
 			}
 
+			transport?.mark("streamReadEnd");
 			for (const block of blocks) {
-				finishBlock(block);
+				const parseStartedAt = block.type === "toolCall" ? transport?.clock() : undefined;
+				let accepted = false;
+				try {
+					finishBlock(block);
+					accepted = true;
+				} finally {
+					if (parseStartedAt !== undefined) transport?.argumentParse(parseStartedAt, true, accepted);
+				}
 			}
+			transport?.mark("responseAssemblyEnd");
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
@@ -623,6 +840,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				throw new Error("Stream ended without finish_reason");
 			}
 
+			prefixLineage?.assembled(output, true);
+			transport?.finishProvider(output);
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
@@ -632,7 +851,19 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				}
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			const transportFailure = transport?.failure(error);
+			// Keep raw socket causes out of persisted chat history. The transport receipt
+			// supplies separately validated codes and timing for these failures.
+			output.errorMessage =
+				transportFailure && error instanceof Error
+					? error.message
+					: formatProviderError(normalizeProviderError(error));
+			if (transportFailure && transportModule) {
+				Object.defineProperty(output, transportModule.TRANSPORT_ERROR, {
+					value: transportFailure,
+					enumerable: true,
+				});
+			}
 			// Some providers via OpenRouter give additional information in this field.
 			// normalizeProviderError already stringifies the parsed body (error.error)
 			// into errorMessage, so only append the raw metadata when it is not already
@@ -641,6 +872,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (rawMetadata && !output.errorMessage.includes(String(rawMetadata))) {
 				output.errorMessage += `\n${rawMetadata}`;
 			}
+			prefixLineage?.assembled(output, false);
+			transport?.finishProvider(output);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -649,13 +882,11 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 	return stream;
 };
 
-export const streamSimple: StreamFunction<"openai-completions", SimpleStreamOptions> = (
+function simpleOpenAICompletionsOptions(
 	model: Model<"openai-completions">,
 	context: TranscriptContext,
 	options?: SimpleStreamOptions,
-): AssistantMessageEventStream => {
-	getClientApiKey(model.provider, options?.apiKey, options?.headers);
-
+): OpenAICompletionsOptions {
 	const base = {
 		...buildBaseOptions(model, context, options, options?.apiKey),
 		toolChoice: options?.toolChoice,
@@ -663,12 +894,26 @@ export const streamSimple: StreamFunction<"openai-completions", SimpleStreamOpti
 	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
 	const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
 
-	return stream(model, context, {
+	return {
 		...base,
 		reasoningEffort,
 		thinkingBudgets: options?.thinkingBudgets,
-	} satisfies OpenAICompletionsOptions);
+	} satisfies OpenAICompletionsOptions;
+}
+
+export const streamSimple: StreamFunction<"openai-completions", SimpleStreamOptions> = (model, context, options) => {
+	getClientApiKey(model.provider, options?.apiKey, options?.headers);
+	return stream(model, context, simpleOpenAICompletionsOptions(model, context, options));
 };
+
+export function projectSimpleOpenAICompletions(
+	model: Model<"openai-completions">,
+	context: Context,
+	options?: SimpleStreamOptions,
+) {
+	const normalized = resolveTranscript(normalizeContext(context), getCompat(model).supportsMidConvoSystemMessages);
+	return buildParams(model, normalized, simpleOpenAICompletionsOptions(model, normalized, options));
+}
 
 function createClient(
 	model: Model<"openai-completions">,
@@ -1315,7 +1560,13 @@ export function convertMessages(
 				content !== null &&
 				content !== undefined &&
 				(typeof content === "string" ? content.length > 0 : content.length > 0);
-			if (!hasContent && !assistantMsg.tool_calls) {
+			const reasoningContent = (assistantMsg as { reasoning_content?: string }).reasoning_content;
+			const hasInterruptedReasoning =
+				msg.stopReason === "aborted" &&
+				usesExactPromptBudget(model) &&
+				typeof reasoningContent === "string" &&
+				reasoningContent.trim().length > 0;
+			if (!hasContent && !assistantMsg.tool_calls && !hasInterruptedReasoning) {
 				continue;
 			}
 			params.push(assistantMsg);
@@ -1455,23 +1706,21 @@ function convertTools(
 }
 
 function parseChunkUsage(
-	// OpenRouter adds billing fields to streamed usage at runtime,
-	// although the OpenAI SDK does not type those fields.
-	rawUsage: {
-		prompt_tokens?: number;
-		completion_tokens?: number;
-		cached_tokens?: number;
-		prompt_cache_hit_tokens?: number;
-		prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
-		completion_tokens_details?: { reasoning_tokens?: number };
-		reasoning_tokens?: number;
-	},
+	rawUsage: CompletionUsage,
 	model: Model<"openai-completions">,
+	previous?: AssistantMessage["usage"],
 ): AssistantMessage["usage"] {
-	const promptTokens = rawUsage.prompt_tokens || 0;
+	const previousPrompt = previous ? previous.input + previous.cacheRead + previous.cacheWrite : 0;
+	const promptTokens = rawUsage.prompt_tokens ?? previousPrompt;
+	const samePrompt = promptTokens === previousPrompt;
 	const cacheReadTokens =
-		rawUsage.prompt_tokens_details?.cached_tokens ?? rawUsage.prompt_cache_hit_tokens ?? rawUsage.cached_tokens ?? 0;
-	const cacheWriteTokens = rawUsage.prompt_tokens_details?.cache_write_tokens || 0;
+		rawUsage.prompt_tokens_details?.cached_tokens ??
+		rawUsage.prompt_cache_hit_tokens ??
+		rawUsage.cached_tokens ??
+		(samePrompt ? previous?.cacheRead : undefined) ??
+		0;
+	const cacheWriteTokens =
+		rawUsage.prompt_tokens_details?.cache_write_tokens ?? (samePrompt ? previous?.cacheWrite : undefined) ?? 0;
 
 	// Follow documented OpenAI/OpenRouter semantics: cached_tokens is cache-read
 	// tokens (hits). Providers disagree on placement: OpenAI/OpenRouter use
@@ -1486,13 +1735,14 @@ function parseChunkUsage(
 	// https://github.com/antirez/ds4/pull/29
 	const input = Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
 	// OpenAI completion_tokens already includes reasoning_tokens.
-	const outputTokens = rawUsage.completion_tokens || 0;
+	const outputTokens = rawUsage.completion_tokens ?? previous?.output ?? 0;
 	const usage: AssistantMessage["usage"] = {
 		input,
 		output: outputTokens,
 		cacheRead: cacheReadTokens,
 		cacheWrite: cacheWriteTokens,
-		reasoning: rawUsage.completion_tokens_details?.reasoning_tokens || rawUsage.reasoning_tokens || 0,
+		reasoning:
+			rawUsage.completion_tokens_details?.reasoning_tokens ?? rawUsage.reasoning_tokens ?? previous?.reasoning ?? 0,
 		totalTokens: input + outputTokens + cacheReadTokens + cacheWriteTokens,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};

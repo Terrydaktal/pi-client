@@ -68,6 +68,8 @@ export type {
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	BeforeAgentStartUserEvent,
+	BeforeModelSelectEvent,
+	BeforeModelSelectResult,
 	BeforeProviderHeadersEvent,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,

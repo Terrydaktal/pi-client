@@ -17,6 +17,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type {
 	AssistantMessage,
+	AssistantMessageEvent,
 	Model,
 	SimpleStreamOptions,
 	SystemMessage,
@@ -103,6 +104,7 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
 export interface CompactionResult<T = unknown> {
+	compactionEntryId?: string;
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
@@ -610,6 +612,26 @@ function createSummarizationOptions(
 	return options;
 }
 
+const stockCompactionAttempts = Symbol.for("coherence.pi.stock-compaction.attempts");
+
+interface StockCompactionProgress {
+	begin(model: Model<any>): void;
+	payload(payload: unknown): unknown;
+	observeEvent(event: AssistantMessageEvent): void;
+	response(message: AssistantMessage): void;
+	finish(): void;
+}
+
+export function getStockCompactionProgress(signal?: AbortSignal): StockCompactionProgress | undefined {
+	if (!signal) return undefined;
+	const attempts = (
+		globalThis as typeof globalThis & {
+			[stockCompactionAttempts]?: WeakMap<AbortSignal, StockCompactionProgress>;
+		}
+	)[stockCompactionAttempts];
+	return attempts?.get(signal);
+}
+
 /**
  * Shared choke point for every compaction/branch-summary summarization call. Wraps the
  * single LLM call in {@link retryAssistantCall} so transient stream drops (e.g.
@@ -632,10 +654,35 @@ export async function completeSummarization(
 		cacheRetention: "none",
 		sessionId: options.sessionId ?? uuidv7(),
 	};
-	const produce = async (): Promise<AssistantMessage> =>
-		streamFn
-			? (await streamFn(model, context, requestOptions)).result()
-			: completeSimple(model, context, requestOptions);
+	// The signal is shared only with this stock compaction attempt. Branch summaries and ordinary
+	// requests use their usual stream unchanged.
+	const progress = getStockCompactionProgress(requestOptions.signal);
+	const produce = async () => {
+		if (!progress)
+			return streamFn
+				? (await streamFn(model, context, requestOptions)).result()
+				: completeSimple(model, context, requestOptions);
+		progress.begin(model);
+		const trackedOptions: SimpleStreamOptions = {
+			...requestOptions,
+			onPayload: async (payload, currentModel) => {
+				const replacement = await requestOptions.onPayload?.(payload, currentModel);
+				return progress.payload(replacement ?? payload) ?? replacement;
+			},
+		};
+		let result: AssistantMessage;
+		if (streamFn) {
+			const stream = await streamFn(model, context, trackedOptions);
+			if (stream[Symbol.asyncIterator]) {
+				for await (const event of stream) progress.observeEvent(event);
+			}
+			result = await stream.result();
+		} else {
+			result = await completeSimple(model, context, trackedOptions);
+		}
+		progress.response(result);
+		return result;
+	};
 	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
 }
 
@@ -858,6 +905,32 @@ function findProjectedCutPoint(
 	};
 }
 
+const compactionSources = new WeakMap<
+	CompactionPreparation,
+	{
+		pathEntries: SessionEntry[];
+		prevCompactionIndex: number;
+		entries: SessionEntry[];
+		history: ProjectedSessionEntry[];
+		prefix: ProjectedSessionEntry[];
+	}
+>();
+const contextPolicyEntries = new Set([
+	"qwen-context-selection-v1",
+	"qwen-radiance-thinking-purge-v1",
+	"qwen-context-deleted-block-v1",
+	"qwen-context-restored-block-v1",
+]);
+
+export function containsContextPolicyEntries(entries: SessionEntry[]): boolean {
+	return entries.some((entry) => entry.type === "custom" && contextPolicyEntries.has(entry.customType));
+}
+
+const contextPolicyProjections = Symbol.for("coherence.pi.stock-compaction.context");
+type ContextProjectionFactory = (
+	entries: SessionEntry[],
+) => ((entry: SessionEntry) => SessionEntry | undefined) | undefined;
+
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
@@ -912,7 +985,7 @@ export function prepareCompaction(
 		}
 	}
 
-	return {
+	const preparation = {
 		firstKeptEntryId,
 		messagesToSummarize,
 		turnPrefixMessages,
@@ -922,6 +995,14 @@ export function prepareCompaction(
 		fileOps,
 		settings,
 	};
+	compactionSources.set(preparation, {
+		pathEntries,
+		prevCompactionIndex,
+		entries: sourceEntries,
+		history: projectedEntries.slice(boundaryStart, historyEnd),
+		prefix: cutPoint.isSplitTurn ? projectedEntries.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex) : [],
+	});
+	return preparation;
 }
 
 // ============================================================================
@@ -965,6 +1046,39 @@ export async function compact(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 ): Promise<CompactionResult> {
+	const source = compactionSources.get(preparation);
+	if (source && containsContextPolicyEntries(source.pathEntries)) {
+		const projections = (
+			globalThis as typeof globalThis & {
+				[contextPolicyProjections]?: WeakMap<CompactionPreparation, ContextProjectionFactory>;
+			}
+		)[contextPolicyProjections];
+		const factory = projections?.get(preparation);
+		if (!factory) throw new Error("Compaction requires the session context policy before sending a summary");
+		// Run inside stock compaction so policy errors cannot be swallowed by an extension hook.
+		const projectEntry = factory(source.pathEntries);
+		if (projectEntry) {
+			const projectMessages = (entries: ProjectedSessionEntry[]) =>
+				entries.flatMap((entry) => {
+					const messages = getMessagesFromProjectedEntryForCompaction(entry);
+					if (!messages.length) return [];
+					const source = entry.sourceEntry;
+					const effective =
+						source.type === "message" ? { ...source, message: messages[0] as typeof source.message } : source;
+					const projected = projectEntry(effective);
+					if (!projected) return [];
+					return projected === effective ? messages : sessionEntryToContextMessages(projected);
+				});
+			const messagesToSummarize = projectMessages(source.history);
+			const turnPrefixMessages = projectMessages(source.prefix);
+			if (!messagesToSummarize.length && !turnPrefixMessages.length) {
+				throw new Error("Nothing to summarize after applying the session context policy");
+			}
+			const fileOps = extractFileOperations(messagesToSummarize, source.entries, source.prevCompactionIndex);
+			for (const message of turnPrefixMessages) extractFileOpsFromMessage(message, fileOps);
+			preparation = { ...preparation, messagesToSummarize, turnPrefixMessages, fileOps };
+		}
+	}
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,

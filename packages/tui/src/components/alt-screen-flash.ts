@@ -11,6 +11,9 @@ interface FlashEntry {
 
 /** Transient messages composited by the alternate-screen renderer. */
 export class AltScreenFlashContainer implements Component {
+	get hasEntries(): boolean {
+		return this.entries.length > 0;
+	}
 	private readonly entries: FlashEntry[] = [];
 	private nextId = 0;
 	private readonly requestRender: () => void;

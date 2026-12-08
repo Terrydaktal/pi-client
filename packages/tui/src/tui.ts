@@ -129,8 +129,10 @@ export interface Component {
 	 */
 	render(width: number): readonly string[];
 
-	/** Optional handler for keyboard input when component has focus. */
-	handleInput?(data: string): void;
+	/**
+	 * Optional handler for keyboard input when component has focus
+	 */
+	handleInput?(data: string): unknown;
 
 	/** Optional normalized mouse handler. */
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
@@ -195,6 +197,14 @@ export interface Focusable {
 	focused: boolean;
 }
 
+import {
+	EDITOR_ONLY_INPUT,
+	type OutputRootSnapshot,
+	RENDER_CHUNKS,
+	type RenderChunks,
+	renderChunks,
+	renderOutputComponent,
+} from "./pi-streaming-screen.mts";
 /** Type guard to check if a component implements Focusable */
 export function isFocusable(component: Component | null): component is Component & Focusable {
 	return component !== null && "focused" in component;
@@ -395,7 +405,7 @@ export function renderChildLines(
 	width: number,
 	previous: ChildLines | undefined,
 ): ChildLines {
-	const parts = children.map((child) => child.render(width));
+	const parts = children.map((child) => renderOutputComponent(child, width));
 	if (
 		previous?.width === width &&
 		previous.children.length === children.length &&
@@ -467,6 +477,17 @@ export class Container implements Component {
 		return result;
 	}
 
+	[RENDER_CHUNKS](width: number): RenderChunks {
+		// A subclass or instance can define its own render semantics.
+		if (this.render !== Container.prototype.render) return [this.render(width)];
+		const chunks = [];
+		for (const child of this.children) {
+			for (const rows of renderChunks(child, width)) {
+				chunks.push(rows);
+			}
+		}
+		return chunks;
+	}
 	render(width: number): readonly string[] {
 		this.childLines = renderChildLines(this.children, width, this.childLines);
 		return this.childLines.lines;
@@ -545,6 +566,8 @@ export interface TuiStopOptions {
 }
 
 export interface TUI extends Component {
+	outputDeferredRoot?: Component;
+	transcriptEditor?: Component;
 	readonly mode: TuiMode;
 	children: Component[];
 	terminal: Terminal;
@@ -595,7 +618,7 @@ export function isViewportTUI(tui: TUI): tui is ViewportTUI {
 export abstract class TuiBase extends Container implements TUI {
 	abstract readonly mode: TuiMode;
 	public terminal: Terminal;
-	private focusedComponent: Component | null = null;
+	protected focusedComponent: Component | null = null;
 	private inputListeners = new Set<TuiInputListener>();
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
@@ -612,6 +635,15 @@ export abstract class TuiBase extends Container implements TUI {
 	 */
 	protected contentChanged = true;
 	private immediateRenderScheduled = false;
+	private outputRenderWait?: Promise<void>;
+	private outputRenderImmediate = false;
+	outputDeferredRoot?: Component;
+	transcriptEditor?: Component;
+	private editorRenderRequested = false;
+	reuseEditorOutput = false;
+	reuseQueuedOutput = false;
+	renderingNow = false;
+	previousOutputRoot?: OutputRootSnapshot;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
@@ -1044,6 +1076,8 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	override invalidate(): void {
+		this.editorRenderRequested = false;
+		this.previousOutputRoot = undefined;
 		for (const root of this.getMountedRoots()) root.invalidate();
 		for (const overlay of this.overlayStack) overlay.component.invalidate();
 	}
@@ -1124,6 +1158,15 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	stop(options: TuiStopOptions = {}): void {
+		// Finish accepted regular-screen output before handing the terminal off.
+		if (
+			!this.stopped &&
+			this.mode === "regular" &&
+			!options.preserveScreen &&
+			this.outputDeferredRoot &&
+			this.renderRequested
+		)
+			this.renderNow();
 		this.stopped = true;
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
@@ -1141,15 +1184,23 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	renderNow(force = false): void {
+		this.editorRenderRequested = false;
 		if (force) this.resetRenderState();
 		this.contentChanged = true;
 		this.renderRequested = false;
 		this.cancelRenderTimer();
 		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.renderingNow = true;
+		try {
+			this.doRender();
+		} finally {
+			this.renderingNow = false;
+		}
+		this.terminal.markOutputFrame?.();
 	}
 
 	requestRender(force = false): void {
+		this.editorRenderRequested = false;
 		if (force) {
 			this.resetRenderState();
 			this.requestImmediateRender();
@@ -1166,8 +1217,10 @@ export abstract class TuiBase extends Container implements TUI {
 		process.nextTick(() => this.scheduleRender());
 	}
 
-	private requestImmediateRender(): void {
-		this.contentChanged = true;
+	private requestImmediateRender(editorOnly = false): void {
+		// A coalesced update can reuse the transcript only if every request was editor-only.
+		this.editorRenderRequested = editorOnly && (!this.renderRequested || this.editorRenderRequested);
+		if (!editorOnly) this.contentChanged = true;
 		this.cancelRenderTimer();
 		this.renderRequested = true;
 		if (this.immediateRenderScheduled) return;
@@ -1178,10 +1231,38 @@ export abstract class TuiBase extends Container implements TUI {
 			// A previously queued scheduleRender() can create a timer before this
 			// callback runs. User input must preempt that throttled frame.
 			this.cancelRenderTimer();
+			if (this.deferRenderForOutput(true)) return;
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.reuseQueuedOutput = this.terminal.outputBackedUp?.(false) === true;
+			this.reuseEditorOutput = this.editorRenderRequested && this.focusedComponent === this.transcriptEditor;
+			this.editorRenderRequested = false;
+			try {
+				this.doRender();
+				if (!this.reuseQueuedOutput) this.terminal.markOutputFrame?.();
+			} finally {
+				this.reuseQueuedOutput = false;
+				this.reuseEditorOutput = false;
+			}
 		});
+	}
+
+	private deferRenderForOutput(immediate: boolean): boolean {
+		if (!this.terminal.outputBackedUp?.(immediate)) return false;
+		this.outputRenderImmediate ||= immediate;
+		const pending = this.outputRenderWait ?? this.terminal.flushOutput?.();
+		if (!pending) return false;
+		if (!this.outputRenderWait) {
+			this.outputRenderWait = pending.then(() => {
+				this.outputRenderWait = undefined;
+				const immediate = this.outputRenderImmediate;
+				this.outputRenderImmediate = false;
+				if (this.stopped || !this.renderRequested) return;
+				if (immediate) this.requestImmediateRender(this.editorRenderRequested);
+				else this.scheduleRender();
+			});
+		}
+		return true;
 	}
 
 	private cancelRenderTimer(): void {
@@ -1201,9 +1282,11 @@ export abstract class TuiBase extends Container implements TUI {
 			if (this.stopped || !this.renderRequested) {
 				return;
 			}
+			if (this.deferRenderForOutput(false)) return;
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
 			this.doRender();
+			this.terminal.markOutputFrame?.();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
@@ -1281,10 +1364,11 @@ export abstract class TuiBase extends Container implements TUI {
 			if (isKeyRelease(data) && !this.focusedComponent.wantsKeyRelease) {
 				return;
 			}
-			this.focusedComponent.handleInput(data);
+			const target = this.focusedComponent;
+			const effect = target.handleInput?.(data);
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
-			this.requestImmediateRender();
+			this.requestImmediateRender(target === this.transcriptEditor && effect === EDITOR_ONLY_INPUT);
 		}
 	}
 
@@ -1580,9 +1664,9 @@ export abstract class TuiBase extends Container implements TUI {
 		return result;
 	}
 
-	protected applyLineResets(lines: string[]): string[] {
+	protected applyLineResets(lines: string[], fromRow = 0): string[] {
 		const reset = SEGMENT_RESET;
-		for (let i = 0; i < lines.length; i++) {
+		for (let i = fromRow; i < lines.length; i++) {
 			const line = lines[i];
 			if (!isImageLine(line)) {
 				// Cursor markers are internal render metadata and must never reach terminal output.

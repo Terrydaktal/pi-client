@@ -9,7 +9,9 @@
  */
 
 import type {
+	Agent,
 	AgentMessage,
+	AgentState,
 	AgentTool,
 	AgentToolCallOutcome,
 	AgentToolResult,
@@ -349,11 +351,30 @@ export interface CompactOptions {
  */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
+export type CacheReusePreviewHooks = "input" | "before_agent_start" | "context" | "before_provider_request";
+
+export interface CacheReusePreviewState {
+	messages: AgentMessage[];
+	tools: AgentState["tools"];
+	systemPrompt: string;
+	blockImages: boolean;
+	convertToLlm: Agent["convertToLlm"];
+}
+
+export interface QwenToolSettings {
+	autoResizeImages: boolean;
+	commandPrefix?: string;
+	shellPath?: string;
+	defaultTools?: string[];
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use "tui" to guard terminal-only UI such as custom components. */
 	mode: ExtensionMode;
+	contextFilterErrorsPropagate?: boolean;
+	getQwenToolSettings?(): QwenToolSettings | undefined;
 	/** Whether dialog-capable UI is available (true in TUI and RPC modes) */
 	hasUI: boolean;
 	/** Current working directory */
@@ -385,6 +406,10 @@ export interface ExtensionContext {
 	shutdown(): void;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
+	getCacheReusePreviewState?(
+		allowedHooks?: Partial<Record<CacheReusePreviewHooks, readonly string[]>>,
+		validate?: boolean,
+	): (CacheReusePreviewState & { hooks: Record<CacheReusePreviewHooks, string[]> }) | undefined;
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */
@@ -506,6 +531,10 @@ export interface ToolRenderContext<TState = any, TArgs = any> extends Keybinding
 	cwd: string;
 	/** Whether the tool execution has started. */
 	executionStarted: boolean;
+	/** Wall-clock timestamp at which the tool execution started. */
+	executionStartedAt?: number;
+	/** Formatted timing and prefill receipt for the result. */
+	completionTiming?: string;
 	/** Whether the tool call arguments are complete. */
 	argsComplete: boolean;
 	/** Whether the tool result is partial/streaming. */
@@ -818,6 +847,13 @@ export interface SessionBeforeCompactEvent {
 	reason: "manual" | "threshold" | "overflow";
 	/** True when the aborted turn is retried after this compaction (overflow recovery) */
 	willRetry: boolean;
+	streamCompaction?: {
+		contract: "radiance-stream-compaction-v1";
+		tokens: number;
+		threshold: number;
+		interruptedMessageTimestamp: number;
+		completed?: boolean;
+	};
 	signal: AbortSignal;
 }
 
@@ -1160,6 +1196,18 @@ export interface ToolExecutionEndEvent {
 
 export type ModelSelectSource = "set" | "cycle" | "restore";
 
+/** Awaited before setting or cycling the model. Return an error or throw to veto selection. */
+export interface BeforeModelSelectEvent {
+	type: "before_model_select";
+	model: Model<any>;
+	previousModel: Model<any> | undefined;
+	source: Exclude<ModelSelectSource, "restore">;
+}
+
+export interface BeforeModelSelectResult {
+	error: string;
+}
+
 /** Fired when a new model is selected */
 export interface ModelSelectEvent {
 	type: "model_select";
@@ -1459,6 +1507,7 @@ export type ExtensionEvent =
 	| ToolExecutionStartEvent
 	| ToolExecutionUpdateEvent
 	| ToolExecutionEndEvent
+	| BeforeModelSelectEvent
 	| ModelSelectEvent
 	| ThinkingLevelSelectEvent
 	| UserBashEvent
@@ -1711,6 +1760,10 @@ export interface ExtensionAPI {
 	on(event: "tool_execution_start", handler: ExtensionHandler<ToolExecutionStartEvent>): () => void;
 	on(event: "tool_execution_update", handler: ExtensionHandler<ToolExecutionUpdateEvent>): () => void;
 	on(event: "tool_execution_end", handler: ExtensionHandler<ToolExecutionEndEvent>): () => void;
+	on(
+		event: "before_model_select",
+		handler: ExtensionHandler<BeforeModelSelectEvent, BeforeModelSelectResult>,
+	): () => void;
 	on(event: "model_select", handler: ExtensionHandler<ModelSelectEvent>): () => void;
 	on(event: "thinking_level_select", handler: ExtensionHandler<ThinkingLevelSelectEvent>): () => void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
@@ -2293,6 +2346,7 @@ export interface ExtensionContextActions {
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
+	getCacheReusePreviewState?: (validate?: boolean) => CacheReusePreviewState | undefined;
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;

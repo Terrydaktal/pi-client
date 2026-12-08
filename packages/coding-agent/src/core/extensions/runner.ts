@@ -31,10 +31,13 @@ import type {
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	BeforeAgentStartUserEvent,
+	BeforeModelSelectEvent,
+	BeforeModelSelectResult,
 	BeforeProviderHeadersEvent,
 	BeforeProviderRequestEvent,
 	BoundaryContextPreview,
 	BoundaryResult,
+	CacheReusePreviewHooks,
 	CacheWarmingDecisionEvent,
 	CacheWarmingDecisionEventResult,
 	CompactOptions,
@@ -70,6 +73,7 @@ import type {
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
 	ProviderConfig,
+	QwenToolSettings,
 	RegisteredCommand,
 	RegisteredTool,
 	ReplacedSessionContext,
@@ -193,6 +197,7 @@ type RunnerEmitEvent = Exclude<
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
 	| BeforeAgentStartEvent
+	| BeforeModelSelectEvent
 	| MessageEndEvent
 	| ResourcesDiscoverEvent
 	| InputEvent
@@ -380,6 +385,8 @@ export class ExtensionRunner {
 	private abortFn: () => void = () => {};
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
+	private getCacheReusePreviewStateFn: ExtensionContextActions["getCacheReusePreviewState"];
+	getQwenToolSettingsFn?: () => QwenToolSettings;
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
@@ -459,6 +466,7 @@ export class ExtensionRunner {
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
+		this.getCacheReusePreviewStateFn = contextActions.getCacheReusePreviewState;
 		this.compactFn = contextActions.compact;
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 		this.getSystemPromptOptionsFn =
@@ -907,6 +915,7 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.mode;
 			},
+			contextFilterErrorsPropagate: true,
 			get hasUI() {
 				runner.assertActive();
 				return runner.hasUI();
@@ -914,6 +923,10 @@ export class ExtensionRunner {
 			get cwd() {
 				runner.assertActive();
 				return runner.cwd;
+			},
+			getQwenToolSettings: () => {
+				runner.assertActive();
+				return runner.getQwenToolSettingsFn?.();
 			},
 			get sessionManager() {
 				runner.assertActive();
@@ -962,6 +975,25 @@ export class ExtensionRunner {
 			getContextUsage: () => {
 				runner.assertActive();
 				return runner.getContextUsageFn();
+			},
+			getCacheReusePreviewState: (allowedHooks, validate) => {
+				runner.assertActive();
+				if (runner.hasHandlers("context_with_system")) return undefined;
+				const hooks: Record<CacheReusePreviewHooks, string[]> = {
+					input: [],
+					before_agent_start: [],
+					context: [],
+					before_provider_request: [],
+				};
+				for (const event of ["input", "before_agent_start", "context", "before_provider_request"] as const) {
+					hooks[event] = runner.extensions.flatMap((extension) =>
+						extension.handlers.get(event)?.length ? [extension.path] : [],
+					);
+					const allowed = allowedHooks?.[event] ?? [];
+					if (hooks[event].some((path) => !allowed.includes(path))) return undefined;
+				}
+				const state = runner.getCacheReusePreviewStateFn?.(validate);
+				return state && { ...state, hooks };
 			},
 			compact: (options) => {
 				runner.assertActive();
@@ -1104,6 +1136,15 @@ export class ExtensionRunner {
 			event.type === "session_before_compact" ||
 			event.type === "session_before_tree"
 		);
+	}
+	async emitBeforeModelSelect(event: BeforeModelSelectEvent): Promise<void> {
+		const ctx = this.createContext();
+		for (const { handlers } of snapshotEventHandlers(this.extensions, event.type)) {
+			for (const handler of handlers) {
+				const result = (await handler(event, ctx)) as BeforeModelSelectResult | undefined;
+				if (result?.error) throw new Error(result.error);
+			}
+		}
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
@@ -1319,6 +1360,22 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let currentMessages = structuredClone(messages);
 
+		// The structured clone omits symbols. Preserve the private receipts
+		// needed by the provider after context handlers have run.
+		const querySource = Symbol.for("qwen-r9700:query-source:v1");
+		const toolBatchStart = Symbol.for("qwen-r9700:tool-batch-start:v1");
+		for (let index = 0; index < messages.length; index++) {
+			const message = messages[index] as AgentMessage & { [querySource]?: symbol; [toolBatchStart]?: unknown };
+			if (message?.role === "user" && typeof message[querySource] === "symbol") {
+				Object.defineProperty(currentMessages[index], querySource, {
+					value: message[querySource],
+					enumerable: true,
+				});
+			} else if (message?.role === "assistant" && message[toolBatchStart]) {
+				// The provider froze both the receipt and its tool-call IDs.
+				Object.assign(currentMessages[index], { [toolBatchStart]: message[toolBatchStart] });
+			}
+		}
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context")) {
 			for (const handler of handlers) {
 				try {
@@ -1342,6 +1399,7 @@ export class ExtensionRunner {
 						error: message,
 						stack,
 					});
+					if ((err as { code?: unknown } | null)?.code === "QWEN_CONTEXT_FILTER_FAILURE") throw err;
 				}
 			}
 		}
@@ -1371,6 +1429,7 @@ export class ExtensionRunner {
 						error: message,
 						stack,
 					});
+					if ((err as { code?: unknown } | null)?.code === "QWEN_CONTEXT_FILTER_FAILURE") throw err;
 				}
 			}
 		}
@@ -1402,6 +1461,9 @@ export class ExtensionRunner {
 						error: message,
 						stack,
 					});
+					// Exclusion filters must fail closed. Continuing here would
+					// silently send context the user explicitly excluded.
+					if ((err as { code?: unknown } | null)?.code === "QWEN_CONTEXT_FILTER_FAILURE") throw err;
 				}
 			}
 		}

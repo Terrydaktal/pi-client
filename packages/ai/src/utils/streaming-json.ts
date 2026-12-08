@@ -460,11 +460,11 @@ export class ToolCallArgumentsStream {
 		return this.#text;
 	}
 
-	/** Append a piece of argument text; returns the partial arguments, a new object whenever they changed. */
-	append(delta: string): ToolCall["arguments"] {
+	/** Append a piece of argument text. Callers may defer producing a new partial snapshot. */
+	append(delta: string, snapshot = true): ToolCall["arguments"] {
 		this.#text += delta;
 		this.#parser.append(delta);
-		return this.#partial();
+		return snapshot ? this.#partial() : this.#arguments;
 	}
 
 	/**

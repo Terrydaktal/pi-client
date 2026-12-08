@@ -783,6 +783,51 @@ describe("Agent", () => {
 		await firstPrompt.catch(() => {});
 	});
 
+	it("continues only a marked Radiance compaction interruption and consumes the marker", async () => {
+		const model = {
+			...getModel("openai", "gpt-4o-mini"),
+			api: "openai-completions" as const,
+			provider: "qwen-r9700",
+			id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+		};
+		const interrupted: AssistantMessage = {
+			...createAssistantMessage("Partial response"),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "aborted",
+		};
+		const marker = Symbol.for("qwen-r9700:stream-compaction-interruption:v1");
+		const events: AgentEvent[] = [];
+		let resumed = 0;
+		const agent = new Agent({
+			initialState: { model, messages: [interrupted] },
+			streamFn: (_model, context) => {
+				resumed++;
+				expect(context.messages.at(-1)).toBe(interrupted);
+				const stream = createAssistantMessageEventStream();
+				const message = { ...interrupted, stopReason: "stop" as const };
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "usage_update", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+				return stream;
+			},
+		});
+		agent.subscribe((event) => {
+			events.push(event);
+		});
+
+		await expect(agent.continue({ resumeInterruptedAfterCompaction: true })).rejects.toThrow("role: assistant");
+		Object.defineProperty(interrupted, marker, { value: true, configurable: true });
+		await expect(agent.continue()).rejects.toThrow("role: assistant");
+		await agent.continue({ resumeInterruptedAfterCompaction: true });
+		expect(Object.hasOwn(interrupted, marker)).toBe(false);
+		expect(resumed).toBe(1);
+		expect(
+			events.some((event) => event.type === "message_update" && event.assistantMessageEvent.type === "usage_update"),
+		).toBe(true);
+	});
+
 	it("continue() should process queued follow-up messages after an assistant turn", async () => {
 		const agent = new Agent({
 			streamFn: () => {

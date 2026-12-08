@@ -1,9 +1,11 @@
+import type { UserMessage } from "@earendil-works/pi-ai";
 import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Text } from "@earendil-works/pi-tui";
 import type { ParsedSkillBlock } from "../../../core/agent-session.ts";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
+import { addQueryPrefillFooter, mergeQueryPrefill, type QueryPrefillReceipt } from "./user-message.ts";
 
 /**
  * Component that renders a skill invocation message with collapsed/expanded state.
@@ -11,12 +13,14 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  * Only renders the skill block itself - user message is rendered separately.
  */
 export class SkillInvocationMessageComponent extends Box {
+	declare userMessageSource: UserMessage | undefined;
 	private expanded = false;
 	private skillBlock: ParsedSkillBlock;
 	private markdownTheme: MarkdownTheme;
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private declare queryPrefill: QueryPrefillReceipt | undefined;
 
 	constructor(
 		skillBlock: ParsedSkillBlock,
@@ -46,6 +50,13 @@ export class SkillInvocationMessageComponent extends Box {
 
 	override invalidate(): void {
 		super.invalidate();
+		this.updateDisplay();
+	}
+
+	setQueryPrefill(row: QueryPrefillReceipt): void {
+		const receipt = mergeQueryPrefill(this.queryPrefill, row);
+		if (receipt === this.queryPrefill) return;
+		this.queryPrefill = receipt;
 		this.updateDisplay();
 	}
 
@@ -92,5 +103,6 @@ export class SkillInvocationMessageComponent extends Box {
 				return { handled: true };
 			}),
 		);
+		if (this.queryPrefill) addQueryPrefillFooter(this, this.queryPrefill);
 	}
 }

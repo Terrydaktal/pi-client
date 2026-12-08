@@ -1,22 +1,30 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, sliceByColumn, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
 import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../core/usage-totals.ts";
+import { getModelDisplayId } from "../model-search.ts";
 import { theme } from "../theme/theme.ts";
 
 /**
  * Sanitize text for display in a single-line status.
  * Removes newlines, tabs, carriage returns, and other control characters.
  */
-function sanitizeStatusText(text: string): string {
-	// Replace newlines, tabs, carriage returns with space, then collapse multiple spaces
-	return text
-		.replace(/[\r\n\t]/g, " ")
-		.replace(/ +/g, " ")
-		.trim();
+const compactionProgressKey = Symbol.for("qwen.radiance.compaction.progress");
+const requestContextKey = Symbol.for("qwen.radiance.request.context");
+type ContextMetrics = Map<string | undefined, { getContextTokens?(): number | undefined }>;
+const contextMetrics = globalThis as typeof globalThis & {
+	[compactionProgressKey]?: ContextMetrics;
+	[requestContextKey]?: ContextMetrics;
+};
+
+function sanitizeStatusText(text: string, preserveSpacing = false): string {
+	// Controlled telemetry reserves numeric columns; retain their layout padding.
+	// Still flatten line controls, and keep normal status sanitization unchanged.
+	const cleaned = text.replace(/[\r\n\t]/g, " ");
+	return preserveSpacing ? cleaned : cleaned.replace(/ +/g, " ").trim();
 }
 
 /**
@@ -51,7 +59,7 @@ interface SessionStats {
 	entryCount: number;
 	limitsModel: unknown;
 	usageTotals: UsageTotals;
-	latestCacheHitRate: number | undefined;
+	compactionCount: number;
 	contextUsage: ContextUsage | undefined;
 }
 
@@ -119,21 +127,19 @@ export class FooterComponent implements Component {
 
 		// Calculate cumulative usage from ALL session entries (not just post-compaction messages)
 		const usageTotals = createUsageTotals();
-		let latestCacheHitRate: number | undefined;
+		let compactionCount = 0;
 
 		for (const entry of sessionManager.getEntries()) {
 			if (entry.type === "usage") {
 				addUsageToTotals(usageTotals, entry.usage);
 			} else if (entry.type === "message" && entry.message.role === "assistant") {
 				addUsageToTotals(usageTotals, entry.message.usage);
-
-				const latestPromptTokens =
-					entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
-				latestCacheHitRate =
-					latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined;
 			} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
 				addUsageToTotals(usageTotals, entry.message.usage);
-			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+			} else if (entry.type === "compaction") {
+				compactionCount += 1;
+				if (entry.usage) addUsageToTotals(usageTotals, entry.usage);
+			} else if (entry.type === "branch_summary" && entry.usage) {
 				addUsageToTotals(usageTotals, entry.usage);
 			}
 		}
@@ -148,7 +154,7 @@ export class FooterComponent implements Component {
 			entryCount,
 			limitsModel,
 			usageTotals,
-			latestCacheHitRate,
+			compactionCount,
 			contextUsage,
 		};
 		return this.sessionStats;
@@ -156,7 +162,30 @@ export class FooterComponent implements Component {
 
 	render(width: number): string[] {
 		const state = this.session.state;
-		const { usageTotals, latestCacheHitRate, contextUsage } = this.getSessionStats();
+		const { usageTotals, compactionCount, contextUsage: savedContextUsage } = this.getSessionStats();
+		// Measured live request usage is display-only and scoped to this session.
+		// A prompt's size is known before its KV state has finished prefilling.
+		const sessionKey = this.session.sessionManager.getSessionFile?.() ?? this.session.sessionManager.getSessionId?.();
+		const compaction = contextMetrics[compactionProgressKey]?.get(sessionKey);
+		const compactionTokens = compaction?.getContextTokens?.();
+		const requestContext = contextMetrics[requestContextKey]?.get(sessionKey);
+		const liveTokens = compactionTokens ?? requestContext?.getContextTokens?.();
+		const modelContextWindow = state.model?.contextWindow;
+		const contextUsage =
+			liveTokens !== undefined &&
+			Number.isSafeInteger(liveTokens) &&
+			liveTokens >= 0 &&
+			modelContextWindow !== undefined &&
+			Number.isSafeInteger(modelContextWindow) &&
+			modelContextWindow > 0
+				? {
+						tokens: liveTokens,
+						contextWindow: modelContextWindow,
+						percent: (liveTokens / modelContextWindow) * 100,
+					}
+				: state.isStreaming
+					? this.session.getContextUsage()
+					: savedContextUsage;
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextPercentValue = contextUsage?.percent ?? 0;
 		const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
@@ -176,15 +205,28 @@ export class FooterComponent implements Component {
 			pwd = `${pwd} • ${sessionName}`;
 		}
 
-		// Build stats line
+		// Build stats line. The GPU monitor is an inline status: extensions
+		// publish it through the ordinary status API while the footer keeps it
+		// alongside the counters instead of allocating a permanent extra row.
+		const extensionStatuses = this.footerData.getExtensionStatuses();
+		const gpuTemperatureStatus = extensionStatuses.get("qwen-gpu-temperature");
+		const provider = state.model?.provider;
+		// Cache status is scoped to its publishing backend, including legacy keys.
+		const legacyCacheKey =
+			provider === "qwen-r9700"
+				? "qwen-cache-residency"
+				: provider === "qwen4-r9700"
+					? "qwen4-cache-residency"
+					: undefined;
+		const cacheResidencyStatus = provider
+			? (extensionStatuses.get(`${provider}-cache-residency`) ??
+				(legacyCacheKey === undefined ? undefined : extensionStatuses.get(legacyCacheKey)))
+			: undefined;
 		const statsParts = [];
-		if (usageTotals.input) statsParts.push(`↑${formatTokens(usageTotals.input)}`);
-		if (usageTotals.output) statsParts.push(`↓${formatTokens(usageTotals.output)}`);
-		if (usageTotals.cacheRead) statsParts.push(`R${formatTokens(usageTotals.cacheRead)}`);
-		if (usageTotals.cacheWrite) statsParts.push(`W${formatTokens(usageTotals.cacheWrite)}`);
-		if ((usageTotals.cacheRead > 0 || usageTotals.cacheWrite > 0) && latestCacheHitRate !== undefined) {
-			statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
-		}
+		const uncachedInput = usageTotals.input + usageTotals.cacheWrite;
+		if (usageTotals.cacheRead) statsParts.push(`c${formatTokens(usageTotals.cacheRead)}`);
+		if (uncachedInput) statsParts.push(`u${formatTokens(uncachedInput)}`);
+		if (usageTotals.output) statsParts.push(`o${formatTokens(usageTotals.output)}`);
 
 		// Kimi Coding is subscription-backed despite using API-key authentication.
 		const usingSubscription = state.model
@@ -195,108 +237,73 @@ export class FooterComponent implements Component {
 			statsParts.push(costStr);
 		}
 
+		const usageParts = statsParts.splice(0);
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
-		const autoIndicator = this.autoCompactEnabled ? " (auto)" : "";
-		const contextPercentDisplay =
-			contextPercent === "?"
-				? `?/${formatTokens(contextWindow)}${autoIndicator}`
-				: `${contextPercent}%/${formatTokens(contextWindow)}${autoIndicator}`;
+		const autoIndicator = this.autoCompactEnabled ? `auto (${compactionCount})` : "";
+		// Show the full counter and limit with thousands separators.
+		// Preserve unknown usage after compaction until Pi has fresh usage.
+		const contextTokens = contextUsage?.tokens;
+		const contextCount =
+			contextTokens !== undefined &&
+			contextTokens !== null &&
+			Number.isSafeInteger(contextTokens) &&
+			contextTokens >= 0
+				? contextTokens.toLocaleString("en-GB")
+				: "?";
+		const contextLimit =
+			Number.isSafeInteger(contextWindow) && contextWindow > 0 ? contextWindow.toLocaleString("en-GB") : "?";
+		const percentDisplay = contextCount === "?" || contextLimit === "?" ? "?" : contextPercent;
+		const contextPercentDisplay = `${contextCount} / ${contextLimit} (${percentDisplay}%)`;
 		if (contextPercentValue > 90) {
 			contextPercentStr = theme.fg("error", contextPercentDisplay);
-		} else if (contextPercentValue > 70) {
+		} else if (contextPercentValue > 75) {
 			contextPercentStr = theme.fg("warning", contextPercentDisplay);
 		} else {
 			contextPercentStr = contextPercentDisplay;
 		}
 		statsParts.push(contextPercentStr);
+		if (autoIndicator) statsParts.push(autoIndicator);
+		const telemetry = [];
+		for (const status of [cacheResidencyStatus, gpuTemperatureStatus]) {
+			if (typeof status === "string" && status.trim().length > 0) {
+				telemetry.push(theme.fg("dim", sanitizeStatusText(status, true)));
+			}
+		}
+		if (usageParts.length > 0) {
+			statsParts.push("·", ...usageParts);
+		}
 		if (areExperimentalFeaturesEnabled()) {
 			statsParts.push(`${theme.fg("dim", "•")} ${theme.bold(theme.fg("warning", "xp"))}`);
 		}
 
-		let statsLeft = statsParts.join(" ");
-
-		// Add model name on the right side, plus thinking level if model supports it
-		const modelName = state.model?.id || "no-model";
-
-		let statsLeftWidth = visibleWidth(statsLeft);
-
-		// If statsLeft is too wide, truncate it
-		if (statsLeftWidth > width) {
-			statsLeft = truncateToWidth(statsLeft, width, "...");
-			statsLeftWidth = visibleWidth(statsLeft);
-		}
-
-		// Calculate available space for padding (minimum 2 spaces between stats and model)
-		const minPadding = 2;
-
-		// Add thinking level indicator if model supports reasoning
-		let rightSideWithoutProvider = modelName;
-		if (state.model?.reasoning) {
-			const thinkingLevel = state.thinkingLevel || "off";
-			rightSideWithoutProvider =
-				thinkingLevel === "off" ? `${modelName} • thinking off` : `${modelName} • ${thinkingLevel}`;
-		}
-		// A virtual model routes each request; show where the latest response went.
+		const styledStats = statsParts.map((part) => (part === "·" ? part : theme.fg("dim", part))).join(" ");
+		const modelName = sanitizeStatusText(getModelDisplayId(state.model) || "no-model");
+		const thinkingLevel = state.model?.reasoning ? state.thinkingLevel || "off" : "";
+		const thinking = thinkingLevel === "off" ? "thinking off" : thinkingLevel;
+		const statuses = Array.from(extensionStatuses.entries())
+			.filter(([key]) => key !== "qwen-gpu-temperature" && !key.endsWith("-cache-residency"))
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([, text]) => theme.fg("dim", sanitizeStatusText(text)));
 		const routed = this.session.routedModel;
-		if (routed) {
-			const level = routed.thinkingLevel ? ` • ${routed.thinkingLevel}` : "";
-			rightSideWithoutProvider += ` → ${routed.model.id}${level}`;
-		}
-
-		// Prepend the provider in parentheses if there are multiple providers and there's enough room
-		let rightSide = rightSideWithoutProvider;
-		if (this.footerData.getAvailableProviderCount() > 1 && state.model) {
-			rightSide = `(${state.model!.provider}) ${rightSideWithoutProvider}`;
-			if (statsLeftWidth + minPadding + visibleWidth(rightSide) > width) {
-				// Too wide, fall back
-				rightSide = rightSideWithoutProvider;
-			}
-		}
-
-		const rightSideWidth = visibleWidth(rightSide);
-		const totalNeeded = statsLeftWidth + minPadding + rightSideWidth;
-
-		let statsLine: string;
-		if (totalNeeded <= width) {
-			// Both fit - add padding to right-align model
-			const padding = " ".repeat(width - statsLeftWidth - rightSideWidth);
-			statsLine = statsLeft + padding + rightSide;
-		} else {
-			// Need to truncate right side
-			const availableForRight = width - statsLeftWidth - minPadding;
-			if (availableForRight > 0) {
-				const truncatedRight = truncateToWidth(rightSide, availableForRight, "");
-				const truncatedRightWidth = visibleWidth(truncatedRight);
-				const padding = " ".repeat(Math.max(0, width - statsLeftWidth - truncatedRightWidth));
-				statsLine = statsLeft + padding + truncatedRight;
-			} else {
-				// Not enough space for right side at all
-				statsLine = statsLeft;
-			}
-		}
-
-		// Apply dim to each part separately. statsLeft may contain color codes (for context %)
-		// that end with a reset, which would clear an outer dim wrapper. So we dim the parts
-		// before and after the colored section independently.
-		const dimStatsLeft = theme.fg("dim", statsLeft);
-		const remainder = statsLine.slice(statsLeft.length); // padding + rightSide
-		const dimRemainder = theme.fg("dim", remainder);
-
-		const pwdLine = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
-		const lines = [pwdLine, dimStatsLeft + dimRemainder];
-
-		// Add extension statuses on a single line, sorted by key alphabetically
-		const extensionStatuses = this.footerData.getExtensionStatuses();
-		if (extensionStatuses.size > 0) {
-			const sortedStatuses = Array.from(extensionStatuses.entries())
-				.sort(([a], [b]) => a.localeCompare(b))
-				.map(([, text]) => sanitizeStatusText(text));
-			const statusLine = sortedStatuses.join(" ");
-			// Truncate to terminal width with dim ellipsis for consistency with footer style
-			lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
-		}
-
-		return lines;
+		const separator = routed ? " • " : " · ";
+		const thinkingStatus = thinking ? `${separator}${sanitizeStatusText(thinking)}` : "";
+		const routeStatus = routed
+			? ` → ${sanitizeStatusText(routed.model.id)}${routed.thinkingLevel ? ` • ${sanitizeStatusText(routed.thinkingLevel)}` : ""}`
+			: "";
+		const workspace = theme.fg("dim", sanitizeStatusText(pwd));
+		const footerWidth = Math.max(1, width);
+		const prefix = `${[workspace, styledStats, ...telemetry].filter((part) => part.length > 0).join(" · ")} ·`;
+		const rows = wrapTextWithAnsi(prefix, footerWidth);
+		const last = rows.pop() ?? "";
+		const remaining = footerWidth - visibleWidth(last) - 1;
+		// The model can use the rest of the current row even when its whole name would fit on a new row.
+		const head =
+			remaining > 0 && visibleWidth(modelName) > remaining ? sliceByColumn(modelName, 0, remaining, true) : "";
+		if (head) rows.push(`${last} ${theme.fg("dim", head)}`);
+		const ending = [theme.fg("dim", modelName.slice(head.length) + thinkingStatus + routeStatus), ...statuses].join(
+			" · ",
+		);
+		return rows.concat(wrapTextWithAnsi(head ? ending : `${last} ${ending}`, footerWidth));
 	}
 }

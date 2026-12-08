@@ -1,6 +1,18 @@
 #!/usr/bin/env node
-import { setupCli } from "./cli/setup.ts";
-import { main } from "./main.ts";
+import { VERSION } from "./config.ts";
 
-setupCli();
-main(process.argv.slice(2));
+const args = process.argv.slice(2);
+if (process.platform !== "win32" && args.length === 1 && (args[0] === "--version" || args[0] === "-v")) {
+	console.log(VERSION);
+} else {
+	// The bundled launcher loads this module with require() and the compile cache.
+	void Promise.all([import("./cli/setup.ts"), import("./main.ts")])
+		.then(([{ setupCli }, { main }]) => {
+			setupCli();
+			return main(args);
+		})
+		.catch((error: unknown) => {
+			console.error(error);
+			process.exitCode = 1;
+		});
+}

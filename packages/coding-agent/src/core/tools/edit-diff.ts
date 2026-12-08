@@ -5,6 +5,9 @@
 import * as Diff from "diff";
 import { constants } from "fs";
 import { access, readFile } from "fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getPackageDir } from "../../config.ts";
 import { splitBom } from "../../utils/text.ts";
 import { resolveToCwd } from "./path-utils.ts";
 
@@ -695,6 +698,59 @@ export interface EditDiffError {
 	error: string;
 }
 
+export interface FileEditPlan extends EditDiff {
+	content: string;
+}
+
+export function prepareFileEdits(bytes: Uint8Array, edits: Edit[], path: string): FileEditPlan {
+	const { bom, text } = splitBom(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8"));
+	const normalized = normalizeToLF(text);
+	const { baseContent, newContent, replacements } = applyEditsToNormalizedContent(normalized, edits, path);
+	return {
+		content: bom + (text === normalized ? newContent : applyReplacementsToOriginal(text, replacements)),
+		...generateEditDiff(path, baseContent, newContent, replacements),
+	};
+}
+
+export async function planFileEdits(
+	bytes: Uint8Array,
+	edits: Edit[],
+	path: string,
+	signal?: AbortSignal,
+): Promise<FileEditPlan> {
+	const checkAbort = () => {
+		if (signal?.aborted) throw new Error("Operation aborted");
+	};
+	checkAbort();
+	const size = edits.reduce((length, edit) => length + edit.oldText.length + edit.newText.length, bytes.byteLength);
+	const lines = edits.reduce(
+		(count, edit) => count + (edit.oldText.match(/\n/g)?.length ?? 0) + (edit.newText.match(/\n/g)?.length ?? 0),
+		0,
+	);
+	if ((size < 64 * 1024 && lines < 512) || process.versions.bun) return prepareFileEdits(bytes, edits, path);
+
+	const workerUrl = import.meta.url.endsWith(".ts")
+		? new URL("./edit-plan-worker.ts", import.meta.url)
+		: pathToFileURL(join(getPackageDir(), "dist/core/tools/edit-plan-worker.js"));
+	const worker: typeof import("./edit-plan-worker.ts") = await import(/* @vite-ignore */ workerUrl.href);
+	checkAbort();
+	const plan = worker.prepareEditPlan(bytes, edits, path);
+	if (!signal) return plan;
+	let abort: (() => void) | undefined;
+	try {
+		return await Promise.race([
+			plan,
+			new Promise<never>((_, reject) => {
+				abort = () => reject(new Error("Operation aborted"));
+				signal.addEventListener("abort", abort, { once: true });
+				if (signal.aborted) abort();
+			}),
+		]);
+	} finally {
+		if (abort) signal.removeEventListener("abort", abort);
+	}
+}
+
 /**
  * Compute the diff for one or more edit operations without applying them.
  * Used for preview rendering in the TUI before the tool executes.
@@ -716,15 +772,7 @@ export async function computeEditsDiff(
 		}
 
 		// Read the file
-		const rawContent = await readFile(absolutePath, "utf-8");
-
-		// Strip BOM before matching (LLM won't include invisible BOM in oldText)
-		const { text: content } = splitBom(rawContent);
-		const normalizedContent = normalizeToLF(content);
-		const { baseContent, newContent, replacements } = applyEditsToNormalizedContent(normalizedContent, edits, path);
-
-		// Generate the diff
-		const { diff, firstChangedLine } = generateEditDiff(path, baseContent, newContent, replacements);
+		const { diff, firstChangedLine } = await planFileEdits(await readFile(absolutePath), edits, path);
 		return { diff, firstChangedLine };
 	} catch (err) {
 		return { error: err instanceof Error ? err.message : String(err) };

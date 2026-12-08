@@ -366,6 +366,10 @@ export function visibleWidth(str: string): number {
 		}
 		clean = stripped + clean.slice(copyFrom);
 	}
+	// Styled ASCII needs no grapheme segmentation after normalization.
+	if (isPrintableAscii(clean)) {
+		return clean.length;
+	}
 
 	// Calculate width
 	let width = 0;
@@ -1034,26 +1038,73 @@ export function flattenLines(lines: readonly string[]): void {
 	for (const line of lines) Number(line);
 }
 
-export function wrapTextWithAnsi(text: string, width: number): string[] {
+export interface AnsiWrapState {
+	width?: number;
+	inputText?: string;
+	inputLines?: string[];
+	rows?: string[];
+	lineStarts?: number[];
+	prefixes?: string[];
+	reusedRows?: number;
+}
+
+export function wrapTextWithAnsi(text: string, width: number, state?: AnsiWrapState): string[] {
 	if (!text) {
+		if (state) state.reusedRows = 0;
 		return [""];
 	}
 
-	// Handle newlines by processing each line separately
-	// Track ANSI state across lines so styles carry over after literal newlines
-	const inputLines = text.split(/\r\n|\r|\n/);
-	const result: string[] = [];
+	const previous = state?.width === width ? state.inputLines : undefined;
+	const previousText = previous ? state?.inputText : undefined;
+	const lineStarts = state?.lineStarts ?? [];
+	const prefixes = state?.prefixes ?? [];
+	let inputLines: string[];
+	let from = 0;
+	if (previous && previousText !== undefined && text.startsWith(previousText)) {
+		// Only the final logical line can change when a streamed block grows.
+		// A CR at the end of the old chunk can combine with the incoming LF.
+		const last = previous.length - 1;
+		const lastLine = previous[last];
+		const tail = previousText.length - lastLine.length;
+		const completesCrlf = previousText.endsWith("\r") && text[tail] === "\n";
+		const suffix = text.slice(tail + (completesCrlf ? 1 : 0)).split(/\r\n|\r|\n/);
+		from = last + (suffix[0] === lastLine ? 1 : 0);
+		previous.length = last;
+		for (const line of suffix) previous.push(line);
+		inputLines = previous;
+	} else {
+		inputLines = text.split(/\r\n|\r|\n/);
+		while (from < inputLines.length && inputLines[from] === previous?.[from]) from++;
+	}
+	const reusedRows = from ? (lineStarts[from] ?? 0) : 0;
 	const tracker = new AnsiCodeTracker();
-
-	for (const inputLine of inputLines) {
-		// Prepend active ANSI codes from previous lines (except for first line)
-		const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
-		const wrappedLines = wrapSingleLine(prefix + inputLine, width);
-		for (const wrappedLine of wrappedLines) {
+	if (from) updateTrackerFromText(prefixes[from] ?? "", tracker);
+	const result = reusedRows ? (state?.rows?.slice(0, reusedRows) ?? []) : [];
+	if (state) {
+		state.width = width;
+		state.inputText = text;
+		state.inputLines = inputLines;
+		state.reusedRows = reusedRows;
+		state.lineStarts = lineStarts;
+		state.prefixes = prefixes;
+	}
+	for (let i = from; i < inputLines.length; i++) {
+		const prefix = tracker.getActiveCodes();
+		if (state) {
+			lineStarts[i] = result.length;
+			prefixes[i] = prefix;
+		}
+		for (const wrappedLine of wrapSingleLine(prefix + inputLines[i], width)) {
 			result.push(wrappedLine);
 		}
-		// Update tracker with codes from this line for next iteration
-		updateTrackerFromText(inputLine, tracker);
+		updateTrackerFromText(inputLines[i], tracker);
+	}
+	if (state) {
+		lineStarts[inputLines.length] = result.length;
+		prefixes[inputLines.length] = tracker.getActiveCodes();
+		lineStarts.length = inputLines.length + 1;
+		prefixes.length = inputLines.length + 1;
+		state.rows = result;
 	}
 
 	return result.length > 0 ? result : [""];

@@ -192,6 +192,8 @@ export interface PrepareNextTurnContext extends AgentTurnContext {}
 
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
+	/** The interrupted Radiance response selected for continuation after compaction. */
+	resumeInterruptedAfterCompaction?: AssistantMessage;
 
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
@@ -422,6 +424,8 @@ export interface AgentState {
 
 /** Final or partial result produced by a tool. */
 export interface AgentToolResult<T = JsonValue | undefined> {
+	/** Total elapsed milliseconds added to final tool execution events. */
+	qwenToolElapsedMs?: number;
 	/** Text or image content returned to the model. */
 	content: (TextContent | ImageContent)[];
 	/** Arbitrary structured details for logs or UI rendering. */

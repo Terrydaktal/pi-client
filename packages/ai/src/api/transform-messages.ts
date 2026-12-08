@@ -9,6 +9,8 @@ import type {
 	ToolResultMessage,
 } from "../types.ts";
 
+import { usesExactPromptBudget } from "./qwen-radiance.ts";
+
 const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
 const ERROR_TOOL_IMAGE_PLACEHOLDER = "(image attached after the tool results)";
@@ -213,24 +215,47 @@ export function transformMessages<TApi extends Api>(
 			// If we have pending orphaned tool calls from a previous assistant, insert synthetic results now
 			closePendingToolCalls();
 
-			// Skip errored/aborted assistant messages entirely.
-			// These are incomplete turns that shouldn't be replayed:
-			// - May have partial content (reasoning without message, incomplete tool calls)
-			// - Replaying them can cause API errors (e.g., OpenAI "reasoning without following item")
-			// - The model should retry from the last valid state
+			// Same-model Qwen interruptions retain useful reasoning and prose.
+			// Errors and other providers keep the normal discard policy.
 			const assistantMsg = msg as AssistantMessage;
-			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+			const retainInterrupted =
+				assistantMsg.stopReason === "aborted" &&
+				usesExactPromptBudget(model) &&
+				assistantMsg.provider === model.provider &&
+				assistantMsg.model === model.id &&
+				assistantMsg.api === model.api;
+			if (assistantMsg.stopReason === "error" || (assistantMsg.stopReason === "aborted" && !retainInterrupted)) {
 				continue;
 			}
 
+			// A request-only copy retains prose/reasoning while leaving the
+			// saved abort status intact. Unexecuted tools are never replayed.
+			const retained = retainInterrupted
+				? {
+						...assistantMsg,
+						content: assistantMsg.content.flatMap<AssistantMessage["content"][number]>((block) => {
+							if (block.type === "text" && typeof block.text === "string" && block.text.trim()) return [block];
+							if (
+								block.type === "thinking" &&
+								!block.redacted &&
+								typeof block.thinking === "string" &&
+								block.thinking.trim()
+							) {
+								return [{ ...block, thinkingSignature: "reasoning_content" }];
+							}
+							return [];
+						}),
+					}
+				: msg;
+			if (retainInterrupted && retained.content.length === 0) continue;
 			// Track tool calls from this assistant message
-			const toolCalls = assistantMsg.content.filter((b) => b.type === "toolCall") as ToolCall[];
+			const toolCalls = retained.content.filter((b) => b.type === "toolCall") as ToolCall[];
 			if (toolCalls.length > 0) {
 				pendingToolCalls = toolCalls;
 				existingToolResultIds = new Set();
 			}
 
-			result.push(msg);
+			result.push(retained);
 		} else if (msg.role === "toolResult") {
 			existingToolResultIds.add(msg.toolCallId);
 			result.push(msg);

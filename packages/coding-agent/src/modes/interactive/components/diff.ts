@@ -1,3 +1,4 @@
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import * as Diff from "diff";
 import { theme } from "../theme/theme.ts";
 
@@ -18,59 +19,24 @@ function replaceTabs(text: string): string {
 	return text.replace(/\t/g, "   ");
 }
 
-/**
- * Compute word-level diff and render with inverse on changed parts.
- * Separates common indentation before diffing so a leading insertion cannot consume it.
- */
 function renderIntraLineDiff(oldContent: string, newContent: string): { removedLine: string; addedLine: string } {
-	let commonIndentLength = 0;
-	while (
-		commonIndentLength < oldContent.length &&
-		oldContent[commonIndentLength] === newContent[commonIndentLength] &&
-		/\s/.test(oldContent[commonIndentLength])
-	) {
-		commonIndentLength++;
-	}
-
-	const commonIndent = oldContent.slice(0, commonIndentLength);
-	const wordDiff = Diff.diffWords(oldContent.slice(commonIndentLength), newContent.slice(commonIndentLength));
-	let removedLine = commonIndent;
-	let addedLine = commonIndent;
-	let isFirstRemoved = true;
-	let isFirstAdded = true;
-
-	for (const part of wordDiff) {
-		if (part.removed) {
-			let value = part.value;
-			// Strip leading whitespace from the first removed part
-			if (isFirstRemoved) {
-				const leadingWs = value.match(/^(\s*)/)?.[1] || "";
-				value = value.slice(leadingWs.length);
-				removedLine += leadingWs;
-				isFirstRemoved = false;
-			}
-			if (value) {
-				removedLine += theme.inverse(value);
-			}
-		} else if (part.added) {
-			let value = part.value;
-			// Strip leading whitespace from the first added part
-			if (isFirstAdded) {
-				const leadingWs = value.match(/^(\s*)/)?.[1] || "";
-				value = value.slice(leadingWs.length);
-				addedLine += leadingWs;
-				isFirstAdded = false;
-			}
-			if (value) {
-				addedLine += theme.inverse(value);
-			}
-		} else {
-			removedLine += part.value;
-			addedLine += part.value;
-		}
+	const oldIndent = oldContent.match(/^ */)?.[0] ?? "";
+	const newIndent = newContent.match(/^ */)?.[0] ?? "";
+	const changes = Diff.diffWordsWithSpace(oldContent.slice(oldIndent.length), newContent.slice(newIndent.length));
+	let removedLine = oldIndent;
+	let addedLine = newIndent;
+	for (const part of changes) {
+		if (!part.added) removedLine += part.removed ? theme.inverse(part.value) : part.value;
+		if (!part.removed) addedLine += part.added ? theme.inverse(part.value) : part.value;
 	}
 
 	return { removedLine, addedLine };
+}
+
+interface DiffRow {
+	color: "toolDiffContext" | "toolDiffAdded" | "toolDiffRemoved";
+	gutter: string;
+	content: string;
 }
 
 export interface RenderDiffOptions {
@@ -84,17 +50,18 @@ export interface RenderDiffOptions {
  * - Removed lines: red, with inverse on changed tokens
  * - Added lines: green, with inverse on changed tokens
  */
-export function renderDiff(diffText: string, _options: RenderDiffOptions = {}): string {
+function getDiffRows(diffText: string): DiffRow[] {
 	const lines = diffText.split("\n");
-	const result: string[] = [];
+	const result: DiffRow[] = [];
 
+	const addRow = (color: DiffRow["color"], gutter: string, content: string) => result.push({ color, gutter, content });
 	let i = 0;
 	while (i < lines.length) {
 		const line = lines[i];
 		const parsed = parseDiffLine(line);
 
 		if (!parsed) {
-			result.push(theme.fg("toolDiffContext", line));
+			addRow("toolDiffContext", "", replaceTabs(line));
 			i++;
 			continue;
 		}
@@ -129,27 +96,74 @@ export function renderDiff(diffText: string, _options: RenderDiffOptions = {}): 
 					replaceTabs(added.content),
 				);
 
-				result.push(theme.fg("toolDiffRemoved", `-${removed.lineNum} ${removedLine}`));
-				result.push(theme.fg("toolDiffAdded", `+${added.lineNum} ${addedLine}`));
+				addRow("toolDiffRemoved", `-${removed.lineNum} `, removedLine);
+				addRow("toolDiffAdded", `+${added.lineNum} `, addedLine);
 			} else {
 				// Show all removed lines first, then all added lines
 				for (const removed of removedLines) {
-					result.push(theme.fg("toolDiffRemoved", `-${removed.lineNum} ${replaceTabs(removed.content)}`));
+					addRow("toolDiffRemoved", `-${removed.lineNum} `, replaceTabs(removed.content));
 				}
 				for (const added of addedLines) {
-					result.push(theme.fg("toolDiffAdded", `+${added.lineNum} ${replaceTabs(added.content)}`));
+					addRow("toolDiffAdded", `+${added.lineNum} `, replaceTabs(added.content));
 				}
 			}
 		} else if (parsed.prefix === "+") {
 			// Standalone added line
-			result.push(theme.fg("toolDiffAdded", `+${parsed.lineNum} ${replaceTabs(parsed.content)}`));
+			addRow("toolDiffAdded", `+${parsed.lineNum} `, replaceTabs(parsed.content));
 			i++;
 		} else {
 			// Context line
-			result.push(theme.fg("toolDiffContext", ` ${parsed.lineNum} ${replaceTabs(parsed.content)}`));
+			addRow("toolDiffContext", ` ${parsed.lineNum} `, replaceTabs(parsed.content));
 			i++;
 		}
 	}
 
-	return result.join("\n");
+	return result;
+}
+export function renderDiff(diffText: string, _options: RenderDiffOptions = {}): string {
+	return getDiffRows(diffText)
+		.map(({ color, gutter, content }) => theme.fg(color, gutter + content))
+		.join("\n");
+}
+function wrapDiffRow({ color, gutter, content }: DiffRow, width: number): string[] {
+	const line = gutter + content;
+	if (visibleWidth(line) <= width) return [theme.fg(color, line)];
+
+	// Keep wrapped code under its source column and keep the number on its first row.
+	const indentation = content.match(/^ */)?.[0] ?? "";
+	const prefix = gutter + indentation;
+	const kept = Math.min(prefix.length, Math.max(0, width - 2));
+	const fragments =
+		kept >= gutter.length
+			? wrapTextWithAnsi(content.slice(indentation.length), width - kept)
+			: wrapTextWithAnsi(line, width);
+	const aligned = kept >= gutter.length;
+	return fragments.map((fragment, index) => {
+		const start = aligned ? (index === 0 ? prefix.slice(0, kept) : " ".repeat(kept)) : "";
+		const end = fragment.includes("\x1b[7m") ? "\x1b[27m" : "";
+		return theme.fg(color, start + fragment + end);
+	});
+}
+export class DiffText {
+	private rows: DiffRow[];
+	private paddingX: number;
+	private cachedWidth: number | undefined;
+	private cachedLines: string[] | undefined;
+	constructor(diffText: string, paddingX: number) {
+		this.rows = getDiffRows(diffText);
+		this.paddingX = paddingX;
+	}
+	invalidate() {
+		this.cachedWidth = undefined;
+	}
+	render(width: number): string[] {
+		if (width < 1) return [];
+		if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
+		const padding = width > 2 ? this.paddingX : 0;
+		const margin = " ".repeat(padding);
+		const lines = this.rows.flatMap((row) => wrapDiffRow(row, width - 2 * padding));
+		this.cachedLines = lines.map((line) => margin + truncateToWidth(line, width - padding, "", true));
+		this.cachedWidth = width;
+		return this.cachedLines;
+	}
 }

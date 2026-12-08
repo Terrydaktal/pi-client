@@ -5,6 +5,7 @@ type FakeUi = {
 	start: () => void;
 	stop: () => void;
 	requestRender: (force?: boolean) => void;
+	terminal: { waitForOutput: () => Promise<boolean> };
 };
 
 type HandleCtrlZThis = {
@@ -14,11 +15,11 @@ type HandleCtrlZThis = {
 type ProcessSignalHandler = () => void;
 
 type InteractiveModePrototypeWithHandleCtrlZ = {
-	handleCtrlZ(this: HandleCtrlZThis): void;
+	handleCtrlZ(this: HandleCtrlZThis): Promise<void>;
 };
 
-function callHandleCtrlZ(context: HandleCtrlZThis): void {
-	(interactiveModePrototype as InteractiveModePrototypeWithHandleCtrlZ).handleCtrlZ.call(context);
+function callHandleCtrlZ(context: HandleCtrlZThis): Promise<void> {
+	return (interactiveModePrototype as InteractiveModePrototypeWithHandleCtrlZ).handleCtrlZ.call(context);
 }
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown;
@@ -28,11 +29,12 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		vi.restoreAllMocks();
 	});
 
-	test("shows a status message and skips suspend on Windows", () => {
+	test("shows a status message and skips suspend on Windows", async () => {
 		const ui: FakeUi = {
 			start: vi.fn(),
 			stop: vi.fn(),
 			requestRender: vi.fn(),
+			terminal: { waitForOutput: vi.fn(async () => true) },
 		};
 		const showStatus = vi.fn();
 		const context: HandleCtrlZThis & { showStatus: (message: string) => void } = { ui, showStatus };
@@ -47,7 +49,7 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		const processKillSpy = vi.spyOn(process, "kill");
 
 		try {
-			callHandleCtrlZ(context);
+			await callHandleCtrlZ(context);
 		} finally {
 			if (platformDescriptor) {
 				Object.defineProperty(process, "platform", platformDescriptor);
@@ -62,11 +64,12 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(processKillSpy).not.toHaveBeenCalled();
 	});
 
-	test("keeps the process alive while suspended and restores the TUI on SIGCONT", () => {
+	test("keeps the process alive while suspended and restores the TUI on SIGCONT", async () => {
 		const ui: FakeUi = {
 			start: vi.fn(),
 			stop: vi.fn(),
 			requestRender: vi.fn(),
+			terminal: { waitForOutput: vi.fn(async () => true) },
 		};
 		const context: HandleCtrlZThis = { ui };
 		const keepAliveHandle = setTimeout(() => undefined, 0);
@@ -94,12 +97,13 @@ describe("InteractiveMode.handleCtrlZ", () => {
 			.mockImplementation(((_event: string, _listener: () => void) => process) as typeof process.removeListener);
 		const processKillSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 
-		callHandleCtrlZ(context);
+		await callHandleCtrlZ(context);
 
 		expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 2 ** 30);
 		expect(processOnSpy).toHaveBeenCalledWith("SIGINT", expect.any(Function));
 		expect(processOnceSpy).toHaveBeenCalledWith("SIGCONT", expect.any(Function));
 		expect(ui.stop).toHaveBeenCalledTimes(1);
+		expect(ui.terminal.waitForOutput).toHaveBeenCalledTimes(1);
 		expect(processKillSpy).toHaveBeenCalledWith(0, "SIGTSTP");
 		expect(sigintHandler).toBeDefined();
 		expect(sigcontHandler).toBeDefined();
@@ -112,11 +116,12 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(ui.requestRender).toHaveBeenCalledWith(true);
 	});
 
-	test("cleans up the temporary handlers if suspension fails", () => {
+	test("cleans up the temporary handlers if suspension fails", async () => {
 		const ui: FakeUi = {
 			start: vi.fn(),
 			stop: vi.fn(),
 			requestRender: vi.fn(),
+			terminal: { waitForOutput: vi.fn(async () => true) },
 		};
 		const context: HandleCtrlZThis = { ui };
 		const keepAliveHandle = setTimeout(() => undefined, 0);
@@ -138,7 +143,7 @@ describe("InteractiveMode.handleCtrlZ", () => {
 			throw suspendError;
 		});
 
-		expect(() => callHandleCtrlZ(context)).toThrow(suspendError);
+		await expect(callHandleCtrlZ(context)).rejects.toThrow(suspendError);
 		expect(ui.stop).toHaveBeenCalledTimes(1);
 		expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 		expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);

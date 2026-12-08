@@ -34,6 +34,13 @@ import type {
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
+/** Editor stops retain observed tool results without generating results for pending calls. */
+export class EditorAbortError extends DOMException {
+	constructor() {
+		super("Operation aborted", "AbortError");
+	}
+}
+
 /**
  * Request identity of agent loops: pi-ai's defaults with provider attribution to pi. `AgentLoopConfig.identity`
  * overrides it field by field.
@@ -83,13 +90,7 @@ export function agentLoopContinue(
 	signal: AbortSignal | undefined,
 	streamFn: StreamFn,
 ): EventStream<AgentEvent, AgentMessage[]> {
-	if (context.messages.length === 0) {
-		throw new Error("Cannot continue: no messages in context");
-	}
-
-	if (context.messages[context.messages.length - 1].role === "assistant") {
-		throw new Error("Cannot continue from message role: assistant");
-	}
+	assertContinuableContext(context, config);
 
 	const stream = createAgentStream();
 
@@ -141,13 +142,7 @@ export async function runAgentLoopContinue(
 	signal: AbortSignal | undefined,
 	streamFn: StreamFn,
 ): Promise<AgentMessage[]> {
-	if (context.messages.length === 0) {
-		throw new Error("Cannot continue: no messages in context");
-	}
-
-	if (context.messages[context.messages.length - 1].role === "assistant") {
-		throw new Error("Cannot continue from message role: assistant");
-	}
+	assertContinuableContext(context, config);
 
 	const newMessages: AgentMessage[] = [];
 	const currentContext: AgentContext = { ...context };
@@ -157,6 +152,27 @@ export async function runAgentLoopContinue(
 
 	await runLoop(currentContext, newMessages, config, signal, emit, streamFn ?? getDefaultStreamFn());
 	return newMessages;
+}
+
+function assertContinuableContext(context: AgentContext, config: AgentLoopConfig): void {
+	if (context.messages.length === 0) {
+		throw new Error("Cannot continue: no messages in context");
+	}
+	const lastMessage = context.messages[context.messages.length - 1];
+	const interrupted = config.resumeInterruptedAfterCompaction;
+	const resumeInterruptedAfterCompaction =
+		interrupted === lastMessage &&
+		lastMessage.role === "assistant" &&
+		lastMessage.stopReason === "aborted" &&
+		config.model.provider === "qwen-r9700" &&
+		config.model.api === "openai-completions" &&
+		config.model.id === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" &&
+		lastMessage.provider === config.model.provider &&
+		lastMessage.model === config.model.id &&
+		lastMessage.api === config.model.api;
+	if (lastMessage.role === "assistant" && !resumeInterruptedAfterCompaction) {
+		throw new Error("Cannot continue from message role: assistant");
+	}
 }
 
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
@@ -181,6 +197,7 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	let gateTiming: { elapsedMs: number } | undefined;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -192,7 +209,12 @@ async function runLoop(
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
 			if (lastCompletedTurn) {
+				const gateStartedAt = gateTiming ? performance.now() : undefined;
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
+				if (gateTiming && gateStartedAt !== undefined) {
+					gateTiming.elapsedMs += performance.now() - gateStartedAt;
+					gateTiming = undefined;
+				}
 				if (nextTurnSnapshot) {
 					currentContext = nextTurnSnapshot.context ?? currentContext;
 					preparedMessages = nextTurnSnapshot.messages ?? [];
@@ -292,7 +314,17 @@ async function runLoop(
 				context: currentContext,
 				newMessages,
 			};
+			let gateStartedAt: number | undefined;
+			if (toolResults.length && Object.isExtensible(message)) {
+				const key = Symbol.for("qwen-r9700:tool-cycle-turn:v1");
+				if (!Object.hasOwn(message, key)) {
+					gateTiming = { elapsedMs: 0 };
+					gateStartedAt = performance.now();
+					Object.defineProperty(message, key, { value: gateTiming });
+				}
+			}
 			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
+			if (gateTiming && gateStartedAt !== undefined) gateTiming.elapsedMs = performance.now() - gateStartedAt;
 			await emit({ type: "turn_end", message, toolResults });
 
 			if (decision?.action === "end") {
@@ -394,6 +426,7 @@ async function streamAssistantResponse(
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise<AssistantMessage> {
+	const contextStartedAt = performance.now();
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
@@ -401,14 +434,28 @@ async function streamAssistantResponse(
 	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
+	const conversionStartedAt = performance.now();
 	const llmMessages = await config.convertToLlm(messages);
+	const conversionEndedAt = performance.now();
 
 	const llmContext = normalizeContext({ messages: llmMessages });
 
 	// Resolve API key (important for expiring tokens)
+	const authStartedAt = performance.now();
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
+	const contextReadyAt = performance.now();
+	Object.defineProperty(llmContext, Symbol.for("qwen-r9700:tool-cycle-prepare:v1"), {
+		value: Object.freeze({
+			transformMs: conversionStartedAt - contextStartedAt,
+			convertMs: conversionEndedAt - conversionStartedAt,
+			authMs: contextReadyAt - authStartedAt,
+			totalMs: contextReadyAt - contextStartedAt,
+			startedAt: contextStartedAt,
+			readyAt: contextReadyAt,
+		}),
+	});
 	const response = await streamFunction(config.model, llmContext, {
 		...config,
 		apiKey: resolvedApiKey,
@@ -430,6 +477,7 @@ async function streamAssistantResponse(
 				await emit({ type: "message_start", message: { ...partialMessage } });
 				break;
 
+			case "usage_update":
 			case "text_start":
 			case "text_delta":
 			case "text_end":
@@ -491,6 +539,7 @@ async function failToolCallsFromTruncatedMessage(
 ): Promise<ExecutedToolCallBatch> {
 	const messages: ToolResultMessage[] = [];
 	for (const toolCall of toolCalls) {
+		const startedAt = performance.now();
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -499,12 +548,13 @@ async function failToolCallsFromTruncatedMessage(
 		});
 		const finalized: FinalizedToolCallOutcome = {
 			toolCall,
+			toolCycle: { outcome: "truncated" },
 			result: createErrorToolResult(
 				`Tool call "${toolCall.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`,
 			),
 			isError: true,
 		};
-		await emitToolExecutionEnd(finalized, emit);
+		await emitToolExecutionEnd(finalized, emit, startedAt);
 		const toolResultMessage = createToolResultMessage(finalized);
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
@@ -549,6 +599,8 @@ async function executeToolCallsSequential(
 	const messages: ToolResultMessage[] = [];
 
 	for (const toolCall of toolCalls) {
+		if (signal?.reason instanceof EditorAbortError) break;
+		const startedAt = performance.now();
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -561,6 +613,7 @@ async function executeToolCallsSequential(
 		if (preparation.kind === "immediate") {
 			finalized = {
 				toolCall,
+				toolCycle: preparation.toolCycle,
 				result: preparation.result,
 				isError: preparation.isError,
 			};
@@ -576,7 +629,7 @@ async function executeToolCallsSequential(
 			);
 		}
 
-		await emitToolExecutionEnd(finalized, emit);
+		await emitToolExecutionEnd(finalized, emit, startedAt);
 		const toolResultMessage = createToolResultMessage(finalized);
 		await emitToolResultMessage(toolResultMessage, emit);
 		finalizedCalls.push(finalized);
@@ -600,6 +653,8 @@ async function executeToolCallsParallel(
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
 
 	for (const toolCall of toolCalls) {
+		if (signal?.reason instanceof EditorAbortError) break;
+		const startedAt = performance.now();
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -611,22 +666,25 @@ async function executeToolCallsParallel(
 		if (preparation.kind === "immediate") {
 			const finalized = {
 				toolCall,
+				toolCycle: preparation.toolCycle,
 				result: preparation.result,
 				isError: preparation.isError,
 			} satisfies FinalizedToolCallOutcome;
-			await emitToolExecutionEnd(finalized, emit);
+			await emitToolExecutionEnd(finalized, emit, startedAt);
 			finalizedCalls.push(finalized);
 			continue;
 		}
 
 		finalizedCalls.push(async () => {
 			if (signal?.aborted) {
+				if (signal.reason instanceof EditorAbortError) return undefined;
 				const finalized = {
 					toolCall,
+					toolCycle: { ...preparation.toolCycle, outcome: "aborted" },
 					result: createErrorToolResult("Operation aborted"),
 					isError: true,
 				} satisfies FinalizedToolCallOutcome;
-				await emitToolExecutionEnd(finalized, emit);
+				await emitToolExecutionEnd(finalized, emit, startedAt);
 				return finalized;
 			}
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
@@ -638,14 +696,15 @@ async function executeToolCallsParallel(
 				config,
 				signal,
 			);
-			await emitToolExecutionEnd(finalized, emit);
+			await emitToolExecutionEnd(finalized, emit, startedAt);
 			return finalized;
 		});
 	}
 
-	const orderedFinalizedCalls = await Promise.all(
+	const completedCalls = await Promise.all(
 		finalizedCalls.map((entry) => (typeof entry === "function" ? entry() : Promise.resolve(entry))),
 	);
+	const orderedFinalizedCalls = completedCalls.filter((call) => call !== undefined);
 	const messages: ToolResultMessage[] = [];
 	for (const finalized of orderedFinalizedCalls) {
 		const toolResultMessage = createToolResultMessage(finalized);
@@ -659,7 +718,20 @@ async function executeToolCallsParallel(
 	};
 }
 
+type ToolCycleTiming = {
+	prepareMs?: number;
+	validationMs?: number;
+	beforeHookMs?: number;
+	dispatchWaitMs?: number;
+	executeMs?: number;
+	updatesDrainMs?: number;
+	resultHooksMs?: number;
+	outcome?: "success" | "error" | "missing" | "invalid" | "blocked" | "aborted" | "truncated";
+};
+
 type PreparedToolCall = {
+	toolCycle: ToolCycleTiming;
+	readyAt: number;
 	kind: "prepared";
 	toolCall: AgentToolCall;
 	tool: AgentTool<any>;
@@ -667,6 +739,7 @@ type PreparedToolCall = {
 };
 
 type ImmediateToolCallOutcome = {
+	toolCycle: ToolCycleTiming;
 	kind: "immediate";
 	result: AgentToolResult<any>;
 	isError: boolean;
@@ -678,14 +751,17 @@ type ExecutedToolCallOutcome = {
 	durationMs: number;
 };
 
-type FinalizedToolCallOutcome = AgentToolCallOutcome;
+type FinalizedToolCallOutcome = AgentToolCallOutcome & {
+	toolCycle?: ToolCycleTiming;
+	elapsedMs?: number;
+};
 
 /** The `beforeToolCall` and `afterToolCall` hooks of {@link AgentLoopConfig}. */
 export type ToolCallHooks = Pick<AgentLoopConfig, "beforeToolCall" | "afterToolCall">;
 
 type ToolUpdateSink = (partialResult: AgentToolResult<any>) => Promise<void> | void;
 
-type FinalizedToolCallEntry = FinalizedToolCallOutcome | (() => Promise<FinalizedToolCallOutcome>);
+type FinalizedToolCallEntry = FinalizedToolCallOutcome | (() => Promise<FinalizedToolCallOutcome | undefined>);
 
 function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
 	return finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.result.terminate === true);
@@ -713,68 +789,113 @@ async function prepareToolCall(
 	signal: AbortSignal | undefined,
 	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
-	// Once aborted, skip preparation and the hooks; callers still record this result, so no call
-	// is left without one (#9986).
-	if (signal?.aborted) {
-		return {
-			kind: "immediate",
-			result: createErrorToolResult("Operation aborted"),
-			isError: true,
-		};
+	const startedAt = performance.now();
+	const toolCycle: ToolCycleTiming = {};
+	function finish(
+		preparation: Omit<PreparedToolCall, "toolCycle" | "readyAt"> | Omit<ImmediateToolCallOutcome, "toolCycle">,
+		outcome?: ToolCycleTiming["outcome"],
+	) {
+		const readyAt = performance.now();
+		toolCycle.prepareMs = readyAt - startedAt;
+		if (outcome) toolCycle.outcome = outcome;
+		return { ...preparation, toolCycle, readyAt };
 	}
-	const tool = tools.find((t) => t.name === toolCall.name);
+	// Skip validation and hooks after abort while returning a result for every call.
+	if (signal?.aborted) {
+		return finish(
+			{ kind: "immediate", result: createErrorToolResult("Operation aborted"), isError: true },
+			"aborted",
+		);
+	}
+	const tool = tools.find((candidate) => candidate.name === toolCall.name);
 	if (!tool) {
-		return {
-			kind: "immediate",
-			result: createErrorToolResult(`Tool ${toolCall.name} not found`),
-			isError: true,
-		};
+		return finish(
+			{
+				kind: "immediate",
+				result: createErrorToolResult(`Tool ${toolCall.name} not found`),
+				isError: true,
+			},
+			"missing",
+		);
 	}
 
+	let failure: ToolCycleTiming["outcome"] = "invalid";
 	try {
-		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		const validatedArgs = validateToolArguments(tool, preparedToolCall);
+		const validatingAt = performance.now();
+		let validatedArgs: unknown;
+		try {
+			const preparedToolCall = prepareToolCallArguments(tool, toolCall);
+			validatedArgs = validateToolArguments(tool, preparedToolCall);
+		} finally {
+			toolCycle.validationMs = performance.now() - validatingAt;
+		}
+		failure = "error";
 		if (config.beforeToolCall) {
-			const beforeResult = await config.beforeToolCall(
-				{
-					assistantMessage,
-					toolCall,
-					args: validatedArgs,
-					context: currentContext,
-				},
-				signal,
-			);
+			const beforeHookAt = performance.now();
+			let beforeResult: Awaited<ReturnType<NonNullable<ToolCallHooks["beforeToolCall"]>>>;
+			try {
+				beforeResult = await config.beforeToolCall(
+					{
+						assistantMessage,
+						toolCall,
+						args: validatedArgs,
+						context: currentContext,
+					},
+					signal,
+				);
+			} finally {
+				toolCycle.beforeHookMs = performance.now() - beforeHookAt;
+			}
 			if (signal?.aborted) {
-				return {
-					kind: "immediate",
-					result: createErrorToolResult("Operation aborted"),
-					isError: true,
-				};
+				return finish(
+					{
+						kind: "immediate",
+						result: createErrorToolResult("Operation aborted"),
+						isError: true,
+					},
+					"aborted",
+				);
 			}
 			if (beforeResult?.block) {
 				const result = createErrorToolResult(beforeResult.reason || "Tool execution was blocked");
 				if (beforeResult.terminate === true) {
 					result.terminate = true;
 				}
-				return {
-					kind: "immediate",
-					result,
-					isError: true,
-				};
+				return finish(
+					{
+						kind: "immediate",
+						result,
+						isError: true,
+					},
+					"blocked",
+				);
 			}
 		}
-		return {
+		if (signal?.aborted) {
+			return finish(
+				{
+					kind: "immediate",
+					result: createErrorToolResult("Operation aborted"),
+					isError: true,
+				},
+				"aborted",
+			);
+		}
+		return finish({
 			kind: "prepared",
 			toolCall,
 			tool,
 			args: validatedArgs,
-		};
+		});
 	} catch (error) {
-		return {
-			kind: "immediate",
-			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
-			isError: true,
-		};
+		return finish(
+			{
+				kind: "immediate",
+				result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
+				isError: true,
+			},
+			signal?.aborted ? "aborted" : failure,
+		);
 	}
 }
 
@@ -818,7 +939,15 @@ export async function runToolCall(toolCall: AgentToolCall, options: RunToolCallO
 		return { toolCall, result: preparation.result, isError: preparation.isError };
 	}
 	const executed = await executePreparedToolCall(preparation, signal, options.onUpdate ?? (() => {}));
-	return finalizeExecutedToolCall(context, assistantMessage, preparation, executed, options, signal);
+	const { toolCycle: _toolCycle, ...outcome } = await finalizeExecutedToolCall(
+		context,
+		assistantMessage,
+		preparation,
+		executed,
+		options,
+		signal,
+	);
+	return outcome;
 }
 
 async function executePreparedToolCall(
@@ -829,7 +958,18 @@ async function executePreparedToolCall(
 	const updateEvents: Promise<void>[] = [];
 	let acceptingUpdates = true;
 	const startedAt = performance.now();
-	const elapsed = () => Math.round(performance.now() - startedAt);
+	const phases = prepared.toolCycle;
+	phases.dispatchWaitMs = startedAt - prepared.readyAt;
+	const drainUpdates = async () => {
+		acceptingUpdates = false;
+		const startedDrainAt = performance.now();
+		phases.executeMs ??= startedDrainAt - startedAt;
+		try {
+			await Promise.all(updateEvents);
+		} finally {
+			phases.updatesDrainMs ??= performance.now() - startedDrainAt;
+		}
+	};
 
 	try {
 		const result = await prepared.tool.execute(
@@ -841,19 +981,15 @@ async function executePreparedToolCall(
 				updateEvents.push(Promise.resolve(onUpdate(partialResult)));
 			},
 		);
-		const durationMs = elapsed();
-		acceptingUpdates = false;
-		await Promise.all(updateEvents);
-		return { result, isError: result.isError === true, durationMs };
+		await drainUpdates();
+		return { result, isError: result.isError === true, durationMs: Math.round(phases.executeMs ?? 0) };
 	} catch (error) {
-		const durationMs = elapsed();
-		acceptingUpdates = false;
-		await Promise.all(updateEvents);
-		return {
-			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
-			isError: true,
-			durationMs,
-		};
+		await drainUpdates();
+		const result = createErrorToolResult(error instanceof Error ? error.message : String(error));
+		if (error instanceof Error && "shellResultDetails" in error && error.shellResultDetails) {
+			result.details = error.shellResultDetails;
+		}
+		return { result, isError: true, durationMs: Math.round(phases.executeMs ?? 0) };
 	} finally {
 		acceptingUpdates = false;
 	}
@@ -871,6 +1007,7 @@ async function finalizeExecutedToolCall(
 	let isError = executed.isError;
 
 	if (config.afterToolCall) {
+		const resultHooksStartedAt = performance.now();
 		try {
 			const afterResult = await config.afterToolCall(
 				{
@@ -901,11 +1038,15 @@ async function finalizeExecutedToolCall(
 		} catch (error) {
 			result = createErrorToolResult(error instanceof Error ? error.message : String(error));
 			isError = true;
+		} finally {
+			prepared.toolCycle.resultHooksMs = performance.now() - resultHooksStartedAt;
 		}
 	}
 
+	prepared.toolCycle.outcome = signal?.aborted ? "aborted" : isError ? "error" : "success";
 	return {
 		toolCall: prepared.toolCall,
+		toolCycle: prepared.toolCycle,
 		result,
 		isError,
 		durationMs: executed.durationMs,
@@ -919,12 +1060,27 @@ function createErrorToolResult(message: string): AgentToolResult<any> {
 	};
 }
 
-async function emitToolExecutionEnd(finalized: FinalizedToolCallOutcome, emit: AgentEventSink): Promise<void> {
+async function emitToolExecutionEnd(
+	finalized: FinalizedToolCallOutcome,
+	emit: AgentEventSink,
+	startedAt: number,
+): Promise<void> {
+	const totalMs = performance.now() - startedAt;
+	finalized.elapsedMs = Math.round(totalMs);
+	const result = { ...finalized.result, qwenToolElapsedMs: finalized.elapsedMs };
+	const phases = finalized.toolCycle;
+	Object.defineProperty(result, Symbol.for("qwen-r9700:tool-cycle-tool:v1"), {
+		value: Object.freeze({
+			...phases,
+			totalMs,
+			outcome: phases?.outcome ?? (finalized.isError ? "error" : "success"),
+		}),
+	});
 	await emit({
 		type: "tool_execution_end",
 		toolCallId: finalized.toolCall.id,
 		toolName: finalized.toolCall.name,
-		result: finalized.result,
+		result,
 		isError: finalized.isError,
 		...(finalized.durationMs === undefined ? {} : { durationMs: finalized.durationMs }),
 	});
@@ -939,6 +1095,7 @@ function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResul
 		// so the null never enters session history or provider payloads.
 		content: finalized.result.content ?? [],
 		details: finalized.result.details,
+		qwenToolElapsedMs: finalized.elapsedMs,
 		usage: finalized.result.usage,
 		isError: finalized.isError,
 		...(finalized.durationMs === undefined ? {} : { durationMs: finalized.durationMs }),

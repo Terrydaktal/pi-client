@@ -495,8 +495,9 @@ describe("createBranchedSession", () => {
 			const newFile = session.createBranchedSession(modelChangeId);
 			expect(newFile).toBeDefined();
 
-			// Nothing to save yet, so the file is created later by the first user message
-			expect(existsSync(newFile!)).toBe(false);
+			// Persist the branch boundary before the first user message.
+			expect(existsSync(newFile!)).toBe(true);
+			expect(SessionManager.open(newFile!).getLeafId()).toBe(modelChangeId);
 
 			session.appendMessage(userMsg("new question"));
 			expect(existsSync(newFile!)).toBe(true);

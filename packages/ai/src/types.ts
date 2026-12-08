@@ -610,8 +610,52 @@ export interface UserMessage {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
+export interface ResponseBlockMetrics {
+	elapsedMs: number;
+	tokens?: number;
+	exact?: boolean;
+}
+
+export interface ResponseTurnMetrics extends ResponseBlockMetrics {
+	stopped?: boolean;
+	terminalReason?: StopReason;
+	estimated?: boolean;
+	prefilledTokens?: number;
+	prefillEstimated?: boolean;
+	messagePrefilledTokens?: number;
+	generationMs?: number;
+	generationEstimated?: boolean;
+	generationPartial?: boolean;
+	prefillMs?: number;
+	prefillPartial?: boolean;
+	toolMs?: number;
+	cacheRestoreMs?: number;
+	preemptionMs?: number;
+	compactionMs?: number;
+	submissionMs?: number;
+	clientSetupMs?: number;
+	serverSetupMs?: number;
+	admissionMs?: number;
+	requestOverheadMs?: number;
+	requestOverheadEstimated?: boolean;
+	responseTailMs?: number;
+	responseTailEstimated?: boolean;
+	unattributedMs?: number;
+	unattributedEstimated?: boolean;
+	completedAt?: number;
+}
+
+export interface AssistantResponseMetrics {
+	blocks?: Array<ResponseBlockMetrics & { index: number }>;
+	toolCalls?: Array<ResponseBlockMetrics & { id: string }>;
+	total?: ResponseTurnMetrics;
+	toolWritingMs?: number;
+	toolWritingEstimated?: boolean;
+}
+
 export interface AssistantMessage {
 	role: "assistant";
+	qwenResponseMetrics?: AssistantResponseMetrics;
 	content: (TextContent | ThinkingContent | ToolCall)[];
 	api: Api;
 	provider: ProviderId;
@@ -672,6 +716,8 @@ export type ToolResultMessage<TDetails = JsonValue> = IsJsonCompatible<TDetails>
 			toolName: string;
 			content: (TextContent | ImageContent)[]; // Supports text and images
 			details?: JsonRepresentation<TDetails>;
+			/** Total elapsed milliseconds recorded with the tool result. */
+			qwenToolElapsedMs?: number;
 			/** Usage from the tool execution itself, if available. Not part of main LLM context accounting. */
 			usage?: Usage;
 			/** Calls this tool made to other tools. Kept for the session record; not sent to the model. */
@@ -855,6 +901,8 @@ export type TranscriptContext = {
  */
 export type AssistantMessageEvent =
 	| { type: "start"; partial: AssistantMessage }
+	/** Usage changed without a corresponding visible content delta. */
+	| { type: "usage_update"; partial: AssistantMessage }
 	| { type: "text_start"; contentIndex: number; partial: AssistantMessage }
 	| { type: "text_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
 	| { type: "text_end"; contentIndex: number; content: string; partial: AssistantMessage }

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Container, type Terminal, Text, type TUI, TuiMainScreen } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createEditToolDefinition } from "../src/core/tools/edit.ts";
+import { createEditTool, createEditToolDefinition } from "../src/core/tools/edit.ts";
 import { computeEditsDiff, type Edit } from "../src/core/tools/edit-diff.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -133,7 +133,7 @@ describe("edit tool TUI rendering", () => {
 		component.updateResult(
 			{
 				content: [{ type: "text", text: `Successfully replaced ${edits.length} block(s) in ${filePath}.` }],
-				details: diff,
+				details: JSON.parse(JSON.stringify(diff)),
 				isError: false,
 			},
 			false,
@@ -186,7 +186,7 @@ describe("edit tool TUI rendering", () => {
 		component.updateResult(
 			{
 				content: [{ type: "text", text: `Successfully replaced ${edits.length} block(s) in ${filePath}.` }],
-				details: diff,
+				details: JSON.parse(JSON.stringify(diff)),
 				isError: false,
 			},
 			false,
@@ -199,7 +199,7 @@ describe("edit tool TUI rendering", () => {
 		expect(rendered).toContain("line 150 changed");
 	});
 
-	it("shows a preflight error without rendering a diff when the edits do not apply", async () => {
+	it("shows the proposed edit and displays an execution error when it cannot apply", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "pi-edit-preflight-"));
 		tempDirs.push(dir);
 		const filePath = join(dir, "missing-edit.txt");
@@ -225,6 +225,29 @@ describe("edit tool TUI rendering", () => {
 		await waitForRender();
 		await waitForRender();
 
+		const proposed = component.render(80).join("\n");
+		expect(proposed).toContain("Before");
+		expect(proposed).toContain("does not exist");
+		expect(proposed).toContain("After");
+		expect(proposed).toContain("replacement");
+
+		const args = { path: filePath, edits: [{ oldText: "does not exist", newText: "replacement" }] };
+		const edit = createEditTool(process.cwd());
+		let executionError: unknown;
+		try {
+			await edit.execute("tool-call-2", args);
+		} catch (error) {
+			executionError = error;
+		}
+		expect(executionError).toBeInstanceOf(Error);
+		component.updateResult(
+			{
+				content: [{ type: "text", text: (executionError as Error).message }],
+				details: undefined,
+				isError: true,
+			},
+			false,
+		);
 		const rendered = await waitForRenderedText(
 			() => component.render(80).join("\n"),
 			"Could not find",

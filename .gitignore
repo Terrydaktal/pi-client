@@ -46,3 +46,22 @@ plans/
 .pi/settings.json
 collect.sh
 packages/agent/docs/extensions/pi-server-artifact/index.md
+
+# Shared Pi client
+qwen-operating.local.md
+qwen-recovery.local.json
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+target/
+*.so
+integrations/pi/search-wrappers/grep2rg/bin/grep2rg-native*
+.pi/
+sessions/
+artifacts/
+*.sqlite*
+
+/.port-runtime/

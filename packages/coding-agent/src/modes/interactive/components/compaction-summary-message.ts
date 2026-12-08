@@ -10,6 +10,7 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  * Uses same background color as custom messages for visual consistency.
  */
 export class CompactionSummaryMessageComponent extends Box {
+	declare compactionEntryId: string | undefined;
 	private expanded = false;
 	private message: CompactionSummaryMessage;
 	private markdownTheme: MarkdownTheme;
@@ -48,17 +49,33 @@ export class CompactionSummaryMessageComponent extends Box {
 		this.updateDisplay();
 	}
 
+	setElapsedMs(elapsedMs: number): void {
+		if (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0) return;
+		this.message.elapsedMs = elapsedMs;
+		this.updateDisplay();
+	}
+
 	private updateDisplay(): void {
 		this.clear();
 		const content = new Container();
 
 		const tokenStr = this.message.tokensBefore.toLocaleString();
+		const elapsedMs = this.message.elapsedMs;
+		const elapsed =
+			elapsedMs !== undefined && Number.isSafeInteger(elapsedMs) && elapsedMs >= 0
+				? elapsedMs < 1000
+					? `${elapsedMs}ms`
+					: elapsedMs < 60000
+						? `${(elapsedMs / 1000).toFixed(1)}s`
+						: `${Math.floor(elapsedMs / 60000)}m ${Math.floor((elapsedMs % 60000) / 1000)}s`
+				: undefined;
+		const timing = elapsed ? ` in ${elapsed}` : "";
 		const label = theme.fg("customMessageLabel", `\x1b[1m[compaction]\x1b[22m`);
 		content.addChild(new Text(label, 0, 0));
 		content.addChild(new Spacer(1));
 
 		if (this.expanded) {
-			const header = `**Compacted from ${tokenStr} tokens**\n\n`;
+			const header = `**Compacted from ${tokenStr} tokens${timing}**\n\n`;
 			const transform = createMarkdownTransform(
 				"summary",
 				() => false,
@@ -80,7 +97,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		} else {
 			content.addChild(
 				new Text(
-					theme.fg("customMessageText", `Compacted from ${tokenStr} tokens (`) +
+					theme.fg("customMessageText", `Compacted from ${tokenStr} tokens${timing} (`) +
 						theme.fg("dim", keyText("app.tools.expand")) +
 						theme.fg("customMessageText", " to expand)"),
 					0,

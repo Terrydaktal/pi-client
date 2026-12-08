@@ -121,9 +121,13 @@ export class Box implements Component {
 			result.push(this.applyBg("", width));
 		}
 
-		// Content
-		for (const line of childLines) {
-			result.push(this.applyBg(leftPad + line, width));
+		// A streamed edit can leave nearly all child rows unchanged.
+		const previous = this.cache?.width === width && this.cache.bgSample === bgSample ? this.cache : undefined;
+		for (let i = 0; i < childLines.length; i++) {
+			const line = childLines[i];
+			result.push(
+				previous?.childLines[i] === line ? previous.lines[this.paddingY + i] : this.applyBg(leftPad + line, width),
+			);
 		}
 
 		// Bottom padding

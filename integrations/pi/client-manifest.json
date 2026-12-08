@@ -1,0 +1,76 @@
+{
+  "schema": "coherence.pi.client.v1",
+  "windowsSshTools": true,
+  "sdk": {
+    "package": "@earendil-works/pi-coding-agent",
+    "version": "1.8.0",
+    "tag": "v1.8.0",
+    "commit": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+    "integrity": "sha512-0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==",
+    "repository": "https://github.com/earendil-works/pi.git",
+    "patchers": [],
+    "entryPoint": "dist/bundle/cli.js",
+    "workspacePackages": [
+      "pi-agent-core",
+      "pi-ai",
+      "pi-codemode",
+      "pi-coding-agent",
+      "pi-mcp",
+      "pi-schema",
+      "pi-telemetry",
+      "pi-tui"
+    ]
+  },
+  "extensions": [
+    "qwen-progress.mjs",
+    "qwen-response-metrics.mjs",
+    "qwen-running-build-title.ts",
+    "qwen-client-commands.mjs",
+    "qwen-gpu-temperature.mjs",
+    "qwen-tool-output-condense.mjs",
+    "qwen-tool-turn-rehydrate.mjs",
+    "qwen-task-plan.ts",
+    "qwen-radiance-compaction.ts",
+    "qwen-radiance-cache.mjs",
+    "qwen-searchtool-recovery.mjs",
+    "qwen-tool-names.ts",
+    "qwen-windows-ssh.ts",
+    "qwen4-telemetry.ts",
+    "qwen-action-receipts.mjs"
+  ],
+  "desktopExtensions": [
+    "qwen-model-switch.mjs"
+  ],
+  "opsecExtensions": [
+    "qwen-progress.mjs",
+    "qwen-response-metrics.mjs",
+    "qwen-gpu-temperature.mjs",
+    "qwen-tool-output-condense.mjs",
+    "qwen-tool-turn-rehydrate.mjs",
+    "qwen-radiance-compaction.ts",
+    "qwen-radiance-cache.mjs",
+    "qwen-searchtool-recovery.mjs",
+    "qwen-task-plan.ts",
+    "qwen-tool-names.ts",
+    "qwen-windows-ssh.ts",
+    "qwen-running-build-title.ts",
+    "qwen-client-commands.mjs",
+    "qwen4-telemetry.ts",
+    "qwen-action-receipts.mjs"
+  ],
+  "providerHelpers": [
+    "qwen-transport-diagnostics.mjs",
+    "qwen-prefix-lineage.mjs"
+  ],
+  "operatingPrompts": {
+    "desktop": "prompts/qwen-radiance-desktop-operating-prompt.md",
+    "opsec": "prompts/qwen-radiance-opsec-operating-prompt.md"
+  },
+  "resources": [
+    "backend-lifecycle.json",
+    "prompts/qwen-loss-sensitive-compact-prompt.md",
+    "prompts/qwen-searchtool-recovery.md",
+    "settings-radiance.json"
+  ],
+  "patchHelpers": []
+}

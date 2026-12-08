@@ -1,0 +1,285 @@
+import { randomBytes } from "node:crypto";
+import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
+import { nativeChatId, nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
+
+export const PRIORITY_ENTRY = "qwen-radiance-priority-v1";
+const NATIVE_PRIORITY_SCHEMA = "urn:qwen-r9700:chat-scheduling:v1";
+const nativeLeases = globalThis[Symbol.for("coherence.pi.native-priority-owners")] ??= new WeakMap();
+const radianceAnswers = globalThis[Symbol.for("coherence.pi.radiance-answer-owners")] ??= new WeakMap();
+const installed = globalThis[Symbol.for("coherence.pi.priority-installations")] ??= new WeakSet();
+const supportsRadianceLease = (ctx) => piBackendFor(ctx.model)?.answerPriority === "radiance-lease" &&
+  Boolean(process.env.QWEN_RADIANCE_CACHE_ABI);
+const modelKey = (model) => JSON.stringify([model?.provider, model?.id, model?.api, model?.baseUrl]);
+const descriptions = [
+  "normal scheduling",
+  "take over at a response boundary and keep the GPU through tools until this answer finishes",
+  "interrupt a lower-priority chat at the next safe GPU step and keep the GPU until this answer finishes",
+];
+const nonce = () => randomBytes(16).toString("hex");
+
+export function savedPriority(ctx, chatId) {
+  const entry = ctx.sessionManager.getEntries().findLast((e) => e.type === "custom" && e.customType === PRIORITY_ENTRY &&
+    (chatId === undefined || e.data?.chat_id === chatId));
+  return [0, 1, 2].includes(entry?.data?.priority) ? entry.data.priority : 0;
+}
+
+export function activeNativePriorityChat(ctx, model) {
+  const owner = nativeLeases.get(ctx.sessionManager);
+  if ((owner?.leasePriority ?? owner?.priority) > 0 && nativeAnswerOwner(ctx, model)) return owner.chat.id;
+}
+
+export function nativeAnswerOwner(ctx, model) {
+  const owner = nativeLeases.get(ctx.sessionManager);
+  if (owner?.active && owner.confirmedUntil > performance.now() && modelKey(owner.model) === modelKey(model)) {
+    return owner.answer;
+  }
+}
+
+export function radianceRequestOwnership(ctx, chat) {
+  const owner = radianceAnswers.get(ctx.sessionManager);
+  return { qwen_request_nonce: nonce(),
+    qwen_answer: owner?.active && owner.chat.id === chat.id && modelKey(owner.model) === modelKey(ctx.model)
+      ? owner.answer : undefined };
+}
+
+async function nativePriorityControl(ctx, model, chat, fetcher) {
+  const origin = nativeTelemetryOrigin(model);
+  if (!origin) return;
+  const url = new URL("/v1/chat/scheduling", origin);
+  url.searchParams.set("model", model.id);
+  let headers;
+  try {
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    if (!auth?.ok || nativeTelemetryOrigin({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }) !== origin) return;
+    headers = new Headers(auth.headers);
+    if (auth.apiKey) headers.set("Authorization", `Bearer ${auth.apiKey}`);
+    const response = await fetcher(url, { headers, redirect: "error", signal: AbortSignal.timeout(1200) });
+    if (!response.ok) { await response.body?.cancel(); return; }
+    const feature = await response.json();
+    if (feature?.schema !== NATIVE_PRIORITY_SCHEMA || feature.max_priority !== 1 ||
+        feature.tool_grace_seconds !== 2 || feature.request_ownership !== true) return;
+  } catch { return; }
+
+  headers.set("Content-Type", "application/json");
+  return async (update) => {
+    const response = await fetcher(url, { method: "POST", headers, body: JSON.stringify({ ...update, chat_id: chat.id }),
+      redirect: "error", signal: AbortSignal.timeout(6500) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Object.assign(new Error(response.status === 409 ? "Another Pi window owns this chat's priority." :
+        "Native scheduling update was rejected."), { status: response.status });
+    }
+    const result = await response.json();
+    if (result?.applied !== true || result.priority !== update.priority)
+      throw new Error("Backend did not confirm the priority update");
+    return result;
+  };
+}
+
+export async function sendPriority(ctx, chat, update, fetcher = fetch) {
+  let result;
+  if (radianceBridgeUrl()) {
+    result = await radianceBridgeRequest({ operation: "priority", chat, update }, { timeout: 6500, fetcher });
+  } else {
+    const base = new URL(ctx.model.baseUrl);
+    if (base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !/^\/v1\/?$/.test(base.pathname))
+      throw new Error("Priority needs the Radiance local API connection");
+    const response = await fetcher(new URL("/qwen-radiance/priority", base), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...update, chat_id: chat.id, abi: process.env.QWEN_RADIANCE_CACHE_ABI }),
+      redirect: "error", signal: AbortSignal.timeout(6500),
+    });
+    result = await response.json();
+    if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Backend does not support priority yet");
+  }
+  if (result?.applied !== true || result.priority !== update.priority)
+    throw new Error("Backend did not confirm the priority update");
+  return result;
+}
+
+// Installed by the existing cache extension so host and Whonix load the same
+// command, with no prompt additions, fake user turns or separate tool calls.
+export default function installPriority(pi, { identity, send = sendPriority,
+  supports = supportsRadianceLease, fetcher = fetch, every = setInterval, clear = clearInterval } = {}) {
+  if (installed.has(pi)) return;
+  installed.add(pi);
+  let state, commands = Promise.resolve();
+  const notify = (ctx, text, kind = "info") => ctx.ui?.notify?.(text, kind);
+  function select(ctx) {
+    if (piBackendFor(ctx.model)?.answerPriority === "native-lease") {
+      const id = nativeTelemetryOrigin(ctx.model) && nativeChatId(ctx);
+      if (id) return { chat: { id }, native: true, maxPriority: 1 };
+    } else if (identity && supports(ctx)) return { chat: identity(ctx), maxPriority: 2 };
+  }
+
+  function make(ctx, selection) {
+    const { chat, maxPriority } = selection;
+    const model = { ...ctx.model };
+    const saved = savedPriority(ctx, chat.id);
+    return { ctx, model, ...selection, priority: saved <= maxPriority ? saved : 0, client: nonce(), answer: nonce(),
+      sequence: 0, active: false, timer: undefined, queue: Promise.resolve(), pending: 0, warned: false, touched: false };
+  }
+
+  function forgetLease(s) {
+    if (s.native && nativeLeases.get(s.ctx.sessionManager) === s) nativeLeases.delete(s.ctx.sessionManager);
+    if (!s.native && radianceAnswers.get(s.ctx.sessionManager) === s) radianceAnswers.delete(s.ctx.sessionManager);
+  }
+
+  function beginAnswer(s) {
+    s.active = true;
+    s.answer = nonce();
+    s.touched = false;
+    s.leasePriority = undefined;
+    s.client = nonce();
+    s.sequence = 0;
+    if (!s.native) radianceAnswers.set(s.ctx.sessionManager, s);
+  }
+
+  async function confirmNativeControl(s) {
+    if (!s.native || s.control) return true;
+    const probe = s.probe ??= nativePriorityControl(s.ctx, s.model, s.chat, fetcher);
+    s.control = await probe;
+    if (s.probe === probe) s.probe = undefined;
+    return Boolean(s.control);
+  }
+
+  function sync(s) {
+    s.touched = true;
+    const update = { client: s.client, answer: s.answer, sequence: ++s.sequence,
+      priority: s.leasePriority ?? s.priority, active: s.active };
+    const { ctx, model, chat, control } = s;
+    // Preserve start/change/heartbeat/release order even when a control request
+    // takes longer than a tool. The backend also rejects stale sequence numbers.
+    s.pending++;
+    const operation = s.queue.catch(() => {}).then(async () => {
+      if (!s.native) return send({ ...ctx, model }, chat, update);
+      const sentAt = performance.now();
+      const result = await control(update);
+      if (update.active && s.active && s.answer === update.answer) {
+        s.confirmedUntil = sentAt + 60_000;
+        nativeLeases.set(ctx.sessionManager, s);
+      } else forgetLease(s);
+      return result;
+    });
+    s.queue = operation.finally(() => { s.pending--; });
+    s.queue.catch(() => {});
+    return operation;
+  }
+  function heartbeat(s) {
+    if (s.timer !== undefined || !s.active || (!s.native && !s.touched)) return;
+    s.timer = every(() => {
+      if (!s.active || s.pending) return;
+      sync(s).then(() => { s.warned = false; }).catch(() => {
+        if (s.active && !s.warned) {
+          s.warned = true;
+          notify(s.ctx, "Priority heartbeat failed; the GPU reservation expires if the connection stays unavailable.", "warning");
+        }
+      });
+    }, 10_000);
+    s.timer?.unref?.();
+  }
+  async function release(s) {
+    if (!s) return;
+    clear(s.timer); s.timer = undefined;
+    const wasActive = s.active;
+    s.active = false;
+    forgetLease(s);
+    if (wasActive && s.touched) {
+      try { await sync(s); }
+      catch { notify(s.ctx, "Priority release was not confirmed; its reservation expires within 60 seconds.", "warning"); }
+    }
+    forgetLease(s);
+    s.control = undefined;
+  }
+
+  async function current(ctx, selection) {
+    let s = state;
+    if (!s || s.ctx.sessionManager !== ctx.sessionManager || s.chat.id !== selection.chat.id ||
+        modelKey(s.model) !== modelKey(ctx.model)) {
+      const previous = s;
+      state = s = make(ctx, selection);
+      await release(previous);
+    }
+    s.ctx = ctx;
+    s.chat = selection.chat; // Compaction advances generation, never answer ownership.
+    return s;
+  }
+
+  async function start(_event, ctx) {
+    const selection = select(ctx);
+    if (!selection) return;
+    const s = await current(ctx, selection);
+    if (s !== state || s.active) return;
+    beginAnswer(s);
+    if (!s.native && !s.priority) return;
+    if (!await confirmNativeControl(s) || s !== state || !s.active) return;
+    try { await sync(s); }
+    catch (error) {
+      const conflict = s.native ? error.status === 409 : error.message === "this chat has an active answer in another Pi window";
+      if (conflict && s.active && s === state) {
+        s.leasePriority = 0;
+        s.sequence = 0; // A denied first acquisition does not register an owner.
+        try { await sync(s); }
+        catch (fallbackError) { notify(ctx, `Answer lease was not confirmed. ${fallbackError.message}`, "warning"); }
+        notify(ctx, error.message + " This answer will use normal scheduling.", "warning");
+      } else notify(ctx, `Answer lease was not confirmed. ${error.message}`, "warning");
+    }
+    heartbeat(s);
+  }
+  pi.registerCommand("priority", {
+    description: "Show or set the saved priority for this chat",
+    handler: (args, ctx) => {
+      const operation = commands.catch(() => {}).then(async () => {
+        const value = args.trim();
+        if (value && !/^[012]$/.test(value)) return notify(ctx, "Usage: /priority [0|1|2]", "warning");
+        try {
+          const selection = select(ctx);
+          if (!selection) throw new Error("/priority requires answer-priority support and a saved chat");
+          const s = await current(ctx, selection);
+          if (Number(value) > s.maxPriority) return notify(ctx, "Usage for this backend is /priority [0|1]", "warning");
+          if (!await confirmNativeControl(s)) return notify(ctx, "The selected backend has no confirmed answer-priority endpoint", "warning");
+          if (s !== state) throw new Error("The selected chat or model changed");
+          if (!value) return notify(ctx, `Chat priority: ${s.priority} — ${descriptions[s.priority]}. Equal priorities use normal scheduling.`);
+          const previous = s.priority;
+          const previousLease = s.leasePriority;
+          s.leasePriority = undefined;
+          s.priority = Number(value);
+          // Commands execute immediately even while Pi is streaming or in a tool.
+           if (!s.active && ctx.isIdle?.() === false) beginAnswer(s);
+          try { await sync(s); }
+          catch (error) {
+            s.priority = previous;
+            s.leasePriority = previousLease;
+            // A timed-out utility may still reach the engine. Order a correction
+            // after it; sequence validation prevents late traffic reversing it.
+            sync(s).catch(() => {});
+            throw error;
+          }
+          pi.appendEntry(PRIORITY_ENTRY, { priority: s.priority, chat_id: s.chat.id });
+          clear(s.timer); s.timer = undefined; heartbeat(s);
+          notify(ctx, `Chat priority: ${s.priority} — ${descriptions[s.priority]}.`);
+        } catch (error) { notify(ctx, `Priority change was not confirmed: ${error.message}`, "error"); }
+      });
+      commands = operation;
+      return operation;
+    },
+  });
+  pi.on("agent_start", start);
+  // agent_end can be followed by automatic recovery/compaction. agent_settled
+  // is the patched Pi boundary after the entire answer and all its tools.
+  pi.on("agent_settled", () => release(state));
+  pi.on("session_shutdown", () => release(state));
+  for (const event of ["session_start", "session_switch"]) pi.on(event, async (_event, ctx) => {
+    const previous = state;
+    state = undefined;
+    await release(previous);
+    if (ctx.isIdle?.() === false) await start(_event, ctx);
+  });
+  pi.on("model_select", async (event, ctx) => {
+    if (!state || modelKey(state.model) === modelKey(event.model ?? ctx.model)) return;
+    const previous = state;
+    state = undefined;
+    await release(previous);
+  });
+}

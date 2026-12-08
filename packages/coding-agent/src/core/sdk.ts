@@ -212,6 +212,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const hasThinkingEntry = sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change");
 
 	let model = options.model;
+	if (options.sessionStartEvent?.reason === "new") {
+		const backendKey = Symbol.for("coherence.pi.managed-backend");
+		const backend = (
+			globalThis as typeof globalThis & {
+				[backendKey]?: { newSessionModel?: (runtime: ModelRuntime) => Promise<Model<any> | undefined> };
+			}
+		)[backendKey];
+		model = (await backend?.newSessionModel?.(modelRuntime)) ?? model;
+	}
 	let modelFallbackMessage: string | undefined;
 
 	// Assistant messages name the physical model that answered, so a virtual selection is only in

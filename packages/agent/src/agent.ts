@@ -1,4 +1,5 @@
 import {
+	type AssistantMessage,
 	type ClientIdentity,
 	createInitialSystemMessage,
 	getCurrentSystemMessage,
@@ -12,7 +13,7 @@ import {
 	type Transport,
 	toToolDeclaration,
 } from "@earendil-works/pi-ai";
-import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { EditorAbortError, runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
@@ -33,6 +34,14 @@ import type {
 	StreamFn,
 	ToolExecutionMode,
 } from "./types.ts";
+
+const STREAM_COMPACTION_INTERRUPTION = Symbol.for("qwen-r9700:stream-compaction-interruption:v1");
+
+type InterruptedMessage = AssistantMessage & { [STREAM_COMPACTION_INTERRUPTION]?: true };
+
+type LoopOptions = Pick<AgentLoopConfig, "resumeInterruptedAfterCompaction"> & {
+	skipInitialSteeringPoll?: boolean;
+};
 
 export type { QueueMode } from "./types.ts";
 
@@ -346,9 +355,9 @@ export class Agent {
 		return this.activeRun?.abortController.signal;
 	}
 
-	/** Abort the current run, if one is active. */
-	abort(): void {
-		this.activeRun?.abortController.abort();
+	/** Abort the current run, optionally retaining only observed tool results. */
+	abort(options?: { discardPendingToolResults?: boolean }): void {
+		this.activeRun?.abortController.abort(options?.discardPendingToolResults ? new EditorAbortError() : undefined);
 	}
 
 	/**
@@ -390,7 +399,7 @@ export class Agent {
 	}
 
 	/** Continue from the current transcript. The last message must be a user or tool-result message. */
-	async continue(): Promise<void> {
+	async continue(options: { resumeInterruptedAfterCompaction?: boolean } = {}): Promise<void> {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing. Wait for completion before continuing.");
 		}
@@ -398,6 +407,25 @@ export class Agent {
 		const lastMessage = this._state.messages[this._state.messages.length - 1];
 		if (!lastMessage || this._state.messages.every((message) => message.role === "system")) {
 			throw new Error("No messages to continue from");
+		}
+
+		const resumeInterruptedAfterCompaction =
+			options.resumeInterruptedAfterCompaction === true &&
+			lastMessage.role === "assistant" &&
+			lastMessage.stopReason === "aborted" &&
+			(lastMessage as InterruptedMessage)[STREAM_COMPACTION_INTERRUPTION] === true &&
+			this._state.model.provider === "qwen-r9700" &&
+			this._state.model.api === "openai-completions" &&
+			this._state.model.id === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" &&
+			lastMessage.provider === this._state.model.provider &&
+			lastMessage.model === this._state.model.id &&
+			lastMessage.api === this._state.model.api;
+		if (resumeInterruptedAfterCompaction) {
+			// Consume the capability before starting another run. Ordinary
+			// continue() retains its assistant-tail rejection and queue policy.
+			delete (lastMessage as InterruptedMessage)[STREAM_COMPACTION_INTERRUPTION];
+			await this.runContinuation({ resumeInterruptedAfterCompaction: lastMessage });
+			return;
 		}
 
 		if (lastMessage.role === "assistant") {
@@ -454,11 +482,11 @@ export class Agent {
 		});
 	}
 
-	private async runContinuation(): Promise<void> {
+	private async runContinuation(options: LoopOptions = {}): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoopContinue(
 				this.createContextSnapshot(),
-				this.createLoopConfig(),
+				this.createLoopConfig(options),
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
@@ -473,10 +501,11 @@ export class Agent {
 		};
 	}
 
-	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+	private createLoopConfig(options: LoopOptions = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		return {
 			model: this._state.model,
+			resumeInterruptedAfterCompaction: options.resumeInterruptedAfterCompaction,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
 			sessionId: this.sessionId,
 			onPayload: this.onPayload,

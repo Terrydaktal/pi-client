@@ -2,6 +2,7 @@ import type { AutocompleteProvider, AutocompleteSuggestions } from "../autocompl
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
+import { EDITOR_ONLY_INPUT } from "../pi-streaming-screen.mts";
 import {
 	type Component,
 	CURSOR_MARKER,
@@ -699,7 +700,7 @@ export class Editor implements Component, Focusable {
 		return { handled: true, focus: true };
 	}
 
-	handleInput(data: string): void {
+	handleInput(data: string): undefined | typeof EDITOR_ONLY_INPUT {
 		const kb = getKeybindings();
 
 		// Handle character jump mode (awaiting next character to jump to)
@@ -815,11 +816,11 @@ export class Editor implements Component, Focusable {
 		}
 		if (kb.matches(data, "tui.editor.deleteCharBackward")) {
 			this.handleBackspace();
-			return;
+			return EDITOR_ONLY_INPUT;
 		}
 		if (kb.matches(data, "tui.editor.deleteCharForward")) {
 			this.handleForwardDelete();
-			return;
+			return EDITOR_ONLY_INPUT;
 		}
 
 		// Kill ring actions
@@ -925,11 +926,11 @@ export class Editor implements Component, Focusable {
 		}
 		if (kb.matches(data, "tui.editor.cursorRight")) {
 			this.moveCursor(0, 1);
-			return;
+			return EDITOR_ONLY_INPUT;
 		}
 		if (kb.matches(data, "tui.editor.cursorLeft")) {
 			this.moveCursor(0, -1);
-			return;
+			return EDITOR_ONLY_INPUT;
 		}
 
 		// Page up/down - scroll by page and move cursor
@@ -955,18 +956,19 @@ export class Editor implements Component, Focusable {
 		// Shift+Space - insert regular space
 		if (matchesKey(data, "shift+space")) {
 			this.insertCharacter(" ");
-			return;
+			return EDITOR_ONLY_INPUT;
 		}
 
 		const printable = decodePrintableKey(data);
 		if (printable !== undefined) {
 			this.insertCharacter(printable);
-			return;
+			return EDITOR_ONLY_INPUT;
 		}
 
 		// Regular characters
 		if (data.charCodeAt(0) >= 32) {
 			this.insertCharacter(data);
+			return EDITOR_ONLY_INPUT;
 		}
 	}
 

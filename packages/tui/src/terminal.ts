@@ -106,6 +106,11 @@ export interface Terminal {
 
 	// Write output to terminal
 	write(data: string): void;
+	outputBackedUp?(immediate: boolean): boolean;
+	markOutputFrame?(): void;
+	readonly outputAppendBudget?: number;
+	flushOutput?(): Promise<void> | undefined;
+	waitForOutput?(stallMs?: number): Promise<boolean> | undefined;
 
 	// Get terminal dimensions
 	get columns(): number;
@@ -137,6 +142,7 @@ export interface Terminal {
 	 * status is re-sent when support is confirmed or the terminal restarts.
 	 */
 	setProgramStatus(status: ProgramStatus): void;
+	readonly programStatusActive?: boolean;
 }
 
 const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
@@ -161,6 +167,10 @@ export function resolveEscapeTimeoutMs(env: NodeJS.ProcessEnv = process.env): nu
 /**
  * Real terminal using process.stdin/stdout
  */
+function stdoutHandle(): { setBlocking(blocking: boolean): void; writeQueueSize?: number } | undefined {
+	return (process.stdout as typeof process.stdout & { _handle?: ReturnType<typeof stdoutHandle> })._handle;
+}
+
 export class ProcessTerminal implements Terminal {
 	private wasRaw = false;
 	private inputHandler?: (data: string) => void;
@@ -181,6 +191,10 @@ export class ProcessTerminal implements Terminal {
 	private programStatusSupported = false;
 	/** The support query was sent and its DA1 sentinel has not arrived yet. */
 	private programStatusQueryPending = false;
+	#asyncOutput = false;
+	#outputGeneration = 0;
+	#outputFrame?: { bytes: number };
+	#slowOutputUntil = 0;
 	private writeLogPath = (() => {
 		const env = process.env.PI_TUI_WRITE_LOG || "";
 		if (!env) return "";
@@ -205,6 +219,15 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
+		this.#outputGeneration++;
+		// Node defaults to blocking writes on POSIX TTYs. Use its existing
+		// Linux TTY stream so frame writes and mode changes share one FIFO.
+		const stdout = process.stdout;
+		const handle = stdoutHandle();
+		if (!this.#asyncOutput && process.platform === "linux" && stdout.isTTY && handle?.setBlocking) {
+			handle.setBlocking(false);
+			this.#asyncOutput = true;
+		}
 		this.inputHandler = onInput;
 		this.resizeHandler = onResize;
 
@@ -462,9 +485,12 @@ export class ProcessTerminal implements Terminal {
 		};
 
 		process.stdin.on("data", onData);
-		const endTime = Date.now() + maxMs;
 
 		try {
+			// Measure the idle window after the keyboard-mode reset is sent.
+			await this.waitForOutput();
+			lastDataTime = Date.now();
+			const endTime = lastDataTime + maxMs;
 			while (true) {
 				const now = Date.now();
 				const timeLeft = endTime - now;
@@ -530,6 +556,71 @@ export class ProcessTerminal implements Terminal {
 		if (process.stdin.setRawMode) {
 			process.stdin.setRawMode(this.wasRaw);
 		}
+		if (this.#asyncOutput) {
+			const generation = ++this.#outputGeneration;
+			const restore = () => {
+				if (this.#outputGeneration !== generation) return; // The next renderer has already started.
+				stdoutHandle()?.setBlocking(true);
+				this.#asyncOutput = false;
+			};
+			const pending = this.flushOutput();
+			if (pending) void pending.then(restore);
+			else restore();
+		}
+	}
+	outputBackedUp(immediate: boolean): boolean {
+		const stdout = process.stdout;
+		if (!this.#asyncOutput) return false;
+		const budget = immediate ? (this.#outputFrame?.bytes ?? 0) + stdout.writableHighWaterMark : 1;
+		return stdout.writableLength >= budget;
+	}
+	markOutputFrame() {
+		const pending = this.flushOutput();
+		if (pending) {
+			// A single large frame may already be in flight. Give input
+			// paints their own budget while that frame drains.
+			const frame = { bytes: process.stdout.writableLength };
+			this.#outputFrame = frame;
+			const queuedAt = performance.now();
+			void pending.then(() => {
+				if (this.#outputFrame === frame) this.#outputFrame = undefined;
+				const now = performance.now();
+				if (now - queuedAt > 32) this.#slowOutputUntil = now + 1000;
+			});
+		}
+	}
+	get outputAppendBudget() {
+		return this.#asyncOutput && performance.now() < this.#slowOutputUntil ? 8192 : undefined;
+	}
+	flushOutput(): Promise<void> | undefined {
+		if (this.#asyncOutput && process.stdout.writableLength > 0) {
+			// A write callback also fires for queues below the drain threshold.
+			return new Promise((resolve) => process.stdout.write("", () => resolve()));
+		}
+	}
+	waitForOutput(stallMs = 2000) {
+		const flushed = this.flushOutput();
+		if (!flushed) return;
+		const stdout = process.stdout;
+		let writable = stdout.writableLength;
+		let native = stdoutHandle()?.writeQueueSize ?? 0;
+		let changed = performance.now();
+		let timer: ReturnType<typeof setInterval>;
+		const stalled = new Promise<boolean>((resolve) => {
+			timer = setInterval(
+				() => {
+					const nextWritable = stdout.writableLength;
+					const nextNative = stdoutHandle()?.writeQueueSize ?? 0;
+					const now = performance.now();
+					if (nextWritable < writable || nextNative < native) changed = now;
+					writable = nextWritable;
+					native = nextNative;
+					if (now - changed >= stallMs) resolve(false);
+				},
+				Math.min(100, stallMs),
+			);
+		});
+		return Promise.race([flushed.then(() => true), stalled]).finally(() => clearInterval(timer));
 	}
 
 	restoreOnExit(before: string, after: string): void {
@@ -548,7 +639,7 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	write(data: string): void {
-		process.stdout.write(data);
+		process.stdout.write(this.#asyncOutput ? Buffer.from(data) : data);
 		if (this.writeLogPath) {
 			try {
 				fs.appendFileSync(this.writeLogPath, data, { encoding: "utf8" });
@@ -601,6 +692,10 @@ export class ProcessTerminal implements Terminal {
 		// OSC 0;title BEL - set terminal window title. A BEL or ESC in the title would end the sequence early and
 		// send the rest to the terminal as escape sequences (session names come from session files).
 		process.stdout.write(`\x1b]0;${replaceControlCharacters(title)}\x07`);
+	}
+
+	get programStatusActive(): boolean {
+		return this.programStatusSupported && this.programStatus !== undefined;
 	}
 
 	setProgramStatus(status: ProgramStatus): void {

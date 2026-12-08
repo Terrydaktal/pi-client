@@ -1262,8 +1262,20 @@ export class SettingsManager {
 		this.save();
 	}
 
+	usesTermuxMoshViewport(): boolean {
+		return (
+			this.settings.tuiMode === undefined &&
+			process.env.MOSH_NATIVE_TERMUX === "1" &&
+			!process.env.TMUX &&
+			!process.env.STY &&
+			!process.env.ZELLIJ
+		);
+	}
+
 	getTuiMode(): TuiMode {
-		return this.settings.tuiMode === "regular" ? "regular" : SETTINGS_DEFAULTS.tuiMode;
+		return this.settings.tuiMode === "fullscreen" || this.usesTermuxMoshViewport()
+			? "fullscreen"
+			: SETTINGS_DEFAULTS.tuiMode;
 	}
 
 	setTuiMode(mode: TuiMode): void {

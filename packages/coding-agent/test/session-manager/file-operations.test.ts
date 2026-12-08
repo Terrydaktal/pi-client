@@ -7,7 +7,6 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
-	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -16,7 +15,7 @@ import {
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ENV_AGENT_DIR, getSessionsDir } from "../../src/config.ts";
+import { ENV_AGENT_DIR } from "../../src/config.ts";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
 
@@ -95,7 +94,7 @@ describe("loadEntriesFromFile", () => {
 		expect(entries).toHaveLength(2);
 	});
 
-	it("adds a newline after an unterminated valid record", () => {
+	it("reads an unterminated valid record without rewriting it", () => {
 		const file = join(tempDir, "unterminated.jsonl");
 		const content =
 			'{"type":"session","id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' +
@@ -103,17 +102,17 @@ describe("loadEntriesFromFile", () => {
 		writeFileSync(file, content);
 
 		expect(loadEntriesFromFile(file)).toHaveLength(2);
-		expect(readFileSync(file, "utf8")).toBe(`${content}\n`);
+		expect(readFileSync(file, "utf8")).toBe(content);
 	});
 
-	it("adds a newline after an unterminated malformed final fragment", () => {
+	it("skips an unterminated malformed fragment without rewriting the file", () => {
 		const file = join(tempDir, "malformed-tail.jsonl");
 		const content =
 			'{"type":"session","id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' + '{"type":"message"';
 		writeFileSync(file, content);
 
 		expect(loadEntriesFromFile(file)).toHaveLength(1);
-		expect(readFileSync(file, "utf8")).toBe(`${content}\n`);
+		expect(readFileSync(file, "utf8")).toBe(content);
 	});
 
 	it("does not modify an unterminated non-session file", () => {
@@ -420,12 +419,12 @@ describe("SessionManager session directory", () => {
 	it("creates the session directory only when the first session file is written", () => {
 		const file = createSessionFile(projectA);
 		const header = JSON.parse(readFileSync(file, "utf8").split("\n")[0]);
-		header.cwd = join(tempDir, "missing");
+		header.cwd = projectB;
 		writeFileSync(file, `${JSON.stringify(header)}\n`);
-		const foldersBefore = readdirSync(getSessionsDir());
+		const sessionDir = join(projectB, ".pi", "sessions");
 
 		const opened = SessionManager.open(file);
-		expect(readdirSync(getSessionsDir())).toEqual(foldersBefore);
+		expect(existsSync(sessionDir)).toBe(false);
 
 		opened.newSession();
 		opened.appendMessage(userMsg("new"));

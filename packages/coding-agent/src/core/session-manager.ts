@@ -17,16 +17,25 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fchmodSync,
+	fstatSync,
+	fsyncSync,
+	ftruncateSync,
+	linkSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
+	realpathSync,
+	renameSync,
 	type Stats,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
+import lockfile from "proper-lockfile";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
@@ -64,6 +73,49 @@ export interface SessionEntryBase {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	qwenToolPrefill?: ToolPrefillReceipt;
+}
+
+export interface ToolBatchTimings {
+	toolsMs?: number;
+	writingMs?: number;
+	writingEstimated?: boolean;
+}
+
+interface ToolPrefillObservation {
+	toolCallIds: readonly string[];
+	tokens: number;
+	toolTokens?: readonly { toolCallId: string; tokens: number }[];
+	sharedTokens?: number;
+	prefillMs?: number;
+	prefillScope?: "prompt" | "batch";
+	batchElapsedMs?: number;
+}
+
+export interface ToolPrefillReceipt extends ToolBatchTimings {
+	toolResultEntryId: string;
+	tokens: number;
+	batchSize: number;
+	toolTokens?: { toolCallId: string; toolResultEntryId: string; tokens: number }[];
+	sharedTokens?: number;
+	prefillMs?: number;
+	prefillScope?: "prompt" | "batch";
+	batchElapsedMs?: number;
+}
+
+export interface ToolPrefillCard
+	extends Pick<
+		ToolPrefillReceipt,
+		"toolResultEntryId" | "tokens" | "batchSize" | "sharedTokens" | "prefillMs" | "prefillScope"
+	> {
+	batchMember?: boolean;
+	batchPrefill?: ToolBatchTimings & { elapsedMs: number; toolTokens: number; batchElapsedMs?: number };
+}
+
+interface RadianceCompactionDetails {
+	contract?: string;
+	historicalTokens?: number;
+	streamCompaction?: { contract?: string; emptyRetainedTail?: boolean };
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
@@ -93,6 +145,7 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	elapsedMs?: number;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
 	/** Usage from the LLM call(s) that generated this summary, if available */
@@ -261,6 +314,126 @@ export type ReadonlySessionManager = Pick<
 	| "getSessionName"
 >;
 
+const LEAF_SELECTION = "pi-session-leaf-v1";
+const toolPrefillKey = Symbol.for("qwen-r9700:tool-prefill:v1");
+const journalDelay = new Int32Array(new SharedArrayBuffer(4));
+function isLeafSelection(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType === LEAF_SELECTION;
+}
+function journalStamp(file: string): string | undefined {
+	const stat = statSync(file, { throwIfNoEntry: false, bigint: true });
+	return stat && `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+function withJournalLock(file: string, operation: (path: string) => void): void {
+	// Resolve links before choosing the lock and replacement path.
+	const path = existsSync(file) ? realpathSync(file) : join(realpathSync(dirname(file)), basename(file));
+	const deadline = performance.now() + 750;
+	let release: (() => void) | undefined;
+	while (!release) {
+		try {
+			release = lockfile.lockSync(path, { realpath: false, stale: 30_000 });
+		} catch (error) {
+			if (
+				!(error instanceof Error) ||
+				!("code" in error) ||
+				error.code !== "ELOCKED" ||
+				performance.now() >= deadline
+			)
+				throw error;
+			Atomics.wait(journalDelay, 0, 0, 10);
+		}
+	}
+	try {
+		operation(path);
+	} finally {
+		release();
+	}
+}
+function atomicJournalWrite(path: string, entries: readonly FileEntry[], replaceExisting = false): void {
+	const directory = dirname(path);
+	const temporary = join(directory, `.${basename(path)}.${randomUUID()}.tmp`);
+	const fd = openSync(temporary, "wx", 0o600);
+	try {
+		try {
+			for (const entry of entries) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+			fchmodSync(fd, replaceExisting ? statSync(path).mode & 0o777 : 0o666 & ~process.umask());
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		if (replaceExisting) renameSync(temporary, path);
+		else linkSync(temporary, path);
+		if (process.platform !== "win32") {
+			const directoryFd = openSync(directory, "r");
+			try {
+				fsyncSync(directoryFd);
+			} finally {
+				closeSync(directoryFd);
+			}
+		}
+	} finally {
+		if (existsSync(temporary)) unlinkSync(temporary);
+	}
+}
+function repairJournalTail(fd: number, size: number): number {
+	if (size === 0) throw new Error("The session journal became empty");
+	const newline = Buffer.allocUnsafe(1);
+	if (readSync(fd, newline, 0, 1, size - 1) !== 1) throw new Error("Could not read the session journal tail");
+	const terminated = newline[0] === 10;
+	let end = size - Number(terminated);
+	const pieces: Buffer[] = [];
+	while (end > 0) {
+		const start = Math.max(0, end - SESSION_READ_BUFFER_SIZE);
+		const piece = Buffer.allocUnsafe(end - start);
+		if (readSync(fd, piece, 0, piece.length, start) !== piece.length) {
+			throw new Error("Could not read the last session journal record");
+		}
+		const boundary = piece.lastIndexOf(10);
+		pieces.push(piece.subarray(boundary + 1));
+		end = boundary >= 0 ? start + boundary + 1 : start;
+		if (boundary >= 0) break;
+	}
+	let entry: FileEntry | null | undefined;
+	try {
+		const line = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(pieces.reverse()));
+		entry = parseSessionEntryLine(line);
+	} catch {
+		// An interrupted append can end in the middle of a UTF-8 character.
+	}
+	const valid = entry && typeof entry.type === "string" && typeof entry.id === "string";
+	if (!valid) {
+		if (end === 0) throw new Error("Invalid session journal header");
+		ftruncateSync(fd, end);
+		return end;
+	}
+	if (!terminated) {
+		appendFileSync(fd, "\n");
+		return size + 1;
+	}
+	return size;
+}
+function appendJournalRecord(path: string, entry: SessionEntry, validateTail: boolean): void {
+	const line = `${JSON.stringify(entry)}\n`;
+	const fd = openSync(path, "a+");
+	try {
+		let offset = fstatSync(fd).size;
+		if (validateTail) offset = repairJournalTail(fd, offset);
+		try {
+			appendFileSync(fd, line);
+			fsyncSync(fd);
+		} catch (error) {
+			try {
+				ftruncateSync(fd, offset);
+				fsyncSync(fd);
+			} catch (rollbackError) {
+				throw new AggregateError([error, rollbackError], "Session journal append and rollback failed");
+			}
+			throw error;
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
 function createSessionId(): string {
 	return uuidv7();
 }
@@ -382,7 +555,7 @@ function buildEntryIndex(entries: SessionEntry[], byId?: Map<string, SessionEntr
 	if (byId) return byId;
 	const index = new Map<string, SessionEntry>();
 	for (const entry of entries) {
-		index.set(entry.id, entry);
+		if (!isLeafSelection(entry)) index.set(entry.id, entry);
 	}
 	return index;
 }
@@ -400,7 +573,18 @@ function buildSessionPath(
 	if (leafId) {
 		leaf = index.get(leafId);
 	}
-	leaf ??= entries[entries.length - 1];
+	if (!leaf) {
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (!isLeafSelection(entry)) {
+				leaf = entry;
+				break;
+			}
+			if (entry.parentId === null) return [];
+			leaf = index.get(entry.parentId);
+			if (leaf) break;
+		}
+	}
 	if (!leaf) {
 		return [];
 	}
@@ -459,7 +643,22 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
 	}
 	if (entry.type === "compaction") {
-		const summary = createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		// Old Radiance entries saved a stale pre-filter usage estimate. Project
+		// their recorded selected-history tokenizer count without rewriting JSONL.
+		const details = entry.details as RadianceCompactionDetails | undefined;
+		const historicalTokens =
+			details?.contract === "radiance-prefix-compaction-v1" ? details.historicalTokens : undefined;
+		const tokensBefore =
+			historicalTokens !== undefined && Number.isSafeInteger(historicalTokens) && historicalTokens >= 0
+				? historicalTokens
+				: entry.tokensBefore;
+		const summary = createCompactionSummaryMessage(
+			entry.summary,
+			tokensBefore,
+			entry.timestamp,
+			entry.elapsedMs,
+			entry.id,
+		);
 		return entry.systemMessage ? [entry.systemMessage, summary] : [summary];
 	}
 	return [];
@@ -497,6 +696,18 @@ export function buildContextEntries(
 	}
 
 	const contextEntries: SessionEntry[] = [compaction];
+	// One oversized interrupted turn remains whole in JSONL but cannot be a
+	// bounded recent tail. The Radiance checkpoint explicitly records this
+	// empty-tail projection; reloading follows the same committed boundary.
+	const details = compaction.details as RadianceCompactionDetails | undefined;
+	if (
+		details?.contract === "radiance-prefix-compaction-v1" &&
+		details.streamCompaction?.contract === "radiance-stream-compaction-v1" &&
+		details.streamCompaction.emptyRetainedTail === true
+	) {
+		contextEntries.push(...path.slice(compactionIdx + 1));
+		return contextEntries;
+	}
 	let foundFirstKept = false;
 	for (let i = 0; i < compactionIdx; i++) {
 		const entry = path[i];
@@ -587,19 +798,18 @@ export function buildSessionContext(
 
 /**
  * Compute the default session directory for a cwd.
- * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/.
+ * Sessions live with the project so every Pi model shares the same history.
  */
 function getDefaultSessionDirPath(cwd: string, agentDir: string = getDefaultAgentDir()): string {
-	const resolvedCwd = resolvePath(cwd);
-	const resolvedAgentDir = resolvePath(agentDir);
-	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-	return join(resolvedAgentDir, "sessions", safePath);
+	// Keep the public agentDir argument compatible while making history model-neutral.
+	void agentDir;
+	return join(resolvePath(cwd), ".pi", "sessions");
 }
 
 export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultAgentDir()): string {
 	const sessionDir = getDefaultSessionDirPath(cwd, agentDir);
 	if (!existsSync(sessionDir)) {
-		mkdirSync(sessionDir, { recursive: true });
+		mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
 	}
 	return sessionDir;
 }
@@ -670,7 +880,6 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 		return [];
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
 	return entries;
 }
 
@@ -1004,6 +1213,9 @@ export class SessionManager {
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
+	private journalVersion: string | undefined;
+	private journalNeedsTailValidation = false;
+	leafRevision = 0;
 	private fileEntries: FileEntry[] = [];
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
@@ -1033,7 +1245,7 @@ export class SessionManager {
 		this.persist = persist;
 
 		if (sessionFile) {
-			this._setSessionFile(sessionFile, preloadedFileEntries);
+			this._setSessionFile(sessionFile);
 		} else if (preloadedFileEntries?.length) {
 			this._loadEntries(preloadedFileEntries, newSessionOptions);
 		} else {
@@ -1046,57 +1258,60 @@ export class SessionManager {
 		this._setSessionFile(sessionFile);
 	}
 
-	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
-		this.sessionFile = resolvePath(sessionFile);
-		if (existsSync(this.sessionFile)) {
-			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
-
-			// If file was empty, initialize it with a valid session header. If it was
-			// non-empty but did not parse as a pi session, fail without modifying it.
+	private _setSessionFile(sessionFile: string): void {
+		const file = resolvePath(sessionFile);
+		if (!existsSync(file)) {
+			this.newSession();
+			this.sessionFile = file;
+			return;
+		}
+		withJournalLock(file, (path) => {
+			let entries = loadEntriesFromFile(path);
 			if (entries.length === 0) {
-				const explicitPath = this.sessionFile;
-				if (statSync(explicitPath).size > 0) {
-					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
+				if (statSync(path).size > 0) {
+					throw new Error(`Session file is not a valid ${APP_NAME} session: ${file}`);
 				}
-				this.newSession();
-				this.sessionFile = explicitPath;
-				this._rewriteFile();
-				this.flushed = true;
-				return;
+				entries = [this._newHeader()];
+				atomicJournalWrite(path, entries, true);
+			} else if (migrateToCurrentVersion(entries)) {
+				atomicJournalWrite(path, entries, true);
 			}
 
-			this._loadEntries(entries);
+			this.sessionFile = file;
+			this.fileEntries = entries;
+			this.sessionId = entries[0].id;
+			this._buildIndex();
+			this.journalVersion = journalStamp(path);
+			this.journalNeedsTailValidation = true;
 			this.flushed = true;
-		} else {
-			const explicitPath = this.sessionFile;
-			this.newSession();
-			this.sessionFile = explicitPath; // preserve explicit path from --session flag
-		}
+			this.leafRevision++;
+		});
 	}
 
-	newSession(options?: NewSessionOptions): string | undefined {
+	private _newHeader(options?: NewSessionOptions): SessionHeader {
 		if (options?.id !== undefined) {
 			assertValidSessionId(options.id);
 		}
-		this.sessionId = options?.id ?? createSessionId();
-		const timestamp = new Date().toISOString();
-		const header: SessionHeader = {
+		return {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
-			id: this.sessionId,
-			timestamp,
+			id: options?.id ?? createSessionId(),
+			timestamp: new Date().toISOString(),
 			cwd: this.cwd,
 			parentSession: options?.parentSession,
 		};
+	}
+	newSession(options?: NewSessionOptions): string | undefined {
+		const header = this._newHeader(options);
+		this.sessionId = header.id;
 		this.fileEntries = [header];
-		this.byId.clear();
-		this.labelsById.clear();
-		this.labelTimestampsById.clear();
-		this.leafId = null;
+		this._buildIndex();
+		this.leafRevision++;
 		this.flushed = false;
 
+		this.journalVersion = undefined;
 		if (this.persist) {
-			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+			const fileTimestamp = header.timestamp.replace(/[:.]/g, "-");
 			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}.jsonl`);
 		}
 		return this.sessionFile;
@@ -1109,9 +1324,7 @@ export class SessionManager {
 			this.fileEntries = entries;
 			this.sessionId = header.id;
 
-			if (migrateToCurrentVersion(this.fileEntries)) {
-				this._rewriteFile();
-			}
+			migrateToCurrentVersion(this.fileEntries);
 		} else {
 			this.newSession(options);
 			this.fileEntries = this.fileEntries.concat(entries);
@@ -1127,6 +1340,10 @@ export class SessionManager {
 		this.leafId = null;
 		for (const entry of this.fileEntries) {
 			if (entry.type === "session") continue;
+			if (isLeafSelection(entry)) {
+				if (entry.parentId === null || this.byId.has(entry.parentId)) this.leafId = entry.parentId;
+				continue;
+			}
 			this.byId.set(entry.id, entry);
 			this.leafId = entry.id;
 			if (entry.type === "label") {
@@ -1141,17 +1358,24 @@ export class SessionManager {
 		}
 	}
 
-	private _rewriteFile(): void {
-		if (!this.persist || !this.sessionFile) return;
-		mkdirSync(dirname(this.sessionFile), { recursive: true });
-		const fd = openSync(this.sessionFile, "w");
-		try {
-			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-			}
-		} finally {
-			closeSync(fd);
+	private _refreshJournal(path: string): void {
+		const stamp = journalStamp(path);
+		if (stamp === this.journalVersion) return;
+		const entries = loadEntriesFromFile(path);
+		const header = entries[0];
+		if (header?.type !== "session" || header.id !== this.sessionId || header.version !== CURRENT_SESSION_VERSION) {
+			throw new Error("The active session journal was replaced");
 		}
+		const leaf = this.leafId;
+		if (leaf !== null && !entries.some((entry) => entry.id === leaf)) {
+			throw new Error("The active session journal no longer contains the selected branch");
+		}
+		this.fileEntries = entries;
+		this._buildIndex();
+		// Writers keep their own cursor even when a sibling has been selected elsewhere.
+		this.leafId = leaf;
+		this.journalVersion = stamp;
+		this.journalNeedsTailValidation = true;
 	}
 
 	isPersisted(): boolean {
@@ -1186,52 +1410,43 @@ export class SessionManager {
 	}
 
 	/**
-	 * A new session file is created only once the session contains a user or assistant message.
-	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
-	 * closing pi without chatting leaves no file behind. Starting at the user message (not the
-	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
+	 * Keep setup entries in memory until the session receives a user action, for example
+	 * a prompt, a standalone shell command, or an extension's saved plan.
 	 */
-	private _hasConversation(): boolean {
-		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
-		);
-	}
-
 	_persist(entry: SessionEntry): void {
 		if (!this.persist || !this.sessionFile) return;
-
 		if (!this.flushed) {
-			if (!this._hasConversation()) return;
-			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			const fd = openSync(this.sessionFile, "wx");
-			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
-				}
-			} finally {
-				closeSync(fd);
-			}
-			this.flushed = true;
-		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			if (
+				entry.type === "model_change" ||
+				entry.type === "thinking_level_change" ||
+				(entry.type === "message" && entry.message.role === "system")
+			)
+				return;
+			mkdirSync(dirname(this.sessionFile), { recursive: true, mode: 0o700 });
 		}
+		withJournalLock(this.sessionFile, (path) => {
+			if (this.flushed) {
+				this._refreshJournal(path);
+				if (entry.parentId !== null && !this.byId.has(entry.parentId)) {
+					throw new Error("Cannot append to a missing session branch");
+				}
+				if (this.byId.has(entry.id)) entry.id = generateId(this.byId);
+				appendJournalRecord(path, entry, this.journalNeedsTailValidation);
+			} else {
+				atomicJournalWrite(path, [...this.fileEntries, entry]);
+				this.flushed = true;
+			}
+			this.journalVersion = journalStamp(path);
+			this.journalNeedsTailValidation = false;
+		});
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
-		const previousLeafId = this.leafId;
+		this._persist(entry);
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.leafId = entry.id;
-		try {
-			this._persist(entry);
-		} catch (error) {
-			// Keep memory in line with the file: an entry that was not written must not become the
-			// parent of later entries, or the file would hold entries pointing to a missing parent.
-			this.fileEntries.pop();
-			this.byId.delete(entry.id);
-			this.leafId = previousLeafId;
-			throw error;
-		}
+		this.leafRevision++;
 	}
 
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
@@ -1241,15 +1456,159 @@ export class SessionManager {
 	 * These need to be appended via appendCompaction() and appendBranchSummary() methods.
 	 */
 	appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
+		const observation =
+			message.role === "assistant"
+				? (message as AssistantMessage & { [toolPrefillKey]?: ToolPrefillObservation })[toolPrefillKey]
+				: undefined;
+		const receipt = observation ? this.getToolPrefillReceipt(observation) : undefined;
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id: generateId(this.byId),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			message,
+			...(receipt ? { qwenToolPrefill: receipt } : {}),
 		};
 		this._appendEntry(entry);
 		return entry.id;
+	}
+	/** Resolve timings when the last tool result has finished, before continuation prefill. */
+	getToolBatchTiming(message: ToolResultMessage, parentId = this.leafId): ToolBatchTimings | undefined {
+		const { qwenToolBatchExecutionMs: toolsMs } = message as ToolResultMessage & {
+			qwenToolBatchExecutionMs?: number;
+		};
+		if (toolsMs === undefined || !Number.isFinite(toolsMs) || toolsMs < 0 || toolsMs > 86_400_000) return;
+		const batch = this.getToolResultBatch(parentId, message);
+		if (batch && batch.results.length > 1) return SessionManager.toolBatchTimings(batch.owner.message, message);
+	}
+	private getToolResultBatch(parentId: string | null, lastResult?: ToolResultMessage) {
+		let entry = parentId ? this.getEntry(parentId) : undefined;
+		const results: { id?: string; message: ToolResultMessage }[] = lastResult ? [{ message: lastResult }] : [];
+		for (let remaining = 512; entry && remaining > 0; remaining--) {
+			const candidate = entry;
+			entry = candidate.parentId ? this.getEntry(candidate.parentId) : undefined;
+			if (!sessionEntryToContextMessages(candidate).length) continue;
+			if (candidate.type !== "message") return;
+			if (candidate.message.role === "toolResult") {
+				if (results.length === 128) return;
+				results.push(candidate as SessionMessageEntry & { message: ToolResultMessage });
+				continue;
+			}
+			if (candidate.message.role !== "assistant" || !Array.isArray(candidate.message.content)) return;
+			const calls = candidate.message.content.filter((block) => block?.type === "toolCall");
+			results.reverse();
+			if (
+				calls.length !== results.length ||
+				calls.some((call, index) => call.id !== results[index].message.toolCallId)
+			)
+				return;
+			return { owner: candidate as SessionMessageEntry & { message: AssistantMessage }, results };
+		}
+	}
+	private static toolBatchTimings(owner: AssistantMessage, result: ToolResultMessage): ToolBatchTimings {
+		const { qwenToolBatchExecutionMs: toolsMs } = result as ToolResultMessage & { qwenToolBatchExecutionMs?: number };
+		const { toolWritingMs: writingMs, toolWritingEstimated: writingEstimated } = owner.qwenResponseMetrics ?? {};
+		const validMs = (ms: number | undefined): ms is number =>
+			ms !== undefined && Number.isFinite(ms) && ms >= 0 && ms <= 86_400_000;
+		return {
+			...(validMs(toolsMs) ? { toolsMs } : {}),
+			...(validMs(writingMs) ? { writingMs, ...(writingEstimated === true ? { writingEstimated: true } : {}) } : {}),
+		};
+	}
+	/** Resolve prefill receipts against the complete preceding tool batch in this branch. */
+	getToolPrefillReceipt(observation: ToolPrefillObservation, parentId = this.leafId): ToolPrefillReceipt | undefined {
+		const ids = observation?.toolCallIds;
+		const tokens = observation?.tokens;
+		if (
+			!Array.isArray(ids) ||
+			ids.length < 1 ||
+			ids.length > 128 ||
+			!ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 512) ||
+			new Set(ids).size !== ids.length ||
+			!Number.isSafeInteger(tokens) ||
+			tokens < 0
+		) {
+			return undefined;
+		}
+		const batch = this.getToolResultBatch(parentId);
+		if (
+			batch?.results.length !== ids.length ||
+			batch.results.some((result, index) => result.message.toolCallId !== ids[index])
+		)
+			return;
+		const results = batch.results.map((result) => result.id).filter((id): id is string => id !== undefined);
+		const toolResultEntryId = results.at(-1);
+		if (!toolResultEntryId || results.length !== ids.length) return undefined;
+		const receipt: ToolPrefillReceipt = { toolResultEntryId, tokens, batchSize: ids.length };
+		const { toolTokens, sharedTokens, prefillMs, prefillScope } = observation;
+		if (prefillMs !== undefined && Number.isFinite(prefillMs) && prefillMs >= 0) {
+			receipt.prefillMs = prefillMs;
+			if (prefillScope === "prompt" || prefillScope === "batch") receipt.prefillScope = prefillScope;
+		}
+		if (
+			!Array.isArray(toolTokens) ||
+			toolTokens.length !== ids.length ||
+			sharedTokens === undefined ||
+			!Number.isSafeInteger(sharedTokens) ||
+			sharedTokens < 0 ||
+			sharedTokens > tokens
+		)
+			return receipt;
+		let left = tokens - sharedTokens;
+		const rows = [];
+		for (let index = 0; index < ids.length; index++) {
+			const row = toolTokens[index];
+			if (row?.toolCallId !== ids[index] || !Number.isSafeInteger(row.tokens) || row.tokens < 0 || row.tokens > left)
+				return receipt;
+			left -= row.tokens;
+			rows.push({ toolCallId: ids[index], toolResultEntryId: results[index], tokens: row.tokens });
+		}
+		if (left !== 0) return receipt;
+		const { batchElapsedMs } = observation;
+		if (
+			ids.length > 1 &&
+			batchElapsedMs !== undefined &&
+			Number.isFinite(batchElapsedMs) &&
+			batchElapsedMs >= 0 &&
+			batchElapsedMs <= 86_400_000
+		) {
+			receipt.batchElapsedMs = batchElapsedMs;
+		}
+		if (ids.length > 1) {
+			Object.assign(
+				receipt,
+				SessionManager.toolBatchTimings(batch.owner.message, batch.results[ids.length - 1].message),
+			);
+		}
+		return { ...receipt, toolTokens: rows, sharedTokens };
+	}
+	static toolPrefillCards(receipt: ToolPrefillReceipt): ToolPrefillCard[] {
+		const { toolResultEntryId, tokens, batchSize, toolTokens, sharedTokens, prefillMs, prefillScope } = receipt;
+		const rows: ToolPrefillCard[] = toolTokens
+			? toolTokens.map((row, index) => ({
+					toolResultEntryId: row.toolResultEntryId,
+					tokens: row.tokens,
+					batchSize: 1,
+					...(batchSize > 1 ? { batchMember: true } : {}),
+					...(index === toolTokens.length - 1 ? { sharedTokens } : {}),
+				}))
+			: [{ toolResultEntryId, tokens, batchSize }];
+		if (batchSize === 1) {
+			if (prefillMs !== undefined) rows[0].prefillMs = prefillMs;
+			if (prefillScope !== undefined) rows[0].prefillScope = prefillScope;
+		} else if (prefillMs !== undefined && Number.isFinite(prefillMs) && prefillMs >= 0 && tokens > 0) {
+			const { batchElapsedMs, toolsMs, writingMs, writingEstimated } = receipt;
+			rows[rows.length - 1].batchPrefill = {
+				elapsedMs: prefillMs,
+				toolTokens: tokens,
+				...(toolTokens && batchElapsedMs !== undefined ? { batchElapsedMs } : {}),
+				...(toolTokens && toolsMs !== undefined ? { toolsMs } : {}),
+				...(toolTokens && writingMs !== undefined
+					? { writingMs, ...(writingEstimated ? { writingEstimated } : {}) }
+					: {}),
+			};
+		}
+		return rows;
 	}
 
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
@@ -1304,7 +1663,11 @@ export class SessionManager {
 		details?: T,
 		fromHook?: boolean,
 		usage?: Usage,
+		elapsedMs?: number,
 	): string {
+		if (firstKeptEntryId !== null && !this.getBranch().some((entry) => entry.id === firstKeptEntryId)) {
+			throw new Error("Compaction retained boundary is outside the selected branch");
+		}
 		const timestamp = new Date().toISOString();
 		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
 		const id = generateId(this.byId);
@@ -1316,6 +1679,7 @@ export class SessionManager {
 			summary,
 			firstKeptEntryId: firstKeptEntryId ?? id,
 			tokensBefore,
+			...(elapsedMs === undefined ? {} : { elapsedMs }),
 			details,
 			usage,
 			fromHook,
@@ -1449,6 +1813,7 @@ export class SessionManager {
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
+		if (!this.byId.has(id)) this._refreshJournalOnRead();
 		return this.byId.get(id);
 	}
 
@@ -1556,8 +1921,17 @@ export class SessionManager {
 	 * The session is append-only: use appendXXX() to add entries, branch() to
 	 * change the leaf pointer. Entries cannot be modified or deleted.
 	 */
+	private _refreshJournalOnRead(): void {
+		const file = this.sessionFile;
+		if (this.flushed && file && journalStamp(file) !== this.journalVersion) {
+			withJournalLock(file, (path) => this._refreshJournal(path));
+		}
+	}
 	getEntries(): SessionEntry[] {
-		return this.fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+		this._refreshJournalOnRead();
+		return this.fileEntries.filter(
+			(entry): entry is SessionEntry => entry.type !== "session" && !isLeafSelection(entry),
+		);
 	}
 
 	/**
@@ -1616,10 +1990,10 @@ export class SessionManager {
 	 * are not modified or deleted.
 	 */
 	branch(branchFromId: string): void {
-		if (!this.byId.has(branchFromId)) {
+		if (!this.getEntry(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.leafId = branchFromId;
+		this._selectLeaf(branchFromId);
 	}
 
 	/**
@@ -1628,7 +2002,22 @@ export class SessionManager {
 	 * Use this when navigating to re-edit the first user message.
 	 */
 	resetLeaf(): void {
-		this.leafId = null;
+		this._selectLeaf(null);
+	}
+	private _selectLeaf(leaf: string | null): void {
+		if (this.flushed) {
+			const entry: CustomEntry = {
+				type: "custom",
+				customType: LEAF_SELECTION,
+				id: generateId(this.byId),
+				parentId: leaf,
+				timestamp: new Date().toISOString(),
+			};
+			this._persist(entry);
+			this.fileEntries.push(entry);
+		}
+		if (this.leafId !== leaf) this.leafRevision++;
+		this.leafId = leaf;
 	}
 
 	/**
@@ -1643,11 +2032,10 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
-		if (branchFromId !== null && !this.byId.has(branchFromId)) {
+		if (branchFromId !== null && !this.getEntry(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		const fromId = this.leafId ?? "root";
-		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),
@@ -1748,19 +2136,18 @@ export class SessionManager {
 				parentId = labelEntry.id;
 			}
 
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+			const entries = [header, ...pathWithoutLabels, ...labelEntries];
+			mkdirSync(dirname(newSessionFile), { recursive: true, mode: 0o700 });
+			atomicJournalWrite(newSessionFile, entries);
+			this.fileEntries = entries;
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
 			this._buildIndex();
 
-			// Use the same rule as _persist(): write now if the branched path already
-			// has a conversation, otherwise let _persist() create the file later.
-			if (this._hasConversation()) {
-				this._rewriteFile();
-				this.flushed = true;
-			} else {
-				this.flushed = false;
-			}
+			this.leafRevision++;
+			this.journalVersion = journalStamp(newSessionFile);
+			this.journalNeedsTailValidation = false;
+			this.flushed = true;
 
 			return newSessionFile;
 		}
@@ -1789,7 +2176,7 @@ export class SessionManager {
 	/**
 	 * Create a new session.
 	 * @param cwd Working directory (stored in session header)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses project default (.pi/sessions/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
 		return new SessionManager(cwd, sessionDir, undefined, true, options);
@@ -1798,14 +2185,13 @@ export class SessionManager {
 	/**
 	 * Open a specific session file.
 	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
-	 *   session's cwd (~/.pi/agent/sessions/<encoded-cwd>/), wherever the file itself is.
+	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the session project's
+	 *   .pi/sessions directory, wherever the file itself is.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
 	 */
 	static open(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
 		const resolvedPath = resolvePath(path);
 		let header: SessionHeader | null = null;
-		let preloadedFileEntries: FileEntry[] | undefined;
 		if (cwdOverride === undefined && existsSync(resolvedPath)) {
 			try {
 				header = readSessionHeader(resolvedPath);
@@ -1813,19 +2199,18 @@ export class SessionManager {
 				if (!(error instanceof SessionHeaderScanLimitError)) throw error;
 				// The bounded scan is only a discovery optimization. A full load remains
 				// authoritative for legacy files with very large headers or prefixes.
-				preloadedFileEntries = loadEntriesFromFile(resolvedPath);
-				const firstEntry = preloadedFileEntries[0];
+				const [firstEntry] = loadEntriesFromFile(resolvedPath);
 				header = firstEntry?.type === "session" ? firstEntry : null;
 			}
 		}
 		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-		return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, preloadedFileEntries);
+		return new SessionManager(cwd, sessionDir, resolvedPath, true);
 	}
 
 	/**
 	 * Continue the most recent session, or create new if none.
 	 * @param cwd Working directory
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses project default (.pi/sessions/).
 	 */
 	static continueRecent(cwd: string, sessionDir?: string): SessionManager {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
@@ -1890,19 +2275,8 @@ export class SessionManager {
 			cwd: resolvedTargetCwd,
 			parentSession: resolvedSourcePath,
 		};
-		// Write the header and all non-header entries through one fd. Reopening the file per entry
-		// is slow where open/close is expensive (e.g. filesystem security monitors).
-		const fd = openSync(newSessionFile, "wx");
-		try {
-			writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
-			for (const entry of sourceEntries) {
-				if (entry.type !== "session") {
-					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-				}
-			}
-		} finally {
-			closeSync(fd);
-		}
+		migrateToCurrentVersion(sourceEntries);
+		atomicJournalWrite(newSessionFile, [newHeader, ...sourceEntries.slice(1)]);
 
 		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
 	}
@@ -1911,7 +2285,7 @@ export class SessionManager {
 	 * Find an exact session ID without loading transcript bodies.
 	 * @param cwd Working directory (used to compute default session directory)
 	 * @param id Exact session ID
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses project default (.pi/sessions/).
 	 */
 	static findById(cwd: string, id: string, sessionDir?: string): string | undefined {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
@@ -1936,7 +2310,7 @@ export class SessionManager {
 	/**
 	 * List all sessions for a directory.
 	 * @param cwd Working directory (used to compute default session directory)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses project default (.pi/sessions/).
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
 	static async list(

@@ -7,7 +7,9 @@
  */
 
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import type { PromptOptions } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
+import type { ExtensionUIContext } from "../core/extensions/index.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "./diagnostics-stderr.ts";
@@ -34,6 +36,8 @@ export interface PrintModeOptions {
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise<number> {
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
+	let notifications = 0;
+	let showAssistant = true;
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
@@ -93,7 +97,16 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 						await waitForRawStdoutBackpressure();
 					})
 				: undefined;
+		const uiContext: ExtensionUIContext = Object.create(session.extensionRunner.getUIContext());
+		uiContext.notify = (message, level = "info") => {
+			notifications++;
+			if (level === "error") exitCode = 1;
+			if (mode === "json") writeRawStdout(`${JSON.stringify({ type: "notification", level, message })}\n`);
+			else if (level === "info") writeRawStdout(`${message}\n`);
+			else console.error(message);
+		};
 		await session.bindExtensions({
+			uiContext,
 			mode: mode === "json" ? "json" : "print",
 			commandContextActions: {
 				waitForIdle: () => session.waitForIdle(),
@@ -133,16 +146,22 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		}
 
 		await rebindSession();
+		const prompt = async (message: string, options?: PromptOptions): Promise<void> => {
+			const previous = session.state.messages.at(-1);
+			const priorNotifications = notifications;
+			await session.prompt(message, options);
+			showAssistant = session.state.messages.at(-1) !== previous || notifications === priorNotifications;
+		};
 
 		if (initialMessage) {
-			await session.prompt(initialMessage, { images: initialImages });
+			await prompt(initialMessage, { images: initialImages });
 		}
 
 		for (const message of messages) {
-			await session.prompt(message);
+			await prompt(message);
 		}
 
-		if (mode === "text") {
+		if (mode === "text" && showAssistant) {
 			const state = session.state;
 			const lastMessage = state.messages[state.messages.length - 1];
 

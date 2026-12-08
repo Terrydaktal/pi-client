@@ -55,6 +55,7 @@ export type {
 export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<never> {
 	takeOverStdout();
 	let session = runtimeHost.session;
+	let manualCompaction: ReturnType<typeof session.compact> | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 
@@ -445,8 +446,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "abort": {
-				await session.abort();
-				return success(id, "abort");
+				const queued = session.clearQueue();
+				const compaction = manualCompaction;
+				if (session.isCompacting) session.abortCompactionFromEditor();
+				else session.abortFromEditor();
+				await Promise.all([session.abort(), compaction?.catch(() => {})]);
+				return success(id, "abort", queued.steering.length || queued.followUp.length ? { queued } : undefined);
 			}
 
 			case "clear_queue": {
@@ -549,8 +554,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "compact": {
-				const result = await session.compact(command.customInstructions);
-				return success(id, "compact", result);
+				if (manualCompaction) return error(id, "compact", "Compaction is already running");
+				const pending = session.compact(command.customInstructions);
+				manualCompaction = pending;
+				try {
+					return success(id, "compact", await pending);
+				} finally {
+					if (manualCompaction === pending) manualCompaction = undefined;
+				}
 			}
 
 			case "set_auto_compaction": {

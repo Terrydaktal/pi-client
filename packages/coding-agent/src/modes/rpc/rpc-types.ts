@@ -124,7 +124,13 @@ export type RpcResponse =
 			success: true;
 			data: { disposition: QueuedInputDisposition };
 	  }
-	| { id?: string; type: "response"; command: "abort"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "abort";
+			success: true;
+			data?: { queued: { steering: string[]; followUp: string[] } };
+	  }
 	| {
 			id?: string;
 			type: "response";

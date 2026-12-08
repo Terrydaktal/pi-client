@@ -12,6 +12,7 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  * Uses distinct styling to differentiate from user messages.
  */
 export class CustomMessageComponent extends Container {
+	declare contextMessageSource: CustomMessage<unknown> | undefined;
 	private message: CustomMessage<unknown>;
 	private customRenderer?: MessageRenderer;
 	private box: Box;
@@ -40,8 +41,6 @@ export class CustomMessageComponent extends Container {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
-
-		this.addChild(new Spacer(1));
 
 		// Create box with purple background (used for default rendering)
 		this.box = new Box(1, 1, (t) => theme.bg("customMessageBg", t));

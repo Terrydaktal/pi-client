@@ -1,0 +1,149 @@
+# Pi client guide
+
+## Session controls
+
+`/exit` cancels active work and closes Pi through the same shutdown path as
+`/quit`. With a Coherence launcher, `/restart` opens the latest installed client
+in the same terminal and reopens the current chat. Wait for Pi to become idle
+first. Use `/restart <draft>` to carry text into the reopened editor.
+
+Use `/history` to browse the saved transcript of the active branch, including
+turns before a compaction checkpoint. Use the arrow keys to scroll, Page Up and
+Page Down to move between pages, Home and End to jump, Ctrl+O to expand tool
+output, and Escape to return to the editor. In regular terminal mode, set
+`PI_TRANSCRIPT_HISTORY_LIMITED=1` before launching to open large chats at the
+recent transcript. Pi shows **Earlier transcript** when this view omits rows.
+
+## Choose what stays in context
+
+Run `/context` while the chat is idle to exclude or restore individual messages,
+whole turns, ranges of messages, or earlier reasoning. Pi saves the selection on
+the active branch and keeps the original messages in the transcript. Use
+`/context status` to inspect active exclusions and `/context undo` to revert the
+latest context selection change.
+
+`/delete last` excludes the latest user message, reasoning block, tool call, or
+answer from model context and marks it in the transcript. A deleted tool call
+also excludes its result. Use `/delete last 5` to mark up to five recent blocks,
+skipping blocks already marked.
+
+`/undelete last` undoes the latest active block deletion. Use `/undelete last 5`
+to undo up to five in reverse deletion order, or `/undelete all` to restore all
+current block deletions on the active branch. Restoring a tool call also restores
+its result. Separate `/context` selections still apply. An existing compaction
+summary can still contain information from earlier deleted blocks.
+
+### Compaction and recovery
+
+Use `/compact` to summarize older context. The original messages remain in the
+saved transcript, and the checkpoint and recent messages become the active
+context. Use `/history` to read the earlier transcript. A saved checkpoint is
+available when the chat reopens.
+
+The managed compaction flow carries a bounded task plan, source references, and
+relevant workspace evidence into the checkpoint. Archived tool output remains
+available through `rehydrate_tool_result`. [Task plans](PLAN_MODE.md)
+
+## Tools and timing receipts
+
+`/tools` lists the live tool registry and shows which tools are enabled.
+`/action-receipts` shows recent file and command attempts and their observed
+results. Pi records an observed outcome as soon as the tool returns, including
+when other calls in the same batch are still running. An attempt without an
+observed outcome appears as unknown when the chat reopens.
+
+`Message` shows prefill attributed to the user message where the provider
+supplies those measurements. `Tool Result` shows execution time and adds the
+result's measured prefill after the model continues. `Tool Batch` reports shared
+prefill once across the batch. Expand tool results with Ctrl+O.
+
+`Total` and `Stopped` show elapsed time and the UTC completion or stop timestamp.
+The breakdown includes measured generation, prefill, tool time, and overhead
+when available. Overlapping calls count once toward elapsed tool time. A tilde
+marks estimates. Reopening a chat restores saved receipts. Use `/qwen-timing` to
+inspect the request and tool timeline, including cleanup after Escape. `Stopped`
+ends at the time Pi accepted the stop.
+
+In print and JSON modes, `/tools`, `/context status`, `/plan show`, and
+`/qwen-timing` can run as single local commands. Print mode emits text and JSON
+mode emits a `notification` event. In RPC mode, `abort` waits for an active manual
+compaction to stop and returns any unsubmitted steering and follow-up drafts in
+`data.queued`.
+
+## Run shell commands on Linux
+
+`run_shell_command` uses Pi's configured shell, command prefix and session
+environment. It defaults to **120 seconds total** and **60 seconds without
+output**. Bytes on either stdout or stderr reset the idle timer. Set `timeout`
+and `idle_timeout` in seconds independently. Zero disables the selected timer.
+`cwd` accepts an absolute directory or a path relative to the chat directory.
+
+```json
+{"command":"make","cwd":"build","timeout":900,"idle_timeout":300}
+```
+
+For background work, set `mode` to `background` and keep the returned `job_id`.
+Use `job_action` with `status`, `output`, `wait`, or `cancel`. For output pages,
+pass the returned `next_stdout_offset` and `next_stderr_offset` as the next
+`stdout_offset` and `stderr_offset`. Live output exposes completed lines. A
+final partial line becomes available when the job ends. Linux jobs belong to
+the current chat and Pi process and stop when the process exits or reloads.
+
+The command tool labels stderr and removes terminal controls and overwritten
+progress frames from the preview. Use `rehydrate_tool_result` for archived
+output from long commands. [Tool-result rehydration](TOOL_REHYDRATION.md)
+
+## Read and edit local files
+
+On Linux, `read_file` indexes text files from 1 MiB to 1 GiB for paged reads.
+`list_directory` quotes names with control characters and marks directories,
+including symlinks to directories, with a trailing slash.
+
+`write_file` and `edit_file` stage regular-file changes next to the destination
+on Linux. They follow symlinks, preserve file permissions and extended
+attributes, and require write access to the destination directory. They reject
+regular files with multiple hard links. Pi serializes publication with other
+Pi processes and checks the file version before replacement. External writers
+can still race with the final replacement.
+
+Use the [filesystem search guide](SEARCH_WRAPPERS.md) for filename and content
+searches.
+
+## Local configuration
+
+With Pi's context discovery enabled, put device and machine-specific context
+in `~/.pi/agent/AGENTS.md` or under `PI_CODING_AGENT_DIR` if set. For example,
+supply the ADB serial or wireless `HOST:PORT` your Android workflow uses.
+
+Coherence's Radiance launcher disables context discovery. For that launcher,
+copy the profile's operating prompt to a user-owned `qwen-operating.local.md`,
+append your local device instructions, and pass
+`-- --append-system-prompt /absolute/path/to/qwen-operating.local.md` to the
+launcher. The local file supplies both the profile guidance and your additions.
+
+The Windows command and copy tools accept a `Host` alias from `~/.ssh/config`.
+Set `HostName`, `User`, `Port`, and `IdentityFile` there, then pass the alias as
+`host`. OpenSSH applies those settings when Pi omits user and port. Explicit
+tool arguments and previously successful user or port values for that host can
+override the corresponding OpenSSH defaults.
+
+Radiance announcement recovery works without configuration. To enable broader
+structured-output recovery for selected sessions, copy
+[`qwen-recovery.example.json`](../integrations/pi/qwen-recovery.example.json)
+to `~/.pi/agent/qwen-recovery.local.json`, or to the same filename under
+`PI_CODING_AGENT_DIR`. To use a different file, set `PI_QWEN_RECOVERY_CONFIG` to
+its absolute path. Replace the example `sessionId` and absolute `project` with
+your own values. You can set the optional `name`, `label`, and `statusKey` for
+each session. Restart Pi or run `/reload` while idle to apply changes.
+
+## Maintain the client
+
+The client manifest selects separate operating prompts for the
+[Desktop profile](../integrations/pi/prompts/qwen-radiance-desktop-operating-prompt.md)
+and the [Opsec profile](../integrations/pi/prompts/qwen-radiance-opsec-operating-prompt.md).
+
+From this checkout, use `scripts/pi-build-manifest --check --runtime PATH --patch-root "$PWD"`,
+where `PATH` is the installation directory containing `node_modules`. This
+compares the recorded hashes with the installed SDK and the configured patch
+sources. Add `--verify-patches` to run the patch checks as well. Use `--apply`
+in place of `--check` to write the manifest after the patch checks pass.

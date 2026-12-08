@@ -1,6 +1,6 @@
 import { getCapabilities, Marked, type Token } from "@earendil-works/pi-tui";
 import { type AnsiTheme, type MermaidArt, render, toAnsi } from "lovely-mermaid";
-import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
+import type { MarkdownTransformContext, MarkdownTransformer } from "../../../core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../../../core/settings-manager.ts";
 import type { Theme, ThemeColor } from "../theme/theme.ts";
 
@@ -64,7 +64,7 @@ function themedLines(art: MermaidArt, theme: MermaidTheme): string[] {
 
 /** Create a transformer that replaces top-level Mermaid code blocks with Unicode terminal diagrams. */
 export function createMermaidMarkdownTransformer(options: MermaidTransformerOptions): MarkdownTransformer {
-	return (markdown, context) => {
+	const transform: MarkdownTransformer = (markdown, context) => {
 		const mode = options.getMode();
 		// Diagrams render in user and assistant text and in model-written summaries, not in thinking or other surfaces.
 		if (
@@ -103,5 +103,32 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 				return `${lines.map(codeSpan).join("  \n")}\n`;
 			})
 			.join("");
+	};
+	builtinModes.set(transform, options.getMode);
+	return transform;
+}
+
+const builtinModes = new WeakMap<MarkdownTransformer, MermaidTransformerOptions["getMode"]>();
+
+export function streamingMarkdownMode(
+	transformers: readonly MarkdownTransformer[],
+	source: MarkdownTransformContext["messageType"],
+): "plain" | "mermaid" | undefined {
+	if (transformers.length === 0) return "plain";
+	if (transformers.length !== 1) return undefined;
+	const mode = builtinModes.get(transformers[0]);
+	if (!mode) return undefined;
+	if (source === "assistant-thinking" || mode() !== "streaming") return "plain";
+	return "mermaid";
+}
+
+type TerminalMarkdownTransform = (text: string, width: number) => string;
+
+export function streamingMermaidTransform(transform: TerminalMarkdownTransform): TerminalMarkdownTransform {
+	return (text, width) => {
+		// Marked reassembles the raw paragraphs, ATX headings and blank separators
+		// byte-for-byte for this subset. Other syntax runs the exact transformer.
+		const plain = !/[\r\t]|(?:^|\n)(?!$|\n|\p{L}|#{1,6} )/u.test(text);
+		return plain ? text : transform(text, width);
 	};
 }

@@ -30,7 +30,11 @@ export function createInitialSystemMessage(
 export function normalizeContext(context: Context): TranscriptContext {
 	const initialMessage = createInitialSystemMessage(context.systemPrompt, context.tools);
 	const messages = initialMessage ? [initialMessage, ...context.messages] : context.messages;
-	return { messages } as TranscriptContext;
+	const normalized = { messages } as TranscriptContext;
+	const timing = Symbol.for("qwen-r9700:tool-cycle-prepare:v1");
+	const receipt = Object.getOwnPropertyDescriptor(context, timing);
+	if (receipt) Object.defineProperty(normalized, timing, receipt);
+	return normalized;
 }
 
 /**

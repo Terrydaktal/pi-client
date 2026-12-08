@@ -244,9 +244,9 @@ describe("TUI bounded render output", () => {
 });
 
 describe("TUI OSC 133 markers", () => {
-	it("does not write OSC 133 prompt markers to the terminal", () => {
+	it("does not write OSC 133 prompt markers while displaying OSC 7501 program status", () => {
 		// Terminals read 133;A as a new shell prompt and drop the OSC 7501 program status.
-		const terminal = new BoundedWriteTerminal();
+		const terminal = Object.assign(new BoundedWriteTerminal(), { programStatusActive: true });
 		const tui = new TuiMainScreen(terminal);
 		const component = new TestComponent();
 		tui.addChild(component);

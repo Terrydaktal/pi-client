@@ -14,7 +14,8 @@ import { openAICompletionsApi } from "./api/openai-completions.lazy.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import { openAIResponsesApi } from "./api/openai-responses.lazy.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
-import type { SimpleStreamOptions, StreamFunction } from "./types.ts";
+import type { Context, Model, SimpleStreamOptions, StreamFunction } from "./types.ts";
+import { normalizeContext } from "./utils/transcript.ts";
 
 const anthropicMessagesStreams = anthropicMessagesApi();
 const azureOpenAIResponsesStreams = azureOpenAIResponsesApi();
@@ -91,10 +92,13 @@ export const streamOpenAICompletions = openAICompletionsStreams.stream as Stream
 	OpenAICompletionsOptions
 >;
 /** @deprecated Use `streamSimple` from `@earendil-works/pi-ai/api/openai-completions` or `openAICompletionsApi().streamSimple`. */
-export const streamSimpleOpenAICompletions = openAICompletionsStreams.streamSimple as StreamFunction<
-	"openai-completions",
-	SimpleStreamOptions
->;
+export function streamSimpleOpenAICompletions(
+	model: Model<"openai-completions">,
+	context: Context,
+	options?: SimpleStreamOptions,
+) {
+	return openAICompletionsStreams.streamSimple(model, normalizeContext(context), options);
+}
 
 /** @deprecated Use `stream` from `@earendil-works/pi-ai/api/openai-responses` or `openAIResponsesApi().stream`. */
 export const streamOpenAIResponses = openAIResponsesStreams.stream as StreamFunction<

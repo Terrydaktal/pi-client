@@ -6,6 +6,7 @@ import { keyDisplayText } from "./components/keybinding-hints.ts";
 import { theme } from "./theme/theme.ts";
 
 export interface InteractiveTuiOptions {
+	readonly termuxMoshViewport?: boolean;
 	readonly tuiMode: "regular" | "fullscreen";
 	readonly showHardwareCursor: boolean;
 	readonly logDirectory: string;
@@ -22,8 +23,10 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScr
 export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScreen | TuiAltScreen {
 	const terminal = options.terminal ?? new ProcessTerminal();
 	if (options.tuiMode === "fullscreen") {
+		const wheelScroll = options.fullscreenWheelScrollLines ?? "auto";
 		const styleSearchMatch = (text: string) => theme.bg("searchMatchBg", theme.fg("searchMatchText", text));
 		return new TuiAltScreen(terminal, options.showHardwareCursor, options.logDirectory, {
+			termuxMoshViewport: options.termuxMoshViewport,
 			searchMatchStyle: (text) => theme.underline(styleSearchMatch(text)),
 			searchCurrentMatchStyle: (text) => theme.bold(theme.inverse(styleSearchMatch(text))),
 			searchNavigationButtonStyle: (text, hovered) => (hovered ? theme.underline(text) : text),
@@ -35,7 +38,7 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScr
 			openUrl: openBrowser,
 			onRightClickPaste: options.onRightClickPaste,
 			copyOnSelect: options.fullscreenCopyOnSelect,
-			wheelScrollLines: options.fullscreenWheelScrollLines ?? "auto",
+			wheelScrollLines: options.termuxMoshViewport && wheelScroll === "auto" ? 5 : wheelScroll,
 			copySelection: async (text) => {
 				try {
 					await copyToClipboard(text);

@@ -2,8 +2,8 @@
  * Component for displaying bash command execution with streaming output.
  */
 
-import { Container, Loader, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
-import { bashTruncationNote } from "../../../core/messages.ts";
+import { Container, Loader, Text, type TUI } from "@earendil-works/pi-tui";
+import { type BashExecutionMessage, bashTruncationNote } from "../../../core/messages.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -20,6 +20,7 @@ import { truncateToVisualLines } from "./visual-truncate.ts";
 const PREVIEW_LINES = 20;
 
 export class BashExecutionComponent extends Container {
+	declare contextMessageSource: BashExecutionMessage | undefined;
 	private command: string;
 	private outputLines: string[] = [];
 	private status: "running" | "complete" | "cancelled" | "error" = "running";
@@ -40,9 +41,6 @@ export class BashExecutionComponent extends Container {
 		this.colorKey = excludeFromContext ? "dim" : "bashMode";
 		this.outputPad = outputPad;
 		const borderColor = (str: string) => theme.fg(this.colorKey, str);
-
-		// Add spacer
-		this.addChild(new Spacer(1));
 
 		// Top border
 		this.addChild(new DynamicBorder(borderColor));

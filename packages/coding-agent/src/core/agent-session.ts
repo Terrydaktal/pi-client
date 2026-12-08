@@ -13,7 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
-import { readFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
 	type AfterToolCallContext,
@@ -66,6 +66,7 @@ import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
+import { containsContextPolicyEntries, getStockCompactionProgress } from "./compaction/compaction.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
@@ -125,7 +126,6 @@ import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.t
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
-	type CompactionEntry,
 	type ContextEditEntry,
 	getLatestCompactionEntry,
 	type SessionEntry,
@@ -377,6 +377,40 @@ interface ToolDefinitionEntry {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
 }
+
+interface StreamCompactionIdentity {
+	provider: AssistantMessage["provider"];
+	model: string;
+	api: AssistantMessage["api"];
+	sessionId: string;
+	compactionId?: string;
+}
+
+interface StreamCompactionState extends StreamCompactionIdentity {
+	signal?: AbortSignal;
+	timestamp: number;
+	leafId: string | null;
+	sameCompaction: boolean;
+	promptTokens?: number;
+	outputTokens: number;
+}
+
+interface StreamCompactionAttempt extends StreamCompactionIdentity {
+	stream: StreamCompactionState;
+	tokens: number;
+	threshold: number;
+	cancelled: boolean;
+	completed?: boolean;
+	finalMessage?: AssistantMessage;
+	persistedMessage?: AssistantMessage;
+}
+
+const branchSummaryProject = Symbol.for("coherence.pi.branch-summary.project");
+type BranchSummaryProjection = (
+	manager: SessionManager,
+	branch: SessionEntry[],
+	entries: SessionEntry[],
+) => SessionEntry[];
 
 function estimateMessagesTokens(messages: AgentMessage[]): number {
 	let tokens = 0;
@@ -936,6 +970,7 @@ export class AgentSession {
 	): Promise<boolean> {
 		this._lastActivityOutcome =
 			message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
+		if (this._guardRetryMessages.has(message)) return false;
 		const messageEntryId = this._findPersistedMessageEntryId(message);
 		if (!this._extensionRunner.hasHandlers("turn_end")) return false;
 		if (!messageEntryId) {
@@ -976,6 +1011,7 @@ export class AgentSession {
 			this._boundaryDispatchedMessages.add(turn.message);
 			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
 			const previousDecision = await previousFinishTurn?.(turn, signal);
+			if (this._editorInterrupt) return { action: "end" };
 			if (previousDecision?.action === "end") return previousDecision;
 			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
 			return undefined;
@@ -989,8 +1025,11 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
+			if (this._editorInterrupt) return undefined;
 			const context = await this._compactBeforeNextAssistantResponse(turn.context);
+			if (this._editorInterrupt) return undefined;
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
+			if (this._editorInterrupt) return undefined;
 			const nextContext = previousSnapshot?.context ?? context;
 			const runOptions = this._runSystemPromptOptions ?? this._baseSystemPromptOptions;
 			const options = normalizeBuildSystemPromptOptions({
@@ -1162,8 +1201,30 @@ export class AgentSession {
 		resolve();
 	}
 
+	private _editorInterrupt?: { stoppedAt?: number; stoppedAtWall?: number; compactionCancelled?: boolean };
+	abortFromEditor() {
+		const signal = this.agent.signal;
+		if (signal && !signal.aborted) {
+			this._editorInterrupt = { stoppedAt: performance.now(), stoppedAtWall: Date.now() };
+		}
+		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
+		this._cancelStreamCompaction();
+		this.abortRetry();
+		this.agent.abort({ discardPendingToolResults: true });
+	}
+	abortCompactionFromEditor() {
+		const signal = this.agent.signal;
+		if (signal && !signal.aborted) {
+			// A tool-boundary compaction runs inside the enclosing agent loop.
+			this._editorInterrupt = { compactionCancelled: true };
+			if (this._isAgentRunActive) this._agentRunAbortRequested = true;
+			this.agent.abort();
+		}
+		this.abortCompaction();
+	}
 	private async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
+		this._editorInterrupt = undefined;
 		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
 		try {
@@ -1186,6 +1247,165 @@ export class AgentSession {
 		this._resolveIdleWaitIfIdle();
 	}
 
+	private _streamCompactionStream?: StreamCompactionState;
+	private _streamCompactionAttempt?: StreamCompactionAttempt;
+	private _streamCompactionResume = false;
+	private readonly _guardRetryMessages = new WeakSet<AssistantMessage>();
+	private _streamCompactionCancelledRun = false;
+	private _syncStreamCompactionTranscript(): void {
+		const sessionFile = this.sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Automatic stream compaction requires a persistent session transcript");
+		const file = openSync(sessionFile, "r");
+		try {
+			fsyncSync(file);
+		} finally {
+			closeSync(file);
+		}
+		if (process.platform === "win32") return;
+		const directory = openSync(dirname(sessionFile), "r");
+		try {
+			fsyncSync(directory);
+		} finally {
+			closeSync(directory);
+		}
+	}
+	private _cancelStreamCompaction(): void {
+		const attempt = this._streamCompactionAttempt;
+		if (!attempt) return;
+		attempt.cancelled = true;
+		this._streamCompactionCancelledRun = true;
+		this._streamCompactionResume = false;
+		this._autoCompactionAbortController?.abort();
+	}
+	private _canContinueStreamCompaction(attempt: StreamCompactionAttempt): boolean {
+		const model = this.model;
+		return (
+			!attempt.cancelled &&
+			this.settingsManager.getCompactionSettings(model).enabled &&
+			model?.provider === attempt.provider &&
+			model?.id === attempt.model &&
+			model?.api === attempt.api &&
+			this.sessionManager.getSessionId() === attempt.sessionId
+		);
+	}
+	private _observeStreamCompaction(event: AgentEvent): void {
+		if (event.type !== "message_start" && event.type !== "message_update" && event.type !== "message_end") return;
+		const message = event.message;
+		if (event.type === "message_start" && message?.role === "assistant") {
+			this._streamCompactionStream = {
+				signal: this.agent.signal,
+				timestamp: message.timestamp,
+				provider: message.provider,
+				model: message.model,
+				api: message.api,
+				compactionId: getLatestCompactionEntry(this.sessionManager.getBranch())?.id,
+				sessionId: this.sessionManager.getSessionId(),
+				leafId: this.sessionManager.getLeafId(),
+				sameCompaction: true,
+				promptTokens: undefined,
+				outputTokens: -1,
+			};
+			return;
+		}
+		const stream = this._streamCompactionStream;
+		if (
+			!stream ||
+			stream.signal !== this.agent.signal ||
+			message?.role !== "assistant" ||
+			message.timestamp !== stream.timestamp ||
+			message.provider !== stream.provider ||
+			message.model !== stream.model ||
+			message.api !== stream.api
+		)
+			return;
+		if (event.type === "message_end") {
+			const attempt = this._streamCompactionAttempt;
+			if (attempt?.stream === stream) {
+				// A natural stop that wins the final-token race has completed the
+				// task. Compact it, but do not produce a second answer. A tool
+				// draft that races cancellation must remain unexecuted.
+				attempt.completed =
+					message.stopReason === "stop" && !message.content.some((block) => block.type === "toolCall");
+				if (!attempt.completed && message.stopReason !== "error") {
+					message.stopReason = "aborted";
+					message.errorMessage = "Interrupted for automatic context compaction.";
+				}
+				attempt.finalMessage = message;
+			}
+			this._streamCompactionStream = undefined;
+			return;
+		}
+		if (event.type !== "message_update" || this._streamCompactionAttempt || stream.signal?.aborted) return;
+		const model = this.model;
+		const settings = this.settingsManager.getCompactionSettings(model);
+		if (
+			!settings.enabled ||
+			!this.sessionManager.getSessionFile() ||
+			model?.provider !== "qwen-r9700" ||
+			model?.api !== "openai-completions" ||
+			model?.id !== "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" ||
+			model.provider !== stream.provider ||
+			model.id !== stream.model ||
+			model.api !== stream.api ||
+			this.sessionManager.getSessionId() !== stream.sessionId
+		)
+			return;
+		const leafId = this.sessionManager.getLeafId();
+		if (leafId !== stream.leafId) {
+			stream.sameCompaction = getLatestCompactionEntry(this.sessionManager.getBranch())?.id === stream.compactionId;
+			stream.leafId = leafId;
+		}
+		if (!stream.sameCompaction) return;
+		const usage = message.usage;
+		if (
+			!usage ||
+			![usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(
+				(value) => Number.isSafeInteger(value) && value >= 0,
+			)
+		)
+			return;
+		const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+		const tokens = promptTokens + usage.output;
+		if (
+			promptTokens <= 0 ||
+			!Number.isSafeInteger(tokens) ||
+			(usage.totalTokens !== undefined && usage.totalTokens !== 0 && usage.totalTokens !== tokens) ||
+			(stream.promptTokens !== undefined && stream.promptTokens !== promptTokens) ||
+			usage.output < stream.outputTokens
+		)
+			return;
+		stream.promptTokens = promptTokens;
+		stream.outputTokens = usage.output;
+		const window = model.contextWindow;
+		const reserve = settings.reserveTokens;
+		if (
+			!Number.isSafeInteger(window) ||
+			window <= 0 ||
+			!Number.isSafeInteger(reserve) ||
+			reserve < 0 ||
+			reserve >= window
+		)
+			return;
+		const threshold = Math.min(window - reserve, Math.max(240000, window - 13792));
+		if (tokens < threshold || getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== stream.compactionId)
+			return;
+		this._streamCompactionAttempt = {
+			stream,
+			provider: stream.provider,
+			model: stream.model,
+			api: stream.api,
+			sessionId: stream.sessionId,
+			compactionId: stream.compactionId,
+			tokens,
+			threshold,
+			cancelled: false,
+			persistedMessage: undefined,
+		};
+		// Never await session.abort()/waitForIdle() inside the awaited agent
+		// listener. The provider unwinds, message_end persists, and finishRun()
+		// shuts the stream down before _handlePostAgentRun starts compaction.
+		this.agent.abort();
+	}
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
@@ -1204,6 +1424,7 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
+		this._observeStreamCompaction(event);
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -1230,15 +1451,49 @@ export class AgentSession {
 			}
 		}
 
-		// Emit to extensions first, then notify public listeners.
+		let toolCycleDispatch: { extensionMs?: number; subscriberMs?: number } | undefined;
+		if (event.type === "tool_execution_end" && Object.isExtensible(event.result)) {
+			const key = Symbol.for("qwen-r9700:tool-cycle-dispatch:v1");
+			if (!Object.hasOwn(event.result, key)) {
+				toolCycleDispatch = { extensionMs: undefined, subscriberMs: undefined };
+				Object.defineProperty(event.result, key, { value: toolCycleDispatch });
+			}
+		}
+		// Emit to extensions first
+		const extensionStartedAt = toolCycleDispatch ? performance.now() : undefined;
 		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+
+		if (toolCycleDispatch && extensionStartedAt !== undefined) {
+			toolCycleDispatch.extensionMs = performance.now() - extensionStartedAt;
+		}
+		// A Qwen guard can reject a bad attempt and ask Pi's normal retry controller
+		// to continue it. Hide that process-private sentinel only when retry policy
+		// is enabled, budget remains, and Pi independently classifies it retryable.
+		// Final/exhausted failures therefore remain visible and durable.
+		const retrySettings = event.type === "message_end" ? this.settingsManager.getRetrySettings() : undefined;
+		const assistant = event.type === "message_end" && event.message.role === "assistant" ? event.message : undefined;
+		const internalGuardRetry =
+			assistant &&
+			Object.getOwnPropertyDescriptor(assistant, Symbol.for("qwen-r9700:internal-guard-retry:v1"))?.value === true &&
+			retrySettings?.enabled &&
+			this._retryAttempt < retrySettings.maxRetries &&
+			this._isRetryableError(assistant);
+		if (internalGuardRetry) this._guardRetryMessages.add(assistant);
+		// Notify all listeners. An internal guard retry has no user-visible message;
+		// agent_end still reports willRetry and the retry indicator remains active.
+		if (!internalGuardRetry) {
+			const subscriberStartedAt = toolCycleDispatch ? performance.now() : undefined;
+			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+			if (toolCycleDispatch && subscriberStartedAt !== undefined) {
+				toolCycleDispatch.subscriberMs = performance.now() - subscriberStartedAt;
+			}
+		}
 
 		// Handle session persistence
 		if (event.type === "message_end") {
 			let entryId: string | undefined;
 			// Check if this is a custom message from extensions
-			if (event.message.role === "custom") {
+			if (!internalGuardRetry && event.message.role === "custom") {
 				// Persist as CustomMessageEntry
 				entryId = this.sessionManager.appendCustomMessageEntry(
 					event.message.customType,
@@ -1247,13 +1502,27 @@ export class AgentSession {
 					event.message.details,
 				);
 			} else if (
-				event.message.role === "system" ||
-				event.message.role === "user" ||
-				event.message.role === "assistant" ||
-				event.message.role === "toolResult"
+				!internalGuardRetry &&
+				(event.message.role === "system" ||
+					event.message.role === "user" ||
+					event.message.role === "assistant" ||
+					event.message.role === "toolResult")
 			) {
 				// Regular LLM message - persist as SessionMessageEntry
+				const recordPersistence = event.message.role === "assistant" || event.message.role === "toolResult";
+				const persistStartedAt = recordPersistence ? performance.now() : undefined;
 				entryId = this.sessionManager.appendMessage(event.message);
+				if (persistStartedAt !== undefined) {
+					const elapsedMs = performance.now() - persistStartedAt;
+					const key = Symbol.for("qwen-r9700:tool-cycle-persist:v1");
+					if (Object.isExtensible(event.message) && !Object.hasOwn(event.message, key)) {
+						Object.defineProperty(event.message, key, { value: elapsedMs });
+					}
+				}
+				const attempt = this._streamCompactionAttempt;
+				if (event.message.role === "assistant" && attempt?.finalMessage === event.message) {
+					attempt.persistedMessage = event.message;
+				}
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
@@ -1333,6 +1602,10 @@ export class AgentSession {
 	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
 	 */
 	private _omitRecoveryAttempt(message: AssistantMessage): void {
+		if (this._guardRetryMessages.has(message)) {
+			this._refreshFinalizedContext();
+			return;
+		}
 		const toolCallIds = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
 		// A context edit replaces the projected copy, so match it by source entry as well.
 		const entryId = this._findPersistedMessageEntryId(message);
@@ -1396,7 +1669,12 @@ export class AgentSession {
 			this._turnIndex = 0;
 			await this._extensionRunner.emit({ type: "agent_start" });
 		} else if (event.type === "agent_end") {
-			await this._extensionRunner.emit({ type: "agent_end", messages: event.messages });
+			await this._extensionRunner.emit({
+				type: "agent_end",
+				messages: event.messages,
+				[Symbol.for("qwen-r9700:user-stop:v1")]: this._editorInterrupt?.stoppedAt,
+				[Symbol.for("qwen-r9700:user-stop-wall:v1")]: this._editorInterrupt?.stoppedAtWall,
+			});
 		} else if (event.type === "turn_start") {
 			const extensionEvent: TurnStartEvent = {
 				type: "turn_start",
@@ -1423,6 +1701,13 @@ export class AgentSession {
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_end") {
+			const stoppedAt = this._editorInterrupt?.stoppedAt;
+			if (stoppedAt !== undefined && event.message.role === "assistant" && event.message.stopReason === "aborted") {
+				Object.assign(event.message, {
+					[Symbol.for("qwen-r9700:user-stop:v1")]: stoppedAt,
+					[Symbol.for("qwen-r9700:user-stop-wall:v1")]: this._editorInterrupt?.stoppedAtWall,
+				});
+			}
 			const extensionEvent: MessageEndEvent = {
 				type: "message_end",
 				message: event.message,
@@ -1977,12 +2262,16 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		promptStartedAt?: number,
+	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger);
+			messages = await this._prepareRun(trigger, promptStartedAt);
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
@@ -2002,12 +2291,19 @@ export class AgentSession {
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
+		this._streamCompactionCancelledRun = false;
 		try {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
 				if (await this._handlePostAgentRun()) {
 					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
+					const resumeInterruptedAfterCompaction = this._streamCompactionResume;
+					const pending = this._streamCompactionAttempt;
+					this._streamCompactionResume = false;
+					this._streamCompactionAttempt = undefined;
+					if (this._streamCompactionCancelledRun || (pending && !this._canContinueStreamCompaction(pending)))
+						break;
+					await this.agent.continue({ resumeInterruptedAfterCompaction });
 					continue;
 				}
 				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
@@ -2030,7 +2326,7 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+	private async _prepareRun(trigger: BeforeAgentStartTrigger, promptStartedAt?: number): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2057,11 +2353,15 @@ export class AgentSession {
 			const normalized = await this._normalizePromptImages(trigger.images);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
-			messages.push({
+			const userMessage: UserMessage = {
 				role: "user",
 				content: [{ type: "text", text }, ...normalized.images],
 				timestamp: Date.now(),
-			});
+			};
+			if (promptStartedAt !== undefined) {
+				Object.defineProperty(userMessage, Symbol.for("qwen-r9700:prompt-start:v1"), { value: promptStartedAt });
+			}
+			messages.push(userMessage);
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
 		messages.push(...this._pendingNextTurnMessages);
@@ -2088,6 +2388,42 @@ export class AgentSession {
 		this._lastAssistantMessage = undefined;
 		if (this._agentRunAbortRequested) {
 			this._finishCancelledRetry();
+			return false;
+		}
+		const attempt = this._streamCompactionAttempt;
+		if (attempt) {
+			let continuationReady = false;
+			try {
+				if (
+					this.agent.state.isStreaming ||
+					!attempt.persistedMessage ||
+					attempt.persistedMessage !== message ||
+					message.stopReason === "error" ||
+					!this._canContinueStreamCompaction(attempt) ||
+					getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== attempt.compactionId
+				)
+					return false;
+				const willRetry = !attempt.completed;
+				const continued = await this._runAutoCompaction("threshold", willRetry, attempt);
+				const committed = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+				if (
+					!continued ||
+					!committed ||
+					committed === attempt.compactionId ||
+					!this._canContinueStreamCompaction(attempt)
+				)
+					return false;
+				this._streamCompactionResume = willRetry;
+				continuationReady = true;
+				return true;
+			} finally {
+				// Keep cancellation reachable until the awaiting prompt loop
+				// actually starts continuation, including its microtask gap.
+				if (!continuationReady) this._streamCompactionAttempt = undefined;
+			}
+		}
+		if (this._editorInterrupt || this._streamCompactionCancelledRun) return false;
+		if (this._streamCompactionCancelledRun) {
 			return false;
 		}
 		if (!message) return this.agent.hasQueuedMessages();
@@ -2198,6 +2534,7 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		const promptStartedAt = performance.now();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2215,6 +2552,7 @@ export class AgentSession {
 			}
 		}
 
+		this._assertNoModelSelection();
 		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
 			throw new Error(
 				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
@@ -2245,8 +2583,10 @@ export class AgentSession {
 			await this._queuePrompt(prepared.text, prepared.images, options);
 			return;
 		}
-		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
-			preflightResult?.("started"),
+		await this._startRun(
+			{ messageType: "user", prompt: prepared.text, images: prepared.images },
+			() => preflightResult?.("started"),
+			promptStartedAt,
 		);
 	}
 
@@ -2546,6 +2886,7 @@ export class AgentSession {
 				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
 				return;
 			}
+			this._assertNoModelSelection();
 			await this._startRun({ messageType: "custom", message: appMessage });
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its
@@ -2665,6 +3006,7 @@ export class AgentSession {
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
+		this._cancelStreamCompaction();
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
@@ -2689,6 +3031,7 @@ export class AgentSession {
 		previousModel: Model<any> | undefined,
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
+		if (!modelsAreEqual(previousModel, nextModel)) this._cancelStreamCompaction();
 		if (modelsAreEqual(previousModel, nextModel)) return;
 		await this._extensionRunner.emit({
 			type: "model_select",
@@ -2705,25 +3048,63 @@ export class AgentSession {
 	 * @throws Error if no auth is configured for the model
 	 */
 	async setModel(model: Model<any>, options: ModelMutationOptions = {}): Promise<void> {
-		if (!(await this._modelRuntime.checkAuth(model.provider))) {
-			throw new Error(`No API key for ${model.provider}/${model.id}`);
+		await this._selectModel(model, "set", options);
+	}
+	private _modelRequestPreparations = 0;
+	private _selectingModel = false;
+	get isSelectingModel(): boolean {
+		return this._selectingModel;
+	}
+	private _assertNoModelSelection(): void {
+		if (this._selectingModel) {
+			throw new Error("Wait for model selection to finish before starting another operation.");
 		}
-
-		const previousModel = this.model;
-		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
-		this.agent.state.model = model;
-		this.sessionManager.appendModelChange(model.provider, model.id);
-		if (options.persist) {
-			this.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
-			this._addPersistedDefaultToNonEmptyScope(model);
+	}
+	private async _selectModel(
+		model: Model<any>,
+		source: "set" | "cycle",
+		options: ModelMutationOptions,
+		scopedThinkingLevel?: ThinkingLevel,
+	): Promise<void> {
+		this._assertNoModelSelection();
+		const guardSelection = this._extensionRunner.hasHandlers("before_model_select");
+		if (guardSelection) {
+			if (
+				this.isStreaming ||
+				this.isCompacting ||
+				this._promptPreflightCount > 0 ||
+				this._modelRequestPreparations > 0
+			) {
+				throw new Error("Wait for the current request to finish before changing models.");
+			}
+			this._selectingModel = true;
 		}
-
-		// Apply thinking level for the new model.
-		// Per-model thinking level overrides take priority over the global default.
-		// Model persistence does not implicitly rewrite the global thinking default.
-		this.setThinkingLevel(thinkingLevel);
-
-		await this._emitModelSelect(model, previousModel, "set");
+		let previousModel: Model<any> | undefined;
+		try {
+			if (source === "set" && !(await this._modelRuntime.checkAuth(model.provider))) {
+				throw new Error(`No API key for ${model.provider}/${model.id}`);
+			}
+			previousModel = this.model;
+			if (guardSelection) {
+				await this._extensionRunner.emitBeforeModelSelect({
+					type: "before_model_select",
+					model,
+					previousModel,
+					source,
+				});
+			}
+			const thinkingLevel = this._getThinkingLevelForModelSwitch(model, scopedThinkingLevel);
+			this.agent.state.model = model;
+			this.sessionManager.appendModelChange(model.provider, model.id);
+			if (options.persist) {
+				this.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+				this._addPersistedDefaultToNonEmptyScope(model);
+			}
+			this.setThinkingLevel(thinkingLevel);
+		} finally {
+			if (guardSelection) this._selectingModel = false;
+		}
+		await this._emitModelSelect(model, previousModel, source);
 	}
 
 	private _addPersistedDefaultToNonEmptyScope(model: Model<any>): void {
@@ -2771,24 +3152,7 @@ export class AgentSession {
 		const nextIndex = getNextCycleIndex(currentIndex, scopedModels.length, direction);
 		if (nextIndex === undefined) return undefined;
 		const next = scopedModels[nextIndex];
-		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.model, next.thinkingLevel);
-
-		// Apply model
-		this.agent.state.model = next.model;
-		this.sessionManager.appendModelChange(next.model.provider, next.model.id);
-		if (options.persist) {
-			this.settingsManager.setDefaultModelAndProvider(next.model.provider, next.model.id);
-			this._addPersistedDefaultToNonEmptyScope(next.model);
-		}
-
-		// Apply thinking level for the new model.
-		// - Explicit scoped model thinking level overrides defaults
-		// - Per-model thinking level overrides take priority over the global default
-		// setThinkingLevel clamps to model capabilities.
-		// Model persistence does not implicitly rewrite the global thinking default.
-		this.setThinkingLevel(thinkingLevel);
-
-		await this._emitModelSelect(next.model, currentModel, "cycle");
+		await this._selectModel(next.model, "cycle", options, next.thinkingLevel);
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, isScoped: true };
 	}
@@ -2804,19 +3168,7 @@ export class AgentSession {
 		if (nextIndex === undefined) return undefined;
 		const nextModel = availableModels[nextIndex];
 
-		const thinkingLevel = this._getThinkingLevelForModelSwitch(nextModel);
-		this.agent.state.model = nextModel;
-		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
-		if (options.persist) {
-			this.settingsManager.setDefaultModelAndProvider(nextModel.provider, nextModel.id);
-			this._addPersistedDefaultToNonEmptyScope(nextModel);
-		}
-
-		// Apply thinking level for the new model.
-		// Model persistence does not implicitly rewrite the global thinking default.
-		this.setThinkingLevel(thinkingLevel);
-
-		await this._emitModelSelect(nextModel, currentModel, "cycle");
+		await this._selectModel(nextModel, "cycle", options);
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
 	}
@@ -2984,8 +3336,15 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
+		this._assertNoModelSelection();
+		this._modelRequestPreparations++;
+		try {
+			await this.abort();
+		} finally {
+			this._modelRequestPreparations--;
+		}
 		this._compactionAbortController = new AbortController();
+		const compactionStartedAt = performance.now();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
 		let cancelledByExtension = false;
@@ -2997,6 +3356,7 @@ export class AgentSession {
 			}
 
 			const settings = this.settingsManager.getCompactionSettings(model);
+			const sourceRevision = this.sessionManager.leafRevision;
 			const pathEntries = this.sessionManager.getBranch();
 
 			const preparation = prepareCompaction(pathEntries, settings);
@@ -3066,17 +3426,24 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-			const newEntries = this.sessionManager.getEntries();
+			if (this.sessionManager.leafRevision !== sourceRevision) {
+				throw new Error("The session branch changed during compaction");
+			}
+			const compactionEntryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				Math.round(performance.now() - compactionStartedAt),
+			);
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
-			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
-				| CompactionEntry
-				| undefined;
+			const savedCompactionEntry = this.sessionManager.getEntry(compactionEntryId);
 
-			if (this._extensionRunner && savedCompactionEntry) {
+			if (this._extensionRunner && savedCompactionEntry?.type === "compaction") {
 				await this._extensionRunner.emit({
 					type: "session_compact",
 					compactionEntry: savedCompactionEntry,
@@ -3087,6 +3454,7 @@ export class AgentSession {
 			}
 
 			const compactionResult: CompactionResult = {
+				compactionEntryId,
 				summary,
 				firstKeptEntryId,
 				tokensBefore,
@@ -3108,6 +3476,7 @@ export class AgentSession {
 			const message = error instanceof Error ? error.message : String(error);
 			const aborted = this._compactionAbortController.signal.aborted || cancelledByExtension;
 			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
+			getStockCompactionProgress(this._compactionAbortController?.signal)?.finish();
 			this._clearManualCompactionState();
 			this._emit({
 				type: "compaction_end",
@@ -3134,6 +3503,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
+		this._cancelStreamCompaction();
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}
@@ -3145,33 +3515,9 @@ export class AgentSession {
 		this._branchSummaryAbortController?.abort();
 	}
 
-	/**
-	 * Dispatch automatic compaction after `agent_end` or before prompt submission.
-	 * Manual compaction does not call this method; it enters through `compact()`.
-	 *
-	 * Automatic cases:
-	 * 1. Overflow with retry: a context-overflow error or recoverable length stop;
-	 *    remove the failed assistant message, compact, and retry the turn once.
-	 * 2. Overflow without retry: a successful response exceeded the configured
-	 *    context window; compact but preserve the completed response.
-	 * 3. Threshold without retry: valid or estimated context usage crossed the
-	 *    configured threshold; compact without retrying the completed response.
-	 *
-	 * Each case calls `_runAutoCompaction()`. After preparation and the
-	 * `session_before_compact` hook, that method calls the lower-level `compact()`
-	 * function imported from `./compaction/index.ts`, unless the hook cancels or
-	 * supplies a custom result.
-	 *
-	 * @param assistantMessage The assistant message to check
-	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
-	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
-	 */
-	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+	private _getAutoCompactionReason(assistantMessage?: AssistantMessage): "threshold" | "overflow" | undefined {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
-		if (!settings.enabled) return false;
-
-		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
-		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
+		if (!settings.enabled || !assistantMessage) return undefined;
 
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
@@ -3189,7 +3535,7 @@ export class AgentSession {
 		const assistantIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
 		if (assistantIsFromBeforeCompaction) {
-			return false;
+			return undefined;
 		}
 
 		// Automatic cases 1 and 2: context overflow.
@@ -3225,7 +3571,70 @@ export class AgentSession {
 				(assistantUsageMatchesProjection && isContextOverflow(assistantMessage, contextWindow)));
 		const recoverableLength =
 			sameModel && assistantIsProjected && isRecoverableLength(assistantMessage, messageModel.maxTokens);
-		if (contextOverflow || recoverableLength) {
+		if (contextOverflow || recoverableLength) return "overflow";
+
+		// Case 3: threshold compaction without retry.
+		// For error messages or all-zero usage messages, estimate from the last valid response.
+		// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
+		// responses can still compact and do not reset context accounting.
+		let contextTokens: number;
+		const projection = currentProjection;
+		const hasContextEdits = projection.entries.some((entry) => entry.sourceEntry.type === "context_edit");
+		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
+		if (!sameModel) {
+			contextTokens = estimateMessagesTokens(projection.messages);
+		} else if (hasContextEdits) {
+			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
+		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
+			const messages = this.agent.state.messages;
+			const estimate = estimateContextTokens(messages);
+			// Without provider usage, estimate.tokens is the pure message-size estimate.
+			// Only usage-backed estimates need the stale pre-compaction check.
+			if (estimate.lastUsageIndex !== null) {
+				// Verify the usage source is post-compaction. Kept pre-compaction messages
+				// have stale usage reflecting the old (larger) context and would falsely
+				// trigger compaction right after one just finished.
+				const usageMsg = messages[estimate.lastUsageIndex];
+				if (
+					compactionEntry &&
+					usageMsg.role === "assistant" &&
+					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
+				) {
+					return undefined;
+				}
+			}
+			contextTokens = estimate.tokens;
+		} else {
+			contextTokens = directContextTokens;
+		}
+		return shouldCompact(contextTokens, contextWindow, settings) ? "threshold" : undefined;
+	}
+
+	/**
+	 * Dispatch automatic compaction after `agent_end` or before prompt submission.
+	 * Manual compaction does not call this method; it enters through `compact()`.
+	 *
+	 * Automatic cases:
+	 * 1. Overflow with retry: a context-overflow error or recoverable length stop;
+	 *    remove the failed assistant message, compact, and retry the turn once.
+	 * 2. Overflow without retry: a successful response exceeded the configured
+	 *    context window; compact but preserve the completed response.
+	 * 3. Threshold without retry: valid or estimated context usage crossed the
+	 *    configured threshold; compact without retrying the completed response.
+	 *
+	 * Each case calls `_runAutoCompaction()`. After preparation and the
+	 * `session_before_compact` hook, that method calls the lower-level `compact()`
+	 * function imported from `./compaction/index.ts`, unless the hook cancels or
+	 * supplies a custom result.
+	 *
+	 * @param assistantMessage The assistant message to check
+	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
+	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
+	 */
+	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
+		const reason = this._getAutoCompactionReason(assistantMessage);
+		if (reason === "overflow") {
 			const willRetry = assistantMessage.stopReason !== "stop";
 
 			// Case 2: the response completed successfully. Compact, but do not retry because
@@ -3235,9 +3644,10 @@ export class AgentSession {
 			}
 
 			if (this._overflowRecoveryAttempted) {
-				const errorMessage = contextOverflow
-					? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
-					: "Truncated response recovery failed after one compact-and-retry attempt.";
+				const errorMessage =
+					assistantMessage.stopReason !== "length"
+						? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+						: "Truncated response recovery failed after one compact-and-retry attempt.";
 				this._emit({
 					type: "compaction_end",
 					reason: "overflow",
@@ -3264,42 +3674,7 @@ export class AgentSession {
 			return retry;
 		}
 
-		// Case 3: threshold compaction without retry.
-		// For error messages or all-zero usage messages, estimate from the last valid response.
-		// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
-		// responses can still compact and do not reset context accounting.
-		let contextTokens: number;
-		const projection = currentProjection;
-		const hasContextEdits = projection.entries.some((entry) => entry.sourceEntry.type === "context_edit");
-		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-		if (hasContextEdits) {
-			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
-		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-			const messages = this.agent.state.messages;
-			const estimate = estimateContextTokens(messages);
-			// Without provider usage, estimate.tokens is the pure message-size estimate.
-			// Only usage-backed estimates need the stale pre-compaction check.
-			if (estimate.lastUsageIndex !== null) {
-				// Verify the usage source is post-compaction. Kept pre-compaction messages
-				// have stale usage reflecting the old (larger) context and would falsely
-				// trigger compaction right after one just finished.
-				const usageMsg = messages[estimate.lastUsageIndex];
-				if (
-					compactionEntry &&
-					usageMsg.role === "assistant" &&
-					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
-				) {
-					return false;
-				}
-			}
-			contextTokens = estimate.tokens;
-		} else {
-			contextTokens = directContextTokens;
-		}
-		if (shouldCompact(contextTokens, contextWindow, settings)) {
-			return await this._runAutoCompaction("threshold", false);
-		}
-		return false;
+		return reason === "threshold" ? await this._runAutoCompaction(reason, false) : false;
 	}
 
 	/**
@@ -3312,7 +3687,11 @@ export class AgentSession {
 	 * @param willRetry Whether to continue the interrupted turn after overflow compaction
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "threshold" | "overflow",
+		willRetry: boolean,
+		streamAttempt?: StreamCompactionAttempt,
+	): Promise<boolean> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -3325,18 +3704,22 @@ export class AgentSession {
 				return false;
 			}
 
+			if (streamAttempt) this._syncStreamCompactionTranscript();
+			const sourceRevision = this.sessionManager.leafRevision;
 			const pathEntries = this.sessionManager.getBranch();
 			const preparation = prepareCompaction(pathEntries, settings);
 			if (!preparation) {
 				return false;
 			}
 
+			if (this._editorInterrupt || (streamAttempt && !this._canContinueStreamCompaction(streamAttempt)))
+				return false;
 			abortController = new AbortController();
 			this._autoCompactionAbortController = abortController;
 			started = true;
+			const compactionStartedAt = performance.now();
 			this._emit({ type: "compaction_start", reason });
 			abortController.signal.throwIfAborted();
-
 			let extensionCompaction: CompactionResult | undefined;
 
 			if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -3347,6 +3730,17 @@ export class AgentSession {
 					customInstructions: undefined,
 					reason,
 					willRetry,
+					...(streamAttempt?.persistedMessage
+						? {
+								streamCompaction: {
+									contract: "radiance-stream-compaction-v1",
+									tokens: streamAttempt.tokens,
+									threshold: streamAttempt.threshold,
+									interruptedMessageTimestamp: streamAttempt.persistedMessage.timestamp,
+									completed: streamAttempt.completed,
+								},
+							}
+						: {}),
 					signal: abortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
@@ -3391,18 +3785,31 @@ export class AgentSession {
 				details = compactResult.details;
 			}
 			abortController.signal.throwIfAborted();
+			if (streamAttempt && !this._canContinueStreamCompaction(streamAttempt)) {
+				throw new DOMException("Compaction cancelled", "AbortError");
+			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-			const newEntries = this.sessionManager.getEntries();
+			if (this.sessionManager.leafRevision !== sourceRevision) {
+				throw new Error("The session branch changed during compaction");
+			}
+			const compactionEntryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				Math.round(performance.now() - compactionStartedAt),
+			);
+			// A streamed-task restart requires the checkpoint itself and its
+			// directory entry to be durable before context replacement/cleanup.
+			if (streamAttempt) this._syncStreamCompactionTranscript();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
-			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
-				| CompactionEntry
-				| undefined;
+			const savedCompactionEntry = this.sessionManager.getEntry(compactionEntryId);
 
-			if (this._extensionRunner && savedCompactionEntry) {
+			if (this._extensionRunner && savedCompactionEntry?.type === "compaction") {
 				await this._extensionRunner.emit({
 					type: "session_compact",
 					compactionEntry: savedCompactionEntry,
@@ -3413,6 +3820,7 @@ export class AgentSession {
 			}
 
 			const result: CompactionResult = {
+				compactionEntryId,
 				summary,
 				firstKeptEntryId,
 				tokensBefore,
@@ -3422,6 +3830,28 @@ export class AgentSession {
 			};
 			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 
+			if (streamAttempt) {
+				if (!this._canContinueStreamCompaction(streamAttempt)) return false;
+				// The committed context retains the interrupted assistant. Its
+				// private marker permits one explicit continuation from it;
+				// no user prompt, tool result, or successful stop is fabricated.
+				const last = this.agent.state.messages.at(-1);
+				if (willRetry && last?.role === "assistant") {
+					if (
+						last.stopReason !== "aborted" ||
+						last.provider !== streamAttempt.provider ||
+						last.model !== streamAttempt.model ||
+						last.api !== streamAttempt.api ||
+						last.timestamp !== streamAttempt.persistedMessage?.timestamp
+					)
+						return false;
+					Object.defineProperty(last, Symbol.for("qwen-r9700:stream-compaction-interruption:v1"), {
+						value: true,
+						configurable: true,
+					});
+				}
+				return willRetry || this.agent.hasQueuedMessages();
+			}
 			if (willRetry) return true;
 
 			// Auto-compaction can complete while follow-up/steering/custom messages are waiting.
@@ -3429,7 +3859,10 @@ export class AgentSession {
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "compaction failed";
-			const aborted = abortController?.signal.aborted === true || cancelledByExtension;
+			const aborted =
+				abortController?.signal.aborted === true ||
+				cancelledByExtension ||
+				(streamAttempt !== undefined && !this._canContinueStreamCompaction(streamAttempt));
 			if (started) {
 				const errorMessage = aborted
 					? undefined
@@ -3454,6 +3887,7 @@ export class AgentSession {
 			}
 			return false;
 		} finally {
+			getStockCompactionProgress(abortController?.signal)?.finish();
 			if (this._autoCompactionAbortController === abortController) {
 				this._autoCompactionAbortController = undefined;
 			}
@@ -3465,6 +3899,7 @@ export class AgentSession {
 	 * Toggle auto-compaction setting.
 	 */
 	setAutoCompactionEnabled(enabled: boolean): void {
+		if (!enabled) this._cancelStreamCompaction();
 		this.settingsManager.setCompactionEnabled(enabled);
 	}
 
@@ -3577,6 +4012,12 @@ export class AgentSession {
 	}
 
 	private _bindExtensionCore(runner: ExtensionRunner): void {
+		runner.getQwenToolSettingsFn = () => ({
+			autoResizeImages: this.settingsManager.getImageAutoResize(),
+			commandPrefix: this.settingsManager.getShellCommandPrefix(),
+			shellPath: this.settingsManager.getShellPath(),
+			defaultTools: this.settingsManager.getDefaultTools(),
+		});
 		const getCommands = (): SlashCommandInfo[] => {
 			const extensionCommands: SlashCommandInfo[] = runner.getRegisteredCommands().map((command) => ({
 				name: command.invocationName,
@@ -3674,6 +4115,26 @@ export class AgentSession {
 					this._extensionShutdownHandler?.();
 				},
 				getContextUsage: () => this.getContextUsage(),
+				getCacheReusePreviewState: (validate) => {
+					if (
+						!this.isIdle ||
+						this.isCompacting ||
+						this.isBashRunning ||
+						this._pendingBashMessages.length ||
+						this._pendingNextTurnMessages.length ||
+						this.pendingMessageCount ||
+						this._retryAttempt
+					)
+						return undefined;
+					if (validate && this._getAutoCompactionReason(this._findLastAssistantMessage())) return undefined;
+					return {
+						messages: this.agent.state.messages,
+						tools: this.agent.state.tools,
+						systemPrompt: buildSystemPrompt(this._baseSystemPromptOptions),
+						blockImages: this.settingsManager.getBlockImages(),
+						convertToLlm: this.agent.convertToLlm,
+					};
+				},
 				compact: (options) => {
 					void (async () => {
 						try {
@@ -3881,6 +4342,7 @@ export class AgentSession {
 	}
 
 	async reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
+		this._assertNoModelSelection();
 		if (this.isStreaming) {
 			throw new Error("Wait for the current response to finish before reloading.");
 		}
@@ -4067,7 +4529,12 @@ export class AgentSession {
 	async executeBash(
 		command: string,
 		onChunk?: (chunk: string) => void,
-		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
+		options?: {
+			excludeFromContext?: boolean;
+			id?: string;
+			operations?: BashOperations;
+			onMessage?: (message: BashExecutionMessage) => void;
+		},
 	): Promise<BashResult> {
 		const abortController = new AbortController();
 		this._bashAbortControllers.add(abortController);
@@ -4091,7 +4558,8 @@ export class AgentSession {
 				},
 			);
 
-			this.recordBashResult(command, result, options);
+			const message = this.recordBashResult(command, result, options);
+			options?.onMessage?.(message);
 			return result;
 		} finally {
 			this._bashAbortControllers.delete(abortController);
@@ -4102,7 +4570,11 @@ export class AgentSession {
 	 * Record a bash execution result in session history.
 	 * Used by executeBash and by extensions that handle bash execution themselves.
 	 */
-	recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }): void {
+	recordBashResult(
+		command: string,
+		result: BashResult,
+		options?: { excludeFromContext?: boolean },
+	): BashExecutionMessage {
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,
@@ -4124,6 +4596,7 @@ export class AgentSession {
 			this.sessionManager.appendMessage(bashMessage);
 			this._refreshFinalizedContext();
 		}
+		return bashMessage;
 	}
 
 	/**
@@ -4192,6 +4665,7 @@ export class AgentSession {
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
+		this._assertNoModelSelection();
 		if (this.isStreaming || this._promptPreflightCount > 0) {
 			throw new Error("Wait for the current response to finish before navigating the session tree.");
 		}
@@ -4208,6 +4682,7 @@ export class AgentSession {
 		}
 		const { newLeafId, editorText } = resolveTreeNavigationTarget(targetEntry);
 
+		const sourceRevision = this.sessionManager.leafRevision;
 		// No-op only when the selected entry is the leaf and stays the leaf. A user or custom message at the
 		// leaf moves it to the parent; one whose parent is the leaf still returns its text for the editor.
 		if (targetId === oldLeafId && newLeafId === targetId) {
@@ -4221,11 +4696,19 @@ export class AgentSession {
 
 		// Collect entries to summarize (from old leaf to the common ancestor with the new leaf). A selected
 		// user or custom message leaves the context too, so it is summarized with the rest of the branch.
-		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
-			this.sessionManager,
-			oldLeafId,
-			newLeafId,
-		);
+		const { entries, commonAncestorId } = collectEntriesForBranchSummary(this.sessionManager, oldLeafId, newLeafId);
+		let entriesToSummarize = entries;
+		if (options.summarize && entries.length) {
+			const branch = this.sessionManager.getBranch(oldLeafId ?? undefined);
+			const project = (globalThis as typeof globalThis & { [branchSummaryProject]?: BranchSummaryProjection })[
+				branchSummaryProject
+			];
+			if (project) {
+				entriesToSummarize = project(this.sessionManager, branch, entries);
+			} else if (containsContextPolicyEntries(branch)) {
+				throw new Error("Branch summarization requires the session context policy");
+			}
+		}
 
 		// Prepare event data - mutable so extensions can override
 		let customInstructions = options.customInstructions;
@@ -4313,6 +4796,10 @@ export class AgentSession {
 				summaryText = extensionSummary.summary;
 				summaryDetails = extensionSummary.details;
 				summaryUsage = extensionSummary.usage;
+			}
+
+			if (this.sessionManager.leafRevision !== sourceRevision) {
+				throw new Error("The session branch changed during tree navigation");
 			}
 
 			// Switch leaf (with or without summary)
@@ -4458,6 +4945,34 @@ export class AgentSession {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 
+		// The active stream belongs to this agent and is cleared at run/session boundaries.
+		// Its fresh provider usage is usable before message_end persists the answer.
+		// Require measured prompt usage; zero/output-only partials must not revive
+		// a stale pre-compaction count or replace an unknown count with an estimate.
+		const streaming = this.agent.state.streamingMessage;
+		const usage = streaming?.role === "assistant" ? streaming.usage : undefined;
+		if (
+			this.agent.state.isStreaming &&
+			streaming?.role === "assistant" &&
+			streaming.provider === model.provider &&
+			streaming.model === model.id &&
+			streaming.stopReason !== "aborted" &&
+			streaming.stopReason !== "error" &&
+			usage &&
+			[usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(
+				(value) => Number.isSafeInteger(value) && value >= 0,
+			)
+		) {
+			const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+			const tokens = promptTokens + usage.output;
+			if (
+				promptTokens > 0 &&
+				Number.isSafeInteger(tokens) &&
+				(usage.totalTokens === undefined || usage.totalTokens === 0 || usage.totalTokens === tokens)
+			) {
+				return { tokens, contextWindow, percent: (tokens / contextWindow) * 100 };
+			}
+		}
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.

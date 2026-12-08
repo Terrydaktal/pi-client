@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
 type SubmitContext = {
-	defaultEditor: { onSubmit?: (text: string) => void };
+	defaultEditor: { onSubmit?: (text: string) => Promise<void> };
 	editor: {
 		addToHistory?: (text: string) => void;
 		setText: (text: string) => void;
@@ -14,6 +14,7 @@ type SubmitContext = {
 		prompt: (text: string, options?: unknown) => Promise<void>;
 	};
 	flushPendingBashComponents: () => void;
+	waitForManagedBackend: (text: string) => Promise<boolean>;
 	onInputCallback?: (text: string) => void;
 	pendingUserInputs: string[];
 };
@@ -50,6 +51,7 @@ function createSubmitContext(): SubmitContext {
 			prompt: vi.fn(async () => {}),
 		},
 		flushPendingBashComponents: vi.fn(),
+		waitForManagedBackend: vi.fn(async () => true),
 		pendingUserInputs: [],
 	};
 }
@@ -74,6 +76,7 @@ describe("InteractiveMode startup input", () => {
 		await context.defaultEditor.onSubmit?.(" early prompt ");
 
 		expect(context.pendingUserInputs).toEqual(["early prompt"]);
+		expect(context.waitForManagedBackend).toHaveBeenCalledWith("early prompt");
 		expect(context.flushPendingBashComponents).toHaveBeenCalledTimes(1);
 		expect(context.editor.addToHistory).toHaveBeenCalledWith("early prompt");
 	});

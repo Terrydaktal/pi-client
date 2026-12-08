@@ -87,7 +87,11 @@ describe("InteractiveMode compaction events", () => {
 				usage: previousUsage,
 			},
 		];
-		const fakeThis = { renderSessionItems: vi.fn() };
+		const fakeThis = {
+			renderSessionItems: vi.fn(),
+			sessionManager: { getBranch: () => entries },
+			contextSelectionChanges: () => [],
+		};
 		const renderSessionEntries = Reflect.get(InteractiveMode.prototype, "renderSessionEntries") as (
 			this: typeof fakeThis,
 			entries: SessionEntry[],
@@ -97,23 +101,25 @@ describe("InteractiveMode compaction events", () => {
 
 		expect(fakeThis.renderSessionItems).toHaveBeenCalledWith(
 			[
-				expect.objectContaining({ role: "compactionSummary", summary: "current summary" }),
-				{ type: "compaction_cost", kind: "compaction", usage: currentUsage },
 				expect.objectContaining({ role: "compactionSummary", summary: "previous summary" }),
 				{ type: "compaction_cost", kind: "compaction", usage: previousUsage },
+				expect.objectContaining({ role: "compactionSummary", summary: "current summary" }),
+				{ type: "compaction_cost", kind: "compaction", usage: currentUsage },
 			],
 			expect.any(Map),
 			{},
+			expect.any(WeakMap),
+			expect.any(WeakMap),
 		);
 		const [items, messageMeta] = fakeThis.renderSessionItems.mock.calls[0] as [
 			unknown[],
 			Map<unknown, { id: string; timestamp: string }>,
 		];
-		expect(messageMeta.get(items[0])).toEqual({ id: "current", timestamp: "2025-01-02T00:00:00Z" });
-		expect(messageMeta.get(items[2])).toEqual({ id: "previous", timestamp: "2025-01-01T00:00:00Z" });
+		expect(messageMeta.get(items[2])).toEqual({ id: "current", timestamp: "2025-01-02T00:00:00Z" });
+		expect(messageMeta.get(items[0])).toEqual({ id: "previous", timestamp: "2025-01-01T00:00:00Z" });
 	});
 
-	test("renders retained entries and appends the latest summary cost at the bottom", async () => {
+	test("rebuilds chat from the committed compaction without adding a duplicate summary", async () => {
 		const usage: Usage = {
 			input: 10,
 			output: 20,
@@ -153,8 +159,10 @@ describe("InteractiveMode compaction events", () => {
 			chatContainer: { clear: vi.fn() },
 			sessionManager: { buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]) },
 			renderSessionEntries: vi.fn(),
+			rebuildChatFromMessages: vi.fn(),
 			addMessageToChat: vi.fn(),
 			addCompactionCostNotice: vi.fn(),
+			protectCompactionDraft: vi.fn(),
 			showError: vi.fn(),
 			showStatus: vi.fn(),
 			clearStatusIndicator: vi.fn(),
@@ -187,21 +195,9 @@ describe("InteractiveMode compaction events", () => {
 			willRetry: false,
 		});
 
-		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith([previousCompaction]);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledTimes(1);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
-			expect.objectContaining({
-				role: "compactionSummary",
-				tokensBefore: 123,
-				summary: "summary",
-			}),
-		);
-		expect(fakeThis.addCompactionCostNotice).toHaveBeenCalledWith({
-			type: "compaction_cost",
-			kind: "compaction",
-			usage,
-		});
+		expect(fakeThis.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
+		expect(fakeThis.addMessageToChat).not.toHaveBeenCalled();
+		expect(fakeThis.protectCompactionDraft).toHaveBeenCalledTimes(1);
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
 	});
 

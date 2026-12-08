@@ -85,7 +85,7 @@ export class CustomEditor extends Editor {
 		this.actionHandlers.set(action, handler);
 	}
 
-	handleInput(data: string): void {
+	override handleInput(data: string): ReturnType<Editor["handleInput"]> {
 		// Check extension-registered shortcuts first
 		if (this.onExtensionShortcut?.(data)) {
 			return;
@@ -168,6 +168,6 @@ export class CustomEditor extends Editor {
 		}
 
 		// Pass to parent for editor handling
-		super.handleInput(data);
+		return super.handleInput(data);
 	}
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
+import { type AnsiWrapState, visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
 
 describe("wrapTextWithAnsi", () => {
 	describe("underline styling", () => {
@@ -170,6 +170,35 @@ describe("wrapTextWithAnsi", () => {
 				`${red}second`,
 				`${red}third${reset}`,
 			]);
+		});
+
+		it("reuses archived rows when a streamed CRLF delimiter crosses chunks", () => {
+			const state: AnsiWrapState = {};
+			const red = "\x1b[31m";
+			const reset = "\x1b[0m";
+			assert.deepStrictEqual(wrapTextWithAnsi(`${red}first\r`, 80, state), [`${red}first`, `${red}`]);
+			assert.deepStrictEqual(wrapTextWithAnsi(`${red}first\r\nsecond${reset}`, 80, state), [
+				`${red}first`,
+				`${red}second${reset}`,
+			]);
+			assert.strictEqual(state.reusedRows, 1);
+		});
+
+		it("matches uncached wrapping after edits, a resize, and a cleared preview", () => {
+			const state: AnsiWrapState = {};
+			const inputs = [
+				{ text: "first\rsecond line", width: 15 },
+				{ text: "first\rsecond line\nwide 中文 text", width: 15 },
+				{ text: "first\rmodified line\nwide 中文 text", width: 15 },
+				{ text: "first\rmodified line\nwide 中文 text", width: 9 },
+				{ text: "", width: 9 },
+				{ text: "first\rmodified line\nwide 中文 text", width: 9 },
+			];
+			for (const { text, width } of inputs) {
+				assert.deepStrictEqual(wrapTextWithAnsi(text, width, state), wrapTextWithAnsi(text, width));
+				if (text === "") assert.strictEqual(state.reusedRows, 0);
+			}
+			assert.ok((state.reusedRows ?? 0) > 0);
 		});
 
 		it("should wrap plain text correctly", () => {

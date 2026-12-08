@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
-import type { Model } from "../src/types.ts";
+import { projectSimpleOpenAICompletions, stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
+import type { AssistantMessage, Context, Model } from "../src/types.ts";
 import { isRetryableAssistantError } from "../src/utils/retry.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
@@ -252,5 +252,130 @@ describe("OpenRouter native_finish_reason", () => {
 		const message = await streamOpenAICompletions(model, context, { apiKey: "test" }).result();
 
 		expect(message.rawStopReason).toBe("stop");
+	});
+
+	it.each(["tool_calls", "stop"])("rejects truncated structured tool arguments ending with %s", async (reason) => {
+		mockState.chunks = [
+			{
+				id: "chatcmpl-invalid-tool",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call-incomplete",
+									type: "function",
+									function: { name: "write", arguments: '{"path":"partial' },
+								},
+							],
+						},
+						finish_reason: reason,
+					},
+				],
+			},
+		];
+
+		const message = await streamOpenAICompletions({ ...model, provider: "qwen-r9700" }, context, {
+			apiKey: "test",
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("before a complete JSON argument object was emitted");
+	});
+
+	it("preserves cached prompt accounting across completion-only usage updates", async () => {
+		mockState.chunks = [
+			{
+				id: "chatcmpl-usage",
+				choices: [{ index: 0, delta: {}, finish_reason: null }],
+				usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 }, completion_tokens: 0 },
+			},
+			{
+				id: "chatcmpl-usage",
+				choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }],
+			},
+			{
+				id: "chatcmpl-usage",
+				choices: [],
+				usage: { completion_tokens: 3 },
+			},
+		];
+
+		const stream = streamOpenAICompletions({ ...model, provider: "qwen-r9700" }, context, { apiKey: "test" });
+		const types: string[] = [];
+		for await (const event of stream) types.push(event.type);
+
+		expect(types.filter((type) => type === "usage_update")).toHaveLength(2);
+		expect((await stream.result()).usage).toMatchObject({ input: 20, cacheRead: 80, output: 3, totalTokens: 103 });
+	});
+
+	it("reports only a bounded upstream streaming error", async () => {
+		const detail = "failure".repeat(200);
+		mockState.chunks = [{ id: "chatcmpl-error", error: { message: detail } }];
+
+		const message = await streamOpenAICompletions({ ...model, provider: "qwen-r9700" }, context, {
+			apiKey: "test",
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain(`Provider streaming error: ${detail.slice(0, 1024)}`);
+		expect(message.errorMessage).not.toContain(detail.slice(0, 1025));
+	});
+
+	it("accepts a null raw token field and keeps later token IDs", async () => {
+		mockState.chunks = [
+			{ id: "chatcmpl-ids", choices: [{ index: 0, delta: { role: "assistant" }, token_ids: null }] },
+			{
+				id: "chatcmpl-ids",
+				choices: [{ index: 0, delta: { content: "done" }, token_ids: [1, 2], finish_reason: "stop" }],
+			},
+		];
+
+		const message = await streamOpenAICompletions({ ...model, provider: "qwen-r9700" }, context, {
+			apiKey: "test",
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(Reflect.get(message, Symbol.for("qwen-r9700:raw-completion-token-ids:v1"))).toEqual([1, 2]);
+	});
+
+	it("projects same-model Radiance interruption reasoning without replaying its unfinished tool", () => {
+		const radiance: Model<"openai-completions"> = {
+			...model,
+			provider: "qwen-r9700",
+			id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+			reasoning: true,
+		};
+		const interrupted: AssistantMessage = {
+			role: "assistant",
+			api: radiance.api,
+			provider: radiance.provider,
+			model: radiance.id,
+			stopReason: "aborted",
+			usage: {
+				input: 0,
+				output: 0,
+				totalTokens: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+			timestamp: 0,
+			content: [
+				{ type: "thinking", thinking: "Interrupted reasoning" },
+				{ type: "toolCall", id: "never-ran", name: "write", arguments: {} },
+			],
+		};
+		const history: Context = { messages: [...context.messages, interrupted] };
+
+		const same = projectSimpleOpenAICompletions(radiance, history).messages;
+		expect(same.at(-1)).toMatchObject({ role: "assistant", reasoning_content: "Interrupted reasoning" });
+		expect(same.at(-1)).not.toHaveProperty("tool_calls");
+		expect(interrupted.content).toHaveLength(2);
+		expect(projectSimpleOpenAICompletions({ ...radiance, id: "other" }, history).messages).toEqual(
+			projectSimpleOpenAICompletions({ ...radiance, id: "other" }, context).messages,
+		);
 	});
 });
