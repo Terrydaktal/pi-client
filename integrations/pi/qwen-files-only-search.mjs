@@ -29,9 +29,9 @@ export function withFilesOnlySearch(definition, { cwd, rgPath = "rg", globsSchem
   return {
     ...definition,
     parameters: extendSchema(schema, { properties: { ...schema.properties, ...(globsSchema && { globs: globsSchema }),
-      files_only: extendSchema(schema.properties.literal, { description: "Return matching filenames once each instead of matching lines (default: false). limit bounds filenames; context is ignored." }),
+      files_only: extendSchema(schema.properties.literal, { description: "Return each file containing a match once. In this mode limit counts files and context has no effect. Defaults to false." }),
     } }),
-    description: definition.description + " Set files_only: true to return matching filenames once each, without returning matching lines. Filename output is limited to 1,000 files or 50KB and the search has a 20-second deadline.",
+    description: definition.description + " Set files_only to true when you need only the paths of files containing a match. That mode allows up to 1,000 files and has a 20-second deadline.",
     execute(id, params, signal, onUpdate, ctx) {
       if (params.files_only !== true) return definition.execute(id, params, signal, onUpdate, ctx);
       return searchFilenames(params, { cwd: ctx?.cwd ?? cwd, signal, rgPath, timeoutMs, spawnProcess });

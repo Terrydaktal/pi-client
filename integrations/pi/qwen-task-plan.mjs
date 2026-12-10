@@ -625,13 +625,12 @@ export function installTaskPlan(pi, { maxContextChars = process.env.QWEN_PI_PLAN
     ctx.ui?.setStatus?.("qwen-plan", status);
   };
   const definition = { name: TOOL_NAME, label: "Persistent task plan",
-    description: "For substantial multi-step tasks, create or revise a durable plan before implementation and update it as progress, evidence or constraints change. Create requires goal and steps. Update patches existing steps by ID. Revise can replace the ordered steps, and new steps without IDs receive stable IDs. Other supplied arrays replace their field. Completed status is model reported. Cite existing selected-branch entry IDs when available. Show lists the plan with one-based indices in saved order. Use stepId or stepIndex for a step, or section for a specific list. Continue with the offset shown at the end of the page and the same selectors. maxChars sets the excerpt limit. Clear removes the active plan while retaining its mode and history. The user controls execution mode.",
-    promptSnippet: "Track substantial tasks in a persistent goal and ordered steps with source-linked constraints and evidence",
+    description: "Track a persistent plan for substantial multi-step tasks on this Pi session branch. Use create with a goal and ordered steps, update to patch steps by ID, and revise to replace the step list or change its order. Show reads the plan or a selected step. Clear removes the active plan. The user controls execution mode.",
+    promptSnippet: "Save and update a multi-step task plan on the current session branch",
     promptGuidelines: [
-      `For substantial tasks with multiple steps, create or revise ${TOOL_NAME} before implementation, then update stable step IDs as work advances, evidence is obtained, or constraints change. Simple one-step tasks do not require a plan.`,
-      "Maintain one in_progress step; preserve relevantFiles, user constraints and useful source entry IDs. Plan statuses and evidence notes are model-reported claims, never proof that checks passed.",
-      "Normal execution proceeds without a mandatory approval flow. In explicitly enabled read-only plan mode, inspect and update plan metadata only; do not mutate files, run tests or call unknown tools. Only the user /plan off or /plan execute command resumes execution.",
-      `Recover exact source details with ${SESSION_SEARCH_TOOL_NAME} or ${REHYDRATE_TOOL_NAME}; respect /context exclusions and current user instructions over old plan text.`,
+      "Create or revise the plan before starting substantial multi-step work. Update the active step as work proceeds. Supply the full desired list when replacing constraints, notes or relevantFiles.",
+      "For show, select a step by stepId or one-based stepIndex. Continue a long section with the returned offset and the same selectors. Cite evidence using existing entry IDs on the selected branch.",
+      "In read-only plan mode, inspect the workspace and update plan metadata. The user can resume execution with /plan off or /plan execute. Honor current instructions and /context exclusions when using older plan evidence.",
     ], parameters: TASK_PLAN_PARAMETERS, prepareArguments: validateTaskPlanArgumentIds,
     async execute(_id, params, signal, _onUpdate, ctx) {
       if (signal?.aborted) throw new Error("Plan operation cancelled");

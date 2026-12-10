@@ -6,6 +6,7 @@ import {
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Type } from "typebox";
+import { builtinToolDescriptions } from "./pi-builtin-tool-descriptions.ts";
 import { activateCanonicalTools, canonicalToolName, canonicalizeToolMessages } from "./qwen-tool-names.mjs";
 import { taskPlanState, validatePlanShell } from "./qwen-task-plan.mjs";
 import { withSearchWrappers } from "./qwen-shell-search-wrappers.mjs";
@@ -58,15 +59,15 @@ const shellDeadline = (description: string) => Type.Optional(Type.Number({ minim
 function linuxShellDefinition(original) {
   return {
     ...original,
-    description: "Run a shell command, or start a background build or test with mode:background. Use job_action status, output, wait or cancel with the job_id. Background jobs belong to the current chat and Pi process.",
+    description: "Run a local shell command for builds, tests, version control or other command-line work. Foreground mode waits and returns the output. For a longer command, set mode to background and keep the returned job_id. In a later call in the same chat and Pi process, pass job_id and job_action to check status, page output, wait or cancel. Omit command when acting on a job.",
     parameters: Type.Object({
       command: Type.Optional(original.parameters.properties.command),
       cwd: Type.Optional(Type.String({ minLength: 1, description: "Working directory, absolute or relative to the chat directory" })),
       timeout: shellDeadline(`Wall timeout in seconds (default ${DEFAULT_TIMEOUT_SECONDS}, 0 disables)`),
       idle_timeout: shellDeadline(`Seconds without stdout or stderr before timeout (default ${DEFAULT_IDLE_TIMEOUT_SECONDS}, 0 disables)`),
-      mode: Type.Optional(Type.Union([Type.Literal("foreground"), Type.Literal("background")])),
-      job_action: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("output"), Type.Literal("wait"), Type.Literal("cancel")])),
-      job_id: Type.Optional(Type.String({ format: "uuid" })),
+      mode: Type.Optional(Type.Union([Type.Literal("foreground"), Type.Literal("background")], { description: "Start a command and wait for output (foreground, default) or return a job ID immediately (background)." })),
+      job_action: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("output"), Type.Literal("wait"), Type.Literal("cancel")], { description: "Operation on an existing background job. Supply job_id with every action." })),
+      job_id: Type.Optional(Type.String({ format: "uuid", description: "ID returned when this chat started the background command." })),
       stdout_offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Use next_stdout_offset from the previous output page" })),
       stderr_offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Use next_stderr_offset from the previous output page" })),
       max_bytes: Type.Optional(Type.Integer({ minimum: 4, maximum: shellJobMaxReadBytes, description: "Maximum bytes per output stream (default 2048)" })),
@@ -92,7 +93,8 @@ export default function namedTools(pi: ExtensionAPI) {
   const factories = [createReadToolDefinition, createBashToolDefinition, createEditToolDefinition,
     createWriteToolDefinition, createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition];
   for (const createDefinition of factories) {
-    const original = createDefinition(process.cwd());
+    const native = createDefinition(process.cwd());
+    const original = { ...native, description: builtinToolDescriptions[native.name as keyof typeof builtinToolDescriptions] };
     const linuxShell = original.name === "bash" && process.platform === "linux";
     const definition = linuxShell ? linuxShellDefinition(original) :
       original.name === "grep" ? filenameSearch(original, process.cwd()) : original;
@@ -102,9 +104,8 @@ export default function namedTools(pi: ExtensionAPI) {
       // Keep shell commands and file mutations ordered with surrounding filesystem observations.
       executionMode: ["read", "find", "grep", "ls"].includes(definition.name) ? "parallel" : "sequential",
       name: canonicalToolName(definition.name),
-      description: definition.description + (guidelines.length ? " " + guidelines[0] : ""),
       promptSnippet: definition.name === "bash" ? "Run builds, tests, version-control commands and other shell operations"
-        : definition.name === "grep" ? "Search repository text using ripgrep with a narrow path, optional literal pattern and bounded matches"
+        : definition.name === "grep" ? "Find text inside local files and return matching lines or filenames"
         : definition.promptSnippet && namedGuidance(definition.promptSnippet),
       promptGuidelines: [...(definition.promptGuidelines?.map(namedGuidance) ?? []), ...guidelines],
       execute: async (id, params, signal, onUpdate, ctx) => {
