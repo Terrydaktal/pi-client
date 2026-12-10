@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import { RENDER_CHUNKS, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
@@ -36,6 +36,61 @@ function createAssistantMessage(
 
 describe("AssistantMessageComponent", () => {
 	afterEach(() => vi.restoreAllMocks());
+
+	test("lays out the latest partial for each frame and immediately accepts a final message", () => {
+		initTheme("dark");
+		const component = new AssistantMessageComponent();
+		const early = createAssistantMessage([{ type: "thinking", thinking: "early" }]);
+		const latest = createAssistantMessage([
+			{ type: "thinking", thinking: "latest reasoning" },
+			{ type: "text", text: "latest answer" },
+		]);
+		const readEarly = vi.fn(() => [{ type: "thinking", thinking: "early" }]);
+		Object.defineProperty(early, "content", { get: readEarly });
+		for (const render of [() => component.render(64), () => component[RENDER_CHUNKS](64).flat()]) {
+			component.updateContent(early, true);
+			component.updateContent(latest, true);
+			expect(component.lastMessage).toBe(latest);
+			const rows = stripAnsi(render().join("\n"));
+			expect(rows).toContain("latest reasoning");
+			expect(rows).toContain("latest answer");
+		}
+		component.updateContent(early, true);
+		component.updateContent(createAssistantMessage([{ type: "text", text: "complete" }]), false);
+		expect(stripAnsi(component.render(64).join("\n"))).toContain("complete");
+		expect(readEarly).not.toHaveBeenCalled();
+	});
+
+	test("reuses highlighted reasoning when an extension transforms successive answer frames", () => {
+		initTheme("dark");
+		const highlight = vi.spyOn(syntaxHighlight, "highlight");
+		const contexts: boolean[] = [];
+		const component = new AssistantMessageComponent(undefined, false, undefined, "Thinking...", 1, [
+			(text, { isStreaming, messageType }) => {
+				if (messageType !== "assistant-thinking") return text;
+				contexts.push(isStreaming);
+				return isStreaming ? text : `${text}\n\nFinished.`;
+			},
+		]);
+		for (const [answer, streaming] of [
+			["first", true],
+			["second", true],
+			["final", false],
+		] as const) {
+			component.updateContent(
+				createAssistantMessage([
+					{ type: "thinking", thinking: "```ts\nconst a = 1;\n```" },
+					{ type: "text", text: answer },
+				]),
+				streaming,
+			);
+			const rows = stripAnsi(component[RENDER_CHUNKS](80).flat().join("\n"));
+			expect(rows).toContain(answer);
+			expect(rows.includes("Finished.")).toBe(!streaming);
+		}
+		expect(contexts).toEqual([true, true, false]);
+		expect(highlight).toHaveBeenCalledTimes(1);
+	});
 
 	test("reuses its Markdown across streaming and its end, and renders like a new component after a theme change", () => {
 		initTheme("dark");

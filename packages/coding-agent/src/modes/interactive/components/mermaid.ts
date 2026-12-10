@@ -75,8 +75,11 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 			return markdown;
 		}
 
-		return markdownParser
-			.lexer(markdown)
+		// Diagram detection uses only top-level block types, fence languages and raw
+		// source. The Markdown renderer handles inline syntax after this transform.
+		const lexer = new markdownParser.Lexer({ ...markdownParser.defaults });
+		return lexer
+			.blockTokens(markdown.replace(/\r\n?/g, "\n"))
 			.map((token) => {
 				if (!isMermaid(token)) return token.raw;
 				const art = render(token.text);
@@ -126,9 +129,11 @@ type TerminalMarkdownTransform = (text: string, width: number) => string;
 
 export function streamingMermaidTransform(transform: TerminalMarkdownTransform): TerminalMarkdownTransform {
 	return (text, width) => {
-		// Marked reassembles the raw paragraphs, ATX headings and blank separators
-		// byte-for-byte for this subset. Other syntax runs the exact transformer.
-		const plain = !/[\r\t]|(?:^|\n)(?!$|\n|\p{L}|#{1,6} )/u.test(text);
-		return plain ? text : transform(text, width);
+		// For ordinary paragraphs, headings, flat list items and fences the
+		// block lexer returns the input verbatim. Keep the full transform for
+		// diagrams and syntax such as reference definitions or indented blocks.
+		const ordinary =
+			!/[\r\t]|[^\S\n](?=\n|$)|(?:^|\n)(?!$|\n|\p{L}|#{1,6} |[-+*] \p{L}|\d{1,9}[.)] \p{L}|`{3,}|~{3,})/u.test(text);
+		return ordinary && !/(?:`{3,}|~{3,})[^\S\n]*mermaid/i.test(text) ? text : transform(text, width);
 	};
 }

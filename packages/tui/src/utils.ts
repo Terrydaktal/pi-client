@@ -970,11 +970,21 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 		if (end === -1) end = text.length;
 
 		const chunk = text.slice(i, end);
-		// Printable ASCII characters are single graphemes, so skip the segmenter for them.
-		const ascii = isPrintableAscii(chunk);
-		for (const segment of ascii ? chunk : graphemeSegments(chunk)) {
+		// Only the first and last ASCII runs can span an escape sequence.
+		if (isPrintableAscii(chunk)) {
+			const runs = chunk.match(/ +|[^ ]+/g)!;
+			if (current && (currentKind === "space") !== (chunk[0] === " ")) flushCurrent();
+			runs[0] = current + pendingAnsi + runs[0];
+			for (let n = 0; n < runs.length - 1; n++) tokens.push(runs[n]);
+			current = runs[runs.length - 1];
+			currentKind = chunk.endsWith(" ") ? "space" : "word";
+			pendingAnsi = "";
+			i = end;
+			continue;
+		}
+		for (const segment of graphemeSegments(chunk)) {
 			const segmentIsSpace = segment === " ";
-			if (!ascii && !segmentIsSpace && cjkBreakRegex.test(segment)) {
+			if (!segmentIsSpace && cjkBreakRegex.test(segment)) {
 				flushCurrent();
 				const token = pendingAnsi + segment;
 				pendingAnsi = "";
@@ -1240,60 +1250,44 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 	let currentLine = tracker.getActiveCodes();
 	let currentWidth = 0;
 
-	// First, separate ANSI codes from visible content
-	// We need to handle ANSI codes specially since they're not graphemes
-	let i = 0;
-	const segments: Array<{ type: "ansi" | "grapheme"; value: string }> = [];
+	const finishRow = (): void => {
+		lines.push(currentLine + tracker.getLineEndReset());
+		currentLine = tracker.getActiveCodes();
+		currentWidth = 0;
+	};
 
+	let i = 0;
 	while (i < word.length) {
-		const ansiResult = extractAnsiCode(word, i);
-		if (ansiResult) {
-			segments.push({ type: "ansi", value: ansiResult.code });
-			i += ansiResult.length;
-		} else {
-			// Find the next ANSI code or end of string
-			let end = i;
-			while (end < word.length) {
-				const nextAnsi = extractAnsiCode(word, end);
-				if (nextAnsi) break;
-				end++;
+		const ansi = extractAnsiCode(word, i);
+		if (ansi) {
+			currentLine += ansi.code;
+			tracker.process(ansi.code);
+			i += ansi.length;
+			continue;
+		}
+		let end = word.indexOf("\x1b", i + 1);
+		while (end !== -1 && ansiCodeLength(word, end) === 0) end = word.indexOf("\x1b", end + 1);
+		if (end === -1) end = word.length;
+		const chunk = word.slice(i, end);
+		if (width > 0 && Number.isInteger(width) && isPrintableAscii(chunk)) {
+			// ASCII occupies one cell per character. Slice whole row fragments
+			// even when a long identifier changes color halfway through.
+			while (i < end) {
+				if (currentWidth + 1 > width) finishRow();
+				const count = Math.min(end - i, width - currentWidth);
+				currentLine += word.slice(i, i + count);
+				currentWidth += count;
+				i += count;
 			}
-			// Segment this non-ANSI portion into graphemes
-			const textPortion = word.slice(i, end);
-			for (const seg of graphemeSegmenter.segment(textPortion)) {
-				segments.push({ type: "grapheme", value: seg.segment });
+		} else {
+			for (const { segment } of graphemeSegmenter.segment(chunk)) {
+				const cells = visibleWidth(segment);
+				if (currentWidth + cells > width) finishRow();
+				currentLine += segment;
+				currentWidth += cells;
 			}
 			i = end;
 		}
-	}
-
-	// Now process segments
-	for (const seg of segments) {
-		if (seg.type === "ansi") {
-			currentLine += seg.value;
-			tracker.process(seg.value);
-			continue;
-		}
-
-		const grapheme = seg.value;
-		// Skip empty graphemes to avoid issues with string-width calculation
-		if (!grapheme) continue;
-
-		const graphemeWidth = visibleWidth(grapheme);
-
-		if (currentWidth + graphemeWidth > width) {
-			// Add specific reset for underline only (preserves background)
-			const lineEndReset = tracker.getLineEndReset();
-			if (lineEndReset) {
-				currentLine += lineEndReset;
-			}
-			lines.push(currentLine);
-			currentLine = tracker.getActiveCodes();
-			currentWidth = 0;
-		}
-
-		currentLine += grapheme;
-		currentWidth += graphemeWidth;
 	}
 
 	if (currentLine) {

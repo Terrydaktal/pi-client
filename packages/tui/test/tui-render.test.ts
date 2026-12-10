@@ -6,6 +6,8 @@ import { describe, it } from "node:test";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Image } from "../src/components/image.ts";
 import { Input } from "../src/components/input.ts";
+import { Markdown } from "../src/components/markdown.ts";
+import { SCROLLBACK_SOURCE } from "../src/pi-streaming-screen.mts";
 import type { Terminal } from "../src/terminal.ts";
 import {
 	deleteKittyImage,
@@ -17,6 +19,7 @@ import {
 import { type Component, CURSOR_MARKER, renderFakeCursor, type TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
 import { sliceByColumn } from "../src/utils.ts";
+import { defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 class TestComponent implements Component {
@@ -241,6 +244,41 @@ describe("TUI bounded render output", () => {
 		assert.ok(output.endsWith("\x1b[?2026l"));
 		assert.ok(!output.includes("\x1b[2J"), "the update should stay on the differential render path");
 	});
+});
+
+it("reuses a closed Markdown table boundary during appends and checks it again after a rewrite", (t) => {
+	const terminal = new BoundedWriteTerminal();
+	const tui = new TuiMainScreen(terminal);
+	const key = {};
+	const markdown = Object.assign(new Markdown("", 0, 0, defaultMarkdownTheme, undefined, { streamingAppend: true }), {
+		[SCROLLBACK_SOURCE]: { key, text: "", streaming: true },
+	});
+	const lex = t.mock.method(markdown, "lexMarkdown");
+	tui.addChild(markdown);
+	const render = (text: string) => {
+		markdown.setStreamingText(text);
+		markdown[SCROLLBACK_SOURCE].text = text;
+		tui.renderNow();
+	};
+	const paragraphs = Array.from({ length: 90 }, (_, i) => `Archive paragraph ${i}.`);
+	const prefix = ["Opening [archive][label].", ...paragraphs, "Left | Right"].join("\n\n");
+	render(prefix);
+	const archive = tui.previousLines.slice(0, 100);
+	let text = `${prefix}\n\n[label]: https://example.invalid/\n\nA new paragraph.\n\nMore`;
+	render(text);
+	lex.mock.resetCalls();
+	for (const delta of [" text.", "\n\nAnother paragraph.", "\n\nOne more."]) {
+		text += delta;
+		render(text);
+	}
+	assert.deepStrictEqual(tui.previousLines.slice(0, archive.length), archive);
+	assert.match(tui.previousLines.join("\n"), /One more\./);
+	assert.ok(lex.mock.calls.every(({ arguments: [source] }) => !source.startsWith(prefix)));
+
+	render(`${prefix}\n---`);
+	render(`${prefix}\n--- | ---\nblue | red`);
+	assert.match(tui.previousLines.join("\n"), /┌/);
+	assert.ok(tui.previousLines.some((line) => line.includes("blue") && line.includes("red")));
 });
 
 describe("TUI OSC 133 markers", () => {

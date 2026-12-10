@@ -40,6 +40,7 @@ export type ScrollbackPins = Map<object, SourcePin>;
 type SourceSnapshot = SourcePin & {
   component: MarkdownSource;
   continuation?: MarkdownSource;
+  closedTableBoundary?: boolean;
   text: string;
   streaming: boolean;
   chunks: RenderChunks;
@@ -143,23 +144,34 @@ function containsTable(token: Token): boolean {
   return token.type === "blockquote" && Boolean((token as Tokens.Blockquote).tokens?.some(containsTable));
 }
 
-function splitsTable(component: Markdown, text: string, offset: number): boolean {
-  if (offset <= 0 || offset >= text.length || !text.includes("|")) return false;
+function tableBoundary(component: Markdown, text: string, offset: number): "open" | "table" | "closed" {
+  if (offset <= 0 || offset >= text.length || !text.includes("|")) return "open";
   const normalize = (value: string) => value.replace(/\r\n?/g, "\n").replace(/\t/g, "   ");
   const source = normalize(text);
   const boundary = normalize(text.slice(0, offset)).length;
   const tokens = component.lexMarkdown(text);
   let end = 0;
-  for (const token of tokens) {
-	const start = source.indexOf(token.raw, end);
-	// Some block extensions can normalize their source. If the position is
-	// uncertain, keep the entire table together rather than pinning a suffix.
-	if (start < 0) return tokens.some(containsTable);
-	if (start >= boundary) return false;
-	end = start + token.raw.length;
-	if (end > boundary) return containsTable(token);
+  let pastBoundary = false;
+  for (let i = 0; i < tokens.length; i++) {
+	const token = tokens[i];
+	if (!pastBoundary) {
+	  const start = source.indexOf(token.raw, end);
+	  // Some extensions normalize source. Preserve a possible table when
+	  // its position cannot be established.
+	  if (start < 0) return tokens.some(containsTable) ? "table" : "open";
+	  end = start + token.raw.length;
+	  if (start < boundary && end <= boundary) continue;
+	  if (start < boundary && containsTable(token)) return "table";
+	  pastBoundary = true;
+	}
+	// A blank separator at the root followed by a complete line of the
+	// next block closes even a nested list or quote at the pin. A later
+	// append can introduce a table only in a subsequent block.
+	const following = tokens[i + 1];
+	if (token.type === "space" && /\n[ \t]*\n/.test(token.raw) && following &&
+		(following.raw.includes("\n") || tokens[i + 2])) return "closed";
   }
-  return false;
+  return "open";
 }
 
 function canRetainTableWidths(component: Renderable): boolean {
@@ -280,8 +292,19 @@ function renderSource(frame: FrameCapture, component: MarkdownSource, width: num
   if (tableWidths && ((previous === undefined || !text.startsWith(previous.text)) || !canRetainTableWidths(component))) tableWidths = undefined;
   // An append can finish a delimiter and turn a previously safe cut into the
   // middle of a table. Discard that pin before building the current frame.
-  if (pinned && (!text.startsWith(pinned.text) ||
-	  (text !== previous?.text && splitsTable(component, text, pinned.text.length)))) pinned = undefined;
+  let closedTableBoundary = false;
+  if (pinned) {
+	if (previous?.component === component && previous.pinned === pinned &&
+		previous.closedTableBoundary && text.startsWith(previous.text)) {
+	  closedTableBoundary = true;
+	} else if (!text.startsWith(pinned.text)) {
+	  pinned = undefined;
+	} else if (text !== previous?.text) {
+	  const boundary = tableBoundary(component, text, pinned.text.length);
+	  if (boundary === "table") pinned = undefined;
+	  closedTableBoundary = boundary === "closed";
+	}
+  }
   if (!pinned && !tableWidths && !streaming && !previous?.streaming) return componentRows(component, width);
 
   let chunks: RenderChunks;
@@ -306,7 +329,7 @@ function renderSource(frame: FrameCapture, component: MarkdownSource, width: num
   } else {
 	chunks = componentRows(component, width);
   }
-  frame.sources.set(key, { text, streaming, chunks, pinned, component, continuation, row, width, tableWidths,
+  frame.sources.set(key, { text, streaming, chunks, pinned, component, continuation, closedTableBoundary, row, width, tableWidths,
 	render: component.render, renderChunks: component[RENDER_CHUNKS] });
   return chunks;
 }
@@ -324,7 +347,7 @@ export function pinScrollbackSources(previous: ScrollbackSources | undefined, so
 	const rows = old.chunks.flat();
 	const updated = current.chunks.flat();
 	if (!rows.length || rows.every((row, i) => row === updated[i])) continue;
-	if (splitsTable(current.component, current.text, old.text.length)) {
+	if (tableBoundary(current.component, current.text, old.text.length) === "table") {
 	  if (old.row >= viewportTop || !canRetainTableWidths(current.component)) continue;
 	  // Reuse the layout of an actually archived header and render incoming
 	  // rows with the original table context, including alignment and styling.

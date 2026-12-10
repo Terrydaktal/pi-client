@@ -295,6 +295,7 @@ export class AssistantMessageComponent extends Container {
 	lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
 	private isStreaming = false;
+	private pendingContent?: AssistantMessage;
 	private messageId?: string;
 	private timestamp?: string;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
@@ -433,9 +434,14 @@ export class AssistantMessageComponent extends Container {
 		return footer;
 	}
 	get endsWithTurnTotal(): boolean {
-		return this.turnTotalFooter !== undefined && this.contentContainer.children.at(-1) === this.turnTotalFooter;
+		return (
+			!this.isStreaming &&
+			this.turnTotalFooter !== undefined &&
+			this.contentContainer.children.at(-1) === this.turnTotalFooter
+		);
 	}
 	override render(width: number): readonly string[] {
+		this.flushPendingContent();
 		const lines = super.render(width);
 		if (this.hasToolCalls || lines.length === 0) {
 			return lines;
@@ -452,6 +458,7 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	override [RENDER_CHUNKS](width: number): readonly (readonly string[])[] {
+		this.flushPendingContent();
 		const renderChunks = this.contentContainer[RENDER_CHUNKS];
 		if (!renderChunks) return [this.render(width)];
 		const chunks = renderChunks.call(this.contentContainer, width).filter((rows) => rows.length > 0);
@@ -482,7 +489,20 @@ export class AssistantMessageComponent extends Container {
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
+		// Each partial contains the whole message. A terminal frame only needs the latest one.
+		this.pendingContent = isStreaming ? message : undefined;
+		if (!isStreaming) this.rebuildContent(message);
+	}
 
+	private flushPendingContent(): void {
+		if (!this.pendingContent) return;
+		const message = this.pendingContent;
+		this.pendingContent = undefined;
+		this.rebuildContent(message);
+	}
+
+	private rebuildContent(message: AssistantMessage): void {
+		const isStreaming = this.isStreaming;
 		const previousThinking = this.thinkingMarkdown;
 		this.thinkingMarkdown = new Map();
 		const answerBg = answerBackground;
@@ -630,9 +650,12 @@ export class AssistantMessageComponent extends Container {
 				} else {
 					const text = thinkingBlocks.join("\n\n");
 					const incremental = streamingMarkdownMode(this.markdownTransformers, "assistant-thinking") !== undefined;
-					let component = incremental && canReusePadding ? previousThinking.get(thinkingStart) : undefined;
-					if (component) {
-						component.setStreamingText(text);
+					let component = canReusePadding ? previousThinking.get(thinkingStart) : undefined;
+					if (component && component.canStreamRows() === incremental) {
+						if (incremental) component.setStreamingText(text);
+						// Custom transforms see every displayed update, but unchanged transformed
+						// blocks can retain their Markdown tokenization and styled rows.
+						else component.setText(text);
 					} else {
 						component = new Markdown(
 							text,
@@ -659,7 +682,7 @@ export class AssistantMessageComponent extends Container {
 									},
 						);
 					}
-					if (incremental) this.thinkingMarkdown.set(thinkingStart, component);
+					this.thinkingMarkdown.set(thinkingStart, component);
 					this.markScrollbackSource(component, `thinking:${thinkingStart}`, text, isStreaming);
 					markDeletedContext(component, deleted);
 					this.contentContainer.addChild(component);

@@ -2,7 +2,10 @@ import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui"
 import { afterEach, describe, expect, it } from "vitest";
 import type { MarkdownTransformContext } from "../src/core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../src/core/settings-manager.ts";
-import { createMermaidMarkdownTransformer } from "../src/modes/interactive/components/mermaid.ts";
+import {
+	createMermaidMarkdownTransformer,
+	streamingMermaidTransform,
+} from "../src/modes/interactive/components/mermaid.ts";
 import type { Theme } from "../src/modes/interactive/theme/theme.ts";
 
 afterEach(() => resetCapabilitiesCache());
@@ -28,6 +31,25 @@ function transformMermaid(markdown: string, options: TransformOptions = {}): str
 }
 
 describe("Mermaid rendering", () => {
+	it("streams ordinary lists and fences directly and checks partial diagrams as their language arrives", () => {
+		let parses = 0;
+		const stream = streamingMermaidTransform((text, width) => {
+			parses++;
+			return transformMermaid(text, { isStreaming: true, maxWidth: width });
+		});
+		const source = "# Plan\n\n1. Read\n2. Write\n\n~~~js\nconst x = 1;\n~~~";
+		for (const tail of ["", "\n\nNext", "\n\n~~~MeRm"]) {
+			expect(stream(source + tail, 90)).toBe(transformMermaid(source + tail, { isStreaming: true }));
+		}
+		expect(parses).toBe(0);
+		const diagram = source + "\n\n~~~MeRmAiD\ngraph TD\nA-->B\n~~~";
+		expect(stream(diagram, 90)).toContain("│ A │");
+		expect(parses).toBe(1);
+		for (const text of ["- list\ncontinued ", "a\r\nb", "[x]: a\n\n[x]: b"]) {
+			expect(stream(text, 90)).toBe(transformMermaid(text, { isStreaming: true }));
+		}
+	});
+
 	it("replaces Mermaid code blocks with Unicode diagrams", () => {
 		const markdown = "Before\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\nAfter";
 		const rendered = transformMermaid(markdown);

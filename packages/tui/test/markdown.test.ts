@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Chalk } from "chalk";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
+import { RENDER_CHUNKS } from "../src/pi-streaming-screen.mts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
@@ -103,6 +104,36 @@ describe("Markdown component", () => {
 			] as const) {
 				markdown.setStreamingText(source);
 				assert.deepStrictEqual(markdown.render(width), new Markdown(source, 1, 0, codeTheme).render(width));
+			}
+		});
+
+		it("reuses completed list items while preserving numbering, layout and late references", () => {
+			for (const preserveOrderedListMarkers of [false, true]) {
+				const options = { preserveOrderedListMarkers };
+				const style = { italic: true, color: (value: string) => chalk.green(value) };
+				const source = Array.from({ length: 155 }, (_, i) => `3) Item ${i} with **emphasis** and [ref].`).join(
+					"\n",
+				);
+				const markdown = new Markdown(source, 1, 0, defaultMarkdownTheme, style, {
+					...options,
+					streamingAppend: true,
+				});
+				const first = markdown[RENDER_CHUNKS](40)[0];
+				const compare = (text: string, width: number) => {
+					markdown.setStreamingText(text);
+					const rows = markdown.render(width);
+					assert.deepStrictEqual(
+						rows,
+						new Markdown(text, 1, 0, defaultMarkdownTheme, style, options).render(width),
+					);
+					assert.strictEqual(markdown.render(width), rows);
+				};
+				compare(`${source} Continue\n3) Another item `, 40);
+				assert.strictEqual(first, markdown[RENDER_CHUNKS](40)[0]);
+				compare(`${source} Continue\n3) Another item \n\n[ref]: https://example.com`, 40);
+				compare(`${source}\n   - nested\n3) Another item`, 25);
+				compare(`${source}\n   - nested\n3) Another item\n\n3) Loose item`, 25);
+				compare("- A replacement\n- after truncation", 40);
 			}
 		});
 

@@ -1,4 +1,4 @@
-import type { Token } from "marked";
+import type { Token, Tokens } from "marked";
 import type { Markdown } from "./markdown.ts";
 import type { RenderChunks } from "../pi-streaming-screen.mts";
 
@@ -10,6 +10,8 @@ const PROSE_BODY = /^[\p{L}\p{N}\p{M} ,.!?;:'"()/%+=–—…‘’“”。，�
 const PROSE_IN_PROGRESS = /^[\p{L}\p{N}\p{M} ,.!?;:'"()/%+=–—…‘’“”。，！？：；、*-]+$/u;
 const CLOSED_BOLD = /(?<= )\*\*[\p{L}\p{N}\p{M}]+(?: +[\p{L}\p{N}\p{M}]+)*\*\*(?= )/gu;
 const BARE_URL = /www\.|:\//i;
+const LIST_BATCH = 16;
+const ITEM_WITH_CONTENT = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) +\S/;
 
 function independentLine(line: string) {
 	return PROSE_START.test(line) && PROSE_END.test(line) && !BARE_URL.test(line)
@@ -61,6 +63,7 @@ export class StreamingMarkdownRows {
 	private prose = new RowChunks();
 	private proseOffset = 0;
 	private proseRejected = false;
+	private list?: { offset: number; start: Tokens.List["start"]; rows: RowChunks };
 	private rendered: RenderChunks = [];
 
 	private readonly markdown: Markdown;
@@ -75,6 +78,7 @@ export class StreamingMarkdownRows {
 		this.sealed = new RowChunks();
 		this.offset = 0;
 		this.canonical = false;
+		this.list = undefined;
 		this.resetProse();
 	}
 
@@ -137,7 +141,42 @@ export class StreamingMarkdownRows {
 		return [...this.prose.view(), Object.freeze(this.markdownRows(tail))];
 	}
 
+	// Keep completed items reversible. A blank line can make the whole list
+	// loose, and a later link definition can change even its first item.
+	private renderTightList(tokens: readonly Token[], source: string): RenderChunks | undefined {
+		const token = tokens[0];
+		if (tokens.length !== 1 || token?.type !== "list" || token.loose) return undefined;
+		// Marked can replace trailing horizontal whitespace with a newline.
+		if (token.raw !== source && token.raw.trimEnd() !== source.trimEnd()) return undefined;
+		const list = token as Tokens.List;
+		if (!this.list && list.items.length < LIST_BATCH) return undefined;
+		const state = this.list ?? { offset: this.offset, start: list.start, rows: new RowChunks() };
+		let items = list.items;
+		// Keep a real item at the boundary. A partial "-" at EOF might yet
+		// become a thematic break and belongs to the ordinary block parser.
+		if (items.length >= LIST_BATCH && ITEM_WITH_CONTENT.test(items[items.length - 1].raw)) {
+			const prefix = items.slice(0, -1);
+			const raw = prefix.map((item) => item.raw).join("");
+			if (raw.endsWith("\n") && source.startsWith(raw) && source.startsWith(items[items.length - 1].raw, raw.length)) {
+				state.rows.append(this.markdown.renderStreamingList(list, prefix, state.start, this.width));
+				state.offset += raw.length;
+				if (typeof state.start === "number") state.start += prefix.length;
+				this.list = state;
+				items = items.slice(-1);
+			}
+		}
+		if (!this.list) return undefined;
+		return [...state.rows.view(), Object.freeze(this.markdown.renderStreamingList(list, items, state.start, this.width))];
+	}
+
 	renderBlocks(text: string): RenderChunks {
+		if (this.list) {
+			const tail = text.slice(this.list.offset);
+			const tokens = this.markdown.lexMarkdown(tail);
+			const rows = !Object.keys(tokens.links).length && this.renderTightList(tokens, tail);
+			if (rows) return rows;
+			this.list = undefined;
+		}
 		const remainder = text.slice(this.offset);
 		const tokens = this.markdown.lexMarkdown(remainder);
 		if (Object.keys(tokens.links).length) {
@@ -169,14 +208,15 @@ export class StreamingMarkdownRows {
 			this.offset += cut;
 			this.resetProse();
 		}
-		return [Object.freeze(this.rows(tokens.slice(blockCount)))];
+		const tail = tokens.slice(blockCount);
+		return this.renderTightList(tail, text.slice(this.offset)) ?? [Object.freeze(this.rows(tail))];
 	}
 
 	render(text: string, width: number): RenderChunks {
-		if (width !== this.width || this.text !== undefined && !text.startsWith(this.text)) {
+		if (width === this.width && text === this.text) return this.rendered;
+		if (width !== this.width || this.text !== undefined && text.slice(0, this.text.length) !== this.text) {
 			this.reset(width);
 		}
-		if (text === this.text) return this.rendered;
 		let tail: RenderChunks = [];
 		if (!text.trim()) {
 			tail = [];

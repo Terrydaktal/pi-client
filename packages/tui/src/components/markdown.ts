@@ -360,6 +360,7 @@ export class Markdown implements Component {
 	private streamingCodeRows?: { width: number; rows: Map<string, readonly string[]> };
 
 	private streamingRows?: StreamingMarkdownRows;
+	private flattenedStreamingChunks?: RenderChunks;
 	private standardChunks?: { lines: string[]; chunks: RenderChunks };
 	private transformedStreamingText = "";
 	private scrollbackTableRender?: {
@@ -409,6 +410,7 @@ export class Markdown implements Component {
 		this.previousWidth = undefined;
 		this.streamingCodeRows = undefined;
 		this.streamingRows = undefined;
+		this.flattenedStreamingChunks = undefined;
 		this.standardChunks = undefined;
 		this.scrollbackTableRender = undefined;
 		this.defaultStylePrefix = undefined;
@@ -437,7 +439,12 @@ export class Markdown implements Component {
 
 	render(width: number): string[] {
 		if (this.canStreamRows()) {
-			return this[renderChunks](width).flat();
+			const chunks = this[renderChunks](width);
+			if (chunks !== this.flattenedStreamingChunks || !this.cachedLines) {
+				this.cachedLines = chunks.flat();
+				this.flattenedStreamingChunks = chunks;
+			}
+			return this.cachedLines;
 		}
 		let previousWidth: typeof this.previousWidth;
 		if (this.cachedLines && this.cachedText === this.text) {
@@ -490,6 +497,18 @@ export class Markdown implements Component {
 		removeHtmlCommentBlocks(tokens);
 		this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
 		return tokens;
+	}
+
+	/** Render a slice of a tight list with its ordinal in the original list. */
+	renderStreamingList(
+		list: Tokens.List,
+		items: Tokens.ListItem[],
+		start: Tokens.List["start"],
+		width: number,
+	): string[] {
+		const block: RenderedBlock = { width: -1, nextTokenType: undefined, lines: [], highlightedCode: new Map() };
+		this.renderBlock(block, { ...list, items, start }, undefined, width, Math.max(1, width - this.paddingX * 2));
+		return block.lines;
 	}
 	renderScrollbackTables(text: string, width: number, columnWidths?: TableWidths) {
 		const previous = this.scrollbackTableRender;
