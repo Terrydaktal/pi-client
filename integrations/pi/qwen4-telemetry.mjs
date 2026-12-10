@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { piBackendFor } from "./pi-backends.mjs";
-import { createQwen4CachePreview, formatQwen4CachePreview } from "./qwen4-cache-preview.mjs";
+import { createQwen4CachePreview, formatQwen4CachePreview, formatQwen4RequestCache,
+  measureQwen4RequestCache } from "./qwen4-cache-preview.mjs";
 import { readCacheReusePreviewResult, readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
 import { OUTPUT_IDLE_MS, createGenerationMeter, formatFinishedProgress, formatGenerationProgress, formatRequestProgress,
   formatRunningTools, reportedOutputTokens, withContinuousUsage } from "./qwen-progress.mjs";
@@ -302,13 +303,23 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     const compacting = compaction?.running === true;
     const request = ownRequest(state);
     if (state.preview) {
-      const unloaded = state.modelState === "cold";
-      const preview = state.modelState ? { state: "unavailable", ...(unloaded ? { memoryMatchedTokens: 0 } : {}) }
-        : !state.cacheRevision && state.serverAvailable !== false && previewProvider && !state.agentRunning && !phase &&
-        typeof state.ctx.getCacheReusePreviewState === "function" ? { state: "checking" } : state.preview.read();
-      const cache = compacting ? formatCompactionCacheBreakdown(compaction.getCacheProgress(), ui.theme)
-        : formatQwen4CachePreview(preview, ui.theme, state.agentRunning || Boolean(phase),
-          state.ctx.getContextUsage?.()?.tokens, request);
+      let cache;
+      if (compacting) {
+        cache = formatCompactionCacheBreakdown(compaction.getCacheProgress(), ui.theme);
+      } else if (state.agentRunning || phase) {
+        const measured = measureQwen4RequestCache(request);
+        if (measured) state.lastMeasuredCache = { generation: state.requestGeneration, readings: measured };
+        // A finished request can disappear from the worker feed before its tool result returns.
+        const previous = state.lastMeasuredCache;
+        const lastMeasured = previous && previous.generation !== state.requestGeneration ? previous.readings : undefined;
+        cache = formatQwen4RequestCache(ui.theme, measured, lastMeasured);
+      } else {
+        const unloaded = state.modelState === "cold";
+        const preview = state.modelState ? { state: "unavailable", ...(unloaded ? { memoryMatchedTokens: 0 } : {}) }
+          : !state.cacheRevision && state.serverAvailable !== false && previewProvider &&
+          typeof state.ctx.getCacheReusePreviewState === "function" ? { state: "checking" } : state.preview.read();
+        cache = formatQwen4CachePreview(preview, ui.theme, state.ctx.getContextUsage?.()?.tokens);
+      }
       if (cache !== state.footer) {
         state.footer = cache;
         ui.setStatus(state.statusKey, cache);
@@ -462,7 +473,9 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
   for (const name of ["session_tree", "session_compact", "thinking_level_select"]) {
     pi.on(name, (_event, ctx) => {
       const state = bind(ctx);
-      if (state) refreshPreview(state);
+      if (!state) return;
+      state.lastMeasuredCache = undefined;
+      refreshPreview(state);
     });
   }
   pi.on("session_before_compact", (_event, ctx) => {
@@ -474,6 +487,7 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
   pi.on("agent_start", (_event, ctx) => {
     const state = bind(ctx);
     if (!state) return;
+    state.lastMeasuredCache = undefined;
     state.agentRunning = true;
     state.generation = createGenerationMeter();
     state.startedAt = performance.now();
@@ -600,6 +614,7 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     active.agentRunning = false;
     active.phase = undefined;
     active.requestOpen = false;
+    active.lastMeasuredCache = undefined;
     active.finishedAt = active.toolsFinishedAt = active.startedAt = undefined;
     active.requestGeneration++;
     active.working = undefined;

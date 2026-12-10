@@ -11,17 +11,19 @@ function cacheTiers(vram, ram, total) {
   return {};
 }
 
-function activeCacheBreakdown(request) {
-  const { prompt, disk_saved_tokens } = request ?? {};
+export function measureQwen4RequestCache(request) {
+  if (!request) return undefined;
+  const { prompt, disk_saved_tokens } = request;
   const diskSaved = count(prompt) && count(disk_saved_tokens) && disk_saved_tokens <= prompt ? disk_saved_tokens : undefined;
-  if (request?.restoring === true) return { diskSaved };
-  if (request?.state === "decode") {
+  const diskOnly = diskSaved === undefined ? undefined : { diskSaved };
+  if (request.restoring === true) return diskOnly;
+  if (request.state === "decode") {
     return { ...cacheTiers(request.vram_tokens, request.ram_tokens, request.computed), diskSaved, cold: 0 };
   }
-  if (request?.state !== "prefill") return { diskSaved };
+  if (request.state !== "prefill") return diskOnly;
 
   const { computed } = request;
-  if (!count(prompt) || prompt === 0 || !count(computed) || computed > prompt) return { diskSaved };
+  if (!count(prompt) || prompt === 0 || !count(computed) || computed > prompt) return diskOnly;
   const cold = prompt - computed;
   return {
     ...cacheTiers(request.vram_tokens, request.ram_tokens, computed),
@@ -30,16 +32,18 @@ function activeCacheBreakdown(request) {
   };
 }
 
-export function formatQwen4CachePreview(preview, theme, working, contextTokens, request) {
-  if (working) {
-    return formatCacheBreakdown(activeCacheBreakdown(request), undefined, undefined, theme, true);
-  }
+export function formatQwen4RequestCache(theme, current, lastMeasured) {
+  const breakdown = formatCacheBreakdown(current ?? lastMeasured, undefined, undefined, theme, true);
+  return !current && lastMeasured ? `${breakdown} · last measured` : breakdown;
+}
+
+export function formatQwen4CachePreview(preview, theme, contextTokens) {
   if (preview?.state === "recovering" || preview?.state === "offline") {
     const last = preview.lastMatch;
     if (preview.state === "offline" && !last) return "Cache preview offline";
     const age = last ? ` · Last checked ${Math.max(0, Math.floor((Date.now() - last.observedAt) / 1000))}s ago` : "";
     const status = preview.state === "offline" ? "Cache preview offline" : "Cache preview recovering";
-    return `${formatQwen4CachePreview(last, theme, false, contextTokens)} · ${status}${age}`;
+    return `${formatQwen4CachePreview(last, theme, contextTokens)} · ${status}${age}`;
   }
   const { memoryMatchedTokens, vramTokens, ramTokens, diskSavedTokens } = preview ?? {};
   const value = {

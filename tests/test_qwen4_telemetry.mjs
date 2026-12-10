@@ -414,6 +414,7 @@ test("working message shows only this chat's native prompt, output and cache reu
   h.emit("session_start");
   await settle();
   assert.equal(h.statuses.at(-1), "VRAM ? · RAM ? · Disk 1,300 · Cold 248");
+  h.emit("agent_start");
   h.emit("before_provider_request", { payload: { model: id, stream: true } });
   await settle();
   assert.match(h.statuses.at(-1), /^VRAM \? · RAM \? · Disk 1,300 · Cold\s+248$/);
@@ -447,20 +448,35 @@ test("working message shows only this chat's native prompt, output and cache reu
   assert.match(h.messages.at(-1), /^Qwen reasoning: 17 tok/);
   h.emit("message_end", { message: { role: "assistant" } });
   assert.equal(liveContext(), undefined);
+  const lastMeasured = /^VRAM 0 · RAM 2,059 · Disk 1,300 · Cold\s+0 · last measured$/;
+  assert.match(h.statuses.at(-1), lastMeasured);
   h.emit("tool_execution_start", { toolName: "read", toolCallId: "a" });
   assert.equal(h.messages.at(-1), "Qwen running read 0s • model output ended");
+  assert.match(h.statuses.at(-1), lastMeasured);
   h.emit("tool_execution_end", { toolCallId: "a" });
   assert.equal(h.messages.at(-1), "Qwen preparing tool continuation • tools finished · 0s");
+  assert.match(h.statuses.at(-1), lastMeasured);
   h.data["/stats"].requests.pop();
   h.emit("before_provider_request", { payload: { model: id, stream: true } });
   await settle();
   assert.equal(liveContext(), undefined);
-  h.data["/stats"].requests.push({ id: 2, session_id: h.label, state: "prefill", prompt: 3000, output: 0, cached: 2048, computed: 2500 });
+  assert.match(h.statuses.at(-1), lastMeasured);
+  h.data["/stats"].requests.push({ id: 2, session_id: h.label, state: "waiting", prompt: 3000 });
+  await h.tick();
+  assert.match(h.statuses.at(-1), lastMeasured);
+  Object.assign(h.data["/stats"].requests.at(-1), { state: "prefill", output: 0, cached: 2048, computed: 2500,
+    vram_tokens: 2500, ram_tokens: 0, disk_saved_tokens: 1400 });
   await h.tick();
   assert.equal(liveContext(), 3000);
+  assert.match(h.statuses.at(-1), /^VRAM 2,500 · RAM 0 · Disk 1,400 · Cold\s+500$/);
+  h.emit("message_end", { message: { role: "assistant" } });
+  assert.match(h.statuses.at(-1), /^VRAM 2,500 · RAM 0 · Disk 1,400 · Cold\s+500 · last measured$/);
   h.emit("agent_end");
   assert.equal(liveContext(), undefined);
   assert.equal(h.messages.at(-1), undefined);
+  assert.doesNotMatch(h.statuses.at(-1), /last measured/);
+  h.emit("agent_start");
+  assert.match(h.statuses.at(-1), /^VRAM \? · RAM \? · Disk \? · Cold\s+\?$/);
 });
 
 test("preview uses the projected branch, tools, thinking and request session instead of longest inventory", async (t) => {

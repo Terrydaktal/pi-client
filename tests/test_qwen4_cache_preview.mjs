@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settle, setTimeout as delay } from "node:timers/promises";
-import { createQwen4CachePreview, formatQwen4CachePreview } from "../integrations/pi/qwen4-cache-preview.mjs";
+import { createQwen4CachePreview, formatQwen4CachePreview, formatQwen4RequestCache,
+  measureQwen4RequestCache } from "../integrations/pi/qwen4-cache-preview.mjs";
 import { CacheReusePreview } from "../integrations/pi/qwen-cache-reuse-preview.mjs";
 
 const theme = { fg: (color, text) => `[${color}]${text}[/${color}]` };
@@ -117,7 +118,7 @@ test("opening a native preview sends one snapshot hint with only the model and s
 });
 
 test("idle Qwen4 previews use the shared Cold colors and verified disk coverage", () => {
-  const format = (preview, contextTokens) => formatQwen4CachePreview(preview, theme, false, contextTokens);
+  const format = (preview, contextTokens) => formatQwen4CachePreview(preview, theme, contextTokens);
   for (const state of ["unchecked", "checking", "deferred"]) {
     assert.equal(format({ state }), "VRAM ? · RAM ? · Disk ?[dim] · Cold …[/dim]");
   }
@@ -140,8 +141,7 @@ test("idle Qwen4 previews use the shared Cold colors and verified disk coverage"
 });
 
 test("working Qwen4 footer follows this request's confirmed progress", () => {
-  const stalePreview = { state: "cold", totalTokens: 5_000, matchedTokens: 0, memoryMatchedTokens: 0 };
-  const format = (request) => formatQwen4CachePreview(stalePreview, theme, true, 5_000, request);
+  const format = (request) => formatQwen4RequestCache(theme, measureQwen4RequestCache(request));
   const prefill = { state: "prefill", prompt: 32_000, computed: 0, cached: 0, disk_saved_tokens: 24_000 };
   assert.equal(format(prefill), "VRAM 0 · RAM 0 · Disk 24,000 · Cold [warning]32,000[/warning]");
   assert.equal(format({ ...prefill, disk_saved_tokens: 0 }), "VRAM 0 · RAM 0 · Disk 0 · Cold [error]32,000[/error]");
