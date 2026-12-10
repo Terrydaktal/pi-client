@@ -23,6 +23,16 @@ function renderIntraLineDiff(oldContent: string, newContent: string): { removedL
 	const oldIndent = oldContent.match(/^ */)?.[0] ?? "";
 	const newIndent = newContent.match(/^ */)?.[0] ?? "";
 	const changes = Diff.diffWordsWithSpace(oldContent.slice(oldIndent.length), newContent.slice(newIndent.length));
+	// Adjacent removed and added lines can be complete rewrites. Common
+	// spacing alone does not make their words useful to compare in isolation.
+	const nonWhitespaceLength = (text: string) => text.replace(/\s/g, "").length;
+	const shared = changes.reduce(
+		(count, part) => count + (part.added || part.removed ? 0 : nonWhitespaceLength(part.value)),
+		0,
+	);
+	if (shared * 2 < Math.max(nonWhitespaceLength(oldContent), nonWhitespaceLength(newContent))) {
+		return { removedLine: oldContent, addedLine: newContent };
+	}
 	let removedLine = oldIndent;
 	let addedLine = newIndent;
 	for (const part of changes) {

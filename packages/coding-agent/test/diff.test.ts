@@ -1,10 +1,18 @@
-import { beforeAll, describe, expect, it } from "vitest";
-import { renderDiff } from "../src/modes/interactive/components/diff.ts";
+import chalk from "chalk";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DiffText, renderDiff } from "../src/modes/interactive/components/diff.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 describe("renderDiff", () => {
-	beforeAll(() => initTheme("dark"));
+	const previousChalkLevel = chalk.level;
+	beforeAll(() => {
+		chalk.level = 1;
+		initTheme("dark");
+	});
+	afterAll(() => {
+		chalk.level = previousChalkLevel;
+	});
 
 	it.each([
 		{
@@ -31,5 +39,24 @@ describe("renderDiff", () => {
 
 		expect(rendered.indexOf("+83   ")).toBeLessThan(rendered.indexOf(inverseInsertion));
 		expect(rendered).toContain(inverseInsertion);
+	});
+
+	it("uses only diff foreground colors for a rewritten line that wraps", () => {
+		const diff = new DiffText(
+			"-210 Arrange fresh wildflowers in tightly clustered bouquets.\n" +
+				"+237 Record vehicle inspections in chronologically ordered tables.",
+			0,
+		);
+
+		expect(diff.render(26).map((row) => row.trimEnd())).toEqual([
+			theme.fg("toolDiffRemoved", "-210 Arrange fresh"),
+			theme.fg("toolDiffRemoved", "     wildflowers in"),
+			theme.fg("toolDiffRemoved", "     tightly clustered"),
+			theme.fg("toolDiffRemoved", "     bouquets."),
+			theme.fg("toolDiffAdded", "+237 Record vehicle"),
+			theme.fg("toolDiffAdded", "     inspections in"),
+			theme.fg("toolDiffAdded", "     chronologically"),
+			theme.fg("toolDiffAdded", "     ordered tables."),
+		]);
 	});
 });
