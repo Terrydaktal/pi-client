@@ -185,6 +185,10 @@ export class VirtualTerminal implements Terminal {
 		return lines;
 	}
 
+	getScrollBufferCell(row: number, column: number) {
+		return this.xterm.buffer.active.getLine(row)?.getCell(column);
+	}
+
 	/**
 	 * Clear the terminal viewport
 	 */

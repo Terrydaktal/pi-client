@@ -1,8 +1,17 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Container, type Terminal, Text, type TUI, TuiMainScreen } from "@earendil-works/pi-tui";
+import {
+	Container,
+	getCapabilities,
+	setCapabilities,
+	type Terminal,
+	Text,
+	type TUI,
+	TuiMainScreen,
+} from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { createEditTool, createEditToolDefinition } from "../src/core/tools/edit.ts";
 import { computeEditsDiff, type Edit } from "../src/core/tools/edit-diff.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
@@ -70,12 +79,80 @@ describe("edit tool TUI rendering", () => {
 	const tempDirs: string[] = [];
 
 	beforeAll(() => {
+		const capabilities = getCapabilities();
+		setCapabilities({ ...capabilities, trueColor: true });
 		initTheme("dark");
+		setCapabilities(capabilities);
 	});
 
 	afterEach(async () => {
 		await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 	});
+
+	it.each(["same frame", "separate frame"])(
+		"corrects the archived pathless edit once without history repaint when the path arrives in the %s",
+		async (arrival) => {
+			const terminal = new VirtualTerminal(80, 8);
+			const tui = new TuiMainScreen(terminal);
+			const keywordLine = "const archived = 42;";
+			const args: { path?: string; edits: Edit[] } = {
+				edits: [
+					{
+						oldText: "const archived = 0;",
+						newText: [keywordLine, ...Array.from({ length: 28 }, (_, i) => `// Preview line ${i}`)].join("\n"),
+					},
+				],
+			};
+			const card = new ToolExecutionComponent(
+				"edit_file",
+				"late-edit-path",
+				args,
+				{},
+				undefined,
+				tui,
+				process.cwd(),
+			);
+			tui.addChild(new Text("Earlier output", 0, 0));
+			tui.addChild(card);
+			tui.addChild(new Text("Prompt", 0, 0));
+			const archivedKeywordColor = () => {
+				const rows = terminal.getScrollBuffer();
+				const row = rows.findIndex((line) => line.trim() === keywordLine);
+				expect(row).toBeGreaterThanOrEqual(0);
+				expect(row).toBeLessThan(rows.length - terminal.rows);
+				return terminal.getScrollBufferCell(row, rows[row].indexOf(keywordLine))?.getFgColor();
+			};
+			tui.renderNow();
+			await terminal.flush();
+			expect(terminal.getScrollBuffer().some((line) => line.trim() === "edit_file")).toBe(true);
+			const pathlessColor = archivedKeywordColor();
+			expect(pathlessColor).toBeDefined();
+			const redraws = tui.fullRedraws;
+
+			if (arrival === "separate frame") {
+				card.updateArgs({ ...args, path: "fixture.ts" });
+				tui.renderNow();
+				await terminal.flush();
+				expect(tui.fullRedraws).toBe(redraws);
+				expect(archivedKeywordColor()).toBe(pathlessColor);
+			} else {
+				args.path = "fixture.ts";
+				card.updateArgs(args, true, true);
+			}
+			card.setArgsComplete();
+			card.setCallTiming({ elapsedMs: 242 });
+			tui.renderNow();
+			await terminal.flush();
+
+			const settled = terminal.getScrollBuffer().map((line) => line.trim());
+			expect(settled.filter((line) => line === "edit_file fixture.ts")).toHaveLength(1);
+			expect(settled).not.toContain("edit_file");
+			expect(settled).toContain("Earlier output");
+			expect(settled).toContain("Tool Call 242ms");
+			expect(archivedKeywordColor()).not.toBe(pathlessColor);
+			expect(tui.fullRedraws).toBe(redraws + 1);
+		},
+	);
 
 	it("renders the large diff in the call preview and does not full-redraw when the result settles", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "pi-edit-redraw-"));

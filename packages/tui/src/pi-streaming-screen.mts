@@ -2,7 +2,7 @@ import type { Token, Tokens } from "marked";
 import type { Markdown, TableWidths } from "./components/markdown.ts";
 import type { Terminal } from "./terminal.ts";
 import type { Component } from "./tui.ts";
-import { stripTerminalSequences, wrapTextWithAnsi } from "./utils.ts";
+import { stripTerminalSequences } from "./utils.ts";
 import { isImageLine } from "./terminal-image.ts";
 
 export const RENDER_CHUNKS = Symbol.for("pi.tui.renderChunks");
@@ -15,6 +15,7 @@ export type ScrollbackSource = { key: object; text: string; streaming: boolean }
 export type ScrollbackReceipt = {
   kind?: "tool" | "shell" | "write";
   args?: Readonly<Record<string, unknown>>;
+  editPreviewPath?: string | null;
   expanded?: boolean;
   complete?: boolean;
   pending?: boolean;
@@ -383,16 +384,20 @@ function commonPrefix(chunks: RenderChunks, previousChunks: RenderChunks, limit:
   return rows;
 }
 
-function receiptRow(card: CardSnapshot, prefix: string): number {
+function receiptRow(card: CardSnapshot, key: ReceiptKey): number | undefined {
+  const label = card[key];
+  if (!label) return;
+  const prefix = RECEIPTS[key].trimEnd();
   let end = card.end;
   for (let i = card.chunks.length - 1; i >= 0; i--) {
 	const rows = card.chunks[i];
 	end -= rows.length;
 	for (let j = rows.length - 1; j >= 0; j--) {
-	  if (rows[j].includes(prefix) && stripTerminalSequences(rows[j]).trimStart().startsWith(prefix)) return end + j;
+	  if (!rows[j].includes(prefix)) continue;
+	  const line = stripTerminalSequences(rows[j]).trim();
+	  if (line.startsWith(prefix) && label.startsWith(line)) return end + j;
 	}
   }
-  return card.end - 1;
 }
 
 const RECEIPTS = {
@@ -404,9 +409,55 @@ const RECEIPTS = {
 type ReceiptKey = keyof typeof RECEIPTS;
 const receiptKeys = Object.keys(RECEIPTS) as ReceiptKey[];
 
+export type ArchivedCardRange = { before: number; after: number; count: number; editPreview: boolean; receipt: boolean };
+type ScrollbackUpdate = { redraw: true } | { redraw?: false; start: number; repaints: ArchivedCardRange[] };
+
+function changedReceipts(old: CardSnapshot, next: CardSnapshot): ReceiptKey[] {
+  return receiptKeys.filter((key) => old[key] !== next[key] && next[key]);
+}
+
+function archivedReceiptChanged(
+  old: CardSnapshot, next: CardSnapshot, receipts: ReceiptKey[],
+  oldLines: string[], newLines: string[], archiveEnd: number,
+): boolean {
+  if (!receipts.length) return false;
+  if (old.end <= archiveEnd) return true;
+  let couldNotLocate = false;
+  for (const key of receipts) {
+	const before = receiptRow(old, key);
+	const after = receiptRow(next, key);
+	if ((before !== undefined && before < archiveEnd) ||
+		(after !== undefined && old.row + after - next.row < archiveEnd)) return true;
+	couldNotLocate ||= (Boolean(old[key]) && before === undefined) || after === undefined;
+  }
+  // Very narrow terminals can wrap the label itself. Treat changed archive
+  // text as a receipt update when we cannot locate the first physical row.
+  if (couldNotLocate) {
+	for (let i = 0; i < archiveEnd - old.row; i++) {
+	  const before = oldLines[old.row + i];
+	  const after = newLines[next.row + i];
+	  if (before !== after && (before === undefined || after === undefined ||
+		  stripTerminalSequences(before) !== stripTerminalSequences(after))) return true;
+	}
+  }
+  return false;
+}
+
+export function sameArchivedEditRow(before: string, after: string, index: number): boolean {
+  if (before === after) return true;
+  const previous = stripTerminalSequences(before).trimEnd();
+  const current = stripTerminalSequences(after).trimEnd();
+  if (previous === current) return true;
+  // The call box starts with padding, then the heading. A newly discovered
+  // path may fill this row, but rows below it must still align.
+  const heading = /^ edit(?:_file)?(?: |$)/;
+  if (index === 1 && heading.test(previous) && heading.test(current)) return true;
+  return /^ (?:Before|After)$/.test(previous) && current === `${previous} 1`;
+}
+
 function compareCard(old: CardSnapshot, next: CardSnapshot, archivedWritePrefixMatches: () => boolean): ReceiptKey[] | undefined {
   if (old.kind !== next.kind || old.expanded !== next.expanded) return;
-  const receipts = receiptKeys.filter((key) => old[key] !== next[key] && next[key]);
+  const receipts = changedReceipts(old, next);
   if (!old.kind) return receipts.length ? receipts : undefined;
   // Argument identity is typical, but the strictly parsed committed call can
   // replace the last streamed snapshot with an equivalent argument object.
@@ -419,14 +470,18 @@ function compareCard(old: CardSnapshot, next: CardSnapshot, archivedWritePrefixM
 	  (old.kind === "shell" && next.pending && next.expanded && old.output !== next.output)) return receipts;
 }
 
-// Terminal scrollback owns the rows above its viewport. Preserve their
-// original bytes for known card transitions and print the corrected receipts.
+// Terminal scrollback owns the rows above its viewport. Repaint receipts in
+// their cards when the original range still fits, or render the canonical frame.
 // Verify gaps between the cards so an unrelated edit still gets a redraw.
-export function planScrollbackUpdate(previous: ScrollbackCards | undefined, current: ScrollbackCards | undefined, oldLines: string[], newLines: string[], archiveEnd: number, width: number) {
+export function planScrollbackUpdate(
+  previous: ScrollbackCards | undefined, current: ScrollbackCards | undefined, oldLines: string[], newLines: string[],
+  archiveEnd: number, history: { canRepaint: boolean; physicalLines: string[]; offset: number },
+): ScrollbackUpdate | undefined {
+  const { canRepaint, physicalLines, offset } = history;
   let oldRow = 0;
   let newRow = 0;
   let changed = false;
-  const notices = [];
+  const repaints: ArchivedCardRange[] = [];
   const sameGap = (count: number) => {
 	for (let i = 0; i < count; i++) {
 	  const old = oldLines[oldRow + i];
@@ -440,7 +495,26 @@ export function planScrollbackUpdate(previous: ScrollbackCards | undefined, curr
 	if (old.row >= archiveEnd) break;
 	const next = current?.get(component);
 	if (!next) continue;
-	const receipts = compareCard(old, next, () => {
+	const archivedRows = Math.min(old.end, archiveEnd) - old.row;
+	const editSettled = next.complete === true || (old.pending === true && next.pending === false);
+	const editPreview = old.editPreviewPath !== undefined && Boolean(next.editPreviewPath) &&
+	  old.expanded === next.expanded && !old.complete &&
+	  (old.editPreviewPath !== next.editPreviewPath || editSettled);
+	if (editPreview) {
+	  // Syntax can change across the whole preview once the path arrives. Only
+	  // reuse this archive when the original preview and new one occupy the same rows.
+	  const redrawOnSettlement = editSettled && !canRepaint;
+	  if (next.end - next.row < archivedRows) return redrawOnSettlement ? { redraw: true } : undefined;
+	  for (let i = 0; i < archivedRows; i++) {
+		const before = oldLines[old.row + i];
+		const after = newLines[next.row + i];
+		// A provisional path can already have changed the logical frame. Read the
+		// physical archive to catch rows that still carry the pathless preview.
+		if (redrawOnSettlement && physicalLines[old.row + offset + i] !== after) return { redraw: true };
+		if (before === undefined || after === undefined || !sameArchivedEditRow(before, after, i)) return;
+	  }
+	}
+	const receipts = editPreview ? changedReceipts(old, next) : compareCard(old, next, () => {
 	  // Coalescing can skip the last partial write frame before completion.
 	  // Preserve the archived prefix if the new body still contains its rows.
 	  if (old.kind !== "write" || old.complete || old.end <= archiveEnd ||
@@ -460,22 +534,32 @@ export function planScrollbackUpdate(previous: ScrollbackCards | undefined, curr
 	const gap = old.row - oldRow;
 	if (gap !== next.row - newRow || !sameGap(gap)) return;
 	changed = true;
-	for (const key of receipts) {
-	  const oldReceipt = old[key] ? receiptRow(old, RECEIPTS[key]) : undefined;
-	  const nextReceipt = receiptRow(next, RECEIPTS[key]);
-	  if ((oldReceipt ?? old.row + (nextReceipt - next.row)) < archiveEnd) {
-		const receipt = next[key];
-		if (receipt) notices.push(...wrapTextWithAnsi(receipt, width));
+	const receipt = archivedReceiptChanged(old, next, receipts, oldLines, newLines, archiveEnd);
+	// A missing footer or one that gained wrapped rows can shift the following
+	// cards. A fixed-size history repaint cannot safely make that change.
+	if (receipt && (!canRepaint || old.end - old.row !== next.end - next.row)) return { redraw: true };
+	// Path fragments can arrive in separate frames. Repaint once the tool call
+	// settles so two requests never race to replace the same archived heading.
+	if (receipt || (editPreview && editSettled) ||
+		(old.kind === "write" && old.pending && !next.pending && next.output !== undefined)) {
+	  const count = Math.min(archivedRows, next.end - next.row);
+	  if (count > 0) {
+		const previous = repaints.at(-1);
+		// Adjacent timing updates can share one command and one unique anchor.
+		if (receipt && !editPreview && previous?.receipt && !previous.editPreview &&
+			previous.before + previous.count === old.row && previous.after + previous.count === next.row &&
+			previous.count + count <= 256) previous.count += count;
+		else repaints.push({ before: old.row, after: next.row, count, editPreview, receipt });
 	  }
 	}
 	if (old.end > archiveEnd) {
-	  return { start: Math.min(next.end, next.row + archiveEnd - old.row), notices };
+	  return { start: Math.min(next.end, next.row + archiveEnd - old.row), repaints };
 	}
 	oldRow = old.end;
 	newRow = next.end;
   }
   const remainder = archiveEnd - oldRow;
-  if (changed && sameGap(remainder)) return { start: newRow + remainder, notices };
+  if (changed && sameGap(remainder)) return { start: newRow + remainder, repaints };
 }
 
 export function prepareScreenFrame(tui: RenderScreen, width: number, height: number, pins?: ScrollbackPins) {

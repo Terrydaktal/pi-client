@@ -1447,8 +1447,14 @@ test("a mixed tool batch shows measured timings before prefill and upgrades the 
   writes.length = 0;
   screen.renderNow();
   assert.deepEqual(screenRows().filter(row => row.startsWith("Tool Batch")), [exact]);
-  assert.deepEqual(screen.previousLines.slice(0, archived.length), archived);
-  assert.ok(!writes.join("").includes("\x1b[3J"));
+  const archivedFooter = archived.findIndex(row => stripVTControlCharacters(row).trim() === "Tool Result 250ms");
+  assert.ok(archivedFooter >= 0);
+  assert.equal(screenRows()[archivedFooter], "Tool Result 250ms · 8 tok");
+  assert.deepEqual(screen.previousLines.slice(0, archived.length).filter((_, i) => i !== archivedFooter),
+    archived.filter((_, i) => i !== archivedFooter));
+  assert.deepEqual(screenRows().filter(row => row.startsWith("Tool Result")),
+    ["Tool Result 250ms · 8 tok", "Tool Result 250ms · 8 tok", "Tool Result 250ms · 24 tok"]);
+  assert.ok(writes.join("").includes("\x1b[3J"), "the stock terminal needs a redraw to update the original footer");
   await live.handleEvent({ type: "message_end", message: continuation });
   manager.appendMessage(continuation);
   assert.deepEqual(batchLines(live), [exact]);
@@ -2753,7 +2759,7 @@ test("tool transitions and late timing receipts keep archived terminal rows", { 
   assert.match(stripVTControlCharacters(ui.previousLines.join("\n")), /Explicit history edit/);
 });
 
-test("card completion and late receipts paint without replaying archived terminal rows", { skip: !installed }, async () => {
+test("card completion preserves scrollback and late receipts stay inside their cards on stock terminals", { skip: !installed }, async () => {
   const { TuiMainScreen, Text, markdownTheme } = await modules();
   const { ToolExecutionComponent } = await load("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
   const { UserMessageComponent } = await load("pi-coding-agent/dist/modes/interactive/components/user-message.js");
@@ -2766,10 +2772,10 @@ test("card completion and late receipts paint without replaying archived termina
   const card = new ToolExecutionComponent("write_file", "write", args, {}, undefined, ui, process.cwd());
   ui.addChild(user);
   ui.addChild(card);
-  const paint = () => {
+  const paint = (redraw = false) => {
     writes.length = 0;
     ui.renderNow();
-    assert.ok(!writes.join("").includes("\x1b[3J"));
+    assert.equal(writes.join("").includes("\x1b[3J"), redraw);
     return stripVTControlCharacters(writes.join(""));
   };
   paint();
@@ -2792,10 +2798,14 @@ test("card completion and late receipts paint without replaying archived termina
   paint();
   card.setPrefilledTokens(42, 1, undefined, undefined, undefined, true);
   user.setQueryPrefill({ tokens: 1249, prefillMs: 742, overheadMs: 518, prefillScope: "prompt" });
-  const corrected = paint();
+  const corrected = paint(true);
   assert.match(corrected, /Tool Result 321ms · 42 tok/);
   assert.match(corrected, /518ms overhead/);
-  assert.deepEqual(ui.previousLines.slice(0, top), archived);
+  const rows = ui.previousLines.map(row => stripVTControlCharacters(row));
+  const receipt = rows.findIndex(row => row.trim() === "Tool Result 321ms · 42 tok");
+  assert.equal(rows.filter(row => row.trimStart().startsWith("Tool Result ")).length, 1);
+  assert.ok(receipt > rows.findIndex(row => row.includes("const row94")));
+  assert.ok(receipt < rows.findIndex(row => row.startsWith("Later row 0")));
   assert.doesNotMatch(paint(), /518ms overhead|Tool Result 321ms · 42 tok/);
   assert.match(stripVTControlCharacters(user.render(106).join("\n")), /518ms overhead/);
 });

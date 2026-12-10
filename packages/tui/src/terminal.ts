@@ -10,6 +10,7 @@ import {
 	type ProgramStatus,
 } from "./program-status.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
+import { createTmuxHistoryRepaint, type RepaintArchivedRows, type TmuxHistoryRepaint } from "./tmux-history.ts";
 import { replaceControlCharacters } from "./utils.ts";
 
 const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
@@ -111,6 +112,7 @@ export interface Terminal {
 	readonly outputAppendBudget?: number;
 	flushOutput?(): Promise<void> | undefined;
 	waitForOutput?(stallMs?: number): Promise<boolean> | undefined;
+	readonly repaintArchivedRows?: RepaintArchivedRows;
 
 	// Get terminal dimensions
 	get columns(): number;
@@ -195,6 +197,7 @@ export class ProcessTerminal implements Terminal {
 	#outputGeneration = 0;
 	#outputFrame?: { bytes: number };
 	#slowOutputUntil = 0;
+	#tmuxHistoryRepaint?: TmuxHistoryRepaint | null;
 	private writeLogPath = (() => {
 		const env = process.env.PI_TUI_WRITE_LOG || "";
 		if (!env) return "";
@@ -212,6 +215,11 @@ export class ProcessTerminal implements Terminal {
 
 	get kittyProtocolActive(): boolean {
 		return this._kittyProtocolActive;
+	}
+
+	get repaintArchivedRows(): RepaintArchivedRows | undefined {
+		if (this.#tmuxHistoryRepaint === undefined) this.#tmuxHistoryRepaint = createTmuxHistoryRepaint() ?? null;
+		return this.#tmuxHistoryRepaint?.available ? this.#tmuxHistoryRepaint.repaint : undefined;
 	}
 
 	get modifyOtherKeysActive(): boolean {

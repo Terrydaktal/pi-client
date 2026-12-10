@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type ArchivedCardRange,
 	pinScrollbackSources,
 	planScrollbackUpdate,
 	prepareScreenFrame,
@@ -9,10 +10,11 @@ import {
 	type ScrollbackCards,
 	type ScrollbackPins,
 	type ScrollbackSources,
+	sameArchivedEditRow,
 } from "./pi-streaming-screen.mts";
 import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
-import { visibleWidth } from "./utils.ts";
+import { stripTerminalSequences, visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
@@ -187,6 +189,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private hardwareCursorRow = 0;
 	private maxLinesRendered = 0;
 	private previousViewportTop = 0;
+	private historyGeneration = 0;
+	private historyRepaintQueue = Promise.resolve();
 
 	captureRenderState(): TuiMainScreenRenderState {
 		return {
@@ -203,6 +207,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
+		this.historyGeneration++;
 		this.previousRenderChunks = undefined;
 		this.previousScrollbackSources = undefined;
 		this.previousArchiveCards = undefined;
@@ -219,6 +224,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override resetRenderState(): void {
+		this.historyGeneration++;
 		this.previousRenderChunks = undefined;
 		this.previousScrollbackSources = undefined;
 		this.previousArchiveCards = undefined;
@@ -234,6 +240,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override beforeTerminalStop(options: TuiStopOptions): void {
+		this.historyGeneration++;
 		if (supportsMoshRecall()) this.terminal.write("\x1b[>0+z");
 		if (options.preserveScreen || this.previousLines.length === 0) return;
 		this.terminal.write(" ");
@@ -313,8 +320,66 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		return this.deleteKittyImages(ids);
 	}
 
+	private repaintArchivedCards(
+		ranges: ArchivedCardRange[],
+		nextLines: string[],
+		viewportTop: number,
+		width: number,
+	): void {
+		if (!ranges.length) return;
+		const repaint = this.terminal.repaintArchivedRows;
+		if (!repaint) return;
+		const generation = this.historyGeneration;
+		const offset = this.scrollbackRowOffset ?? 0;
+		const oldLogical = this.previousLogicalLines ?? this.previousLines;
+		// A second observation can arrive while tmux is applying the first.
+		// Read the physical rows when this request reaches the head of the queue.
+		this.historyRepaintQueue = this.historyRepaintQueue.then(async () => {
+			const isCurrent = () =>
+				generation === this.historyGeneration && !this.stopped && width === this.terminal.columns;
+			if (!isCurrent() || (await this.terminal.waitForOutput?.()) === false) return;
+			for (const range of ranges) {
+				if (!isCurrent()) return;
+				const start = range.before + offset;
+				const end = start + range.count;
+				const before = this.previousLines.slice(start, end);
+				const after = nextLines.slice(range.after, range.after + range.count);
+				// Confirm the physical range still belongs to the logical card.
+				const aligned =
+					start >= 0 &&
+					end <= viewportTop &&
+					before.length === range.count &&
+					after.length === range.count &&
+					before.every((line, i) => {
+						const logical = oldLogical[range.before + i];
+						if (logical === undefined) return false;
+						return range.editPreview
+							? sameArchivedEditRow(line, logical, i)
+							: line === logical || stripTerminalSequences(line) === stripTerminalSequences(logical);
+					});
+				if (aligned && before.every((line, i) => line === after[i])) continue;
+				const applied =
+					aligned &&
+					(await repaint(width, before, after, () =>
+						isCurrent() ? start - this.previousViewportTop : undefined,
+					));
+				if (!isCurrent()) return;
+				if (!applied) {
+					if (!range.receipt && !range.editPreview) continue;
+					this.requestRender(true);
+					return;
+				}
+				for (let i = 0; i < before.length; i++) {
+					if (this.previousLines[start + i] === before[i]) this.previousLines[start + i] = after[i];
+				}
+			}
+		});
+	}
+
 	protected doRender(scrollbackPins?: ScrollbackPins, archiveStart?: number): void {
 		if (this.stopped) return;
+		// This probes supported tmux servers asynchronously on the first frame.
+		const canRepaintHistory = this.terminal.repaintArchivedRows !== undefined;
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
@@ -372,10 +437,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 						this.previousLogicalLines ?? this.previousLines,
 						newLines,
 						expected,
-						width,
+						{ canRepaint: canRepaintHistory, physicalLines: this.previousLines, offset: previousOffset ?? 0 },
 					)
 				: undefined;
-		if (archiveUpdate || archiveStart !== undefined || previousOffset !== undefined) {
+		if (!archiveUpdate?.redraw && (archiveUpdate || archiveStart !== undefined || previousOffset !== undefined)) {
 			const keep =
 				canKeepArchive &&
 				(archiveUpdate ||
@@ -389,18 +454,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					expected)
 				: -1;
 			if (start >= 0 && start < newLines.length) {
+				if (archiveUpdate) this.repaintArchivedCards(archiveUpdate.repaints, newLines, prevViewportTop, width);
 				// The terminal owns these archived rows. Keep their exact
 				// bytes and write the newly aligned suffix to the live screen.
-				const notices = this.applyLineResets(archiveUpdate?.notices ?? []);
-				// Place the correction immediately after the archived region.
-				// Give it enough following rows to become terminal history in
-				// this frame, even when the corrected card shrank slightly.
-				const from = notices.length ? Math.min(start, Math.max(0, newLines.length - height)) : start;
-				const offset = prevViewportTop + notices.length - from;
+				const offset = prevViewportTop - start;
 				this.previousLogicalLines = newLines;
-				newLines = this.previousLines.slice(0, prevViewportTop).concat(notices, newLines.slice(from));
+				newLines = this.previousLines.slice(0, prevViewportTop).concat(newLines.slice(start));
 				reusedPrefix = prevViewportTop;
-				if (cursorPos) cursorPos = cursorPos.row < from ? null : { ...cursorPos, row: cursorPos.row + offset };
+				if (cursorPos) cursorPos = cursorPos.row < start ? null : { ...cursorPos, row: cursorPos.row + offset };
 				this.scrollbackRowOffset = offset;
 			} else {
 				this.scrollbackRowOffset = undefined;
@@ -410,6 +471,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		// Helper to clear scrollback and viewport and render all new lines
 		const fullRender = (clear: boolean, recall = 0): void => {
+			this.historyGeneration++;
 			this.fullRedrawCount += 1;
 			this.scrollbackRowOffset = undefined;
 			this.previousLogicalLines = undefined;
@@ -476,6 +538,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		if (this.previousLines.length === 0 && !widthChanged && !heightChanged) {
 			logRedraw("first render");
 			fullRender(false);
+			return;
+		}
+
+		if (archiveUpdate?.redraw) {
+			logRedraw("archived tool card or receipt needs a redraw");
+			fullRender(true);
 			return;
 		}
 

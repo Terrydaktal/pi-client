@@ -84,6 +84,8 @@ function formatToolElapsed(elapsedMs: number): string {
 	return elapsedMs < 1000 ? `${Math.round(elapsedMs)}ms` : `${(elapsedMs / 1000).toFixed(1)}s`;
 }
 
+const pendingToolBackground = (text: string): string => theme.bg("toolPendingBg", text);
+
 function shadeToolResultBackground(color: "toolSuccessBg" | "toolErrorBg"): (text: string) => string {
 	let previous: string | undefined;
 	let shaded = "";
@@ -121,6 +123,7 @@ export class ToolExecutionComponent extends Container {
 	private callArgumentText: string | undefined;
 	private previousMultilineArgument?: { source: string; escaped: string; normalizeNewlines: boolean };
 	private editArgumentsStream?: { text: string; parser: StreamingJsonParser };
+	private editPreviewPath?: string | null;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
 	private imageComponents: Image[] = [];
@@ -141,6 +144,7 @@ export class ToolExecutionComponent extends Container {
 	private builtInToolDefinition?: ToolRenderers;
 	private shellCallRenderer: CallRenderer | undefined;
 	private writeCallRenderer: CallRenderer | undefined;
+	private readonly selfRenderedEdit: boolean;
 	private writeCallComponent: TextComponent | undefined;
 	private writeCallWasComplete: boolean | undefined;
 	private callTimingComponent: Text | undefined;
@@ -196,6 +200,7 @@ export class ToolExecutionComponent extends Container {
 		this.cwd = cwd;
 
 		const selfRendered = this.getRenderShell() === "self";
+		this.selfRenderedEdit = selfRendered && (toolName === "edit" || toolName === "edit_file");
 		this.contentBox = new Box(1, 1);
 		this.resultBox = new Box(1, selfRendered ? 0 : 1);
 		this.selfRenderContainer = new Container();
@@ -283,6 +288,7 @@ export class ToolExecutionComponent extends Container {
 		const title = theme.fg("toolTitle", theme.bold(this.toolName));
 		const args = this.displayArguments();
 		const path = args.path ?? args.file_path;
+		this.editPreviewPath = typeof path === "string" && path ? path : null;
 		const language = typeof path === "string" ? getLanguageFromPath(path) : undefined;
 		const sections = [
 			typeof path === "string" && path ? `${title} ${renderToolPath(escapeControls(path), theme, this.cwd)}` : title,
@@ -755,6 +761,7 @@ export class ToolExecutionComponent extends Container {
 		return {
 			kind: this.shellCallRenderer ? "shell" : this.writeCallRenderer ? "write" : "tool",
 			args: this.args,
+			editPreviewPath: this.editPreviewPath,
 			expanded: this.expanded,
 			complete: this.argsComplete,
 			pending: this.isPartial,
@@ -818,21 +825,25 @@ export class ToolExecutionComponent extends Container {
 		this.completedRows = undefined;
 		const failed = this.result?.isError;
 		const bgFn = this.isPartial
-			? (text: string) => theme.bg("toolPendingBg", text)
+			? pendingToolBackground
 			: failed
 				? (text: string) => theme.bg("toolErrorBg", text)
 				: (text: string) => theme.bg("toolSuccessBg", text);
 
 		this.hideComponent = false;
 		const selfRendered = this.getRenderShell() === "self";
-		const selfRenderedEdit = selfRendered && (this.toolName === "edit" || this.toolName === "edit_file");
+		const regularEdit = this.selfRenderedEdit && this.ui.mode === "regular";
 		const callContainer = this.contentBox;
 		const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
+		const resultBackground = this.isPartial
+			? pendingToolBackground
+			: failed
+				? failedToolResultBackground
+				: successfulToolResultBackground;
 		resultContainer.clear();
-		callContainer.setBgFn(bgFn);
-		this.resultBox.setBgFn(
-			this.isPartial ? bgFn : failed ? failedToolResultBackground : successfulToolResultBackground,
-		);
+		// Long edit arguments can already be in the terminal's scrollback when the result arrives.
+		callContainer.setBgFn(regularEdit ? pendingToolBackground : bgFn);
+		this.resultBox.setBgFn(resultBackground);
 		const call = this.renderToolCall();
 		const timing = this.callTiming ? `\n${theme.fg("muted", this.callTiming)}` : undefined;
 		if (callContainer.children[0] !== call || this.callTimingText !== timing) {
@@ -862,14 +873,14 @@ export class ToolExecutionComponent extends Container {
 			component ??= this.createResultFallback();
 		}
 		// The edit renderer supplies its own leading spacer and left margin.
-		if (!selfRenderedEdit && this.callTiming && (component || this.completionTiming)) {
+		if (!this.selfRenderedEdit && this.callTiming && (component || this.completionTiming)) {
 			resultContainer.addChild(new Spacer(1));
 		}
 		if (component) resultContainer.addChild(component);
 		if (this.completionTiming) {
-			resultContainer.addChild(
-				new Text(`\n${theme.fg("muted", this.completionTiming)}`, selfRenderedEdit ? 1 : 0, 0),
-			);
+			const timing = theme.fg("muted", this.completionTiming);
+			if (regularEdit) resultContainer.addChild(new Spacer(1));
+			resultContainer.addChild(new Text(regularEdit ? timing : `\n${timing}`, this.selfRenderedEdit ? 1 : 0, 0));
 		}
 		this.updateBatchPrefillText();
 		if (!selfRendered) resultContainer.addChild(this.batchPrefillText);
