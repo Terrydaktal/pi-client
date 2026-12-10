@@ -50,12 +50,13 @@ test("another backend can carry the same answer-priority lifecycle over its own 
   assert.deepEqual(f.sent.map(({ priority, active }) => [priority, active]), [[1, false], [1, true], [1, false]]);
 });
 
-function nativeFixture(t, { advertised = true, register = true, conflict = false } = {}) {
+function nativeFixture(t, { advertised = true, maxPriority = 1, register = true, conflict = false } = {}) {
   const model = { id: "native/example+priority", provider: "native-priority-fixture", api: "openai-completions",
     baseUrl: "http://127.0.0.1:18100/v1" };
   if (register) t.after(registerPiBackend({ provider: model.provider, api: model.api, baseUrl: model.baseUrl,
     capabilities: () => ({ telemetry: "native-stats", compaction: "stock", answerPriority: "native-lease" }) }));
   const requests = [];
+  const knownClients = new Set();
   const f = fixture(t, { fetcher: async (url, options) => {
     assert.equal(url.origin, new URL(model.baseUrl).origin);
     assert.equal(url.pathname, "/v1/chat/scheduling");
@@ -66,10 +67,13 @@ function nativeFixture(t, { advertised = true, register = true, conflict = false
     const update = options.body && JSON.parse(options.body);
     requests.push({ method: options.method ?? "GET", update });
     if (options.method === "POST") {
+      assert.ok(update.priority <= maxPriority);
       if (conflict && update.active && update.priority > 0) return new Response(null, { status: 409 });
+      if (!knownClients.has(update.client) && update.sequence !== 1) return new Response(null, { status: 400 });
+      knownClients.add(update.client);
       return Response.json({ applied: true, priority: update.priority });
     }
-    return advertised ? Response.json({ schema: "urn:qwen-r9700:chat-scheduling:v1", max_priority: 1,
+    return advertised ? Response.json({ schema: "urn:qwen-r9700:chat-scheduling:v1", max_priority: maxPriority,
       tool_grace_seconds: 2, request_ownership: true })
       : new Response(null, { status: 404 });
   } });
@@ -81,7 +85,10 @@ function nativeFixture(t, { advertised = true, register = true, conflict = false
     assert.deepEqual(selected, model);
     return { ok: true, apiKey: "example-key", headers: { "X-Test-Header": "value" } };
   } };
-  return { ...f, model, requests, chatId: nativeChatId(f.ctx) };
+  return { ...f, model, requests, chatId: nativeChatId(f.ctx), replaceWorker: (maximum) => {
+    maxPriority = maximum;
+    knownClients.clear();
+  } };
 }
 
 test("native priority uses authenticated control and scopes stock compaction to the whole answer", async (t) => {
@@ -89,8 +96,9 @@ test("native priority uses authenticated control and scopes stock compaction to 
   installStockCompaction(f.pi, { schedule: () => 1, unschedule() {} });
   await f.event("session_start");
   await f.command("2");
-  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.requests.map(({ method }) => method), ["GET"]);
   assert.match(f.notices.at(-1).text, /\[0\|1\]/);
+  assert.equal(f.entries.length, 0);
 
   await f.command("1");
   assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "POST"]);
@@ -120,6 +128,69 @@ test("native priority uses authenticated control and scopes stock compaction to 
   await f.event("model_select", { model: f.ctx.model });
   assert.deepEqual(f.requests.at(-1).update, { ...active, active: false, sequence: active.sequence + 1 });
   assert.equal(activeNativePriorityChat(f.ctx, f.model), undefined);
+});
+
+test("native priority two applies to the running answer and is restored for the next answer", async (t) => {
+  const f = nativeFixture(t, { maxPriority: 2 });
+  f.ctx.idle = false;
+  await f.event("agent_start");
+  const initial = f.requests.at(-1).update;
+  assert.equal(initial.priority, 0);
+  await f.command("2");
+  assert.deepEqual(f.requests.at(-1).update, { ...initial, priority: 2, sequence: initial.sequence + 1 });
+  assert.equal(activeNativePriorityChat(f.ctx, f.model), f.chatId);
+  assert.equal(savedPriority(f.ctx, f.chatId), 2);
+  for (const tick of f.timers.values()) tick();
+  await new Promise(setImmediate);
+  assert.equal(f.requests.at(-1).update.priority, 2);
+  assert.equal(f.requests.at(-1).update.answer, initial.answer);
+
+  await f.event("agent_settled");
+  assert.equal(f.requests.at(-1).update.active, false);
+  await f.event("agent_start");
+  assert.notEqual(f.requests.at(-1).update.answer, initial.answer);
+  assert.equal(f.requests.at(-1).update.priority, 2);
+  await f.command("0");
+  assert.equal(f.requests.at(-1).update.priority, 0);
+  assert.equal(f.requests.at(-1).update.active, true);
+});
+
+test("an explicit native priority two request detects a worker upgrade in the same Pi session", async (t) => {
+  const f = nativeFixture(t);
+  await f.command("1");
+  const original = f.requests.at(-1).update;
+  await f.command("2");
+  assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "POST", "GET"]);
+  assert.match(f.notices.at(-1).text, /\[0\|1\]/);
+  assert.equal(savedPriority(f.ctx, f.chatId), 1);
+
+  f.replaceWorker(2);
+  await f.command("2");
+  assert.deepEqual(f.requests.slice(-2).map(({ method }) => method), ["GET", "POST"]);
+  const updated = f.requests.at(-1).update;
+  assert.equal(updated.priority, 2);
+  assert.equal(updated.active, false);
+  assert.equal(updated.sequence, 1);
+  assert.notEqual(updated.client, original.client);
+  assert.equal(savedPriority(f.ctx, f.chatId), 2);
+
+  const beforeAnswer = f.requests.length;
+  await f.event("agent_start");
+  assert.deepEqual(f.requests.slice(beforeAnswer).map(({ method }) => method), ["POST"]);
+  assert.equal(f.requests.at(-1).update.priority, 2);
+});
+
+test("a native worker with maximum one preserves a saved two while scheduling at zero", async (t) => {
+  const f = nativeFixture(t);
+  f.pi.appendEntry(PRIORITY_ENTRY, { chat_id: f.chatId, priority: 2 });
+  await f.event("agent_start");
+  assert.equal(f.requests.at(-1).update.priority, 0);
+  assert.equal(activeNativePriorityChat(f.ctx, f.model), undefined);
+  assert.equal(nativeAnswerOwner(f.ctx, f.model), f.requests.at(-1).update.answer);
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Chat priority: 0/);
+  assert.match(f.notices.at(-1).text, /Saved priority 2 is unavailable/);
+  assert.equal(savedPriority(f.ctx, f.chatId), 2);
 });
 
 test("an old native API leaves saved priority inactive and continues serving ordinary requests", async (t) => {

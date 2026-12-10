@@ -17,6 +17,8 @@ const descriptions = [
   "interrupt a lower-priority chat at the next safe GPU step and keep the GPU until this answer finishes",
 ];
 const nonce = () => randomBytes(16).toString("hex");
+const maxPriority = (s) => s.native ? (s.control?.maxPriority ?? 0) : 2;
+const availablePriority = (s) => s.priority <= maxPriority(s) ? s.priority : 0;
 
 export function savedPriority(ctx, chatId) {
   const entry = ctx.sessionManager.getEntries().findLast((e) => e.type === "custom" && e.customType === PRIORITY_ENTRY &&
@@ -26,7 +28,7 @@ export function savedPriority(ctx, chatId) {
 
 export function activeNativePriorityChat(ctx, model) {
   const owner = nativeLeases.get(ctx.sessionManager);
-  if ((owner?.leasePriority ?? owner?.priority) > 0 && nativeAnswerOwner(ctx, model)) return owner.chat.id;
+  if (owner?.confirmedPriority > 0 && nativeAnswerOwner(ctx, model)) return owner.chat.id;
 }
 
 export function nativeAnswerOwner(ctx, model) {
@@ -48,7 +50,7 @@ async function nativePriorityControl(ctx, model, chat, fetcher) {
   if (!origin) return;
   const url = new URL("/v1/chat/scheduling", origin);
   url.searchParams.set("model", model.id);
-  let headers;
+  let headers, maxPriority;
   try {
     const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
     if (!auth?.ok || nativeTelemetryOrigin({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }) !== origin) return;
@@ -57,12 +59,13 @@ async function nativePriorityControl(ctx, model, chat, fetcher) {
     const response = await fetcher(url, { headers, redirect: "error", signal: AbortSignal.timeout(1200) });
     if (!response.ok) { await response.body?.cancel(); return; }
     const feature = await response.json();
-    if (feature?.schema !== NATIVE_PRIORITY_SCHEMA || feature.max_priority !== 1 ||
+    if (feature?.schema !== NATIVE_PRIORITY_SCHEMA || ![1, 2].includes(feature.max_priority) ||
         feature.tool_grace_seconds !== 2 || feature.request_ownership !== true) return;
+    maxPriority = feature.max_priority;
   } catch { return; }
 
   headers.set("Content-Type", "application/json");
-  return async (update) => {
+  async function send(update) {
     const response = await fetcher(url, { method: "POST", headers, body: JSON.stringify({ ...update, chat_id: chat.id }),
       redirect: "error", signal: AbortSignal.timeout(6500) });
     if (!response.ok) {
@@ -74,7 +77,8 @@ async function nativePriorityControl(ctx, model, chat, fetcher) {
     if (result?.applied !== true || result.priority !== update.priority)
       throw new Error("Backend did not confirm the priority update");
     return result;
-  };
+  }
+  return { maxPriority, send };
 }
 
 export async function sendPriority(ctx, chat, update, fetcher = fetch) {
@@ -109,15 +113,14 @@ export default function installPriority(pi, { identity, send = sendPriority,
   function select(ctx) {
     if (piBackendFor(ctx.model)?.answerPriority === "native-lease") {
       const id = nativeTelemetryOrigin(ctx.model) && nativeChatId(ctx);
-      if (id) return { chat: { id }, native: true, maxPriority: 1 };
-    } else if (identity && supports(ctx)) return { chat: identity(ctx), maxPriority: 2 };
+      if (id) return { chat: { id }, native: true };
+    } else if (identity && supports(ctx)) return { chat: identity(ctx) };
   }
 
   function make(ctx, selection) {
-    const { chat, maxPriority } = selection;
     const model = { ...ctx.model };
-    const saved = savedPriority(ctx, chat.id);
-    return { ctx, model, ...selection, priority: saved <= maxPriority ? saved : 0, client: nonce(), answer: nonce(),
+    const priority = savedPriority(ctx, selection.chat.id);
+    return { ctx, model, ...selection, priority, client: nonce(), answer: nonce(),
       sequence: 0, active: false, timer: undefined, queue: Promise.resolve(), pending: 0, warned: false, touched: false };
   }
 
@@ -136,18 +139,28 @@ export default function installPriority(pi, { identity, send = sendPriority,
     if (!s.native) radianceAnswers.set(s.ctx.sessionManager, s);
   }
 
-  async function confirmNativeControl(s) {
-    if (!s.native || s.control) return true;
+  async function confirmNativeControl(s, refresh = false) {
+    if (!s.native || (s.control && !refresh)) return true;
     const probe = s.probe ??= nativePriorityControl(s.ctx, s.model, s.chat, fetcher);
-    s.control = await probe;
-    if (s.probe === probe) s.probe = undefined;
+    const control = await probe;
+    if (s.probe === probe) {
+      s.probe = undefined;
+      if (control) {
+        // A replacement worker has no record of the previous idle client.
+        if (!s.active && s.control?.maxPriority === 1 && control.maxPriority === 2) {
+          s.client = nonce();
+          s.sequence = 0;
+        }
+        s.control = control;
+      }
+    }
     return Boolean(s.control);
   }
 
   function sync(s) {
     s.touched = true;
     const update = { client: s.client, answer: s.answer, sequence: ++s.sequence,
-      priority: s.leasePriority ?? s.priority, active: s.active };
+      priority: s.leasePriority ?? availablePriority(s), active: s.active };
     const { ctx, model, chat, control } = s;
     // Preserve start/change/heartbeat/release order even when a control request
     // takes longer than a tool. The backend also rejects stale sequence numbers.
@@ -155,8 +168,9 @@ export default function installPriority(pi, { identity, send = sendPriority,
     const operation = s.queue.catch(() => {}).then(async () => {
       if (!s.native) return send({ ...ctx, model }, chat, update);
       const sentAt = performance.now();
-      const result = await control(update);
+      const result = await control.send(update);
       if (update.active && s.active && s.answer === update.answer) {
+        s.confirmedPriority = update.priority;
         s.confirmedUntil = sentAt + 60_000;
         nativeLeases.set(ctx.sessionManager, s);
       } else forgetLease(s);
@@ -237,10 +251,16 @@ export default function installPriority(pi, { identity, send = sendPriority,
           const selection = select(ctx);
           if (!selection) throw new Error("/priority requires answer-priority support and a saved chat");
           const s = await current(ctx, selection);
-          if (Number(value) > s.maxPriority) return notify(ctx, "Usage for this backend is /priority [0|1]", "warning");
-          if (!await confirmNativeControl(s)) return notify(ctx, "The selected backend has no confirmed answer-priority endpoint", "warning");
+          const refresh = value === "2" && s.control?.maxPriority === 1;
+          if (!await confirmNativeControl(s, refresh)) return notify(ctx, "The selected backend has no confirmed answer-priority endpoint", "warning");
           if (s !== state) throw new Error("The selected chat or model changed");
-          if (!value) return notify(ctx, `Chat priority: ${s.priority} — ${descriptions[s.priority]}. Equal priorities use normal scheduling.`);
+          if (Number(value) > maxPriority(s)) return notify(ctx, "Usage for this backend is /priority [0|1]", "warning");
+          if (!value) {
+            const priority = availablePriority(s);
+            const detail = priority === s.priority ? "Equal priorities use normal scheduling." :
+              `Saved priority ${s.priority} is unavailable on this backend.`;
+            return notify(ctx, `Chat priority: ${priority} — ${descriptions[priority]}. ${detail}`);
+          }
           const previous = s.priority;
           const previousLease = s.leasePriority;
           s.leasePriority = undefined;
