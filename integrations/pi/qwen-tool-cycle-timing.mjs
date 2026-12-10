@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createToolCycleRecorder } from "./qwen-tool-cycle-recorder.mjs";
+import { toolNamesMatch } from "./qwen-tool-names.mjs";
 import { generatedHistoryLabel } from "./qwen-transport-diagnostics.mjs";
+import { TOOL_RUN_WINDOWS_COMMAND } from "./qwen-windows-ssh-policy.mjs";
 
 const PROVIDER = Symbol.for("qwen-r9700:tool-cycle-provider:v1");
 const TOOL = Symbol.for("qwen-r9700:tool-cycle-tool:v1");
@@ -399,7 +401,7 @@ export function createToolCycleTiming({ now = () => performance.now(), recorder 
         const phases = event.result?.[TOOL];
         const archive = event.result?.details?.[ARCHIVE];
         const transport = event.result?.details?.windowsSsh?.transport;
-        const windows = tool.name === "run_windows_command" &&
+        const windows = toolNamesMatch(tool.name, TOOL_RUN_WINDOWS_COMMAND) &&
           (transport?.kind === "inline" || transport?.kind === "staged") ?
           { kind: transport.kind, ...numeric(transport, ["encodedCommandChars", "mkdirMs", "uploadMs", "executionMs", "cleanupMs"]) } :
           undefined;

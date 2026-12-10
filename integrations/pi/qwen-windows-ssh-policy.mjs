@@ -1,6 +1,6 @@
 import { toolNamesMatch } from "./qwen-tool-names.mjs";
 
-export const TOOL_RUN_WINDOWS_COMMAND = "run_windows_command";
+export const TOOL_RUN_WINDOWS_COMMAND = "run_remote_windows_command";
 export const TOOL_COPY_WINDOWS_FILE = "copy_windows_file";
 
 const WINDOWS_SSH_PREFIX = /(?:^|[\s;&|()])(?:\/(?:usr\/)?bin\/)?(?:timeout\s+\S+\s+)?(?:ssh|scp)\b/;

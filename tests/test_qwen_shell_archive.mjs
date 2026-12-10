@@ -87,7 +87,7 @@ test("large results preserve real job state and offsets even when the archive is
   const details = { job_id: "pi-abcdef012345", status: "failed", exit_code: 9,
     stdout_bytes: 19000, stderr_bytes: 14, next_stdout_offset: 16000,
     next_stderr_offset: 14, has_more: true };
-  const result = await handlers.get("tool_result")({ toolName: "run_windows_command", toolCallId: "job-receipt",
+  const result = await handlers.get("tool_result")({ toolName: "run_remote_windows_command", toolCallId: "job-receipt",
     isError: false, details, content: [{ type: "text", text: "🧪".repeat(4200) + " last marker" }] });
   const text = result.content[0].text;
   assert.ok(Buffer.byteLength(text) <= 8192);
@@ -105,7 +105,7 @@ test("Windows tool results archive the entire authenticated clean transcript and
   output.append("stderr", Buffer.from("synthetic diagnostic\n"));
   const snapshot = output.finish();
   const fixture = archiveFixture(t, snapshot);
-  const saved = await fixture.save(snapshot.details, "run_windows_command");
+  const saved = await fixture.save(snapshot.details, "run_remote_windows_command");
   assert.equal(saved.details.qwenToolResultArchive.sha256, snapshot.details.qwenShellOutput.sha256);
   const restored = await fixture.read({ sha256: saved.details.qwenToolResultArchive.sha256, pattern: "middle forensic marker", context: 0 });
   assert.match(restored.content[0].text, /middle forensic marker/);

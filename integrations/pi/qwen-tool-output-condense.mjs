@@ -130,7 +130,7 @@ function ensureDirectory(path) {
 }
 
 function isShellResult(name) {
-    return toolNamesMatch(name, "bash") || name === TOOL_RUN_WINDOWS_COMMAND;
+    return toolNamesMatch(name, "bash") || toolNamesMatch(name, TOOL_RUN_WINDOWS_COMMAND);
 }
 
 function retainedShellText(event, inlineText) {
@@ -138,7 +138,7 @@ function retainedShellText(event, inlineText) {
     const path = capture ? capture.textPath : fullOutputPath;
     if (
         !isShellResult(event.toolName) ||
-        (event.toolName === TOOL_RUN_WINDOWS_COMMAND && !capture) ||
+        (toolNamesMatch(event.toolName, TOOL_RUN_WINDOWS_COMMAND) && !capture) ||
         truncation?.truncated !== true ||
         typeof path !== "string" ||
         !isAbsolute(path) ||
@@ -759,7 +759,7 @@ export default function qwenToolOutputCondense(pi) {
         }
         if (isWindowsSshShellCommand(event.toolName, event.input)) {
             const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
-            if (!active || active.includes(TOOL_RUN_WINDOWS_COMMAND) || active.includes(TOOL_COPY_WINDOWS_FILE)) {
+            if (!active || active.some((name) => toolNamesMatch(name, TOOL_RUN_WINDOWS_COMMAND) || name === TOOL_COPY_WINDOWS_FILE)) {
                 return { block: true, reason: WINDOWS_SSH_REDIRECT_REASON };
             }
         }

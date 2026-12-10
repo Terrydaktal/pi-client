@@ -15,7 +15,7 @@ function fixture() {
     async flush() {},
     path: "numeric-trace.jsonl",
   };
-  const timing = createToolCycleTiming({ now: () => clock, recorder, registeredToolNames: () => ["read_file", "run_windows_command"] });
+  const timing = createToolCycleTiming({ now: () => clock, recorder, registeredToolNames: () => ["read_file", "run_remote_windows_command"] });
   return { timing, records, at: (ms) => { clock = 1000 + ms; } };
 }
 
@@ -124,7 +124,7 @@ test("Windows transport timings retain phase measurements without the remote ide
   const { timing, records, at } = fixture();
   timing.agentStart();
   timing.request();
-  timing.toolStart({ toolCallId: "windows", toolName: "run_windows_command" });
+  timing.toolStart({ toolCallId: "windows", toolName: "run_remote_windows_command" });
   at(70);
   timing.toolEnd({ toolCallId: "windows", result: { details: { windowsSsh: {
     host: privateText, user: privateText, transport: {

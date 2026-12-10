@@ -428,6 +428,32 @@ describe("defaultTools setting", () => {
 			session.dispose();
 		});
 
+		it("preserves a saved disable of the remote Windows tool across its rename", async () => {
+			const oldName = "run_windows_command";
+			const name = "run_remote_windows_command";
+			const customTools = [
+				{
+					name,
+					label: "Remote Windows command",
+					description: "Run a Windows command over SSH",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [{ type: "text" as const, text: "ok" }], details: {} }),
+				},
+			];
+			const recorded = createRecordedSession([oldName]);
+			recordLoadoutChange(recorded, [], [oldName]);
+			const session = await resume(recorded, { customTools });
+			expect(session.getAllTools().some((tool) => tool.name === name)).toBe(true);
+			expect(session.getActiveToolNames()).not.toContain(name);
+			session.dispose();
+			const enabled = await resume(createRecordedSession([oldName]), { customTools, tools: [oldName] });
+			expect(enabled.getActiveToolNames()).toEqual([name]);
+			enabled.dispose();
+			const excluded = await resume(createRecordedSession([oldName]), { customTools, excludeTools: [oldName] });
+			expect(excluded.getAllTools().some((tool) => tool.name === name)).toBe(false);
+			excluded.dispose();
+		});
+
 		it("uses explicit tool options instead of the recorded loadout", async () => {
 			const allowlisted = await resume(createChangedSession(), { tools: ["read", "write"] });
 			expect(allowlisted.getActiveToolNames()).toEqual(["read", "write"]);

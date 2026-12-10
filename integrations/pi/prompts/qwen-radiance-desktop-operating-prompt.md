@@ -13,7 +13,7 @@ to identify the intended device. Install or update a local APK with
 
 ## Remote Windows over SSH
 
-- Use `run_windows_command` for commands and `copy_windows_file` for file
+- Use `run_remote_windows_command` for commands and `copy_windows_file` for file
   transfers on a remote Windows host. Put connection defaults and the identity
   file path in `~/.ssh/config` and pass the `Host` alias as `host`.
 - Pass PowerShell as an inline `script` or a local `script_file`.

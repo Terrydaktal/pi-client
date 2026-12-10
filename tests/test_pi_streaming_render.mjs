@@ -1402,7 +1402,7 @@ test("a mixed tool batch shows measured timings before prefill and upgrades the 
     mode.renderSessionEntries(reopened.buildContextEntries());
     return mode;
   };
-  const names = ["run_windows_command", "run_windows_command", "copy_windows_file"];
+  const names = ["run_remote_windows_command", "run_windows_command", "copy_windows_file"];
   const args = [{ mode: "screenshot" }, { mode: "background" }, { direction: "download" }];
   const content = names.map((name, index) => ({ type: "toolCall", id: `fixture-${index}`, name, arguments: args[index] }));
   const assistant = { role: "assistant", provider, stopReason: "toolUse", content,
@@ -1994,7 +1994,7 @@ test("built-in and custom tools show full calls while keeping custom results", {
   assert.match(output(edit), /^\s*-\d+\s+fixture-before\s*$/m);
   assert.match(output(edit), /^\s*\+\d+\s+fixture-after\s*$/m);
 
-  const winCmd = new ToolExecutionComponent("run_windows_command", "win1", {
+  const winCmd = new ToolExecutionComponent("run_remote_windows_command", "win1", {
     host: "192.0.2.25", user: "fixture operator", mode: "desktop", timeout: 90,
     script: "Write-Output 'line1'\nWrite-Output 'line2'",
   }, {}, undefined, ui, cwd);

@@ -36,6 +36,26 @@ test("the previous archive-reader name migrates to rehydrate_tool_result without
   assert.deepEqual(active, ["rehydrate_tool_result"]);
 });
 
+test("saved Windows declarations and calls use the new name without rewriting the transcript", () => {
+  const legacy = "run_windows_command";
+  const current = "run_remote_windows_command";
+  const messages = [
+    { role: "system", toolsAdded: [{ name: legacy, parameters: {} }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "windows", name: legacy, arguments: { host: "fixture" } }] },
+    { role: "toolResult", toolCallId: "windows", toolName: legacy, content: [{ type: "text", text: "Original output" }] },
+    { role: "system", toolsRemoved: [{ name: legacy }] },
+  ];
+  const original = structuredClone(messages);
+  const mapped = canonicalizeToolMessages(messages);
+  assert.equal(mapped[0].toolsAdded[0].name, current);
+  assert.equal(mapped[1].content[0].name, current);
+  assert.equal(mapped[2].toolName, current);
+  assert.equal(mapped[3].toolsRemoved[0].name, current);
+  assert.equal(mapped[2].content, messages[2].content);
+  assert.equal(canonicalizeToolMessages(mapped), mapped);
+  assert.deepEqual(messages, original);
+});
+
 test("activation migrates selected names without enabling inactive or missing tools", () => {
   let active = ["read", "read_file", "bash", "user_tool", "search"];
   let updates = 0;

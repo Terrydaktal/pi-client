@@ -19,6 +19,7 @@ export const TOOL_NAME_ALIASES = Object.freeze({
 // registered as executable tools.
 export const TOOL_NAME_COMPATIBILITY_ALIASES = Object.freeze({
   read_archived_tool_result: "rehydrate_tool_result",
+  run_windows_command: "run_remote_windows_command",
 });
 
 export const BUILTIN_TOOL_NAMES = Object.freeze(["read", "bash", "edit", "write", "grep", "find", "ls"]);
@@ -39,8 +40,23 @@ export function legacyToolName(name) {
 // Change only tool identity metadata in the outgoing context, never stored JSONL
 // or archived bytes. Tool IDs, arguments, outputs and message order stay intact.
 export function canonicalizeToolMessages(messages) {
+  const normalizeDeclarations = (tools) => {
+    if (!tools?.some((tool) => Object.hasOwn(TOOL_NAME_COMPATIBILITY_ALIASES, tool.name))) return tools;
+    return tools.map((tool) => {
+      const name = canonicalToolName(tool.name);
+      return name === tool.name ? tool : { ...tool, name };
+    });
+  };
   let changed = false;
   const normalized = messages.map((message) => {
+    if (message?.role === "system") {
+      const toolsAdded = normalizeDeclarations(message.toolsAdded);
+      const toolsRemoved = normalizeDeclarations(message.toolsRemoved);
+      if (toolsAdded !== message.toolsAdded || toolsRemoved !== message.toolsRemoved) {
+        changed = true;
+        return { ...message, toolsAdded, toolsRemoved };
+      }
+    }
     if (message?.role === "toolResult") {
       const name = canonicalToolName(message.toolName);
       if (name !== message.toolName) { changed = true; return { ...message, toolName: name }; }

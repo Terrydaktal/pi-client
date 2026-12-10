@@ -418,7 +418,8 @@ test("a resumed Pi chat restores the working Windows user before background stag
       return { exitCode: 0, outcome: "exited" };
     },
   });
-  const tool = tools.get(TOOL_RUN_WINDOWS_COMMAND);
+  assert.equal(tools.has("run_windows_command"), false);
+  const tool = tools.get("run_remote_windows_command");
   const launched = await tool.execute("background", { host, mode: "background", script: "Get-Date" },
     undefined, undefined, { cwd: dir, sessionManager });
   assert.deepEqual(calls, ["ssh", "scp", "ssh"]);

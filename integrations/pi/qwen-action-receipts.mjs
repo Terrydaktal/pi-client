@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { canonicalToolName } from "./qwen-tool-names.mjs";
+import { TOOL_RUN_WINDOWS_COMMAND } from "./qwen-windows-ssh-policy.mjs";
 
 const RECEIPT = "qwen-action-receipt-v1";
 const TOOL_CYCLE = Symbol.for("qwen-r9700:tool-cycle-tool:v1");
-const tracked = new Set(["write_file", "edit_file", "run_shell_command", "run_windows_command", "copy_windows_file"]);
+const tracked = new Set(["write_file", "edit_file", "run_shell_command", TOOL_RUN_WINDOWS_COMMAND, "copy_windows_file"]);
 const outcomes = new Set(["returned", "error", "blocked", "interrupted"]);
 const attemptIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -13,8 +14,9 @@ export function actionReceipts(entries) {
     if (entry.type !== "custom" || entry.customType !== RECEIPT) continue;
     const data = entry.data;
     if (typeof data?.attemptId !== "string" || !attemptIdPattern.test(data.attemptId)) continue;
-    if (data.phase === "prepared" && tracked.has(data.tool) && !attempts.has(data.attemptId)) {
-      attempts.set(data.attemptId, { attemptId: data.attemptId, tool: data.tool, outcome: "unknown" });
+    const tool = canonicalToolName(data.tool);
+    if (data.phase === "prepared" && tracked.has(tool) && !attempts.has(data.attemptId)) {
+      attempts.set(data.attemptId, { attemptId: data.attemptId, tool, outcome: "unknown" });
     } else if (data.phase === "observed" && outcomes.has(data.outcome)) {
       const attempt = attempts.get(data.attemptId);
       if (attempt?.outcome === "unknown") attempt.outcome = data.outcome;
@@ -40,7 +42,7 @@ export default function installActionReceipts(pi) {
   pi.on("tool_call", (event, ctx) => {
     const tool = canonicalToolName(event.toolName);
     if (!tracked.has(tool) || !ctx.sessionManager.getSessionFile()) return;
-    if ((tool === "run_shell_command" || tool === "run_windows_command") &&
+    if ((tool === "run_shell_command" || tool === TOOL_RUN_WINDOWS_COMMAND) &&
         event.input?.job_action && event.input.job_action !== "cancel") return;
     const call = key(event, ctx);
     const attemptId = randomUUID();

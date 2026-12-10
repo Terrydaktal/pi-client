@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ShellOutput } from "./qwen-shell-output.mjs";
+import { canonicalToolName, toolNamesMatch } from "./qwen-tool-names.mjs";
 import { TOOL_COPY_WINDOWS_FILE, TOOL_RUN_WINDOWS_COMMAND } from "./qwen-windows-ssh-policy.mjs";
 
 const clientRoot = new URL("../../", import.meta.url);
@@ -71,14 +72,14 @@ function savedWindowsConnections(branch) {
     const { message } = entry;
     if (message.role === "assistant") {
       for (const part of message.content) {
-        if (part.type === "toolCall" && WINDOWS_TOOLS.has(part.name)) calls.set(part.id, part);
+        if (part.type === "toolCall" && WINDOWS_TOOLS.has(canonicalToolName(part.name))) calls.set(part.id, part);
       }
       continue;
     }
-    if (message.role !== "toolResult" || !WINDOWS_TOOLS.has(message.toolName)) continue;
+    if (message.role !== "toolResult" || !WINDOWS_TOOLS.has(canonicalToolName(message.toolName))) continue;
     const call = calls.get(message.toolCallId);
     calls.delete(message.toolCallId);
-    if (call?.name !== message.toolName) continue;
+    if (!call || !toolNamesMatch(call.name, message.toolName)) continue;
 
     const ssh = message.details?.windowsSsh;
     const exit = message.details?.shellExit;

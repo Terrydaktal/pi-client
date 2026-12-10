@@ -364,13 +364,15 @@ export class ToolExecutionComponent extends Container {
 			this.setCallText(this.callArgumentText);
 			return this.callText;
 		}
-		if (this.toolName === "run_windows_command" || this.toolName === "copy_windows_file") {
+		const isWindowsCommand =
+			this.toolName === "run_remote_windows_command" || this.toolName === "run_windows_command";
+		if (isWindowsCommand || this.toolName === "copy_windows_file") {
 			const a = this.args ?? {};
 			const host = typeof a.host === "string" && a.host.trim() ? escapeControls(a.host.trim()) : "...";
 			const user = typeof a.user === "string" && a.user.trim() ? `${escapeControls(a.user.trim())}@` : "";
 			const port = Number.isInteger(a.port) ? `:${a.port}` : "";
 			let text: string;
-			if (this.toolName === "run_windows_command") {
+			if (isWindowsCommand) {
 				const meta = [];
 				if (a.mode === "desktop" || a.mode === "background") meta.push(a.mode);
 				if (a.shell === "pwsh") meta.push("pwsh");

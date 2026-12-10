@@ -26,6 +26,7 @@ import type {
 	TuiMode,
 	WarningSettings,
 } from "./settings-schema.ts";
+import { canonicalToolSelection } from "./tool-name-compatibility.ts";
 
 export type {
 	BranchSummarySettings,
@@ -1365,7 +1366,9 @@ export class SettingsManager {
 	getDefaultTools(): string[] | undefined {
 		const tools = this.settings.defaultTools;
 		if (tools === undefined) return undefined;
-		return resolveDefaultTools(Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string") : []);
+		return resolveDefaultTools(
+			Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string").map(canonicalToolSelection) : [],
+		);
 	}
 
 	setEnabledModels(patterns: string[] | undefined): void {

@@ -25,6 +25,7 @@ import {
 	SettingsManager,
 } from "./settings-manager.ts";
 import { time } from "./timings.ts";
+import { canonicalToolSelection } from "./tool-name-compatibility.ts";
 import {
 	createBashTool,
 	createCodingTools,
@@ -286,19 +287,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		thinkingLevel = clampThinkingLevel(model, thinkingLevel) as ThinkingLevel;
 	}
 
-	const toolListError = options.tools ? getToolListError(options.tools) : undefined;
+	const requestedTools = options.tools?.map(canonicalToolSelection);
+	const toolListError = requestedTools ? getToolListError(requestedTools) : undefined;
 	if (toolListError) throw new Error(`Invalid tools option: ${toolListError}`);
 	const defaultToolNames = options.noTools ? [] : (settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES);
 	// A `tools` list of only `+name`/`-name` entries changes the default selection instead of
 	// replacing it, like the `defaultTools` setting.
-	const toolModifiers = options.tools?.some(isToolModifier) ? options.tools : undefined;
-	const selectedToolNames = toolModifiers ? applyToolModifiers(defaultToolNames, toolModifiers) : options.tools;
+	const toolModifiers = requestedTools?.some(isToolModifier) ? requestedTools : undefined;
+	const selectedToolNames = toolModifiers ? applyToolModifiers(defaultToolNames, toolModifiers) : requestedTools;
 	const allowedToolNames = toolModifiers
 		? options.noTools === "all"
 			? selectedToolNames
 			: undefined
-		: (options.tools ?? (options.noTools === "all" ? [] : undefined));
-	const excludedToolNames = options.excludeTools;
+		: (requestedTools ?? (options.noTools === "all" ? [] : undefined));
+	const excludedToolNames = options.excludeTools?.map(canonicalToolSelection);
 	const isExcludedTool = excludedToolNames ? createToolNameMatcher(excludedToolNames) : undefined;
 	const initialActiveToolNames = (selectedToolNames ?? defaultToolNames).filter((name) => !isExcludedTool?.(name));
 

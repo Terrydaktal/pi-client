@@ -147,6 +147,7 @@ import {
 	type NormalizedBuildSystemPromptOptions,
 	normalizeBuildSystemPromptOptions,
 } from "./system-prompt.ts";
+import { canonicalToolSelection } from "./tool-name-compatibility.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
@@ -2217,9 +2218,16 @@ export class AgentSession {
 		this._restoredToolNames.clear();
 		// All system messages on the branch, including those before a compaction. Compaction snapshots
 		// are derived from these, so replaying them gives the current loadout.
+		const normalizeTools = <T extends { name: string }>(tools: T[] | undefined) =>
+			tools?.map((tool) => ({ ...tool, name: canonicalToolSelection(tool.name) }));
 		const systemMessages = this.sessionManager
 			.getBranch()
-			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
+			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []))
+			.map((message) => ({
+				...message,
+				toolsAdded: normalizeTools(message.toolsAdded),
+				toolsRemoved: normalizeTools(message.toolsRemoved),
+			}));
 		// No recorded loadout: keep the current tools.
 		if (systemMessages.length === 0) return;
 		// Tools the branch ever added or removed. Removed tools stay inactive.
