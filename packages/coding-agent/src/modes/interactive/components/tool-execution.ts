@@ -145,6 +145,7 @@ export class ToolExecutionComponent extends Container {
 	private shellCallRenderer: CallRenderer | undefined;
 	private writeCallRenderer: CallRenderer | undefined;
 	private readonly selfRenderedEdit: boolean;
+	private readonly editResultPadding?: Spacer;
 	private writeCallComponent: TextComponent | undefined;
 	private writeCallWasComplete: boolean | undefined;
 	private callTimingComponent: Text | undefined;
@@ -201,6 +202,7 @@ export class ToolExecutionComponent extends Container {
 
 		const selfRendered = this.getRenderShell() === "self";
 		this.selfRenderedEdit = selfRendered && (toolName === "edit" || toolName === "edit_file");
+		if (this.selfRenderedEdit) this.editResultPadding = new Spacer(1);
 		this.contentBox = new Box(1, 1);
 		this.resultBox = new Box(1, selfRendered ? 0 : 1);
 		this.selfRenderContainer = new Container();
@@ -930,6 +932,10 @@ export class ToolExecutionComponent extends Container {
 					this.addChild(imageComponent);
 				}
 			}
+		}
+		if (this.editResultPadding) {
+			this.removeChild(this.editResultPadding);
+			if (this.result && !this.isPartial) this.addChild(this.editResultPadding);
 		}
 	}
 

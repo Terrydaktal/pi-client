@@ -89,6 +89,79 @@ describe("edit tool TUI rendering", () => {
 		await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 	});
 
+	it.each([
+		{ outcome: "success", isError: false },
+		{ outcome: "failure", isError: true },
+	])("keeps edit preview colors across the scrollback boundary on $outcome", async ({ isError }) => {
+		const terminal = new VirtualTerminal(42, 7);
+		const tui = new TuiMainScreen(terminal);
+		const newText = Array.from(
+			{ length: 18 },
+			(_, i) => `Line-${i} with a sample paragraph that wraps across the terminal width.`,
+		).join("\n");
+		const card = new ToolExecutionComponent(
+			"edit_file",
+			"edit-preview-colors",
+			{ path: "fixture.md", edits: [{ oldText: "Original text", newText }] },
+			{},
+			undefined,
+			tui,
+			process.cwd(),
+		);
+		tui.addChild(card);
+		tui.addChild(new Text("Prompt", 0, 0));
+		card.setArgsComplete();
+		card.setCallTiming({ elapsedMs: 242 });
+		tui.renderNow();
+		await terminal.flush();
+
+		const readPreview = () =>
+			terminal.getScrollBuffer().flatMap((line, row) => {
+				const text = line.trim();
+				if (!text.startsWith("Line-") && !text.startsWith("wraps across")) return [];
+				const cell = terminal.getScrollBufferCell(row, 1);
+				return [{ row, text, foreground: cell?.getFgColor(), background: cell?.getBgColor() }];
+			});
+		const pending = readPreview();
+		expect(pending).toHaveLength(36);
+		const viewportTop = terminal.getScrollBuffer().length - terminal.rows;
+		expect(pending.find(({ row }) => row === viewportTop - 1)?.text).toMatch(/^Line-/);
+		expect(pending.find(({ row }) => row === viewportTop)?.text).toMatch(/^wraps across/);
+		const redraws = tui.fullRedraws;
+
+		card.updateResult({
+			content: [{ type: "text", text: isError ? "Original text was not found" : "Updated the fixture" }],
+			qwenToolElapsedMs: 310,
+			isError,
+		});
+		tui.renderNow();
+		await terminal.flush();
+
+		expect(tui.fullRedraws).toBe(redraws);
+		expect(readPreview()).toEqual(pending);
+		const receiptRow = terminal.getScrollBuffer().findIndex((line) => line.trim() === "Tool Result 310ms");
+		expect(receiptRow).toBeGreaterThan(pending.at(-1)?.row ?? 0);
+		expect(terminal.getScrollBufferCell(receiptRow, 1)?.isBgDefault()).toBe(true);
+
+		card.setPrefilledTokens(32, 1, undefined, 62, "prompt");
+		tui.renderNow();
+		await terminal.flush();
+
+		const rows = terminal.getScrollBuffer();
+		const promptRow = rows.findIndex((line) => line.trim() === "Prompt");
+		expect(rows.slice(receiptRow, promptRow).map((line) => line.trim())).toEqual([
+			"Tool Result 310ms · 32 tok prefilled in",
+			"62ms (prompt)",
+			"",
+		]);
+		for (const row of [receiptRow, receiptRow + 1]) {
+			expect(terminal.getScrollBufferCell(row, 1)?.isBgDefault()).toBe(true);
+			expect(terminal.getScrollBufferCell(row, terminal.cols - 1)?.isBgDefault()).toBe(true);
+		}
+		expect(tui.fullRedraws).toBe(redraws);
+		expect(readPreview()).toEqual(pending);
+	});
+
 	it.each(["same frame", "separate frame"])(
 		"corrects the archived pathless edit once without history repaint when the path arrives in the %s",
 		async (arrival) => {

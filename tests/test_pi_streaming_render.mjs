@@ -655,6 +655,37 @@ test("exact query prefill appears inside the sent prompt and survives replay", {
   }
 });
 
+test("/tools is separated from a compaction card by one plain row", { skip: !installed }, async () => {
+  const { Container, markdownTheme, theme } = await modules();
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { CompactionSummaryMessageComponent } = await load("pi-coding-agent/dist/modes/interactive/components/compaction-summary-message.js");
+  const { installToolListing } = await import("../integrations/pi/qwen-tools.mjs");
+  const mode = createTestMode(InteractiveMode, { chatContainer: new Container(), ui: { requestRender() {} } });
+  const compact = new CompactionSummaryMessageComponent({
+    role: "compactionSummary", summary: "Fixture summary", tokensBefore: 316495, elapsedMs: 58100,
+  }, markdownTheme);
+  mode.chatContainer.addChild(compact);
+  let toolList;
+  installToolListing({
+    registerCommand(_name, command) { toolList = command; },
+    getAllTools: () => [{ name: "archive_search", description: "Search archived messages" }],
+    getActiveTools: () => ["archive_search"],
+  });
+  await toolList.handler("", { mode: "tui", ui: {
+    theme, notify: (message, type) => mode.showExtensionNotify(message, type),
+  } });
+
+  for (const width of [72, 150]) {
+    const rows = mode.chatContainer[renderChunks](width).flat();
+    const count = compact.render(width).length;
+    assert.ok(rows[count - 1].includes(theme.getBgAnsi("customMessageBg")), "card still ends with colored padding");
+    assert.ok(!rows[count].includes(theme.getBgAnsi("customMessageBg")), "external gap is uncolored");
+    assert.deepEqual(rows.slice(count).map((row) => stripVTControlCharacters(row).trim()), [
+      "", "Loaded tools: 1 (1 enabled, 0 disabled)", "", "[enabled] archive_search — Search archived messages", "",
+    ]);
+  }
+});
+
 test("live and reopened transcripts keep compaction in order with message prefill and answer totals", { skip: !installed }, async (t) => {
   const { Container, markdownTheme, AssistantMessageComponent, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
@@ -1834,26 +1865,45 @@ test("edit calls show full before-and-after code during streaming and replay", {
   assert.deepEqual(rows(legacy).filter(Boolean), [" edit fixture.ts", " Before", " old", " After", " new"]);
 });
 
-test("a failed edit result keeps its timing without a neutral gap before reasoning", { skip: !installed }, async (t) => {
-  const { Container, Text } = await modules();
-  const { ToolExecutionComponent } = await prefillToolRenderer();
-  const { createEditToolDefinition } = await load("pi-coding-agent/dist/core/tools/edit.js");
-  const directory = process.cwd();
-  const card = new ToolExecutionComponent("edit_file", "edit", { path: "fixture.txt" }, {},
-    createEditToolDefinition(directory), { requestRender() {} }, directory);
-  card.setCallTiming({ elapsedMs: 420 });
-  card.updateResult({ isError: true, qwenToolElapsedMs: 38, content: [{ type: "text", text: "Edit source text is absent." }] });
-  const chat = new Container();
-  chat.addChild(card);
-  chat.addChild(new Text("Next reasoning block", 0, 0));
-  const rows = chat.render(80);
-  const plain = rows.map(row => stripVTControlCharacters(row).trim());
-  const timing = plain.indexOf("Tool Result 38ms");
-  assert.ok(timing > plain.indexOf("Edit source text is absent."));
-  assert.deepEqual(plain.slice(timing, timing + 2), ["Tool Result 38ms", "Next reasoning block"]);
-  assert.match(stripVTControlCharacters(rows[timing]), /^ Tool Result 38ms/);
-  const callTiming = plain.indexOf("Tool Call 420ms");
-  assert.equal(plain.indexOf("Edit source text is absent."), callTiming + 3);
+test("a failed edit result leaves one blank row before the next reasoning card live and on replay", { skip: !installed }, async () => {
+  const { makeMode } = await toolCardFixture();
+  const provider = "qwen4-r9700";
+  const call = { type: "toolCall", id: "edit", name: "edit_file", arguments: { path: "fixture.txt" } };
+  const assistant = { role: "assistant", provider, stopReason: "toolUse", content: [call],
+    qwenResponseMetrics: { toolCalls: [{ id: call.id, elapsedMs: 420 }] } };
+  const result = { role: "toolResult", toolCallId: call.id, isError: true, qwenToolElapsedMs: 38,
+    content: [{ type: "text", text: "Edit source text is absent." }] };
+  const next = { ...thinking("Checking the failed edit."), provider, stopReason: "stop" };
+  const receipt = { tokens: 4570, batchSize: 1, prefillMs: 759, prefillScope: "prompt" };
+
+  const live = makeMode(provider);
+  live.ui.mode = "regular";
+  live.maybeShowInstallChangeWarning = () => false;
+  await live.handleEvent({ type: "message_start", message: assistant });
+  await live.handleEvent({ type: "message_update", message: assistant,
+    assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, partial: assistant } });
+  await live.handleEvent({ type: "tool_execution_end", toolCallId: call.id, isError: true, result });
+  live.completedToolCards.get(call.id).setPrefilledTokens(receipt.tokens, 1, undefined, receipt.prefillMs, receipt.prefillScope);
+  await live.handleEvent({ type: "message_start", message: next });
+
+  const replay = makeMode(provider);
+  replay.ui.mode = "regular";
+  const saved = JSON.parse(JSON.stringify([assistant, result, next]));
+  replay.renderSessionItems(saved, undefined, {}, new WeakMap([[saved[1], receipt]]));
+
+  for (const mode of [live, replay]) {
+    const rows = mode.chatContainer[renderChunks](80).flat();
+    const plain = rows.map(row => stripVTControlCharacters(row).trim());
+    const label = "Tool Result 38ms · 4,570 tok prefilled in 759ms (prompt)";
+    const timing = plain.indexOf(label);
+    assert.ok(timing > plain.indexOf("Edit source text is absent."));
+    assert.deepEqual(plain.slice(timing, timing + 4), [label, "", "", "Checking the failed edit."]);
+    assert.equal(rows[timing + 1], "", "the tool result ends with one unpainted row");
+    assert.match(rows[timing + 2], /\x1b\[48[;:]/, "the reasoning card still supplies its own padding");
+    assert.match(stripVTControlCharacters(rows[timing]), /^ Tool Result 38ms/);
+    assert.doesNotMatch(rows[timing], /\x1b\[48[;:]/, "the edit timing uses the same background as the result");
+    assert.equal(plain.indexOf("Edit source text is absent."), plain.indexOf("Tool Call 420ms") + 3);
+  }
 });
 
 test("edit diff continuations preserve the numbered gutter, source indentation, and colour", { skip: !installed }, async (t) => {
@@ -1932,7 +1982,7 @@ test("edit diff continuations preserve the numbered gutter, source indentation, 
     assert.equal(rows.slice(removedRow, addedRow).join("").match(/[古界]/g).length, 30);
     assert.equal(rows.slice(addedRow, lastDiffRow).join("").match(/[琥珀]/g).length, 30);
     const timing = rows.indexOf(" Tool Result 38ms");
-    assert.deepEqual(rows.slice(timing, timing + 2), [" Tool Result 38ms", "Next reasoning block"]);
+    assert.deepEqual(rows.slice(timing, timing + 3), [" Tool Result 38ms", "", "Next reasoning block"]);
     assert.deepEqual(rowsAt(160), wideRows);
   }
 });
