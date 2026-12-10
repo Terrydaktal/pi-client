@@ -27,15 +27,19 @@ test("post-compaction context and footer use measured streaming usage before per
   const old = assistant(usage(200_000, 200));
   const branch = [{ type: "message", message: old }, { type: "compaction", timestamp: new Date().toISOString() }];
   const state = { isStreaming: true, streamingMessage: assistant(usage(0, 0)), model, thinkingLevel: "xhigh" };
+  let projections = 0;
   const session = { model, state, agent: { state }, messages: [old], _limitsModel: () => model, modelRuntime: { isUsingSubscription: () => false },
-    sessionManager: { buildSessionProjection: () => ({ entries: [] }), getBranch: () => branch,
+    sessionManager: { buildSessionProjection: () => { projections++; return { entries: [] }; }, getBranch: () => branch,
       getEntries: () => branch, getEntryCount: () => branch.length, getSessionId: () => "synthetic", getLeafId: () => null, getCwd: () => "/synthetic", getSessionName: () => "Synthetic" } };
-  session.getContextUsage = () => AgentSession.prototype.getContextUsage.call(session);
+  session.getContextUsage = AgentSession.prototype.getContextUsage.bind(session);
   const footer = new FooterComponent(session, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1 });
   footer.setAutoCompactEnabled(true);
   const rendered = () => footer.render(1000).map(stripTerminalSequences).join(" ");
   assert.equal(session.getContextUsage().tokens, null, "old usage must remain invalidated");
   assert.match(rendered(), /\? \/ 253,792 \(\?%\)/);
+  const baseline = projections;
+  for (let i = 0; i < 20; i++) rendered();
+  assert.equal(projections, baseline, "streaming with no measured usage reuses the saved count");
   for (const output of [0, 160, 6866]) {
     state.streamingMessage = assistant(usage(38_000, output, 1500, 500));
     assert.equal(session.getContextUsage().tokens, 40_000 + output);
@@ -43,6 +47,9 @@ test("post-compaction context and footer use measured streaming usage before per
     assert.ok(rendered().includes(`${(40_000 + output).toLocaleString("en-GB")} / 253,792`));
     assert.equal(branch.length, 2, "answer has not been persisted yet");
   }
+  state.streamingMessage = undefined;
+  assert.match(rendered(), /\? \/ 253,792 \(\?%\)/);
+  assert.equal(projections, baseline, "the finished stream never replaces the cached saved count");
 });
 
 test("stale, incomplete and invalid partials cannot revive pre-compaction usage", { skip: !available }, async () => {

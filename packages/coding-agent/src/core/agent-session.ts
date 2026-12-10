@@ -4946,7 +4946,8 @@ export class AgentSession {
 		};
 	}
 
-	getContextUsage(): ContextUsage | undefined {
+	/** The footer caches saved usage and reads measured streaming usage independently. */
+	getContextUsage(source: "current" | "saved" | "streaming" = "current"): ContextUsage | undefined {
 		const model = this._limitsModel();
 		if (!model) return undefined;
 
@@ -4957,7 +4958,7 @@ export class AgentSession {
 		// Its fresh provider usage is usable before message_end persists the answer.
 		// Require measured prompt usage; zero/output-only partials must not revive
 		// a stale pre-compaction count or replace an unknown count with an estimate.
-		const streaming = this.agent.state.streamingMessage;
+		const streaming = source === "saved" ? undefined : this.agent.state.streamingMessage;
 		const usage = streaming?.role === "assistant" ? streaming.usage : undefined;
 		if (
 			this.agent.state.isStreaming &&
@@ -4981,6 +4982,7 @@ export class AgentSession {
 				return { tokens, contextWindow, percent: (tokens / contextWindow) * 100 };
 			}
 		}
+		if (source === "streaming") return undefined;
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.

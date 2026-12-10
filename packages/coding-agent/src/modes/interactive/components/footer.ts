@@ -55,6 +55,8 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 interface SessionStats {
 	session: AgentSession;
 	sessionId: string;
+	sessionName: string | undefined;
+	leafRevision: number;
 	leafId: string | null;
 	entryCount: number;
 	limitsModel: unknown;
@@ -119,6 +121,7 @@ export class FooterComponent implements Component {
 			cached.session === this.session &&
 			cached.sessionId === sessionId &&
 			cached.leafId === leafId &&
+			cached.leafRevision === sessionManager.leafRevision &&
 			cached.entryCount === entryCount &&
 			cached.limitsModel === limitsModel
 		) {
@@ -146,10 +149,12 @@ export class FooterComponent implements Component {
 
 		// Calculate context usage from session (handles compaction correctly).
 		// After compaction, tokens are unknown until the next LLM response.
-		const contextUsage = this.session.getContextUsage();
+		const contextUsage = this.session.getContextUsage("saved");
 		this.sessionStats = {
 			session: this.session,
 			sessionId,
+			sessionName: sessionManager.getSessionName(),
+			leafRevision: sessionManager.leafRevision,
 			leafId,
 			entryCount,
 			limitsModel,
@@ -162,7 +167,7 @@ export class FooterComponent implements Component {
 
 	render(width: number): string[] {
 		const state = this.session.state;
-		const { usageTotals, compactionCount, contextUsage: savedContextUsage } = this.getSessionStats();
+		const { usageTotals, compactionCount, sessionName, contextUsage: savedContextUsage } = this.getSessionStats();
 		// Measured live request usage is display-only and scoped to this session.
 		// A prompt's size is known before its KV state has finished prefilling.
 		const sessionKey = this.session.sessionManager.getSessionFile?.() ?? this.session.sessionManager.getSessionId?.();
@@ -184,7 +189,7 @@ export class FooterComponent implements Component {
 						percent: (liveTokens / modelContextWindow) * 100,
 					}
 				: state.isStreaming
-					? this.session.getContextUsage()
+					? (this.session.getContextUsage("streaming") ?? savedContextUsage)
 					: savedContextUsage;
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextPercentValue = contextUsage?.percent ?? 0;
@@ -200,7 +205,6 @@ export class FooterComponent implements Component {
 		}
 
 		// Add session name if set
-		const sessionName = this.session.sessionManager.getSessionName();
 		if (sessionName) {
 			pwd = `${pwd} • ${sessionName}`;
 		}
