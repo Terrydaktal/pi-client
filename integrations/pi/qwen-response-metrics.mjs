@@ -147,10 +147,9 @@ function turnTotal(turn, { endedAt, completedAt }, stopped, tokens, prefillKnown
     breakdown[field] = value;
     remaining -= value;
   }
-  const wholeCount = turn.prefillRequests > 0 && turn.prefillRequests === turn.exactPrefillRequests;
-  const attributed = turn.prefilledTokens === undefined && turn.queryPrefilledTokens === undefined ? undefined
-    : (turn.prefilledTokens ?? 0) + (turn.queryPrefilledTokens ?? 0);
-  const prefilled = wholeCount ? turn.countedPrefillTokens : prefillKnown ? attributed : undefined;
+  const hasAttribution = turn.queryPrefilledTokens !== undefined || (!turn.userSeen && turn.prefilledTokens !== undefined);
+  const prefilled = prefillKnown && hasAttribution
+    ? (turn.prefilledTokens ?? 0) + (turn.queryPrefilledTokens ?? 0) : undefined;
   return Object.freeze({
     elapsedMs,
     completedAt,
@@ -158,7 +157,7 @@ function turnTotal(turn, { endedAt, completedAt }, stopped, tokens, prefillKnown
     ...(Number.isSafeInteger(tokens) ? { tokens } : {}),
     ...(!stopped && turn.estimated ? { estimated: true } : {}),
     ...(prefilled !== undefined ? { prefilledTokens: prefilled,
-      ...(wholeCount ? { prefillCountScope: "turn" } : turn.prefillEstimated ? { prefillEstimated: true } : {}) } : {}),
+      ...(turn.prefillEstimated ? { prefillEstimated: true } : {}) } : {}),
     ...(turn.generationMs !== undefined ? { generationMs: turn.generationMs,
       ...(turn.generationPartial ? { generationPartial: true } : {}),
       ...(turn.generationEstimated ? { generationEstimated: true } : {}) } : {}),
@@ -171,20 +170,6 @@ function turnTotal(turn, { endedAt, completedAt }, stopped, tokens, prefillKnown
     ...(remaining >= 0 ? { unattributedMs: remaining,
       ...(turn.generationEstimated ? { unattributedEstimated: true } : {}) } : {}),
   });
-}
-
-function recordPrefillCount(turn, message, partial) {
-  turn.prefillRequests++;
-  for (const usage of [message?.usage, partial?.usage]) {
-    if (!usage || ![usage.input, usage.cacheRead, usage.cacheWrite].every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
-    const computed = usage.input + usage.cacheWrite;
-    if (!Number.isSafeInteger(computed + usage.cacheRead) || computed + usage.cacheRead === 0) continue;
-    turn.exactPrefillRequests++;
-    turn.countedPrefillTokens += computed;
-    break;
-  }
-  turn.queryPrefilledTokens ??= readQueryPrefillTokens(message, turn.queryMessage) ??
-    readQueryPrefillTokens(partial, turn.queryMessage);
 }
 
 function blockMetric(state, characters = state.characters) {
@@ -374,7 +359,7 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
   const eventTime = () => ({ endedAt: now(), completedAt: wallNow() });
   const newTurn = () => ({ startedAt: now(), userSeen: false, tokens: 0, estimated: false, verifiedTokens: 0,
     seenMessages: new WeakSet(), seenResponses: new Set(), pendingToolResults: [],
-    prefilledTokens: undefined, prefillEstimated: false, prefillRequests: 0, exactPrefillRequests: 0, countedPrefillTokens: 0,
+    prefilledTokens: undefined, prefillEstimated: false,
     toolRuns: [], toolsById: new Map(), requestBreakdown: {}, compactions: [] });
   const reset = () => { turn = response = preflightCompaction = undefined; };
   for (const event of ["session_start", "session_switch", "session_shutdown"]) {
@@ -415,7 +400,6 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
     // A stop during a tool can have no aborted assistant message to decorate.
     let tokens = turn.verifiedTokens;
     if (response) {
-      recordPrefillCount(turn, undefined, response.lastPartial);
       addRequestDurations(turn, response, stop.endedAt, true);
       addToolPrefill(turn, response.toolPrefillTokens, true);
       tokens = tokens !== undefined && response.reportedOutput !== undefined ? tokens + response.reportedOutput : undefined;
@@ -546,7 +530,8 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
     // A message-end extension can replace the assistant object. The provider
     // also updates its original stream object with the final timing receipt.
     const partial = response?.lastPartial;
-    recordPrefillCount(turn, message, partial);
+    turn.queryPrefilledTokens ??= readQueryPrefillTokens(message, turn.queryMessage) ??
+      readQueryPrefillTokens(partial, turn.queryMessage);
     if (partial && partial !== message) observePhaseDurations(timing, partial);
     observePhaseDurations(timing, message);
     const request = addRequestDurations(turn, timing, (stop ?? received).endedAt, interrupted);

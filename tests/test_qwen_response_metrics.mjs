@@ -16,6 +16,23 @@ const queryPrefill = Symbol.for("qwen-r9700:query-prefill:v1");
 const toolPrefill = Symbol.for("qwen-r9700:tool-prefill:v1");
 const epoch = (ms) => Date.UTC(2026, 0, 1) + ms;
 
+function scopedToolPrefill(toolCallIds, toolCounts, sharedTokens = 0) {
+  return {
+    toolCallIds, sharedTokens, tokens: toolCounts.reduce((total, tokens) => total + tokens, sharedTokens),
+    toolTokens: toolCallIds.map((toolCallId, index) => ({ toolCallId, tokens: toolCounts[index] })),
+  };
+}
+
+function resolveToolPrefill(observation) {
+  return { ...observation, batchSize: observation.toolCallIds.length };
+}
+
+function assertScopedTotal(total, expected) {
+  const { prefillCountScope, ...metrics } = total;
+  assert.deepEqual(metrics, expected);
+  assert.notEqual(prefillCountScope, "turn", "scoped totals must not claim whole-request counts");
+}
+
 function fixture(sessionManager, appendEntry = () => {}) {
   const handlers = new Map();
   let now = 0;
@@ -252,18 +269,18 @@ test("message and turn receipts keep the first exact current-query prefill count
   const partial = observe(300, [{ message: earlier, tokens: 30 }, { message: first, tokens: 4 }]);
   update(320, "usage_update", undefined, partial);
   observe(330, [{ message: first, tokens: 1 }]);
-  assert.deepEqual(finish(40_500), { completedAt: epoch(40_500), elapsedMs: 40_400, tokens: 2731, prefilledTokens: 4, toolMs: 0, unattributedMs: 40400 });
+  assertScopedTotal(finish(40_500), { completedAt: epoch(40_500), elapsedMs: 40_400, tokens: 2731, prefilledTokens: 4, toolMs: 0, unattributedMs: 40400 });
 
   const second = addUser("second", 41_000);
   const third = addUser("third", 41_100);
   emit("message_start", 41_200, { message: assistant([]) });
   observe(41_300, [{ message: second, tokens: 3 }, { message: third, tokens: 2 }]);
-  assert.deepEqual(finish(42_100), { completedAt: epoch(42_100), elapsedMs: 1000, tokens: 2731, prefilledTokens: 2, toolMs: 0, unattributedMs: 1000 });
+  assertScopedTotal(finish(42_100), { completedAt: epoch(42_100), elapsedMs: 1000, tokens: 2731, prefilledTokens: 2, toolMs: 0, unattributedMs: 1000 });
 
   const cached = addUser("cached", 43_000);
   emit("message_start", 43_100, { message: assistant([]) });
   observe(43_200, [{ message: cached, tokens: 0 }]);
-  assert.deepEqual(finish(43_500), { completedAt: epoch(43_500), elapsedMs: 500, tokens: 2731, prefilledTokens: 0, toolMs: 0, unattributedMs: 500 });
+  assertScopedTotal(finish(43_500), { completedAt: epoch(43_500), elapsedMs: 500, tokens: 2731, prefilledTokens: 0, toolMs: 0, unattributedMs: 500 });
 
   assert.deepEqual(branch.filter(({ type }) => type === "custom"), [
     { type: "custom", customType: "qwen-query-prefill-v1", data: { version: 1,
@@ -318,47 +335,56 @@ test("the initial request adds startup overhead to the active message's exact pr
   ]);
 });
 
-test("turn totals count each tool batch once and mark estimates separately", () => {
-  const { emit } = fixture({ getToolPrefillReceipt: (observation) => ({
-    batchSize: observation.toolCallIds.length, tokens: observation.tokens,
-  }) });
+test("turn totals count each verified tool batch once across a retry and preserve zero counts", () => {
+  const { emit } = fixture({ getToolPrefillReceipt: resolveToolPrefill });
   const call = (id) => ({ type: "toolCall", id, name: "fetch", arguments: {} });
   const result = (toolCallId) => ({ role: "toolResult", toolCallId,
     content: [{ type: "text", text: "A result" }] });
-  const withPrefill = (message, toolCallIds, tokens) => Object.defineProperty(message,
-    Symbol.for("qwen-r9700:tool-prefill:v1"), { value: { toolCallIds, tokens } });
+  const withPrefill = (message, ids, counts) => Object.defineProperty(message,
+    toolPrefill, { value: scopedToolPrefill(ids, counts) });
   const finish = (at, message) => emit("message_end", at, { message });
   emit("agent_start", 100);
+  const user = { role: "user", content: "Fetch the fixture." };
+  emit("message_start", 100, { message: user });
   emit("message_start", 200, { message: assistant([]) });
-  finish(400, assistant([call("first"), call("second")], { output: 5 }, "toolUse"));
+  const first = assistant([call("first"), call("second")], { output: 5 }, "toolUse");
+  first[queryPrefill] = [{ message: user, tokens: 7 }];
+  finish(400, first);
   finish(500, result("first"));
   finish(600, result("second"));
-  finish(700, withPrefill(assistant([], { output: 0 }, "error"), ["first", "second"], 100));
-  finish(800, withPrefill(assistant([call("third")], { output: 10 }, "toolUse"), ["first", "second"], 100));
+  finish(700, withPrefill(assistant([], { output: 0 }, "error"), ["first", "second"], [40, 60]));
+  finish(800, withPrefill(assistant([call("third")], { output: 10 }, "toolUse"), ["first", "second"], [40, 60]));
   finish(900, result("third"));
-  finish(1000, withPrefill(assistant([call("fourth")], { output: 15 }, "toolUse"), ["third"], 120));
+  finish(1000, withPrefill(assistant([call("fourth")], { output: 15 }, "toolUse"), ["third"], [120]));
   finish(1100, result("fourth"));
-  const { total } = finish(1200, assistant([answer("Done")], { output: 20 }, "stop")).message.qwenResponseMetrics;
-  assert.deepEqual(total, { completedAt: epoch(1200), elapsedMs: 1100, tokens: 50, prefilledTokens: 222, prefillEstimated: true, unattributedMs: 1100 });
+  const last = withPrefill(assistant([answer("Done")], { output: 20 }, "stop"), ["fourth"], [2]);
+  const { total } = finish(1200, last).message.qwenResponseMetrics;
+  assertScopedTotal(total, { completedAt: epoch(1200), elapsedMs: 1100, tokens: 50, prefilledTokens: 229, unattributedMs: 1100 });
 
   emit("agent_start", 1300);
+  const cachedUser = { role: "user", content: "Fetch the same result." };
+  emit("message_start", 1300, { message: cachedUser });
   emit("message_start", 1400, { message: assistant([]) });
-  finish(1500, assistant([call("cached")], { output: 2 }, "toolUse"));
+  const cachedCall = assistant([call("cached")], { output: 2 }, "toolUse");
+  cachedCall[queryPrefill] = [{ message: cachedUser, tokens: 0 }];
+  finish(1500, cachedCall);
   finish(1600, result("cached"));
-  const cached = finish(1700, withPrefill(assistant([answer("Done")], { output: 2 }, "stop"), ["cached"], 0));
-  assert.deepEqual(cached.message.qwenResponseMetrics.total, { completedAt: epoch(1700), elapsedMs: 400, tokens: 4, prefilledTokens: 0, unattributedMs: 400 });
+  const cached = finish(1700, withPrefill(assistant([answer("Done")], { output: 2 }, "stop"), ["cached"], [0]));
+  assertScopedTotal(cached.message.qwenResponseMetrics.total, { completedAt: epoch(1700), elapsedMs: 400, tokens: 4, prefilledTokens: 0, unattributedMs: 400 });
 });
 
-test("completed and stopped turns count each request and each interval of tool activity once", () => {
+test("completed and stopped turns exclude replayed tokens and preserve full prefill and tool time", () => {
   for (const stopped of [false, true]) {
-    const { emit, update } = fixture({ getToolPrefillReceipt: ({ tokens, toolCallIds }) => ({
-      tokens, batchSize: toolCallIds.length,
-    }) });
+    const { emit, update } = fixture({ getToolPrefillReceipt: resolveToolPrefill });
     const ids = ["a", "b", "c"];
     emit("agent_start", 100);
-    const first = assistant(ids.map(id => ({ type: "toolCall", id, name: "lookup", arguments: {} })), { output: 20 }, "toolUse");
+    const user = { role: "user", content: "Read the lookup results." };
+    const earlier = { ...user };
+    emit("message_start", 100, { message: user });
+    const first = assistant(ids.map(id => ({ type: "toolCall", id, name: "lookup", arguments: {} })),
+      { input: 300, cacheRead: 500, cacheWrite: 2, output: 20 }, "toolUse");
     first.responseId = "first";
-    first[queryPrefill] = [{ tokens: 3, prefillMs: 16 }, { tokens: 8, prefillMs: 16 }];
+    first[queryPrefill] = [{ message: earlier, tokens: 3, prefillMs: 16 }, { message: user, tokens: 8, prefillMs: 16 }];
     first[terminalOutput] = 20;
     first[providerTiming] = { phaseDurations: { generationMs: 80, generationEstimated: true } };
     emit("message_start", 130, { message: first });
@@ -377,9 +403,9 @@ test("completed and stopped turns count each request and each interval of tool a
     })?.message.qwenToolBatchExecutionMs);
     assert.deepEqual(batch, [undefined, undefined, 550]);
 
-    const partial = assistant([answer("Done")], { output: 12 });
+    const partial = assistant([answer("Done")], { input: 175, cacheRead: 700, cacheWrite: 0, output: 12 });
     emit("message_start", 1300, { message: partial });
-    partial[toolPrefill] = { toolCallIds: ids, tokens: 44, sharedTokens: 4, prefillMs: 31 };
+    partial[toolPrefill] = { ...scopedToolPrefill(ids, [12, 11, 17], 4), prefillMs: 31 };
     partial[providerTiming] = { phaseDurations: { generationMs: 55 } };
     update(1480, "usage_update", undefined, partial);
     update(1490, "usage_update", undefined, partial);
@@ -387,9 +413,9 @@ test("completed and stopped turns count each request and each interval of tool a
     const final = assistant(partial.content, partial.usage, stopped ? "aborted" : "stop");
     if (stopped) final[userStop] = 1500;
     const { total } = emit("message_end", 1520, { message: final }).message.qwenResponseMetrics;
-    assert.deepEqual(JSON.parse(JSON.stringify(total)), {
+    assertScopedTotal(JSON.parse(JSON.stringify(total)), {
       completedAt: epoch(stopped ? 1500 : 1520), elapsedMs: stopped ? 1400 : 1420, ...(stopped ? { stopped: true } : {}),
-      tokens: 32, prefilledTokens: 44, generationMs: 125, prefillMs: 47, toolMs: 550, unattributedMs: stopped ? 678 : 698,
+      tokens: 32, prefilledTokens: 52, generationMs: 125, prefillMs: 47, toolMs: 550, unattributedMs: stopped ? 678 : 698,
     });
   }
 });
@@ -565,23 +591,35 @@ test("sampled tool counts appear on receipt and can be withdrawn", () => {
   assert.deepEqual(saved.toolCalls, [{ id: "call", elapsedMs: 310, tokens: 20, exact: true }]);
 });
 
-test("whole-turn prompt usage includes prompt and continuation, counts cache writes once, and excludes hits", () => {
-  const { emit } = fixture();
-  emit("agent_start", 100);
-  emit("message_start", 100, { message: { role: "user", content: "Fixture" } });
-  const first = assistant([{ type: "toolCall", id: "call", name: "read_file", arguments: {} }],
-    { input: 200, cacheRead: 2000, cacheWrite: 5, output: 12 }, "toolUse");
-  emit("message_start", 200, { message: first });
-  emit("message_end", 300, { message: first });
-  emit("tool_execution_start", 310, { toolCallId: "call" });
-  emit("tool_execution_end", 400, { toolCallId: "call" });
-  emit("message_end", 410, { message: { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "small" }] } });
-  const last = assistant([answer("Done")], { input: 30, cacheRead: 2200, cacheWrite: 0, output: 6 }, "stop");
-  emit("message_start", 420, { message: last });
-  const { total } = emit("message_end", 550, { message: last }).message.qwenResponseMetrics;
-  assert.equal(total.prefilledTokens, 235);
-  assert.equal(total.prefillCountScope, "turn");
-  assert.equal(total.tokens, 18);
+test("whole-prompt usage and incomplete attribution cannot supply an exact turn prefill count", () => {
+  const scenarios = [
+    { name: "whole usage only" },
+    { name: "scoped tools without a current user count", toolObservation: scopedToolPrefill(["call"], [5]) },
+    { name: "current user with legacy tool usage", queryTokens: 7, toolObservation: { toolCallIds: ["call"], tokens: 30 } },
+  ];
+  for (const { name, queryTokens, toolObservation } of scenarios) {
+    const { emit } = fixture({ getToolPrefillReceipt: resolveToolPrefill });
+    emit("agent_start", 100);
+    const user = { role: "user", content: "Fixture" };
+    emit("message_start", 100, { message: user });
+    const first = assistant([{ type: "toolCall", id: "call", name: "read_file", arguments: {} }],
+      { input: 200, cacheRead: 2000, cacheWrite: 5, output: 12 }, "toolUse");
+    if (queryTokens !== undefined) first[queryPrefill] = [{ message: user, tokens: queryTokens }];
+    first[providerTiming] = { phaseDurations: { prefillMs: 16 } };
+    emit("message_start", 200, { message: first });
+    emit("message_end", 300, { message: first });
+    emit("tool_execution_start", 310, { toolCallId: "call" });
+    emit("tool_execution_end", 400, { toolCallId: "call" });
+    emit("message_end", 410, { message: { role: "toolResult", toolCallId: "call", content: [answer("small")] } });
+    const last = assistant([answer("Done")], { input: 30, cacheRead: 2200, cacheWrite: 0, output: 6 }, "stop");
+    if (toolObservation) last[toolPrefill] = toolObservation;
+    last[providerTiming] = { phaseDurations: { prefillMs: 11 } };
+    emit("message_start", 420, { message: last });
+    const { total } = emit("message_end", 550, { message: last }).message.qwenResponseMetrics;
+    assert.ok(total.prefilledTokens === undefined || total.prefillEstimated, name);
+    assert.equal(total.prefillMs, 27, name);
+    assert.equal(total.tokens, 18, name);
+  }
 });
 
 test("limits and provider failures publish terminal receipts when the turn settles", () => {

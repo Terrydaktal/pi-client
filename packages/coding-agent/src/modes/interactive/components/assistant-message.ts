@@ -166,19 +166,12 @@ function formatResponseElapsed(elapsedMs: number): string {
 function formatTurnSummary(kind: string, metrics: ResponseTurnMetrics): string {
 	const parts = [`${kind} ${formatResponseElapsed(metrics.elapsedMs)}`];
 	const generated = !metrics.estimated && validResponseTokenCount(metrics.tokens) ? metrics.tokens : undefined;
-	let prefilled =
-		!metrics.prefillEstimated && validResponseTokenCount(metrics.prefilledTokens)
+	const prefilled =
+		metrics.prefillCountScope !== "turn" &&
+		!metrics.prefillEstimated &&
+		validResponseTokenCount(metrics.prefilledTokens)
 			? metrics.prefilledTokens
 			: undefined;
-	// Some older totals also included the user message, which has its own token receipt.
-	if (metrics.messagePrefilledTokens !== undefined) {
-		prefilled =
-			validResponseTokenCount(metrics.messagePrefilledTokens) &&
-			prefilled !== undefined &&
-			prefilled > metrics.messagePrefilledTokens
-				? prefilled - metrics.messagePrefilledTokens
-				: undefined;
-	}
 	if (generated !== undefined && prefilled !== undefined && validResponseTokenCount(generated + prefilled)) {
 		const combined = generated + prefilled;
 		parts.push(

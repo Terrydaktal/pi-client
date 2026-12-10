@@ -808,6 +808,23 @@ test("live and reopened transcripts keep compaction in order with message prefil
       requestOverheadMs: 30, requestOverheadEstimated: true, unattributedMs: 520,
       completedAt: Date.UTC(2025, 9, 24, 19, 4, 3, 210) };
     const timedAnswer = answer("Response with saved timing.", savedPhases);
+    const recomputed = user("Prompt after history replay.");
+    receive([late, 2000], [recomputed, 21, 14_600]);
+    manager.appendMessage(call("scoped", 35));
+    resultMessage("scoped", 180);
+    const wholePromptTotal = { elapsedMs: 70_000, tokens: 10_173, prefilledTokens: 134_643,
+      prefillCountScope: "turn", generationMs: 51_900, prefillMs: 15_600, toolMs: 1300 };
+    const replayedAnswerId = manager.appendMessage({ role: "assistant", provider, stopReason: "stop", content: [text("Cold answer.")],
+      qwenResponseMetrics: { total: wholePromptTotal },
+      [toolPrefill]: { toolCallIds: ["scoped"], tokens: 4012, sharedTokens: 12,
+        toolTokens: [{ toolCallId: "scoped", tokens: 4000 }] } });
+    receive([user("Prompt without a verified batch breakdown."), 21, 14_600]);
+    manager.appendMessage(call("unscoped", 35));
+    resultMessage("unscoped", 180);
+    const failed = { ...wholePromptTotal, terminalReason: "error" };
+    manager.appendMessage({ role: "assistant", provider, stopReason: "error", content: [],
+      [toolPrefill]: { toolCallIds: ["unscoped"], tokens: 134_622 } });
+    manager.appendCustomEntry("qwen-turn-terminal", failed);
 
     t.mock.timers.tick(86_400_000);
     const reopened = SessionManager.open(manager.getSessionFile());
@@ -819,26 +836,29 @@ test("live and reopened transcripts keep compaction in order with message prefil
       "Total 1.1s (overhead 1.1s) · 5 tok generated",
       retainedTotal,
       "Total 2.2s (overhead 2.2s) · 25 tok (20 generated · 5 prefilled)",
-      "Total 3.3s (overhead 3.3s) · 13 tok (9 generated · 4 prefilled)",
-      "Total 1.9s (overhead 1.9s) · 8 tok generated",
+      "Total 3.3s (overhead 3.3s) · 19 tok (9 generated · 10 prefilled)",
+      "Total 1.9s (overhead 1.9s) · 12 tok (8 generated · 4 prefilled)",
       "Total 4.4s (overhead 4.4s) · 8 tok generated",
-      "Total 5.5s (overhead 5.5s) · 2 tok prefilled",
+      "Total 5.5s (overhead 5.5s) · 5 tok prefilled",
       "Total 900ms (generation ~115ms · prefill 350ms · tools 180ms · overhead ~255ms) · 9 tok generated",
     ].map(label => label + " · 2025-10-25 23:59:58");
     expected.push("Total 700ms (overhead ~700ms) · 2025-10-24 19:04:03");
+    expected.push("Total 1m 10s (generation 51.9s · prefill 15.6s · tools 1.3s · overhead 1.2s) · 14,206 tok (10,173 generated · 4,033 prefilled) · 2025-10-26 00:00:00");
     const totals = (mode) => rowsOf(mode).map(plain).filter(row => row.startsWith("Total "));
     const full = makeMode(reopened);
     full.renderSessionEntries(branch);
     assert.deepEqual(totals(full), expected);
     const savedRows = rowsOf(full).map(plain);
+    assert.match(savedRows.find(row => row.startsWith("Failed 1m 10s")), /10,173 tok generated$/);
+    assert.deepEqual(reopened.getEntry(replayedAnswerId).message.qwenResponseMetrics.total, wholePromptTotal);
     const firstTotal = savedRows.indexOf(expected[0]);
     assert.deepEqual(savedRows.slice(firstTotal, firstTotal + 4), [expected[0], "", "", "Prompt with a late receipt."]);
     assert.equal(rowsOf(full)[firstTotal + 1], "", "the separator remains outside the prompt with a saved receipt");
     assert.match(stripVTControlCharacters(full.chatContainer.render(100).join("\n")), /Message · 4 tok prefilled/);
     const stoppedRows = mode => mode.chatContainer[renderChunks](180).flat().map(plain).filter(row => row.startsWith("Stopped "));
     const expectedStops = [
-      "Stopped 1.8s (generation ~250ms · prefill 625ms · tools 750ms · overhead ~175ms) · 38 tok (26 generated · 12 prefilled) · 2025-10-26 00:00:00",
-      "Stopped 12.7s (tools 960ms · overhead 11.7s) · 609 tok (603 generated · 6 prefilled) · 2025-10-26 00:00:00",
+      "Stopped 1.8s (generation ~250ms · prefill 625ms · tools 750ms · overhead ~175ms) · 26 tok generated · 2025-10-26 00:00:00",
+      "Stopped 12.7s (tools 960ms · overhead 11.7s) · 603 tok generated · 2025-10-26 00:00:00",
     ];
     assert.deepEqual(stoppedRows(full), expectedStops);
     assert.deepEqual(reopened.getEntry(timedAnswer).message.qwenResponseMetrics.total, savedPhases);

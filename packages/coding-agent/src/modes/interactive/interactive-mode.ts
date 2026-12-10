@@ -4895,7 +4895,9 @@ export class InteractiveMode {
 		for (const [index, entry] of branch.entries()) {
 			const message = entry.type === "message" ? entry.message : undefined;
 			if (message?.role === "user") start = index;
-			const standalone = entry.type === "custom" && entry.customType === "qwen-turn-stopped";
+			const standalone =
+				entry.type === "custom" &&
+				(entry.customType === "qwen-turn-stopped" || entry.customType === "qwen-turn-terminal");
 			const total = standalone
 				? (entry.data as ResponseTurnMetrics | undefined)
 				: message?.role === "assistant"
@@ -4905,9 +4907,7 @@ export class InteractiveMode {
 				total?.stopped === true &&
 				(standalone || (message?.role === "assistant" && message.stopReason === "aborted"));
 			const completed = !total?.stopped && message?.role === "assistant" && message.stopReason === "stop";
-			let replayed: ResponseTurnMetrics | undefined;
-			if (
-				start !== undefined &&
+			const recoverPhases =
 				total &&
 				(stopped || completed) &&
 				(!standalone || Number.isSafeInteger(total.tokens)) &&
@@ -4926,9 +4926,10 @@ export class InteractiveMode {
 					"responseTailMs",
 					"unattributedMs",
 				].some((key) => Object.hasOwn(total, key)) &&
-				!(stopped && Object.hasOwn(total, "prefilledTokens"))
-			) {
-				replayed = this.recoverTurnPhases(branch.slice(start, index + 1), total);
+				!(stopped && Object.hasOwn(total, "prefilledTokens"));
+			let replayed: ResponseTurnMetrics | undefined;
+			if (start !== undefined && total && (recoverPhases || total.prefillCountScope === "turn")) {
+				replayed = this.recoverTurnMetrics(branch.slice(start, index + 1), total, Boolean(recoverPhases));
 			}
 			// Older terminal receipts only have the time Pi appended the entry.
 			if (
@@ -4956,11 +4957,13 @@ export class InteractiveMode {
 		}
 		return totals;
 	}
-	private recoverTurnPhases(
+	private recoverTurnMetrics(
 		entries: readonly SessionEntry[],
 		total: ResponseTurnMetrics,
+		recoverPhases: boolean,
 	): ResponseTurnMetrics | undefined {
-		let prefilledTokens: number | undefined;
+		let queryTokens: number | undefined;
+		let scopedToolTokens = 0;
 		let prefillMs: number | undefined;
 		let generationMs = 0;
 		let toolMs = 0;
@@ -4993,7 +4996,10 @@ export class InteractiveMode {
 				const query = queryData.queries.find(
 					(row) => row?.entryId === entries[0].id && Number.isSafeInteger(row.tokens) && row.tokens >= 0,
 				);
-				if (query) prefillMs = validMs(query.prefillMs) ? query.prefillMs : NaN;
+				if (query) {
+					queryTokens = query.tokens;
+					prefillMs = validMs(query.prefillMs) ? query.prefillMs : NaN;
+				}
 			}
 			if (entry.type !== "message") continue;
 			const message = entry.message;
@@ -5021,7 +5027,9 @@ export class InteractiveMode {
 						verified.toolTokens?.every(
 							(row, i) => row.toolResultEntryId === receipt.toolTokens?.[i]?.toolResultEntryId,
 						));
-				prefilledTokens = bound && verified ? (prefilledTokens ?? 0) + verified.tokens : NaN;
+				if (calls.length || results.length) {
+					scopedToolTokens += bound && verified?.toolTokens ? verified.tokens : NaN;
+				}
 				prefillMs =
 					bound && verified && validMs(verified.prefillMs) ? (prefillMs ?? NaN) + verified.prefillMs : NaN;
 			}
@@ -5050,10 +5058,18 @@ export class InteractiveMode {
 		}
 		finishTools();
 		const recovered: Partial<ResponseTurnMetrics> = {};
-		if (total.stopped && Number.isSafeInteger(prefilledTokens)) recovered.prefilledTokens = prefilledTokens;
-		if (requests && validMs(prefillMs)) recovered.prefillMs = prefillMs;
-		if (requests && validMs(generationMs)) Object.assign(recovered, { generationMs, generationEstimated: true });
-		if (batches && validMs(toolMs)) recovered.toolMs = toolMs;
+		if ((total.prefillCountScope === "turn" || (total.stopped && recoverPhases)) && queryTokens !== undefined) {
+			const scopedTokens = queryTokens + scopedToolTokens;
+			if (Number.isSafeInteger(scopedTokens) && scopedTokens <= (total.prefilledTokens ?? Infinity)) {
+				recovered.prefilledTokens = scopedTokens;
+				recovered.prefillCountScope = undefined;
+			}
+		}
+		if (recoverPhases) {
+			if (requests && validMs(prefillMs)) recovered.prefillMs = prefillMs;
+			if (requests && validMs(generationMs)) Object.assign(recovered, { generationMs, generationEstimated: true });
+			if (batches && validMs(toolMs)) recovered.toolMs = toolMs;
+		}
 		return Object.keys(recovered).length ? { ...total, ...recovered } : undefined;
 	}
 	/**

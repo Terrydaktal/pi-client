@@ -113,7 +113,9 @@ export function trackQuerySource(message) {
 export function readToolPrefillTokens(message, ctx, results) {
   const observation = message[toolPrefill];
   const receipt = observation ? ctx?.sessionManager?.getToolPrefillReceipt?.(observation) : undefined;
-  if (receipt?.batchSize === results.length &&
+  // Older providers can supply a receipt from whole-prompt usage alone.
+  // Only a verified per-tool breakdown separates the batch from replayed history.
+  if (Array.isArray(receipt?.toolTokens) && receipt.batchSize === results.length &&
       observation.toolCallIds.every((id, index) => id === results[index].toolCallId)) {
     return receipt.tokens;
   }

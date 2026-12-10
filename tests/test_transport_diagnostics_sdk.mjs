@@ -742,7 +742,8 @@ async function exerciseTimingReceipts(t, target) {
   ]);
   assert.equal(final.total.tokens, 104);
   assert.equal(final.total.estimated, undefined);
-  assert.equal(final.total.prefilledTokens, 900, "saved turn counts 100 and 800 uncached prompt tokens across its requests");
+  assert.equal(final.total.prefilledTokens, 642, "saved turn counts 42 query tokens and 600 tool-batch tokens");
+  assert.equal(final.total.prefillMs, 2602.593, "wall prefill still covers both complete requests");
   assert.equal(Object.hasOwn(final.total, "messagePrefilledTokens"), false);
   assert.equal(final.total.prefillEstimated, undefined);
   assert.ok(final.total.elapsedMs >= final.blocks[0].elapsedMs + final.blocks[1].elapsedMs);

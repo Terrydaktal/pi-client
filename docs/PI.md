@@ -58,9 +58,11 @@ result's measured prefill after the model continues. `Tool Batch` reports shared
 prefill once across the batch. Expand tool results with Ctrl+O.
 
 `Total` and `Stopped` show elapsed time and the UTC completion or stop timestamp.
-The breakdown includes measured generation, prefill, tool time, and overhead
-when available. Overlapping calls count once toward elapsed tool time. A tilde
-marks estimates. Reopening a chat restores saved receipts. Use `/qwen-timing` to
+The prefilled token count covers the submitted message and its tool results
+when exact attribution is available. Prefill time covers the entire request,
+including any recomputed history. The breakdown also includes measured
+generation, tool time, and overhead. Overlapping calls count once toward elapsed
+tool time. A tilde marks estimates. Reopening a chat restores saved receipts. Use `/qwen-timing` to
 inspect the request and tool timeline, including cleanup after Escape. `Stopped`
 ends at the time Pi accepted the stop.
 

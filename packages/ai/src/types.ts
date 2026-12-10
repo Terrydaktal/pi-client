@@ -621,6 +621,8 @@ export interface ResponseTurnMetrics extends ResponseBlockMetrics {
 	terminalReason?: StopReason;
 	estimated?: boolean;
 	prefilledTokens?: number;
+	/** Older receipts counted all uncached prompt tokens, including recomputed history. */
+	prefillCountScope?: "turn";
 	prefillEstimated?: boolean;
 	messagePrefilledTokens?: number;
 	generationMs?: number;

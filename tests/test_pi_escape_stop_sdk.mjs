@@ -26,6 +26,17 @@ function chunk(delta, finishReason = null) {
   return { id: "chatcmpl-synthetic-stop", choices: [{ index: 0, delta, finish_reason: finishReason }] };
 }
 
+function queryPrefill(body, tokens) {
+  return {
+    ...chunk({ role: "assistant" }),
+    usage: {
+      prompt_tokens: 21, completion_tokens: 0, total_tokens: 21,
+      prompt_tokens_details: { cached_tokens: 8 },
+      qwen_query_prefill: { messages: [{ message_index: body.messages.length - 1, tokens }], prefill_ms: 3 },
+    },
+  };
+}
+
 function sse(frames, signal) {
   const body = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("");
   const stream = new ReadableStream({
@@ -65,7 +76,7 @@ async function fixture(t, respond, customTools = [], selectedModel = model, comp
   const fetch = async (url, options) => {
     assert.equal(String(url), "http://fixture.invalid/v1/chat/completions");
     requests.push(JSON.parse(options.body));
-    return respond(requests.length, options.signal);
+    return respond(requests.length, options.signal, requests.at(-1));
   };
   const modelRuntime = {
     getModel: () => selectedModel, getAvailableSnapshot: () => [selectedModel], hasConfiguredAuth: () => true, isUsingOAuth: () => false,
@@ -202,7 +213,7 @@ function nextVisibleText(session) {
 }
 
 test("Escape preserves partial prose and queued drafts, and the stop row survives reopening", installed, async (t) => {
-  const harness = await fixture(t, (_request, signal) => sse([{
+  const harness = await fixture(t, (_request, signal, body) => sse([queryPrefill(body, 4), {
     ...chunk({ content: partialText }), usage: { prompt_tokens: 21, completion_tokens: 6, total_tokens: 27 },
   }], signal));
   const { session, editor, requests, escape, liveRows, reopen } = harness;
@@ -226,9 +237,11 @@ test("Escape preserves partial prose and queued drafts, and the stop row survive
   assert.equal(total.completedAt, stoppedAt);
   assert.ok(Number.isFinite(total.elapsedMs) && total.elapsedMs >= 0);
   assert.equal(total.tokens, 6);
+  assert.equal(total.prefilledTokens, 4);
+  assert.equal(total.prefillMs, 3);
   const receipt = stopRows(liveRows());
   assert.equal(receipt.length, 1);
-  assert.match(receipt[0], /\) · 27 tok \(6 generated · 21 prefilled\) · 2025-04-06 00:05:09$/);
+  assert.match(receipt[0], /\) · 10 tok \(6 generated · 4 prefilled\) · 2025-04-06 00:05:09$/);
   assert.match(receipt[0], /tools 0ms/);
   assert.equal(liveRows().includes("Operation aborted"), false);
   assert.deepEqual(stopRows(replayedRows), receipt);
@@ -247,7 +260,7 @@ test("Escape preserves partial prose and queued drafts, and the stop row survive
   assert.deepEqual(stopRows(followup.replayedRows), receipt);
 });
 
-test("Escape preserves Qwen4's usage-only counts while it is still reasoning", installed, async (t) => {
+test("Escape preserves Qwen4's sampled output during reasoning without attributing whole-prompt usage", installed, async (t) => {
   const native = { ...model, id: "qwen4-35b-a3b-uncensored", provider: "qwen4-r9700" };
   const harness = await fixture(t, (_request, signal) => sse([
     chunk({ reasoning_content: "Still thinking about the synthetic prompt." }),
@@ -268,9 +281,10 @@ test("Escape preserves Qwen4's usage-only counts while it is still reasoning", i
   const [saved] = assistantMessages(reopened);
   assert.ok(saved.content.some((block) => block.type === "thinking" && block.thinking.includes("Still thinking")));
   assert.equal(saved.qwenResponseMetrics.total.tokens, 17);
+  assert.equal(saved.qwenResponseMetrics.total.prefilledTokens, undefined);
   const receipt = stopRows(liveRows());
   assert.equal(receipt.length, 1);
-  assert.match(receipt[0], /\) · 38 tok \(17 generated · 21 prefilled\) · 2025-04-06 00:05:09$/);
+  assert.match(receipt[0], /\) · 17 tok generated · 2025-04-06 00:05:09$/);
   assert.match(receipt[0], /tools 0ms/);
   assert.deepEqual(stopRows(replayedRows), receipt);
 });
@@ -286,9 +300,10 @@ test("Escape during a tool gives one stopped turn row without starting another r
       started.resolve(signal);
     }),
   };
-  const { session, requests, dispatchCount, escape, liveRows, reopen } = await fixture(t, (request) => {
+  const { session, requests, dispatchCount, escape, liveRows, reopen } = await fixture(t, (request, _signal, body) => {
     if (request > 1) return sse([chunk({ content: "Unexpected continuation." }, "stop")]);
     return sse([
+      queryPrefill(body, 5),
       chunk({ tool_calls: [call] }),
       { ...chunk({}, "tool_calls"), usage: { prompt_tokens: 21, completion_tokens: 7, total_tokens: 28 } },
     ]);
@@ -305,6 +320,8 @@ test("Escape during a tool gives one stopped turn row without starting another r
   const { reopened, replayedRows } = reopen();
   const stopEntry = reopened.getBranch().find(entry => entry.type === "custom" && entry.customType === "qwen-turn-stopped");
   assert.equal(stopEntry.data.completedAt, stoppedAt);
+  assert.equal(stopEntry.data.prefilledTokens, 5);
+  assert.equal(stopEntry.data.prefillMs, 3);
   const [toolRequest] = assistantMessages(reopened);
   assert.equal(toolRequest.stopReason, "toolUse");
   assert.ok(reopened.buildSessionContext().messages.some((message) =>
@@ -313,7 +330,7 @@ test("Escape during a tool gives one stopped turn row without starting another r
   const live = liveRows();
   const receipt = stopRows(live);
   assert.equal(receipt.length, 1);
-  assert.match(receipt[0], /\) · 28 tok \(7 generated · 21 prefilled\) · 2025-04-06 00:05:09$/);
+  assert.match(receipt[0], /\) · 12 tok \(7 generated · 5 prefilled\) · 2025-04-06 00:05:09$/);
   assert.match(receipt[0], /tools [\d.]+m?s/);
   assert.deepEqual(stopRows(replayedRows), receipt);
   for (const rows of [live, replayedRows]) {
