@@ -22,6 +22,7 @@ import {
 	replaceTabs,
 } from "../../../core/tools/render-utils.ts";
 import { createAllToolRenderers } from "../../../core/tools/renderers/index.ts";
+import { WRITE_CALL_PREVIEW } from "../../../core/tools/renderers/write.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { getLanguageFromPath, highlightCode, theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
@@ -32,10 +33,10 @@ export type { ToolRenderers };
 type ToolPrefillScope = "prompt" | "batch";
 type ToolBatchPrefill = NonNullable<ToolPrefillCard["batchPrefill"]>;
 type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
-type TextComponent = Component & { streamingWrapState?: object };
 export type ToolArgumentPreview =
 	| { id: string; name: string; text: string }
 	| { id: string; name: string; field: string; delta: string; reset: boolean };
+type TextComponent = Component & { streamingWrapState?: object; [WRITE_CALL_PREVIEW]?: boolean };
 
 const FALLBACK_PREVIEW_LINES = 10;
 const toolControls = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
@@ -395,9 +396,10 @@ export class ToolExecutionComponent extends Container {
 			return this.shellCallRenderer(displayArgs, theme, this.getRenderContext(this.callText));
 		}
 		if (this.writeCallRenderer) {
+			const argsComplete = this.argsComplete || !this.isPartial;
 			if (
 				this.writeCallComponent &&
-				this.writeCallWasComplete === this.argsComplete &&
+				this.writeCallWasComplete === argsComplete &&
 				this.callArgumentText !== undefined
 			)
 				return this.writeCallComponent;
@@ -413,11 +415,17 @@ export class ToolExecutionComponent extends Container {
 			};
 			const context = this.getRenderContext(this.writeCallComponent);
 			// Show the whole call, even while the card's result is collapsed.
-			this.writeCallComponent = this.writeCallRenderer(displayArgs, theme, { ...context, expanded: true });
-			this.writeCallWasComplete = this.argsComplete;
-			this.writeCallComponent.streamingWrapState = this.argsComplete
-				? undefined
-				: (this.writeCallComponent.streamingWrapState ?? {});
+			this.writeCallComponent = this.writeCallRenderer(displayArgs, theme, {
+				...context,
+				argsComplete,
+				expanded: true,
+			});
+			this.writeCallWasComplete = argsComplete;
+			if (!this.writeCallComponent[WRITE_CALL_PREVIEW]) {
+				this.writeCallComponent.streamingWrapState = argsComplete
+					? undefined
+					: (this.writeCallComponent.streamingWrapState ?? {});
+			}
 			return this.writeCallComponent;
 		}
 		if (this.toolName === "edit_file" || this.toolName === "edit") {

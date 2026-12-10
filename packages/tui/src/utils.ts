@@ -1034,8 +1034,8 @@ function splitIntoTokensWithAnsi(text: string): string[] {
  * whole, and a cached line kept as such a tree retains several times its own size. Converting a string to a number
  * reads it whole, so V8 flattens it in place; the strings' values do not change.
  */
-export function flattenLines(lines: readonly string[]): void {
-	for (const line of lines) Number(line);
+export function flattenLines(lines: readonly string[], from = 0): void {
+	for (let i = from; i < lines.length; i++) Number(lines[i]);
 }
 
 export interface AnsiWrapState {
@@ -1056,8 +1056,6 @@ export function wrapTextWithAnsi(text: string, width: number, state?: AnsiWrapSt
 
 	const previous = state?.width === width ? state.inputLines : undefined;
 	const previousText = previous ? state?.inputText : undefined;
-	const lineStarts = state?.lineStarts ?? [];
-	const prefixes = state?.prefixes ?? [];
 	let inputLines: string[];
 	let from = 0;
 	if (previous && previousText !== undefined && text.startsWith(previousText)) {
@@ -1076,14 +1074,31 @@ export function wrapTextWithAnsi(text: string, width: number, state?: AnsiWrapSt
 		inputLines = text.split(/\r\n|\r|\n/);
 		while (from < inputLines.length && inputLines[from] === previous?.[from]) from++;
 	}
+	if (state) {
+		state.inputText = text;
+		state.inputLines = inputLines;
+	}
+	return wrapAnsiLines(inputLines, width, state, from);
+}
+
+/** Wrap a block whose producer already knows which logical lines are unchanged. */
+export function wrapAnsiLines(
+	inputLines: readonly string[],
+	width: number,
+	state?: AnsiWrapState,
+	unchangedLines = 0,
+	expandTabs = false,
+): string[] {
+	const lineStarts = state?.lineStarts ?? [];
+	const prefixes = state?.prefixes ?? [];
+	const from =
+		state?.width === width ? Math.max(0, Math.min(unchangedLines, inputLines.length, lineStarts.length - 1)) : 0;
 	const reusedRows = from ? (lineStarts[from] ?? 0) : 0;
 	const tracker = new AnsiCodeTracker();
 	if (from) updateTrackerFromText(prefixes[from] ?? "", tracker);
 	const result = reusedRows ? (state?.rows?.slice(0, reusedRows) ?? []) : [];
 	if (state) {
 		state.width = width;
-		state.inputText = text;
-		state.inputLines = inputLines;
 		state.reusedRows = reusedRows;
 		state.lineStarts = lineStarts;
 		state.prefixes = prefixes;
@@ -1094,10 +1109,11 @@ export function wrapTextWithAnsi(text: string, width: number, state?: AnsiWrapSt
 			lineStarts[i] = result.length;
 			prefixes[i] = prefix;
 		}
-		for (const wrappedLine of wrapSingleLine(prefix + inputLines[i], width)) {
+		const line = expandTabs ? inputLines[i].replace(/\t/g, "   ") : inputLines[i];
+		for (const wrappedLine of wrapSingleLine(prefix + line, width)) {
 			result.push(wrappedLine);
 		}
-		updateTrackerFromText(inputLines[i], tracker);
+		updateTrackerFromText(line, tracker);
 	}
 	if (state) {
 		lineStarts[inputLines.length] = result.length;

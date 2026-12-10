@@ -11,7 +11,7 @@ import { createReadTool, createReadToolDefinition } from "../src/core/tools/read
 import { withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
-import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, Theme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 function createBaseToolDefinition(name = "custom_tool"): ToolDefinition {
@@ -599,6 +599,41 @@ describe("ToolExecutionComponent parity", () => {
 			for (const width of [19, 80]) {
 				expect(streamed.render(width)).toEqual(fresh.render(width));
 			}
+		}
+	});
+
+	test.each(["write", "write_file"])("styles only new or changed lines in a large %s preview", (name) => {
+		const path = "fixture.unrecognised";
+		const head = Array.from({ length: 1024 }, (_, index) => `fixture row ${index}\n`).join("");
+		const component = new ToolExecutionComponent(
+			name,
+			"large-write",
+			{ path, content: `${head}part` },
+			{},
+			undefined,
+			createFakeTui(),
+			process.cwd(),
+		);
+		const before = component.render(80);
+		const fg = vi.spyOn(Theme.prototype, "fg");
+		try {
+			for (const tail of ["partial", "partial line\n\n", "partial line\n\n\tnew row"]) {
+				fg.mockClear();
+				component.updateArgs({ path, content: head + tail });
+				const rendered = component.render(80);
+				expect(fg.mock.calls.filter(([name]) => name === "toolOutput").length).toBeLessThanOrEqual(3);
+				expect(rendered.slice(0, before.length - 2)).toEqual(before.slice(0, -2));
+				expect(rendered.map((row) => stripAnsi(row).trimEnd().slice(1)).join("\n")).toContain(
+					tail.replace(/\t/g, "   ").trimEnd(),
+				);
+			}
+			const preview = component.render(80);
+			fg.mockClear();
+			component.setArgsComplete();
+			expect(component.render(80)).toEqual(preview);
+			expect(fg.mock.calls.filter(([name]) => name === "toolOutput")).toHaveLength(0);
+		} finally {
+			fg.mockRestore();
 		}
 	});
 
