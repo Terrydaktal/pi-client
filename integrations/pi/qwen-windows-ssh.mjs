@@ -82,7 +82,7 @@ function savedWindowsConnections(branch) {
     if (!call || !toolNamesMatch(call.name, message.toolName)) continue;
 
     const ssh = message.details?.windowsSsh;
-    const exit = message.details?.shellExit;
+    const exit = ssh?.sshExit ?? message.details?.shellExit;
     // A remote script can fail after successful SSH authentication.
     const ranRemotely = ssh && exit?.outcome === "exited" && Number.isInteger(exit.code) && exit.code !== 255;
     if (message.isError !== false && !ranRemotely) continue;
@@ -109,7 +109,7 @@ export function formatWindowsCommandCall(args, theme) {
   if (args?.mode && args.mode !== "headless") meta.push(args.mode);
   if (args?.job_action) meta.push(`${args.job_action} ${args.job_id ?? ""}`.trim());
   if (args?.session) meta.push(args.session_action === "close" ? "close session" : "session");
-  if (args?.shell === "pwsh") meta.push("pwsh");
+  if (args?.shell === "pwsh" || args?.shell === "auto") meta.push(args.shell);
   if (typeof args?.cwd === "string" && args.cwd.trim()) meta.push(`cwd=${args.cwd.trim()}`);
   if (typeof args?.timeout === "number") meta.push(`timeout ${args.timeout}s`);
   if (typeof args?.idle_timeout === "number") meta.push(`idle ${args.idle_timeout}s`);
@@ -213,8 +213,8 @@ export function installWindowsSsh(pi, { Type, Text, ...deps } = {}) {
       mode: Type.Optional(Type.Union([Type.Literal("headless"), Type.Literal("desktop"), Type.Literal("background"), Type.Literal("daemon"), Type.Literal("screenshot")], {
         description: "Headless (default), desktop, background, daemon (tracks native children after script return), or screenshot (capture the active desktop without a script)",
       })),
-      shell: Type.Optional(Type.Union([Type.Literal("powershell"), Type.Literal("pwsh")], {
-        description: "PowerShell executable: 'powershell' (default Windows PowerShell) or 'pwsh' (PowerShell 7+)",
+      shell: Type.Optional(Type.Union([Type.Literal("powershell"), Type.Literal("pwsh"), Type.Literal("auto")], {
+        description: "PowerShell on the remote host. Default powershell selects Windows PowerShell. pwsh requires PowerShell 7. auto prefers PowerShell 7 and falls back to Windows PowerShell.",
       })),
     }),
     ...(Text ? { renderCall: renderWith(formatWindowsCommandCall) } : {}),

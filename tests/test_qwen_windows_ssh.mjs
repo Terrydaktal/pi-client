@@ -16,7 +16,7 @@ import {
   isWindowsSshShellCommand,
 } from "../integrations/pi/qwen-windows-ssh-policy.mjs";
 import {
-  executeWindowsCommand,
+  executeWindowsCommand as runWindowsCommand,
   executeWindowsCopy,
   formatWindowsCommandCall,
   formatWindowsCopyCall,
@@ -47,6 +47,29 @@ const {
 } = windowsSshTransport;
 
 const PI_ROOT = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
+
+const fixtureShell = async () => ({ executable: "powershell.exe", version: "5.1.0" });
+
+function executeWindowsCommand(params, options = {}) {
+  const spawn = options.spawnProcess;
+  return runWindowsCommand(params, {
+    ...options,
+    resolveShell: fixtureShell,
+    ...(spawn ? { spawnProcess: async (command, args, settings) => {
+      const result = await spawn(command, args, settings);
+      if (command === "ssh" && result.outcome === "exited" && result.exitCode === 0 && !params.job_action &&
+          params.mode !== "background" && params.mode !== "daemon") {
+        const line = args.at(-1);
+        const encoded = / -EncodedCommand (\S+)$/.exec(line)?.[1];
+        const runId = encoded
+          ? /\x1ePI_EXIT_([^=]+)=/.exec(Buffer.from(encoded, "base64").toString("utf16le"))?.[1]
+          : /\\wrap-([a-z0-9-]+)\.ps1\b/.exec(line)?.[1];
+        if (runId) settings.onData?.(Buffer.from(`\x1ePI_EXIT_${runId}=0\x1f`), "stderr");
+      }
+      return result;
+    } } : {}),
+  });
+}
 
 function assertDuration(value) {
   assert.ok(Number.isFinite(value) && value >= 0, `expected a nonnegative duration, received ${value}`);
@@ -87,12 +110,12 @@ test("argument builders preserve spaces without shell quoting and enforce Window
 
   const headlessWrapper = buildHeadlessWrapper({ runId: "pi-abcdef123456", script: "Get-Date" });
   assert.ok(headlessWrapper.includes("$PSDefaultParameterValues['Out-String:Width']=4096"));
-  assert.ok(headlessWrapper.includes("[ScriptBlock]::Create('Get-Date')"));
+  assert.ok(headlessWrapper.includes("[IO.File]::WriteAllText($f,'Get-Date\n;"));
   assert.ok(headlessWrapper.includes("Get-Job -EA 0"));
   assert.ok(headlessWrapper.includes("spawned child process(es) still running after script exit"));
   const headlessEncoded = encodePowerShellCommand(headlessWrapper);
   const cleanupEncoded = encodePowerShellCommand(buildCleanupScript({ runId: "pi-abcdef123456", wrapRemotePath: "C:\\Temp\\pi\\wrap-pi-abcdef123456.ps1" }));
-  assert.ok(headlessEncoded.length < 5500, `headless wrapper too long: ${headlessEncoded.length}`);
+  assert.ok(headlessEncoded.length < 7800, `headless wrapper too long: ${headlessEncoded.length}`);
   assert.ok(cleanupEncoded.length < 7500, `cleanup wrapper too long: ${cleanupEncoded.length}`);
 
   const desktopWrapper = buildDesktopWrapper({ runId: "pi-abcdef123456", script: "Get-Date" });
@@ -124,7 +147,7 @@ test("executeWindowsCommand runs a 541-character headless script inline and stri
     assert.ok(calls[0].args.at(-1).startsWith("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "));
     const payload = calls[0].args.at(-1).split(" ").at(-1);
     const wrapper = Buffer.from(payload, "base64").toString("utf16le");
-    assert.ok(wrapper.includes(`[ScriptBlock]::Create(${psSingleQuote(script)})`));
+    assert.ok(wrapper.includes(`[IO.File]::WriteAllText($f,${psSingleQuote(script).slice(0, -1)}\n;`));
     assert.ok(wrapper.includes("$c='C:\\O''Brien Files'"));
     assert.equal(result.content[0].text, "[stdout]\nhello world\n[stderr]\nminor warning\n");
     assert.equal(result.details.shellExit.code, 0);
@@ -132,7 +155,7 @@ test("executeWindowsCommand runs a 541-character headless script inline and stri
     const { transport } = result.details.windowsSsh;
     assert.equal(transport.kind, "inline");
     assert.equal(transport.encodedCommandChars, payload.length);
-    assert.ok(payload.length <= 5500);
+    assert.ok(calls[0].args.at(-1).length <= 8000);
     assertDuration(transport.executionMs);
     assert.equal(transport.mkdirMs, undefined);
     assert.equal(transport.uploadMs, undefined);
@@ -194,7 +217,7 @@ test("executeWindowsCommand stages large scripts and desktop mode via scp and ru
       if (scenario.params.mode === "desktop" || scenario.params.mode === "background") {
         assert.equal(transport.encodedCommandChars, undefined);
       } else {
-        assert.ok(transport.encodedCommandChars > 5500);
+        assert.ok(transport.encodedCommandChars > 8000);
       }
       for (const key of ["mkdirMs", "uploadMs", "executionMs"]) assertDuration(transport[key]);
     }
@@ -203,18 +226,20 @@ test("executeWindowsCommand stages large scripts and desktop mode via scp and ru
   }
 });
 
-test("executeWindowsCommand stages headless scripts only after the 5500-character encoded limit", async () => {
+test("executeWindowsCommand stages headless scripts after the full command-line limit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-winssh-limit-"));
   try {
     const runId = "pi-abcdef123456";
     const prefix = "Write-Output 'ok'\n# ";
     const wrapperLength = buildHeadlessWrapper({ runId, script: prefix }).length;
+    const launcher = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ";
+    const encodedLimit = Math.floor((8000 - launcher.length) / 4) * 4;
     // Every four Base64 characters can encode up to three bytes of the UTF-16LE wrapper.
-    const maxWrapperLength = Math.floor(5500 / 4 * 3 / 2);
+    const maxWrapperLength = Math.floor(encodedLimit * 3 / 8);
     const atLimit = prefix + "x".repeat(maxWrapperLength - wrapperLength);
     for (const [script, expectedCount, expectedCalls] of [
-      [atLimit, 5500, ["ssh"]],
-      [atLimit + "x", 5504, ["ssh", "scp", "ssh"]],
+      [atLimit, encodedLimit, ["ssh"]],
+      [atLimit + "x", encodedLimit + 4, ["ssh", "scp", "ssh"]],
     ]) {
       const calls = [];
       const spawnProcess = async (command) => {
@@ -383,17 +408,25 @@ test("a resumed Pi chat restores the working Windows user before background stag
   const host = "fixture.invalid";
   const user = "example user";
   const port = 2222;
-  for (const [id, account, code] of [["working", user, 0], ["denied", "wrong user", 255]]) {
+  for (const [id, account, code, sshCode] of [
+    ["legacy", "earlier user", 0],
+    ["working", user, 255, 0],
+    ["denied", "wrong user", 255, 255],
+  ]) {
+    const savedName = id === "legacy" ? "run_windows_command" : TOOL_RUN_WINDOWS_COMMAND;
     saved.appendMessage({
       role: "assistant",
-      content: [{ type: "toolCall", id, name: TOOL_RUN_WINDOWS_COMMAND,
+      content: [{ type: "toolCall", id, name: savedName,
         arguments: { host, user: account, port, script: "Get-Date" } }],
       timestamp: Date.now(),
     });
     saved.appendMessage({
-      role: "toolResult", toolCallId: id, toolName: TOOL_RUN_WINDOWS_COMMAND,
+      role: "toolResult", toolCallId: id, toolName: savedName,
       isError: code !== 0, content: [], timestamp: Date.now(),
-      details: { windowsSsh: { host, user: account }, shellExit: { code, outcome: "exited" } },
+      details: {
+        windowsSsh: { host, user: account, ...(sshCode === undefined ? {} : { sshExit: { code: sshCode, outcome: "exited" } }) },
+        shellExit: { code, outcome: "exited" },
+      },
     });
   }
   const sessionManager = SessionManager.open(saved.getSessionFile());
@@ -402,6 +435,7 @@ test("a resumed Pi chat restores the working Windows user before background stag
   installWindowsSsh({ registerTool: (tool) => tools.set(tool.name, tool) }, {
     Type,
     controlBaseDir: dir,
+    resolveShell: fixtureShell,
     spawnProcess: async (command, args, { onData }) => {
       calls.push(command);
       if (command === "scp") {
@@ -788,7 +822,7 @@ test("interrupted single-file downloads leave the previous file intact and remov
   }
 });
 
-test("Windows job actions are single SSH calls with bounded UTF-8 pages and validated cursors", async (t) => {
+test("Windows job controllers use a single SSH call with a resolved shell and bounded UTF-8 pages", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-win-job-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const base = { host: "fixture.invalid", job_id: "pi-0123456789ab" };
