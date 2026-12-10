@@ -11,7 +11,7 @@ import { formatUnavailableStatus, managedBackend, WAITING_FOR_API } from "./qwen
 import { formatCompactionCacheBreakdown } from "./qwen-cache-residency.mjs";
 import { getStockCompactionProgress } from "./qwen-stock-compaction.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
-import { nativeCacheLoadStatus, nativeSessionLabel as sessionLabel, nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
+import { nativeCacheLoadStatus, nativeSessionLabel as sessionLabel, nativeTelemetryOrigin, nativeTelemetrySessions } from "./qwen-native-telemetry.mjs";
 import { nativeAnswerOwner } from "./qwen-radiance-priority.mjs";
 import { PROMPT_PROGRESS } from "./qwen-transport-diagnostics.mjs";
 
@@ -348,6 +348,7 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     if (!active) return;
     const state = active;
     active = undefined;
+    if (nativeTelemetrySessions.get(state.sessionManager) === state) nativeTelemetrySessions.delete(state.sessionManager);
     clearContext(state);
     clearInterval(state.timer);
     state.controller.abort();
@@ -443,23 +444,25 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     if (ctx.mode !== "tui" || !origin) { stop(); return; }
     const label = sessionLabel(ctx);
     const { id: modelId, provider } = selected;
+    const sessionManager = ctx.sessionManager;
     if (active?.label === label && active?.ui === ctx.ui && active?.origin === origin &&
-        active.modelId === modelId && active.provider === provider && active.ctx.sessionManager === ctx.sessionManager) {
+        active.modelId === modelId && active.provider === provider && active.sessionManager === sessionManager) {
       active.ctx = ctx;
       return active;
     }
     stop();
     const { managedConnection, cachePreview, progressLabel = "Pi" } = piBackendFor(selected);
-    const state = { ctx, ui: ctx.ui, model: selected, modelId, provider, origin, label, managedConnection, progressLabel,
+    const state = { ctx, sessionManager, ui: ctx.ui, model: selected, modelId, provider, origin, label, managedConnection, progressLabel,
       statusKey: `${provider}-cache-residency`, connectionKey: `${provider}-backend-connection`,
       controller: new AbortController(), sample: {}, grammarWarmRetryAt: 0,
       generation: createGenerationMeter(), requestGeneration: 0, tools: new Map(), inventoryAt: 0, idlePollAt: 0 };
-    state.contextKey = ctx.sessionManager.getSessionFile?.() ?? ctx.sessionManager.getSessionId?.();
+    state.contextKey = sessionManager.getSessionFile?.() ?? sessionManager.getSessionId?.();
     if (cachePreview === "native-prefix") {
       state.preview = createQwen4CachePreview(pi, { provider: previewProvider, fetchImpl, modelOrigin: nativeTelemetryOrigin,
         withSessionLabel, onChange: () => { if (state === active) render(state); } });
     }
     active = state;
+    nativeTelemetrySessions.set(sessionManager, state);
     state.timer = setInterval(() => { refreshPreview(state); void poll(state); }, pollMs);
     state.timer.unref?.();
     refreshPreview(state);

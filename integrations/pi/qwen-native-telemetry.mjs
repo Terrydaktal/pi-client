@@ -5,6 +5,8 @@ import { formatCacheLoadStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const number = value => Number.isFinite(value) && value >= 0;
 const diskStages = [["disk_read", "read", "Disk read"], ["verification", "verify", "Cache verification"]];
+// The compactor and the native telemetry extension can use separate module loaders.
+export const nativeTelemetrySessions = globalThis[Symbol.for("coherence.pi.native-telemetry.sessions")] ??= new WeakMap();
 
 export function nativeChatId(ctx) {
   const manager = ctx.sessionManager;
@@ -38,13 +40,19 @@ export function nativeCacheLoadStatus(load) {
     stage_wall_ms: values("wall_ms"), stage_ms: values("worker_ms") }, { stages, copyingToRam: false });
 }
 
-export function createNativeCompactionRequest(model, chatId, answerOwner) {
-  if (!nativeTelemetryOrigin(model)) return;
+export function createNativeCompactionRequest(model, chatId, answerOwner, sessionManager) {
+  const origin = nativeTelemetryOrigin(model);
+  if (!origin) return;
   // The scheduler can associate this summary with the chat's active answer
   // while cache storage and request stats still use the isolated summary label.
   const label = `pi-compaction-${chatId ? `${chatId}-` : ""}${randomUUID()}`;
   let requestId;
   return {
+    get supportsContinuousUsage() {
+      const state = nativeTelemetrySessions.get(sessionManager);
+      return state?.serverStats?.continuous_usage_stats === true && state.origin === origin &&
+        state.provider === model.provider && state.modelId === model.id;
+    },
     preparePayload(payload) {
       // Keep the summary isolated from the chat's cached prefix and requests.
       if (payload?.stream === true) return { ...payload, session_id: label, ...(answerOwner && { coherence_answer: answerOwner }) };

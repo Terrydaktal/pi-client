@@ -123,14 +123,65 @@ test("a registered native-stats model uses shared chat and stock compaction prog
   const summary = compaction.payload(payload);
   assert.match(summary.session_id, /^pi-compaction-/);
   assert.notEqual(summary.session_id, h.label);
+  assert.equal(summary.stream_options?.continuous_usage_stats, undefined);
   h.data["/stats"].requests.push({ id: 2, session_id: summary.session_id, state: "decode", prompt: 500,
     computed: 500, cached: 400, output: 25, vram_tokens: 400, ram_tokens: 0 });
   await settle();
   await h.tick();
   assert.match(h.messages.at(-1), /Summary: 25 tokens/);
   assert.equal(compaction.getContextTokens(), 525);
+  h.data["/stats"].continuous_usage_stats = true;
+  await h.tick();
+  const routed = { ...model, id: "third/alternate" };
+  compaction.begin(routed);
+  const alternate = compaction.payload({ model: routed.id, stream: true });
+  assert.match(alternate.session_id, /^pi-compaction-/);
+  assert.equal(alternate.stream_options?.continuous_usage_stats, undefined,
+    "a summary routed to another model cannot borrow the selected model's capability");
   h.emit("session_compact", { compactionEntry: { id: "summary-receipt", details: {} } });
   assert.equal(h.entries.at(-1)?.data.compactionEntryId, "summary-receipt");
+});
+
+test("stock compaction updates the footer from streamed usage between native stats polls", async (t) => {
+  const h = harness(t, "streamed-summary", undefined, true);
+  const stats = h.data["/stats"];
+  stats.continuous_usage_stats = true;
+  h.emit("session_start");
+  await settle();
+
+  const abort = new AbortController();
+  h.emit("session_before_compact", { signal: abort.signal });
+  const compaction = getStockCompactionProgress(h.ctx);
+  const footer = () => requestContexts.get(h.ctx.sessionManager.getSessionFile())?.getContextTokens();
+  compaction.begin(h.ctx.model);
+  const payload = { model: id, stream: true, stream_options: { include_usage: false } };
+  const summary = compaction.payload(payload);
+  assert.deepEqual(summary.stream_options, { include_usage: true, continuous_usage_stats: true });
+  assert.notEqual(summary.session_id, h.label);
+  const usage = (type, output, delta) => compaction.observeEvent({ type, delta,
+    partial: { usage: { input: 1250, cacheRead: 750, cacheWrite: 48, output } } });
+  usage("usage_update", 5);
+  assert.equal(footer(), 2053);
+  usage("thinking_delta", 15, "thinking");
+  assert.equal(footer(), 2063);
+  stats.requests.push({ id: 7, session_id: summary.session_id, state: "decode", prompt: 2048,
+    cached: 750, computed: 2048, output: 31 });
+  await h.tick();
+  assert.equal(footer(), 2063, "a scheduler sample cannot advance the streamed count");
+  usage("text_delta", 24, "summary");
+  assert.equal(footer(), 2072);
+  usage("usage_update", 31);
+  assert.equal(footer(), 2079);
+
+  compaction.begin(h.ctx.model);
+  const retry = compaction.payload(payload);
+  assert.notEqual(retry.session_id, summary.session_id);
+  await h.tick();
+  assert.equal(footer(), undefined, "the previous request's stats cannot populate a retry");
+  usage("text_delta", 2, "retry");
+  assert.equal(footer(), 2050);
+  abort.abort();
+  assert.equal(footer(), undefined);
 });
 
 test("a fleet model can provide native request progress without cache-preview endpoints", async (t) => {

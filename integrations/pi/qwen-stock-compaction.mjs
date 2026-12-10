@@ -1,5 +1,5 @@
 import { appendCompactionTiming } from "./qwen-radiance-compaction-progress.mjs";
-import { createGenerationMeter, reportedOutputTokens } from "./qwen-progress.mjs";
+import { createGenerationMeter, withContinuousUsage } from "./qwen-progress.mjs";
 import { formatGenerationStats } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { checkpointSummaryWithoutLegacyPlan, sessionEntryProjection } from "./qwen-context-policy.mjs";
 import { createNativeCompactionRequest } from "./qwen-native-telemetry.mjs";
@@ -70,7 +70,7 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
     const previousContext = liveContexts.get(key);
     let phase = "Preparing summary", since = started, requestTelemetry, backendProgress, input, cached, output;
     let generation = createGenerationMeter();
-    let timer, running = true, requests = 0;
+    let timer, lastMessage, running = true, requests = 0, hasStreamedOutput = false;
 
     function currentUI() {
       // An SDK caller can invalidate its extension context while an update is queued.
@@ -105,7 +105,11 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
       }
       if (requests > 1) lines.push(`  Summary request ${requests}`);
       lines.push("Esc cancel");
-      ui.setWorkingMessage?.(lines.join("\n"));
+      const message = lines.join("\n");
+      if (message !== lastMessage) {
+        lastMessage = message;
+        ui.setWorkingMessage?.(message);
+      }
     }
 
     function setPhase(next) {
@@ -138,21 +142,22 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
       begin(model) {
         requests++;
         backendProgress = input = cached = output = undefined;
+        hasStreamedOutput = false;
         generation = createGenerationMeter();
-        requestTelemetry = createRequestTelemetry(model, activeNativePriorityChat(ctx, model), nativeAnswerOwner(ctx, model));
+        requestTelemetry = createRequestTelemetry(model, activeNativePriorityChat(ctx, model), nativeAnswerOwner(ctx, model), ctx.sessionManager);
         setPhase("Submitting summary request");
         render();
       },
       payload(payload) {
         setPhase("Waiting for summary output");
         render();
-        return requestTelemetry?.preparePayload(payload);
+        const continuous = requestTelemetry?.supportsContinuousUsage ? withContinuousUsage(payload) : undefined;
+        return requestTelemetry?.preparePayload(continuous ?? payload);
       },
       observeEvent(event) {
-        if (event?.type === "usage_update") {
-          observeUsage(event.partial?.usage);
-          updateOutput(reportedOutputTokens(event));
-        }
+        const usage = event?.partial?.usage;
+        if (count(usage?.output) && usage.output > 0) hasStreamedOutput = true;
+        observeUsage(usage);
         if (["thinking_delta", "text_delta"].includes(event?.type) && event.delta) {
           generation.observe(undefined, true, now());
           setPhase("Generating summary");
@@ -171,7 +176,7 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
         backendProgress = next;
         if (count(next.promptTokens) && next.promptTokens > 0) input = next.promptTokens;
         if (count(next.cachedTokens) && next.cachedTokens <= input) cached = next.cachedTokens;
-        updateOutput(next.outputTokens);
+        if (!hasStreamedOutput) updateOutput(next.outputTokens);
         if (phase === "Saving compacted context" || phase === "Waiting for summary retry") return;
         generation.setWaiting(next.waitingForOutput, now());
         if (next.phase === "restore") setPhase("Restoring the summary request’s cached prefix");
