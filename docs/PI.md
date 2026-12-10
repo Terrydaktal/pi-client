@@ -55,6 +55,10 @@ Condensed tool output with a SHA-256
 archive reference remains available through `rehydrate_tool_result`.
 [Task plans](PLAN_MODE.md) · [Tool-result recovery](TOOL_REHYDRATION.md)
 
+`PI_COMPACTION_VARIANT=baseline` selects the earlier summary path for replay.
+`PI_COMPACTION_VARIANT=prompt` selects the Resume prompt and
+`PI_COMPACTION_VARIANT=structured` selects the default source-linked checkpoint.
+[Continuation replay](COMPACTION_REPLAY.md)
 
 ## Tools and timing receipts
 
