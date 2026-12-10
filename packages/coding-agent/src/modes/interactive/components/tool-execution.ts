@@ -1,4 +1,4 @@
-import { parseStreamingJson, type ToolResultMessage } from "@earendil-works/pi-ai";
+import { parseStreamingJson, StreamingJsonParser, type ToolResultMessage } from "@earendil-works/pi-ai";
 import {
 	Box,
 	type Component,
@@ -33,6 +33,9 @@ type ToolPrefillScope = "prompt" | "batch";
 type ToolBatchPrefill = NonNullable<ToolPrefillCard["batchPrefill"]>;
 type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
 type TextComponent = Component & { streamingWrapState?: object };
+export type ToolArgumentPreview =
+	| { id: string; name: string; text: string }
+	| { id: string; name: string; field: string; delta: string; reset: boolean };
 
 const FALLBACK_PREVIEW_LINES = 10;
 const toolControls = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
@@ -49,6 +52,25 @@ function escapeControls(value: string): string {
 function escapeMultilineControls(value: string, normalizeNewlines: boolean): string {
 	const text = normalizeNewlines ? value.replace(/\r\n/g, "\n") : value;
 	return text.replace(multilineToolControls, escapeControl);
+}
+
+function coversCodePreview(value: unknown, preview: unknown): boolean {
+	if (typeof preview === "string") {
+		return typeof value === "string" && (value.length >= preview.length || !preview.startsWith(value));
+	}
+	if (Array.isArray(preview)) {
+		return Array.isArray(value) && preview.every((item, index) => coversCodePreview(value[index], item));
+	}
+	if (preview && typeof preview === "object") {
+		return (
+			value !== null &&
+			typeof value === "object" &&
+			Object.entries(preview).every(([key, item]) =>
+				coversCodePreview((value as Record<string, unknown>)[key], item),
+			)
+		);
+	}
+	return true;
 }
 
 export interface ToolExecutionOptions {
@@ -97,7 +119,7 @@ export class ToolExecutionComponent extends Container {
 	private callText = new Text("", 0, 0);
 	private callArgumentText: string | undefined;
 	private previousMultilineArgument?: { source: string; escaped: string; normalizeNewlines: boolean };
-	private editCallPreview: string | undefined;
+	private editArgumentsStream?: { text: string; parser: StreamingJsonParser };
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
 	private imageComponents: Image[] = [];
@@ -108,6 +130,7 @@ export class ToolExecutionComponent extends Container {
 	readonly toolCallId: string;
 	private args: any;
 	private argumentPreview: string | undefined;
+	private fieldPreview?: { field: string; text: string; parser?: StreamingJsonParser };
 	private expanded = false;
 	private showImages: boolean;
 	private imageWidthCells: number;
@@ -255,30 +278,16 @@ export class ToolExecutionComponent extends Container {
 		};
 	}
 
-	private formatEditCall(preview: string | undefined): string {
+	private formatEditCall(): string {
 		const title = theme.fg("toolTitle", theme.bold(this.toolName));
-		// Qwen's XML parser can buffer an edits array until its closing tag.
-		// Restore transport-escaped JSON whitespace outside strings only.
-		const previewJson = preview?.replace(/"(?:[^"\\]|\\[\s\S])*(?:"|\\?$)|\\u000[9ad]/g, (part) =>
-			part.startsWith('"') ? part : " ",
-		);
-		const draft = previewJson ? parseStreamingJson(previewJson) : undefined;
-		const args = { ...draft, ...this.args };
+		const args = this.displayArguments();
 		const path = args.path ?? args.file_path;
 		const language = typeof path === "string" ? getLanguageFromPath(path) : undefined;
 		const sections = [
 			typeof path === "string" && path ? `${title} ${renderToolPath(escapeControls(path), theme, this.cwd)}` : title,
 		];
-		let edits = args.edits;
-		// Historical providers can serialize edits as a JSON string.
-		if (typeof edits === "string") {
-			try {
-				edits = JSON.parse(edits);
-			} catch {
-				edits = undefined;
-			}
-		}
-		const replacements = Array.isArray(edits) ? [...edits] : [];
+		const edits = this.readPreviewEdits(args.edits);
+		const replacements = Array.isArray(edits) ? [...edits] : edits && typeof edits === "object" ? [edits] : [];
 		if (typeof args.oldText === "string" || typeof args.newText === "string") {
 			replacements.push(args);
 		}
@@ -297,6 +306,27 @@ export class ToolExecutionComponent extends Container {
 		return sections.join("\n\n");
 	}
 
+	private readPreviewEdits(edits: unknown): unknown {
+		// Buffered and historical providers can send the edits as a serialized JSON value.
+		if (typeof edits === "string" && this.isPartial && !this.argsComplete && !this.executionStarted) {
+			let stream = this.editArgumentsStream;
+			if (!stream || !edits.startsWith(stream.text)) {
+				stream = { text: "", parser: new StreamingJsonParser() };
+				this.editArgumentsStream = stream;
+			}
+			stream.parser.append(edits.slice(stream.text.length));
+			stream.text = edits;
+			return stream.parser.snapshot();
+		}
+		this.editArgumentsStream = undefined;
+		if (typeof edits !== "string") return edits;
+		try {
+			return JSON.parse(edits);
+		} catch {
+			return undefined;
+		}
+	}
+
 	private escapeMultilineArgument(value: string, normalizeNewlines: boolean): string {
 		const previous = this.previousMultilineArgument;
 		// An appended newline can turn the last escaped CR into a normalized CRLF.
@@ -312,13 +342,49 @@ export class ToolExecutionComponent extends Container {
 		return escaped;
 	}
 
+	private decodeArgumentPreview(): Record<string, unknown> | undefined {
+		// Older previews encode JSON whitespace outside strings as text escapes.
+		const json = this.argumentPreview?.replace(/"(?:[^"\\]|\\[\s\S])*(?:"|\\?$)|\\u000[9ad]/g, (part) =>
+			part.startsWith('"') ? part : " ",
+		);
+		return json ? parseStreamingJson(json) : undefined;
+	}
+
+	private pendingLegacyCode(draft: Record<string, unknown>, args: Record<string, unknown>): string[] {
+		const fields = this.shellCallRenderer
+			? ["command"]
+			: this.writeCallRenderer
+				? ["content"]
+				: this.toolName === "edit" || this.toolName === "edit_file"
+					? ["edits", "oldText", "newText"]
+					: [];
+		return fields.filter((field) => !coversCodePreview(args[field], draft[field]));
+	}
+
+	private displayArguments(): Record<string, unknown> {
+		const args = this.args ?? {};
+		if (!this.isPartial || this.argsComplete || this.executionStarted) return args;
+		const draft = this.decodeArgumentPreview();
+		const field = this.fieldPreview;
+		if (!draft && !field) return args;
+		const display = { ...draft, ...args };
+		if (draft) for (const key of this.pendingLegacyCode(draft, args)) display[key] = draft[key];
+		if (field) {
+			const value = field.parser ? field.parser.snapshot() : field.text;
+			if (value !== undefined && (!field.parser || (value !== null && typeof value === "object"))) {
+				display[field.field] = value;
+			}
+		}
+		return display;
+	}
+
 	private renderToolCall(): Component {
 		if (this.shellCallRenderer) {
-			const { command, timeout, cwd, idle_timeout } = this.args ?? {};
+			const { command, timeout, cwd, idle_timeout } = this.displayArguments();
 			// Canonical streaming deltas already contain the decoded shell string.
 			// Keep newlines and indentation while escaping other terminal controls.
 			if (typeof command === "string") {
-				this.callArgumentText ??= this.escapeMultilineArgument(command, false);
+				this.callArgumentText ??= this.escapeMultilineArgument(command, true);
 			}
 			const displayArgs = {
 				command: this.callArgumentText ?? command,
@@ -335,8 +401,9 @@ export class ToolExecutionComponent extends Container {
 				this.callArgumentText !== undefined
 			)
 				return this.writeCallComponent;
-			const path = this.args?.file_path ?? this.args?.path;
-			const content = this.args?.content;
+			const args = this.displayArguments();
+			const path = args.file_path ?? args.path;
+			const content = args.content;
 			if (typeof content === "string") {
 				this.callArgumentText ??= this.escapeMultilineArgument(content, true);
 			}
@@ -354,13 +421,7 @@ export class ToolExecutionComponent extends Container {
 			return this.writeCallComponent;
 		}
 		if (this.toolName === "edit_file" || this.toolName === "edit") {
-			const preview =
-				this.isPartial && !this.argsComplete && !this.executionStarted ? this.argumentPreview : undefined;
-			if (preview !== this.editCallPreview) {
-				this.editCallPreview = preview;
-				this.callArgumentText = undefined;
-			}
-			this.callArgumentText ??= this.formatEditCall(preview);
+			this.callArgumentText ??= this.formatEditCall();
 			this.setCallText(this.callArgumentText);
 			return this.callText;
 		}
@@ -444,26 +505,61 @@ export class ToolExecutionComponent extends Container {
 		return new Text(`\n${text}`, 0, 0);
 	}
 
-	updateArgs(args: unknown, committed = false): void {
-		if (args === this.args && !(committed && this.argumentPreview)) return;
-		if (args !== this.args) this.callArgumentText = undefined;
+	updateArgs(args: unknown, committed = false, final = false): void {
+		if (args === this.args && !(committed && this.argumentPreview) && !(final && this.fieldPreview)) return;
+		this.callArgumentText = undefined;
 		this.args = args;
-		if (committed) this.argumentPreview = undefined;
+		if (committed && this.argumentPreview) {
+			const draft = this.decodeArgumentPreview();
+			if (final || !draft || !this.pendingLegacyCode(draft, this.args ?? {}).length)
+				this.argumentPreview = undefined;
+		}
+		if (final) this.fieldPreview = undefined;
 		this.argsPending = true;
 		this.ui.requestRender();
 	}
 	setArgumentPreview(text: string | undefined): void {
 		if (this.argsComplete || !this.isPartial || this.executionStarted) return;
 		const preview = text || undefined;
-		if (this.argumentPreview === preview) return;
+		if (this.argumentPreview === preview && (preview || !this.fieldPreview)) return;
 		this.argumentPreview = preview;
+		if (!preview) this.fieldPreview = undefined;
+		this.callArgumentText = undefined;
 		this.argsPending = true;
 		this.ui.requestRender();
+	}
+
+	appendArgumentPreview(field: string, delta: string, reset: boolean): void {
+		if (this.argsComplete || !this.isPartial || this.executionStarted) return;
+		if (reset) {
+			this.fieldPreview = { field, text: "", ...(field === "edits" ? { parser: new StreamingJsonParser() } : {}) };
+			this.argumentPreview = undefined;
+		}
+		const pending = this.fieldPreview;
+		if (pending?.field !== field) return;
+		if (pending.parser) pending.parser.append(delta);
+		else pending.text += delta;
+		this.callArgumentText = undefined;
+		this.argsPending = true;
+		this.ui.requestRender();
+	}
+
+	private clearArgumentPreviews(): void {
+		if (
+			this.argumentPreview ||
+			this.fieldPreview ||
+			(!this.argsComplete && ["edit", "edit_file"].includes(this.toolName))
+		) {
+			this.callArgumentText = undefined;
+		}
+		this.argumentPreview = undefined;
+		this.fieldPreview = undefined;
 	}
 
 	markExecutionStarted(): void {
 		this.executionStartedAt ??= performance.now();
 		this.executionStarted = true;
+		this.clearArgumentPreviews();
 		this.updateDisplay();
 		this.ui.requestRender();
 	}
@@ -484,14 +580,15 @@ export class ToolExecutionComponent extends Container {
 		this.ui.requestRender();
 	}
 	setArgsComplete(): void {
-		this.argumentPreview = undefined;
+		if (this.argsComplete) return;
+		this.clearArgumentPreviews();
 		this.argsComplete = true;
 		this.updateDisplay();
 		this.ui.requestRender();
 	}
 
 	updateResult(result: ToolResult, isPartial = false): void {
-		this.argumentPreview = undefined;
+		this.clearArgumentPreviews();
 		this.result = result;
 		this.isPartial = isPartial;
 		const savedElapsedMs = result.qwenToolElapsedMs ?? result.durationMs;

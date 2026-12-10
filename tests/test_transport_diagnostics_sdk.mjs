@@ -18,6 +18,8 @@ import { TRANSPORT_ERROR_ENTRY } from "../integrations/pi/qwen-radiance-errors.m
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 const mod = (path) => import(pathToFileURL(join(root, path)));
 const installed = { skip: !existsSync(join(root, "pi-ai/dist/api/openai-completions.js")), timeout: 20000 };
+const workspaceClient = { ...installed,
+  skip: installed.skip || !existsSync(join(root, "pi-coding-agent/dist/bundle/cli.js")) && "requires the packaged workspace client" };
 const model = { id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate", name: "Synthetic Radiance", provider: "qwen-r9700",
   api: "openai-completions", baseUrl: "http://fixture.invalid/v1", reasoning: true, input: ["text"],
   contextWindow: 253792, maxTokens: 32768, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
@@ -223,6 +225,111 @@ test("buffered tool arguments update the live preview without changing the final
     assert.doesNotMatch(JSON.stringify(message), /draft only|mismatched preview/);
     if (complete) assert.deepEqual(message.content[0].arguments, final);
   }
+});
+
+test("SSE streams buffered edit code to its announced card and keeps canonical execution and history", workspaceClient, async (t) => {
+  const [{ stream }, { InteractiveMode }, { initTheme }, { SessionManager }, { createEditToolDefinition }] = await Promise.all([
+    mod("pi-ai/dist/api/openai-completions.js"),
+    mod("pi-coding-agent/dist/modes/interactive/interactive-mode.js"),
+    mod("pi-coding-agent/dist/modes/interactive/theme/theme.js"),
+    mod("pi-coding-agent/dist/core/session-manager.js"),
+    mod("pi-coding-agent/dist/core/tools/edit.js"),
+  ]);
+  initTheme("dark", false);
+  const directory = await mkdtemp(join(tmpdir(), "pi-buffered-edit-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessions = SessionManager.create(directory, join(directory, "sessions"));
+  const cards = [];
+  const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+    isInitialized: true,
+    footer: { invalidate() {} },
+    programStatus: { handleEvent() {} },
+    ui: { requestRender() {} },
+    streamingComponent: { updateContent() {} },
+    pendingTools: new Map(),
+    chatContainer: { addChild: (card) => cards.push(card) },
+    applyToolPrefill() {},
+    getRegisteredToolDefinition() {},
+    toolCallTiming() {},
+  });
+  Object.defineProperties(mode, {
+    sessionManager: { value: sessions },
+    settingsManager: { value: { getShowImages: () => false, getImageWidthCells: () => 80 } },
+  });
+
+  const index = 7, id = "buffered-edit-call", name = "edit_file";
+  const path = "fixture.txt";
+  const canonical = { path, edits: [{ oldText: "original", newText: "confirmed\nreplacement" }] };
+  const header = '{"path":"fixture.txt"';
+  const argumentsText = JSON.stringify(canonical);
+  const legacy = { text: String.raw`{"edits":[{"newText":"legacy preview\n\tlegacy tail` };
+  const start = { field: "edits", delta: String.raw`[{"oldText":"original","newText":"draft start\n`, reset: true };
+  const continuation = {
+    field: "edits", reset: false,
+    delta: Array.from({ length: 60 }, (_, i) => `draft row ${i}\\n`).join("") +
+      "\\tdraft tail\x1b]0;fixture\x07\"}]",
+  };
+  assert.ok(continuation.delta.length > 512);
+
+  const call = (args) => ({ tool_calls: [{ index, id, type: "function", function: { name, arguments: args } }] });
+  const frame = (delta = {}, previews, finish_reason = null) => ({
+    id: "chatcmpl-buffered-edit", choices: [{ index: 0, delta, finish_reason }],
+    usage: { prompt_tokens: 20, completion_tokens: 20, total_tokens: 40,
+      ...(previews ? { qwen_tool_argument_previews: previews } : {}) },
+  });
+  const preview = (entry) => frame({}, [{ index, name, ...entry }]);
+  const frames = [
+    preview(start), // Before the tool is announced.
+    frame(call(header)),
+    preview({ ...start, index: 0 }),
+    preview({ ...start, name: "edit" }),
+    preview({ ...start, field: "path" }),
+    preview(legacy),
+    preview(start),
+    preview(continuation),
+    frame(call(argumentsText.slice(header.length))),
+    frame({}, undefined, "tool_calls"),
+  ];
+  const body = frames.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
+  const response = stream(model, context, { apiKey: "synthetic", maxRetries: 0,
+    fetch: async () => new Response(body, { headers: { "Content-Type": "text/event-stream" } }) });
+  const previewKey = Symbol.for("qwen-r9700:tool-argument-previews:v1");
+  const previews = [], rawDeltas = [], liveRows = [];
+  const rows = (card) => card.render(100).map((row) => stripVTControlCharacters(row).trimEnd());
+  for await (const event of response) {
+    if (!("partial" in event)) continue;
+    await mode.handleEvent({ type: "message_update", message: event.partial, assistantMessageEvent: event });
+    if (event.type === "toolcall_delta") rawDeltas.push(event.delta);
+    if (event[previewKey]) {
+      assert.equal(cards.length, 1);
+      const card = mode.pendingTools.get(id);
+      assert.strictEqual(card, cards[0]);
+      assert.doesNotMatch(JSON.stringify(card.args), /draft|legacy preview/);
+      previews.push(...event[previewKey]);
+      liveRows.push(rows(card));
+    }
+  }
+  assert.deepEqual(previews, [legacy, start, continuation].map((entry) => ({ id, name, ...entry })));
+  assert.ok(liveRows[0].includes("    legacy tail"));
+  assert.ok(liveRows[1].includes(" draft start"));
+  assert.ok(liveRows[2].includes(" draft row 59"));
+  assert.ok(liveRows[2].includes("    draft tail\\u001b]0;fixture\\u0007"));
+  assert.equal(rawDeltas.join(""), argumentsText);
+  assert.doesNotMatch(rows(cards[0]).join("\n"), /draft|legacy preview/);
+
+  const message = await response.result();
+  assert.equal(message.stopReason, "toolUse");
+  const [toolCall] = message.content;
+  assert.deepEqual(toolCall.arguments, canonical);
+  assert.equal(message[previewKey], undefined);
+  await writeFile(join(directory, path), "original");
+  await createEditToolDefinition(directory).execute(toolCall.id, toolCall.arguments);
+  assert.equal(await readFile(join(directory, path), "utf8"), canonical.edits[0].newText);
+  sessions.appendMessage(context.messages[0]);
+  sessions.appendMessage(message);
+  const history = await readFile(sessions.getSessionFile(), "utf8");
+  assert.match(history, /confirmed/);
+  assert.doesNotMatch(history, /draft|legacy preview|qwen_tool_argument_previews/);
 });
 
 test("the installed SDK measures a tool batch across two response streams", installed, async () => {

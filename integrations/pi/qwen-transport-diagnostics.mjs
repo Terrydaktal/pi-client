@@ -15,6 +15,12 @@ const GENERATED_BLOCK_TOKENS = Symbol.for("qwen-r9700:generated-block-tokens:v1"
 const TOOL_ARGUMENT_PREVIEWS = Symbol.for("qwen-r9700:tool-argument-previews:v1");
 export const PROMPT_PROGRESS = Symbol.for("qwen-r9700:prompt-progress:v1");
 const MAX_PREVIEW_CHARACTERS = 512;
+const MAX_PREVIEW_DELTA = 65536;
+const PREVIEW_FIELDS = new Map([
+  ["bash", ["command"]], ["run_shell_command", ["command"]],
+  ["write", ["content"]], ["write_file", ["content"]],
+  ["edit", ["edits", "oldText", "newText"]], ["edit_file", ["edits", "oldText", "newText"]],
+]);
 const MAX_TOOL_BATCH = 128;
 const MAX_TIMING_MS = 86_400_000;
 const validDuration = (value) => Number.isFinite(value) && value >= 0 && value <= MAX_TIMING_MS;
@@ -518,8 +524,17 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
         const block = toolsByIndex.get(index);
         if (typeof name !== "string" || !name || name !== block?.name ||
             typeof block.id !== "string" || !block.id) continue;
-        const text = previewText(entry.text);
-        if (text !== undefined) updates.push(Object.freeze({ id: block.id, name, text }));
+        if (entry.field !== undefined) {
+          const { field, delta, reset } = entry;
+          if (entry.text === undefined && PREVIEW_FIELDS.get(name)?.includes(field) &&
+              typeof delta === "string" && delta.length <= MAX_PREVIEW_DELTA &&
+              typeof reset === "boolean" && (reset || delta)) {
+            updates.push(Object.freeze({ id: block.id, name, field, delta, reset }));
+          }
+        } else {
+          const text = previewText(entry.text);
+          if (text !== undefined) updates.push(Object.freeze({ id: block.id, name, text }));
+        }
       }
       if (!updates.length) return;
       // A preview belongs to this event only. It never modifies the tool-call

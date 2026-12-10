@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import { ToolCallArgumentsStream } from "@earendil-works/pi-ai";
 import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
@@ -599,6 +600,47 @@ describe("ToolExecutionComponent parity", () => {
 				expect(streamed.render(width)).toEqual(fresh.render(width));
 			}
 		}
+	});
+
+	test.each([
+		["run_shell_command", "command"],
+		["write_file", "content"],
+	])("streams multiline %s text across incomplete JSON escapes", (tool, field) => {
+		const component = new ToolExecutionComponent(
+			tool,
+			"multiline-call",
+			{},
+			{},
+			undefined,
+			createFakeTui(),
+			process.cwd(),
+		);
+		const stream = new ToolCallArgumentsStream();
+		const render = () =>
+			component
+				.render(100)
+				.map((row) => stripAnsi(row).trimEnd())
+				.join("\n");
+		const push = (delta: string) => component.updateArgs(stream.append(delta), true);
+
+		push(`{"path":"test.txt","${field}":"first\\r`);
+		expect(render()).toContain("first");
+		push("\\n\\tsecond\\\\n literal");
+		const partial = render();
+		expect(partial).toMatch(/first\n +second\\n literal/);
+		expect(partial).not.toContain("first\\u000d");
+		expect(partial).not.toContain("third");
+
+		// A provisional field is visible until the authoritative call arrives.
+		component.appendArgumentPreview(field, "preview\n  pending", true);
+		expect(render()).toMatch(/preview\n +pending/);
+		component.appendArgumentPreview(field, "\nnext", false);
+		expect(render()).toMatch(/pending\n +next/);
+		push('\\nthird"}');
+		component.updateArgs(stream.finish().arguments, true, true);
+		component.setArgsComplete();
+		expect(render()).toMatch(/first\n +second\\n literal\n +third/);
+		expect(render()).not.toContain("pending");
 	});
 
 	test("trims trailing blank display lines from read results", () => {

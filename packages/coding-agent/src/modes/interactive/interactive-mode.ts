@@ -201,7 +201,7 @@ import {
 } from "./components/status-indicator.ts";
 import { ThemedText } from "./components/themed-text.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
-import { ToolExecutionComponent } from "./components/tool-execution.ts";
+import { type ToolArgumentPreview, ToolExecutionComponent } from "./components/tool-execution.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { type QueryPrefillReceipt, UserMessageComponent } from "./components/user-message.ts";
@@ -4040,12 +4040,14 @@ export class InteractiveMode {
 					this.streamingMessage = event.message;
 					if (update?.type === "usage_update") {
 						const observed = update as typeof update & {
-							[toolArgumentPreviewsKey]?: { id: string; name: string; text: string }[];
+							[toolArgumentPreviewsKey]?: ToolArgumentPreview[];
 							[generatedBlockTokensKey]?: unknown;
 						};
 						for (const preview of observed[toolArgumentPreviewsKey] ?? []) {
 							const tool = this.pendingTools.get(preview.id);
-							if (tool && tool.toolName === preview.name) tool.setArgumentPreview(preview.text);
+							if (!tool || tool.toolName !== preview.name) continue;
+							if ("field" in preview) tool.appendArgumentPreview(preview.field, preview.delta, preview.reset);
+							else tool.setArgumentPreview(preview.text);
 						}
 						if (observed[generatedBlockTokensKey]) {
 							this.streamingComponent.updateContent(this.streamingMessage, true);
@@ -4065,7 +4067,7 @@ export class InteractiveMode {
 							? [this.streamingMessage.content[index]]
 							: this.streamingMessage.content;
 					for (const content of changed) {
-						if (content.type === "toolCall") {
+						if (content.type === "toolCall" && content.id && content.name) {
 							if (!this.pendingTools.has(content.id)) {
 								const component = new ToolExecutionComponent(
 									content.name,
@@ -4089,7 +4091,7 @@ export class InteractiveMode {
 									const committed =
 										update?.type === "toolcall_end" ||
 										(update?.type === "toolcall_delta" && Boolean(update.delta));
-									component.updateArgs(content.arguments, committed);
+									component.updateArgs(content.arguments, committed, update?.type === "toolcall_end");
 								}
 							}
 							if (update?.type === "toolcall_end") {
@@ -4150,7 +4152,11 @@ export class InteractiveMode {
 						this.pendingTools.clear();
 						this.maybeSuggestBugReport(this.streamingMessage);
 					} else {
-						// Args are now complete - trigger diff computation for edit tools
+						// Some providers batch the last argument snapshot into message_end.
+						for (const call of this.streamingMessage.content) {
+							if (call.type !== "toolCall") continue;
+							this.pendingTools.get(call.id)?.updateArgs(call.arguments, true, true);
+						}
 						for (const [, component] of this.pendingTools.entries()) {
 							component.setArgsComplete();
 						}
@@ -4190,6 +4196,8 @@ export class InteractiveMode {
 					this.chatContainer.addChild(component);
 					this.pendingTools.set(event.toolCallId, component);
 				}
+				component.updateArgs(event.args, true, true);
+				component.setArgsComplete();
 				component.markExecutionStarted();
 				this.ui.requestRender();
 				break;

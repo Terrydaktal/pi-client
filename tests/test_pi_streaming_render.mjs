@@ -3136,3 +3136,28 @@ test("usage-only frames retain footer and exact prefill updates without rebuildi
   } });
   assert.deepEqual(commits, ["first", "second"], "real deltas clear previews on the exact affected card");
 });
+
+test("final tool events fill in a card whose provider buffered the arguments", { skip: !installed }, async () => {
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { ToolExecutionComponent } = await prefillToolRenderer();
+  const mode = createTestMode(InteractiveMode);
+  const id = "buffered-write", path = "buffered.txt";
+  const ui = { requestRender() {} };
+  const card = new ToolExecutionComponent("write_file", id, { path }, {}, undefined, ui, process.cwd());
+  const body = () => card.render(80).map(row => stripVTControlCharacters(row).trimEnd()).join("\n");
+  Object.assign(mode, {
+    isInitialized: true, ui, pendingTools: new Map([[id, card]]),
+    applyToolPrefill() {}, maybeShowThinkingDropNotice() {}, maybeShowCacheMissNotice() {},
+    streamingComponent: { updateContent() {} }, footer: { invalidate() {} },
+  });
+  assert.doesNotMatch(body(), /final first line/);
+  const args = { path, content: "final first line\r\n\tfinal second line" };
+  await mode.handleEvent({ type: "message_end", message: { role: "assistant", stopReason: "toolUse",
+    content: [{ type: "toolCall", name: "write_file", id, arguments: args }] } });
+  assert.match(body(), /final first line\n {4}final second line/);
+
+  const executionArgs = { path, content: "executed first line\n\texecuted second line" };
+  await mode.handleEvent({ type: "tool_execution_start", toolCallId: id, toolName: "write_file", args: executionArgs });
+  assert.match(body(), /executed first line\n {4}executed second line/);
+  assert.doesNotMatch(body(), /final first line/);
+});
