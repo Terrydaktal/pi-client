@@ -20,9 +20,10 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
   const { DefaultResourceLoader } = await mod("pi-coding-agent/dist/core/resource-loader.js");
   const { AssistantMessageEventStream } = await mod("pi-ai/dist/utils/event-stream.js");
   const agentDir = await mkdtemp(join(tmpdir(), "radiance-compaction-sdk-"));
-  const previous = Object.fromEntries(["PI_CODING_AGENT_DIR", "QWEN_RADIANCE_CACHE_ABI", "PI_OFFLINE"].map((name) => [name, process.env[name]]));
+  const previous = Object.fromEntries(["PI_CODING_AGENT_DIR", "QWEN_RADIANCE_CACHE_ABI", "PI_OFFLINE", "PI_COMPACTION_VARIANT"].map((name) => [name, process.env[name]]));
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_OFFLINE = "1";
+  process.env.PI_COMPACTION_VARIANT = "structured";
   delete process.env.QWEN_RADIANCE_CACHE_ABI; // Cache hook is exercised with injected cleanup in its own test.
   t.after(async () => {
     for (const [name, value] of Object.entries(previous)) {
@@ -41,9 +42,7 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
     systemPrompt: "Synthetic compaction fixture. Use the fixture tool once." });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
-  const headings = ["Goal", "Current Authoritative State", "Constraints & Invariants", "Progress", "Measurements & Evidence", "Key Decisions",
-    "Rejected / Failed Approaches", "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
-  const checkpoint = headings.map((heading) => `### ${heading}\nSynthetic fixture.`).join("\n\n");
+  const checkpoint = "## Resume\nDeliverable: Finish the synthetic task.\nLast observed result: The lookup returned synthetic data.\nNext action: Report the result.";
   const planGoal = "Restore the structured goal on immediate continuation.";
   let summaries = 0, ordinaryRequests = 0;
   const events = [], messages = [], notices = [], requests = [];
@@ -76,6 +75,7 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
       const first = ordinaryRequests === 1;
       if (!first) {
         assert.ok(JSON.stringify(context.messages).includes(planGoal));
+        assert.match(JSON.stringify(context.messages), /Never modify fixture\.lock/);
         assert.equal(context.messages.at(-1).role, "toolResult");
       }
       const message = { role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
@@ -92,7 +92,7 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
       return stream;
     } };
   const sessionManager = SessionManager.create(agentDir, join(agentDir, "sessions"));
-  const source = sessionManager.appendMessage({ role: "user", content: "Earlier synthetic request.", timestamp: Date.now() - 2 });
+  const source = sessionManager.appendMessage({ role: "user", content: "Never modify fixture.lock.", timestamp: Date.now() - 2 });
   sessionManager.appendCustomEntry(TASK_PLAN_ENTRY, applyTaskPlanAction(replayTaskPlan([]), { action: "create", goal: planGoal,
     goalSourceEntryIds: [source], steps: [{ title: "Finish after reading the fixture." }],
   }, sessionManager.getBranch()));
@@ -115,13 +115,14 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
       events: events.map((event) => ({ type: event.type, reason: event.reason, aborted: event.aborted, errorMessage: event.errorMessage })),
       lastError: sessionManager.buildSessionContext().messages.at(-1)?.errorMessage }));
     assert.equal(summaries, 1);
-    assert.equal(requests.length, 5);
+    assert.equal(requests.length, session.extensionRunner.emitCompactionCount ? 6 : 5);
     const entries = sessionManager.getEntries().filter((entry) => entry.type === "compaction");
     assert.equal(entries.length, 1);
-    assert.ok(entries[0].summary.startsWith(`${checkpoint}\n\n`), "the validated checkpoint is preserved before deterministic continuity evidence");
-    assert.ok(entries[0].summary.includes(entries[0].details.continuity.packet.text));
+    assert.equal(entries[0].summary, checkpoint);
+    assert.ok(entries[0].details.continuity.records.records.some(record =>
+      record.sourceEntryIds.includes(source) && record.text === "Never modify fixture.lock."));
     assert.ok(!entries[0].summary.includes(planGoal));
-    assert.equal(entries[0].details.continuity.appendedToSummary, true);
+    assert.equal(entries[0].details.continuity.appendedToSummary, false);
     assert.ok(entries[0].details.continuity.packet.sourceIds.every((id) => sessionManager.getBranch().some((entry) => entry.id === id)),
       "continuity provenance names entries on the selected branch");
     assert.equal(entries[0].fromHook, true);
@@ -236,7 +237,7 @@ for (const usage of [undefined, { prompt_tokens: 6, completion_tokens: 37, promp
     assert.equal(f.requested(), true);
     assert.equal(f.streamCancelled(), true);
     assert.equal(f.requests.filter((url) => url.endsWith("/completions")).length, 1, "Alt+C cannot launch a replacement request");
-    assert.equal(f.requests.length, 5);
+    assert.equal(f.requests.length, f.session.extensionRunner.emitCompactionCount ? 6 : 5);
     assert.equal(result.summary, f.checkpoint, "no marker, missing heading or unfinished sentence is repaired");
     assert.equal(result.details.forcedCheckpoint, true);
     assert.equal(result.details.checkpointComplete, false);

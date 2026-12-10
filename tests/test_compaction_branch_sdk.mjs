@@ -288,9 +288,7 @@ test("Radiance compaction file metadata respects deleted tool calls", { skip: !a
   const hiddenPath = "FIXTURE_PATH_FROM_DELETED_TOOL_CALL.synthetic";
   const hiddenResult = "FIXTURE_RESULT_FROM_DELETED_TOOL_CALL";
   const visiblePath = "fixture-visible-file.synthetic";
-  const headings = ["Goal", "Current Authoritative State", "Constraints & Invariants", "Progress", "Measurements & Evidence", "Key Decisions",
-    "Rejected / Failed Approaches", "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
-  const checkpoint = `${headings.map((heading) => `### ${heading}\nSynthetic checkpoint.`).join("\n\n")}\nCOMPACTION_SUMMARY_COMPLETE`;
+  const checkpoint = "## Resume\nDeliverable: Finish the synthetic checkpoint fixture.\nLast observed result: The visible lookup returned a result.\nNext action: Continue with the visible result.\nCOMPACTION_SUMMARY_COMPLETE";
   const tokenization = [];
   let summaries = 0;
   const f = await fixture(t, () => assert.fail("ordinary transport must stay idle"), {
@@ -328,11 +326,12 @@ test("Radiance compaction file metadata respects deleted tool calls", { skip: !a
   f.sessionManager.appendCustomEntry(DELETED_BLOCK_ENTRY, { version: 1, entryId: toolOwner, blockIndex: 1 });
   const session = await f.open();
   const result = await session.compact();
-  assert.equal(tokenization.length, 4);
+  assert.equal(tokenization.length, session.extensionRunner.emitCompactionCount ? 5 : 4);
   assert.equal(summaries, 1);
   assert.ok(tokenization.every((capture) => !JSON.stringify(capture).includes(hiddenPath)));
   assert.ok(tokenization.every((capture) => !JSON.stringify(capture).includes(hiddenResult)));
   assert.ok(!result.details.continuity.restoration.text.includes(hiddenPath));
+  assert.ok(!JSON.stringify(result.details.continuity.records).includes(hiddenPath));
   assert.ok(!result.details.readFiles.includes(hiddenPath));
   assert.ok(result.details.readFiles.includes(visiblePath));
   assert.ok(!result.summary.includes(hiddenPath));

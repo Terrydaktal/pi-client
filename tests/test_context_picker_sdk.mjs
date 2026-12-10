@@ -40,9 +40,7 @@ test("installed picker persists context exclusions through resume/compaction, su
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     compat: { thinkingFormat: "chat-template", chatTemplateKwargs: { enable_thinking: true, preserve_thinking: true } } };
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, reserveTokens: 8192, keepRecentTokens: 10 }, retry: { enabled: false } }, { projectTrusted: true });
-  const headings = ["Goal", "Current Authoritative State", "Constraints & Invariants", "Progress", "Measurements & Evidence", "Key Decisions",
-    "Rejected / Failed Approaches", "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
-  const checkpoint = headings.map((heading) => `### ${heading}\nSynthetic checkpoint.`).join("\n\n");
+  const checkpoint = "## Resume\nDeliverable: Complete the synthetic picker fixture.\nLast observed result: Pi saved the current context selection.\nNext action: Use the selected context in the next turn.";
   const requests = [], tokenizations = [], notices = [];
   const sse = (frames) => new Response(frames.concat("[DONE]").map((frame) =>
     `data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`).join(""), { headers: { "Content-Type": "text/event-stream" } });

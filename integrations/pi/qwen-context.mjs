@@ -37,37 +37,43 @@ function rowSnippet(message) {
 }
 
 export async function previewContextTokens(pi, ctx, policy, dependencies, signal) {
-  const { convertToLlm, streamSimpleOpenAICompletions, fetcher = fetch } = dependencies;
-  if (!piBackendFor(ctx.model)?.tokenizer) {
-    throw new Error("This backend has no exact prompt-count endpoint");
-  }
-  const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+  const { convertToLlm } = dependencies;
+  const counter = await createManagedPromptCounter(ctx, dependencies, signal);
+  const allTools = new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
+  const tools = pi.getActiveTools().map((name) => allTools.get(name));
+  if (tools.some((tool) => !tool)) throw new Error("An active tool schema is missing");
+  const source = ctx.sessionManager.buildSessionContext().messages;
+  const saved = contextPolicy(ctx);
+  const count = selected => counter({ systemPrompt: ctx.getSystemPrompt(),
+    messages: convertToLlm(filterContext(source, ctx, selected)), tools }, pi.getThinkingLevel(), selected.preserveFutureThinking);
+  const before = await count(saved);
+  const unchanged = saved.preserveFutureThinking === policy.preserveFutureThinking && !selectionChanges(saved, policy).length;
+  const after = unchanged ? before : await count(policy);
+  return { before, after, capacity: ctx.model.contextWindow };
+}
+
+export async function createManagedPromptCounter(ctx, { streamSimpleOpenAICompletions, fetcher = fetch }, signal, selectedModel = ctx.model) {
+  if (!piBackendFor(selectedModel)?.tokenizer) throw new Error("This backend has no exact prompt-count endpoint");
+  const auth = await ctx.modelRegistry.getApiKeyAndHeaders(selectedModel);
   if (!auth.ok) throw new Error("Cannot authenticate the tokenizer");
-  const model = { ...ctx.model, baseUrl: auth.baseUrl ?? ctx.model.baseUrl };
+  const model = { ...selectedModel, baseUrl: auth.baseUrl ?? selectedModel.baseUrl };
   const backend = piBackendFor(model);
   const base = model.baseUrl.replace(/\/+$/, "");
   if (!base.endsWith("/v1") || !backend?.tokenizer) {
     throw new Error("Tokenizer connection is not configured");
   }
   if (backend.requireSupervisor) await requireRadianceConnection(model, { signal, fetcher });
-  const allTools = new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
-  const tools = pi.getActiveTools().map((name) => allTools.get(name));
-  if (tools.some((tool) => !tool)) throw new Error("An active tool schema is missing");
-  const source = ctx.sessionManager.buildSessionContext().messages;
-  const saved = contextPolicy(ctx);
   const headers = { "Content-Type": "application/json", ...(auth.apiKey ? { Authorization: `Bearer ${auth.apiKey}` } : {}),
     ...Object.fromEntries(Object.entries(auth.headers ?? {}).filter(([, value]) => value != null)) };
-  const count = async (selected) => {
+  return async (context, reasoning, preserveThinking) => {
     let payload;
-    const capture = await streamSimpleOpenAICompletions(model, { systemPrompt: ctx.getSystemPrompt(),
-      messages: convertToLlm(filterContext(source, ctx, selected)), tools }, { ...auth,
-      reasoning: pi.getThinkingLevel(), maxTokens: 1, signal,
+    const capture = await streamSimpleOpenAICompletions(model, context, { ...auth,
+      reasoning, maxTokens: 1, signal,
       onPayload: (value) => { payload = value; throw new Error(CAPTURE); },
       fetch: () => { throw new Error("Context preview must not request model generation"); },
     }).result();
     if (!payload || capture.errorMessage !== CAPTURE) throw new Error("Could not prepare the tokenizer prompt");
-    payload = withFutureThinking(payload, ctx, selected.preserveFutureThinking);
-    if (backend.requireSupervisor) await requireRadianceConnection(model, { signal, fetcher });
+    payload = withFutureThinking(payload, { model }, preserveThinking === true);
     const prompt = { model: payload.model, messages: payload.messages, tools: payload.tools,
       chat_template_kwargs: payload.chat_template_kwargs };
     const { url, payload: tokenizerPayload } = backend.tokenizer.request(base, prompt);
@@ -80,11 +86,6 @@ export async function previewContextTokens(pi, ctx, policy, dependencies, signal
     }
     return tokens;
   };
-  // CPU tokenization only, with a bounded request lifetime; never a GPU prefill.
-  const before = await count(saved);
-  const unchanged = saved.preserveFutureThinking === policy.preserveFutureThinking && !selectionChanges(saved, policy).length;
-  const after = unchanged ? before : await count(policy);
-  return { before, after, capacity: model.contextWindow };
 }
 
 export class ContextPicker {

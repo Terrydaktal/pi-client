@@ -1,19 +1,25 @@
 // Static imports let Pi's extension loader resolve its own exact package aliases.
 // Keep the core adapter dependency-injected so its failure paths run in node:test.
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import * as piCompat from "@earendil-works/pi-ai/compat";
 import { Text, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { installRadianceCompaction, usesCheckpointCompaction } from "./qwen-radiance-compaction.mjs";
 import { installStockCompaction } from "./qwen-stock-compaction.mjs";
 import { installRadianceErrors } from "./qwen-radiance-errors.mjs";
 import { installThinkingPurge } from "./qwen-radiance-thinking.mjs";
-import { installContextPicker } from "./qwen-context.mjs";
+import { createManagedPromptCounter, installContextPicker } from "./qwen-context.mjs";
 import { installToolListing } from "./qwen-tools.mjs";
 import { installRadianceConnection } from "./qwen-radiance-connection.mjs";
 import { setCacheReusePreviewProvider } from "./qwen-cache-preview-status.mjs";
+import { compactionVariant } from "./qwen-compaction-handoff.mjs";
+import { contextPolicy, filterContext } from "./qwen-context-policy.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
+import { canonicalizeToolMessages } from "./qwen-tool-names.mjs";
 
 export default function radianceCompaction(pi) {
   const { streamSimpleOpenAICompletions } = piCompat;
+  const variant = compactionVariant();
   // Existing Pi installs still load the extension while the new SDK is staged.
   const projectSimpleOpenAICompletions = Reflect.get(piCompat, "projectSimpleOpenAICompletions");
   if (typeof projectSimpleOpenAICompletions === "function") {
@@ -24,6 +30,20 @@ export default function radianceCompaction(pi) {
   installRadianceErrors(pi, { Text });
   installThinkingPurge(pi, { Text });
   installContextPicker(pi, { Text, matchesKey, truncateToWidth, convertToLlm, streamSimpleOpenAICompletions });
-  installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions });
-  installStockCompaction(pi, { customCompaction: usesCheckpointCompaction });
+  installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions, variant });
+  installStockCompaction(pi, { customCompaction: usesCheckpointCompaction, variant });
+  pi.on("session_compaction_count", async (event, ctx) => {
+    if (variant === "baseline" || !piBackendFor(event.model)?.tokenizer) return;
+    const candidate = { ...ctx, sessionManager: {
+      getBranch: () => event.branchEntries,
+      buildContextEntries: () => event.projection.entries.map(({ sourceEntry }) => sourceEntry),
+      buildSessionProjection: () => event.projection,
+    } };
+    const policy = contextPolicy(candidate);
+    const messages = canonicalizeToolMessages(filterContext(event.messages, candidate, policy));
+    const context = normalizeContext({ messages: convertToLlm(messages) });
+    const signal = AbortSignal.any([event.signal, AbortSignal.timeout(15000)]);
+    const count = await createManagedPromptCounter(ctx, { streamSimpleOpenAICompletions }, signal, event.model);
+    return { tokens: await count(context, event.thinkingLevel, policy.preserveFutureThinking) };
+  });
 }

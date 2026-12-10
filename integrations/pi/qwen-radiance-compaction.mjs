@@ -18,6 +18,8 @@ import { filteredRequestContext, contextPolicy, sessionEntryProjection } from ".
 import { buildContinuityPacket, selectProtectedTail } from "./qwen-compaction-memory.mjs";
 import { workspaceMemoryText } from "./qwen-compaction-workspace.mjs";
 import { captureContinuityRestoration } from "./qwen-compaction-restoration.mjs";
+import { CHECKPOINT_MARKER, compactionVariant, resumeInstruction, validateResume } from "./qwen-compaction-handoff.mjs";
+import { captureContinuityRecords, renderContinuityRecords } from "./qwen-compaction-records.mjs";
 import { requireRadianceConnection } from "./qwen-radiance-connection.mjs";
 import { toolOutputGuidedPrompt, usesToolOutputGuidance } from "./qwen-tool-output-condense.mjs";
 
@@ -110,6 +112,13 @@ export function summaryInstruction(policy, marker, customInstructions = "", cont
   // The Qwen template scans user text for these controls and rewrites the SYSTEM
   // prompt. Reject them rather than quietly throwing away the existing prefix.
   if (/<\|(?:think|im_)/.test(customInstructions)) throw new Error("compaction instructions contain chat-template controls");
+  if (continuity?.variant && continuity.variant !== "baseline") {
+    return resumeInstruction({ firstKeptEntryId: continuity.tail.firstKeptEntryId,
+      emptyTail: continuity.streamCompaction?.emptyRetainedTail, focus: customInstructions,
+      visibleSourceIds: continuity.sourceIds.slice(-24),
+      evidence: continuity.records ? renderContinuityRecords(continuity.records, { maxChars: 3000 })
+        : continuity.restoration?.text ?? continuity.packet.text });
+  }
   return `${policy}\n\nThis is a checkpoint request, not a request to continue the task. ` +
     `Summarize the whole preceding conversation, including its previous checkpoint and the current partial tool turn, in ONE checkpoint. ` +
     `Recent messages will also be retained verbatim by Pi. This final checkpoint instruction is scaffolding: do NOT summarize it or copy its formatting rules into the checkpoint. ` +
@@ -468,7 +477,14 @@ export async function readReceipt(directory, key) {
       !receipt.result.summary.trim()) throw new Error("invalid user-forced compaction receipt");
     return exactCompactionTokenCount(receipt.result);
   }
-  validateSummary(`${receipt.result.summary}\n${receipt.marker}`, "stop", receipt.marker);
+  const continuity = receipt.result.details?.continuity;
+  if (continuity?.variant && continuity.variant !== "baseline") {
+    const original = receipt.checkpoint;
+    if (typeof original !== "string" || !receipt.result.summary.startsWith(original)) throw new Error("invalid checkpoint receipt body");
+    validateResume(`${original}\n${receipt.marker}`, new Set(continuity.sourceIds));
+  } else {
+    validateSummary(`${receipt.result.summary}\n${receipt.marker}`, "stop", receipt.marker);
+  }
   // Recovery authenticates the saved bytes; it must not trim or rewrite the
   // source-linked appendix after the result has already been committed once.
   return exactCompactionTokenCount(receipt.result);
@@ -481,6 +497,8 @@ export function compactionReceiptKey({ payload, policy, customInstructions, mode
     ...(continuity?.enabled ? { continuity: { version: continuity.version, packetDigest: continuity.packet.digest,
       firstKeptEntryId: continuity.tail.firstKeptEntryId, workspaceDigest: continuity.workspace?.digest,
       workspaceAvailable: continuity.workspace?.available === true,
+      ...(continuity.variant && continuity.variant !== "baseline" ? { variant: continuity.variant,
+        sourceIds: continuity.sourceIds, recordsDigest: continuity.records?.digest } : {}),
       ...(continuity.restoration ? { restorationDigest: continuity.restoration.digest } : {}),
       ...(continuity.streamCompaction ? { streamCompaction: continuity.streamCompaction } : {}) } } : {}) });
 }
@@ -516,7 +534,12 @@ export async function compactFromPayload({ payload, preparation, policy, customI
   const key = keyFor(sourceIdentity);
   // A fixed protocol terminator is easier to reproduce than an arbitrary hash.
   // Session/prefix authentication belongs in the receipt key, not model prose.
-  const marker = "COMPACTION_SUMMARY_COMPLETE";
+  const marker = CHECKPOINT_MARKER;
+  const validate = (text, reason) => {
+    if (!continuity?.variant || continuity.variant === "baseline") return validateSummary(text, reason, marker);
+    if (reason !== "stop") throw new Error(`incomplete checkpoint (finish_reason=${reason ?? "missing"})`);
+    return validateResume(text, new Set(continuity.sourceIds));
+  };
   let recovered;
   if (receiptDirectory) {
     for (const identity of [sourceIdentity, ...retryIdentities]) {
@@ -536,7 +559,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
       if (failed.contract !== CONTRACT || failed.marker !== marker || hash(failed.sourceIdentity) !== hash(identity)) {
         throw new Error("invalid failed-compaction source binding");
       }
-      try { validateSummary(failed.completion?.text, failed.completion?.finishReason, marker); }
+      try { validate(failed.completion?.text, failed.completion?.finishReason); }
       catch { continue; } // Truly incomplete results are not recoverable.
       recovered = { ...failed, key: candidateKey };
       break;
@@ -604,7 +627,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
   try {
     // Alt+C explicitly accepts the text as it stands, including unfinished
     // sections or sentences. Never invent a completion marker or stop reason.
-    checkpoint = forcedCheckpoint ? completion.text : validateSummary(completion.text, completion.finishReason, marker);
+    checkpoint = forcedCheckpoint ? completion.text : validate(completion.text, completion.finishReason);
   } catch (error) {
     if (receiptDirectory) await writeReceipt(receiptDirectory, `${key}.failed`, {
       contract: CONTRACT, sourceIdentity, marker, error: error.message, completion, promptSha256: hash(prompt),
@@ -629,7 +652,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
   const usage = raw?.completion_tokens > 0 ? { input: raw.prompt_tokens - cacheRead, output: raw.completion_tokens, cacheRead, cacheWrite: 0,
     totalTokens: raw.prompt_tokens + raw.completion_tokens, reasoning: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } : undefined;
-  const appendix = continuity?.enabled && !forcedCheckpoint
+  const appendix = continuity?.enabled && !forcedCheckpoint && continuity.variant !== "structured"
     ? `\n\n${continuity.restoration?.text ?? `${continuity.packet.text}${workspaceMemoryText(continuity.workspace)}`}` : "";
   const result = { summary: checkpoint + appendix + ops.suffix,
     firstKeptEntryId: continuity?.tail.firstKeptEntryId ?? preparation.firstKeptEntryId,
@@ -642,7 +665,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
       ...(prefixPreparation ? { prefixPreparation } : {}),
       preparedTokensBefore: preparation.tokensBefore, tokensBeforeSource: "selected_history_tokenization",
       summaryRequests: recovered ? 0 : 1, splitTurn: preparation.isSplitTurn, elapsedMs: Math.round(performance.now() - started),
-      ...(continuity?.enabled ? { continuity: { ...continuity, appendedToSummary: !forcedCheckpoint } } : {}),
+      ...(continuity?.enabled ? { continuity: { ...continuity, appendedToSummary: Boolean(appendix) } } : {}),
       ...(continuity?.streamCompaction ? { streamCompaction: continuity.streamCompaction } : {}),
       ...(forcedCheckpoint ? { finishRequested: true, forcedCheckpoint: true, checkpointComplete: false,
         inputTokens: prompt.length, outputTokenCountKnown: Boolean(usage), usageAuthenticated: Boolean(raw),
@@ -652,6 +675,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
       ...(recovered ? { recoveredCompletedSummary: true, recoveredReceiptKey: recovered.key } : {}) } };
   signal?.throwIfAborted();
   if (receiptDirectory) await writeReceipt(receiptDirectory, key, { contract: CONTRACT, key, marker,
+    ...(continuity?.variant && continuity.variant !== "baseline" && !forcedCheckpoint ? { checkpoint } : {}),
     ...(forcedCheckpoint ? { userForced: true } : {}), result, resultHash: hash(result) });
   return result;
 }
@@ -660,6 +684,7 @@ export function installRadianceCompaction(pi, {
   convertToLlm,
   streamSimpleOpenAICompletions,
   flushSnapshotTail = flushRadianceSnapshotTail,
+  variant = compactionVariant(),
 }) {
   const policy = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "prompts", "qwen-loss-sensitive-compact-prompt.md"), "utf8");
   let activeFinish;
@@ -729,7 +754,20 @@ export function installRadianceCompaction(pi, {
       event.signal.throwIfAborted();
       const continuity = prepareContinuity(event, ctx);
       if (continuity) {
-        continuity.restoration = await captureContinuityRestoration({ ctx, entries: selectedContinuityEntries(ctx),
+        const entries = selectedContinuityEntries(ctx);
+        if (variant !== "baseline") {
+          continuity.variant = variant;
+          if (variant === "structured") {
+            const firstKept = entries.findIndex(entry => entry.id === continuity.tail.firstKeptEntryId);
+            continuity.records = captureContinuityRecords(ctx, {
+              retainedEntryIds: continuity.streamCompaction?.emptyRetainedTail || firstKept < 0
+                ? [] : entries.slice(firstKept).map(entry => entry.id),
+            });
+          }
+          continuity.sourceIds = [...new Set([...entries.map(entry => entry.id),
+            ...(continuity.records?.records.flatMap(record => record.sourceEntryIds) ?? [])])];
+        }
+        continuity.restoration = await captureContinuityRestoration({ ctx, entries,
           preparation: event.preparation, continuity, signal: event.signal });
         continuity.workspace = continuity.restoration.workspace;
         continuity.packet = continuity.restoration.packet;

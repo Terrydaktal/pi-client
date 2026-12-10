@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { CONTINUITY_RECORDS_CONTEXT, continuityContextMessage } from "./qwen-compaction-records.mjs";
 import { taskPlanStartMessage } from "./qwen-task-plan.mjs";
 import { canonicalToolName } from "./qwen-tool-names.mjs";
 
@@ -271,10 +272,11 @@ export function effectiveExclusions(entries, policy) {
 }
 
 export function taskPlanSourceExclusions(branch, policy) {
-  if (!policy.excluded.size && !policy.blocks.size) return new Set();
-  const excluded = effectiveExclusions(branch.filter((entry) => entry.type === "message"), policy);
+  const excluded = policy.excluded.size || policy.blocks.size
+    ? effectiveExclusions(branch.filter((entry) => entry.type === "message"), policy) : new Set();
   // A plan cites entire entries, so any excluded block can affect its text.
   for (const id of policy.blocks.keys()) excluded.add(id);
+  for (const entry of branch) if (entry.type === "context_edit") excluded.add(entry.targetId);
   return excluded;
 }
 
@@ -388,7 +390,7 @@ export function sessionEntryProjection(ctx, activeEntries, branch = ctx.sessionM
   return entry => {
     if (entry.type === "custom_message") return projectPlan({ role: "custom", ...entry }) ? entry : undefined;
     if (entry.type === "compaction") {
-      const summary = checkpointSummaryWithoutLegacyPlan(entry);
+      const summary = checkpointSummaryForContext(entry, branch, policy);
       return summary === entry.summary ? entry : { ...entry, summary };
     }
     if (entry.type !== "message") return entry;
@@ -469,20 +471,72 @@ export function checkpointSummaryWithoutLegacyPlan(entry) {
   return `${summary.slice(0, start)}\n\n${LEGACY_RESTORATION_HEADER}${remaining}${summary.slice(start + appendix.length)}`;
 }
 
-function projectCheckpointPlan(messages, ctx, branch, policy) {
+const resumeFallbacks = ["Deliverable: Consult the latest visible user request and source records.",
+  "Last observed result: The cited result is unavailable in the selected context.",
+  "Next action: Re-establish the current state from permitted sources before acting."];
+
+/** Withhold prose dependent on a no-longer-visible structured checkpoint source. */
+export function checkpointSummaryForContext(entry, branch, policy) {
+  const summary = checkpointSummaryWithoutLegacyPlan(entry);
+  const label = entry.details?.checkpointComplete === false
+    ? "Partial checkpoint. Confirm the current state from visible evidence before acting.\n\n" : "";
+  if (!entry.details?.continuity?.records || !summary.includes("[entry")) return label + summary;
+  const excluded = taskPlanSourceExclusions(branch, policy);
+  const visible = new Set();
+  const boundary = branch.findIndex((source) => source.id === entry.id);
+  for (let index = 0; index < boundary; index++) {
+    const source = branch[index];
+    if (!excluded.has(source.id) && source.message?.excludeFromContext !== true && source.message?.stopReason !== "error") {
+      visible.add(source.id);
+    }
+  }
+  const withheld = (text) => [...text.matchAll(/\[entry\s+([\w.-]+)\]/g)].some(([, id]) => !visible.has(id));
+  if (!withheld(summary)) return label + summary;
+
+  const lines = summary.split(/\r?\n/);
+  let resumeEnd = 0;
+  if (/^#{1,3}\s+Resume\s*$/iu.test(lines[0])) {
+    const fields = [];
+    for (let index = 1; index < lines.length && fields.length < resumeFallbacks.length; index++) {
+      if (lines[index].trim()) fields.push(index);
+    }
+    if (fields.length === resumeFallbacks.length) {
+      const invalid = fields.map((index) => withheld(lines[index]));
+      for (const [index, line] of fields.entries()) {
+        if (invalid[index] || (index === fields.length - 1 && invalid.some(Boolean))) lines[line] = resumeFallbacks[index];
+      }
+      resumeEnd = fields.at(-1) + 1;
+    }
+  }
+  const resume = lines.slice(0, resumeEnd).join("\n");
+  const remaining = lines.slice(resumeEnd).join("\n").split(/\n[\t ]*\n/).filter((paragraph) => !withheld(paragraph)).join("\n\n");
+  return label + ([resume, remaining.trim()].filter(Boolean).join("\n\n") || "Resume from the latest visible user request and source records.");
+}
+
+function projectCheckpointContext(messages, ctx, branch, policy) {
+  if (messages.some((message) => message.role === "custom" && message.customType === CONTINUITY_RECORDS_CONTEXT)) {
+    messages = messages.filter((message) => message.role !== "custom" || message.customType !== CONTINUITY_RECORDS_CONTEXT);
+  }
   const index = messages.findIndex((message) => message.role === "compactionSummary");
   if (index === -1) return messages;
   const entry = branch.findLast((entry) => entry.type === "compaction");
   const continuity = entry?.details?.continuity;
   const message = messages[index];
-  if (!continuity?.restoration || (message.summary !== entry.summary && identified.get(message)?.id !== entry.id)) return messages;
+  if (!(continuity?.restoration || continuity?.records || entry?.details?.checkpointComplete === false) ||
+      (message.summary !== entry.summary && identified.get(message)?.id !== entry.id)) return messages;
 
-  const summary = checkpointSummaryWithoutLegacyPlan(entry);
+  const summary = checkpointSummaryForContext(entry, branch, policy);
   let projected = messages;
   if (summary !== message.summary) {
     const checkpoint = { ...message, summary };
     identified.set(checkpoint, { id: entry.id });
     projected = messages.with(index, checkpoint);
+  }
+  const records = continuityContextMessage(entry, branch, policy);
+  if (records) {
+    // Keep user corrections in the retained tail later than historical records.
+    projected = [...projected.slice(0, index + 1), { role: "custom", ...records, timestamp: message.timestamp },
+      ...projected.slice(index + 1)];
   }
   // Immediate continuation after auto-compaction can bypass before_agent_start.
   // Recover from the live branch if the retained context has no current excerpt.
@@ -503,7 +557,7 @@ export function filterContext(messages, ctx, override) {
   const branch = ctx.sessionManager.getBranch();
   const policy = override ?? contextPolicy(ctx, branch);
   const projectInterrupted = interruptedToolProjection(branch);
-  if (!policy.active && !projectInterrupted) return projectCheckpointPlan(messages, ctx, branch, policy);
+  if (!policy.active && !projectInterrupted) return projectCheckpointContext(messages, ctx, branch, policy);
   const projectPlan = taskPlanHistoryProjection(branch, policy);
   const entries = contextEntries(ctx, ctx.sessionManager.buildSessionProjection?.());
   const excluded = effectiveExclusions(entries, policy), queues = new Map(), selectedIdentities = new Set();
@@ -561,7 +615,7 @@ export function filterContext(messages, ctx, override) {
     result.push(output);
   }
   assertToolPairs(result);
-  return projectCheckpointPlan(result, ctx, branch, policy);
+  return projectCheckpointContext(result, ctx, branch, policy);
 }
 
 function assertToolPairs(messages) {

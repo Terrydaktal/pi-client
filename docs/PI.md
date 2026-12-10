@@ -40,6 +40,14 @@ saved transcript, and the checkpoint and recent messages become the active
 context. Use `/history` to read the earlier transcript. A saved checkpoint is
 available when the chat reopens.
 
+Managed Qwen backends use a **Resume** checkpoint and carry forward bounded,
+source-linked user requirements, corrections and observed tool results. Pi
+rebuilds those records and the current task plan for the selected branch. Recent
+turns stay available in context. Qwen 3.8 also reuses its cached conversation
+prefix when generating the checkpoint and keeps workspace evidence in the
+checkpoint receipt. Press Alt+C during Qwen 3.8 compaction to save a partial
+draft, which Pi labels as incomplete in subsequent requests.
+
 Pi checks the projected request against the context budget before saving the
 checkpoint. Pi may replace an oversized retained tool result with a reference
 to its original session entry. Use its entry ID with `pi_session_search`.

@@ -4,6 +4,9 @@ import { formatGenerationStats } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { checkpointSummaryWithoutLegacyPlan, sessionEntryProjection } from "./qwen-context-policy.mjs";
 import { createNativeCompactionRequest } from "./qwen-native-telemetry.mjs";
 import { activeNativePriorityChat, nativeAnswerOwner } from "./qwen-radiance-priority.mjs";
+import { piBackendFor } from "./pi-backends.mjs";
+import { compactionVariant, resumeInstruction, stockResumeValidation, validateResume } from "./qwen-compaction-handoff.mjs";
+import { captureContinuityRecords, renderContinuityRecords } from "./qwen-compaction-records.mjs";
 
 const sessions = globalThis[Symbol.for("coherence.pi.stock-compaction.sessions")] ??= new Map();
 const attempts = globalThis[Symbol.for("coherence.pi.stock-compaction.attempts")] ??= new WeakMap();
@@ -24,6 +27,7 @@ export default function stockCompaction(pi) {
 }
 
 export function installStockCompaction(pi, { customCompaction, createRequestTelemetry = createNativeCompactionRequest,
+  variant = compactionVariant(),
   now = () => performance.now(),
   schedule = setInterval, unschedule = clearInterval } = {}) {
   function dispose(ctx) { getStockCompactionProgress(ctx)?.finish(); }
@@ -43,6 +47,20 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
         event.preparation.previousSummary = checkpointSummaryWithoutLegacyPlan(previous);
       }
       contextProjections.set(event.preparation, branch => sessionEntryProjection(ctx, ctx.sessionManager.buildContextEntries(), branch));
+      if (variant !== "baseline" && piBackendFor(ctx.model)?.compaction === "stock" && ctx.sessionManager.buildContextEntries) {
+        event.preparation.checkpoint = (sourceIds, retainedEntryIds, model) => {
+          const records = variant === "structured" ? captureContinuityRecords(ctx, { retainedEntryIds }) : undefined;
+          const allowed = new Set([...sourceIds, ...(records?.records.flatMap(record => record.sourceEntryIds) ?? [])]);
+          const validation = piBackendFor(model)?.managedBackend === "qwen4" ? stockResumeValidation(allowed)
+            : { validate: text => validateResume(text, allowed) };
+          return {
+            instruction: resumeInstruction({ firstKeptEntryId: event.preparation.firstKeptEntryId,
+              focus: event.customInstructions, evidence: records && renderContinuityRecords(records, { maxChars: 3000 }) }),
+            ...validation,
+            ...(records ? { continuity: { records } } : {}),
+          };
+        };
+      }
     }
     const key = sessionKey(ctx);
     if (ctx.mode !== "tui" || key === undefined ||

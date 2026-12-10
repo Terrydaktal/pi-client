@@ -34,6 +34,7 @@ import {
 	type SessionProjection,
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
+import { sliceHead, sliceTail } from "../tools/truncate.ts";
 import { combineUsage } from "../usage-totals.ts";
 import {
 	computeFileLists,
@@ -593,6 +594,9 @@ export function getSummarizationFailure(response: AssistantMessage, label: strin
 	if (response.stopReason === "length") {
 		return `${label} failed: generation hit the token cap and the summary is incomplete`;
 	}
+	if (response.stopReason === "aborted") {
+		return `${label} was aborted`;
+	}
 	return undefined;
 }
 
@@ -797,6 +801,7 @@ export async function generateSummaryWithUsage(
 	}
 
 	const textContent = contentText(response.content);
+	if (!textContent.trim()) throw new Error("Summarization returned an empty checkpoint");
 
 	return { text: textContent, usage: response.usage };
 }
@@ -821,6 +826,21 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** Optional managed checkpoint contract. Invoked inside the compaction transaction. */
+	checkpoint?: (
+		sourceIds: readonly string[],
+		retainedEntryIds: readonly string[],
+		model: Model<any>,
+	) => {
+		instruction: string;
+		validate: (summary: string) => string;
+		repair?: (
+			summary: string,
+			error: unknown,
+			latestTaskState: string,
+		) => { instruction: string; apply: (text: string) => string } | undefined;
+		continuity?: unknown;
+	};
 }
 
 function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
@@ -913,6 +933,7 @@ const compactionSources = new WeakMap<
 		entries: SessionEntry[];
 		history: ProjectedSessionEntry[];
 		prefix: ProjectedSessionEntry[];
+		retained: ProjectedSessionEntry[];
 	}
 >();
 const contextPolicyEntries = new Set([
@@ -1001,6 +1022,7 @@ export function prepareCompaction(
 		entries: sourceEntries,
 		history: projectedEntries.slice(boundaryStart, historyEnd),
 		prefix: cutPoint.isSplitTurn ? projectedEntries.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex) : [],
+		retained: projectedEntries.slice(cutPoint.firstKeptEntryIndex),
 	});
 	return preparation;
 }
@@ -1023,6 +1045,32 @@ Create a concise checkpoint of the user's request and the progress shown above. 
 - [Information from these messages needed to understand the later work]
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.`;
+
+function getCheckpointText(response: AssistantMessage, label: string): string {
+	if (response.stopReason !== "stop") {
+		throw new Error(getSummarizationFailure(response, label) ?? `${label} stopped with ${response.stopReason}`);
+	}
+	if (response.content.some((block) => block.type === "toolCall")) {
+		throw new Error(`${label} attempted to call a tool`);
+	}
+	return contentText(response.content);
+}
+
+function getLatestCheckpointTaskState(messages: AgentMessage[]): string {
+	const latest = new Map<"user" | "assistant", string>();
+	for (let i = messages.length - 1; i >= 0 && latest.size < 2; i--) {
+		const message = messages[i];
+		if ((message.role !== "user" && message.role !== "assistant") || latest.has(message.role)) continue;
+		const text = contentText(message.content).trim();
+		if (text) {
+			const excerpt =
+				text.length <= 1200 ? text : `${sliceHead(text, 600)}\n[Middle omitted]\n${sliceTail(text, 600)}`;
+			const role = message.role === "user" ? "User" : "Assistant";
+			latest.set(message.role, `[${role}] ${excerpt}`);
+		}
+	}
+	return [...latest.values()].reverse().join("\n\n");
+}
 
 /**
  * Generate summaries for compaction using prepared data.
@@ -1047,6 +1095,22 @@ export async function compact(
 	sessionId?: string,
 ): Promise<CompactionResult> {
 	const source = compactionSources.get(preparation);
+	const projectedSources = new Map<AgentMessage, string>();
+	const track = (entryId: string, messages: AgentMessage[]): AgentMessage[] => {
+		if (preparation.checkpoint) for (const message of messages) projectedSources.set(message, entryId);
+		return messages;
+	};
+	let projectEntry: ReturnType<ContextProjectionFactory>;
+	const projectMessages = (entry: ProjectedSessionEntry): AgentMessage[] => {
+		const messages = getMessagesFromProjectedEntryForCompaction(entry);
+		if (!projectEntry || !messages.length) return messages;
+		const source = entry.sourceEntry;
+		const effective =
+			source.type === "message" ? { ...source, message: messages[0] as typeof source.message } : source;
+		const projected = projectEntry(effective);
+		if (!projected) return [];
+		return projected === effective ? messages : sessionEntryToContextMessages(projected);
+	};
 	if (source && containsContextPolicyEntries(source.pathEntries)) {
 		const projections = (
 			globalThis as typeof globalThis & {
@@ -1056,27 +1120,26 @@ export async function compact(
 		const factory = projections?.get(preparation);
 		if (!factory) throw new Error("Compaction requires the session context policy before sending a summary");
 		// Run inside stock compaction so policy errors cannot be swallowed by an extension hook.
-		const projectEntry = factory(source.pathEntries);
+		projectEntry = factory(source.pathEntries);
 		if (projectEntry) {
-			const projectMessages = (entries: ProjectedSessionEntry[]) =>
-				entries.flatMap((entry) => {
-					const messages = getMessagesFromProjectedEntryForCompaction(entry);
-					if (!messages.length) return [];
-					const source = entry.sourceEntry;
-					const effective =
-						source.type === "message" ? { ...source, message: messages[0] as typeof source.message } : source;
-					const projected = projectEntry(effective);
-					if (!projected) return [];
-					return projected === effective ? messages : sessionEntryToContextMessages(projected);
-				});
-			const messagesToSummarize = projectMessages(source.history);
-			const turnPrefixMessages = projectMessages(source.prefix);
+			const projectAndTrack = (entry: ProjectedSessionEntry) => track(entry.sourceEntry.id, projectMessages(entry));
+			const messagesToSummarize = source.history.flatMap(projectAndTrack);
+			const turnPrefixMessages = source.prefix.flatMap(projectAndTrack);
 			if (!messagesToSummarize.length && !turnPrefixMessages.length) {
 				throw new Error("Nothing to summarize after applying the session context policy");
 			}
 			const fileOps = extractFileOperations(messagesToSummarize, source.entries, source.prevCompactionIndex);
 			for (const message of turnPrefixMessages) extractFileOpsFromMessage(message, fileOps);
-			preparation = { ...preparation, messagesToSummarize, turnPrefixMessages, fileOps };
+			const previous = source.entries[source.prevCompactionIndex];
+			const projectedPrevious = previous?.type === "compaction" ? projectEntry(previous) : undefined;
+			const previousSummary =
+				projectedPrevious?.type === "compaction" ? projectedPrevious.summary : preparation.previousSummary;
+			preparation = { ...preparation, messagesToSummarize, turnPrefixMessages, previousSummary, fileOps };
+		}
+	}
+	if (source && preparation.checkpoint && !projectedSources.size) {
+		for (const entry of [...source.history, ...source.prefix]) {
+			track(entry.sourceEntry.id, getMessagesFromProjectedEntryForCompaction(entry));
 		}
 	}
 	const {
@@ -1092,8 +1155,60 @@ export async function compact(
 	// Generate summaries and merge into one
 	let summary: string;
 	let summaryUsage: Usage;
+	let continuity: unknown;
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
+	if (preparation.checkpoint) {
+		const keptIndex = source?.entries.findIndex((entry) => entry.id === firstKeptEntryId) ?? -1;
+		const keptIds = keptIndex >= 0 ? source!.entries.slice(keptIndex).map(({ id }) => id) : [firstKeptEntryId];
+		const checkpoint = preparation.checkpoint([...new Set(projectedSources.values())], keptIds, model);
+		const inputMessages = [...messagesToSummarize, ...turnPrefixMessages];
+		const history = inputMessages
+			.map((message) => serializeConversation(convertToLlm([message]), projectedSources.get(message)))
+			.filter(Boolean)
+			.join("\n\n");
+		const prompt = `${checkpoint.instruction}\n\n${JSON.stringify({ previousSummary, conversation: history })}`;
+		const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+		const response = await completeSummarization(
+			model,
+			buildSummarizationContext(prompt),
+			options,
+			streamFn,
+			retry,
+			callbacks,
+		);
+		signal?.throwIfAborted();
+		const draft = getCheckpointText(response, "Checkpoint generation");
+		summaryUsage = response.usage;
+		try {
+			summary = checkpoint.validate(draft);
+		} catch (error) {
+			if (!checkpoint.repair) throw error;
+			const retained = source?.retained.flatMap((entry) => {
+				const original = entry.sourceEntry;
+				return original.type === "message" &&
+					(original.message.role === "user" || original.message.role === "assistant")
+					? projectMessages(entry)
+					: [];
+			});
+			const repair = checkpoint.repair(
+				draft,
+				error,
+				getLatestCheckpointTaskState(inputMessages.concat(retained ?? [])),
+			);
+			if (!repair) throw error;
+			signal?.throwIfAborted();
+			const repaired = await completeSummarization(
+				model,
+				buildSummarizationContext(repair.instruction),
+				{ ...options, maxTokens: Math.min(model.maxTokens, 384), reasoning: undefined, toolChoice: "none" },
+				streamFn,
+			);
+			signal?.throwIfAborted();
+			summary = checkpoint.validate(repair.apply(getCheckpointText(repaired, "Checkpoint repair")));
+			summaryUsage = combineUsage(summaryUsage, repaired.usage);
+		}
+		continuity = checkpoint.continuity;
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		let historyText = previousSummary ?? "No prior history.";
 		let historyUsage: Usage | undefined;
 		if (messagesToSummarize.length > 0) {
@@ -1168,7 +1283,7 @@ export async function compact(
 		firstKeptEntryId,
 		tokensBefore,
 		usage: summaryUsage,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		details: { readFiles, modifiedFiles, ...(continuity ? { continuity } : {}) } as CompactionDetails,
 	};
 }
 
@@ -1213,8 +1328,7 @@ async function generateTurnPrefixSummary(
 		throw new Error("Turn prefix summarization attempted to call a tool");
 	}
 
-	return {
-		text: contentText(response.content),
-		usage: response.usage,
-	};
+	const text = contentText(response.content);
+	if (!text.trim()) throw new Error("Turn prefix summarization returned an empty checkpoint");
+	return { text, usage: response.usage };
 }

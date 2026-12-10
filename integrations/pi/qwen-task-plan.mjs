@@ -463,7 +463,7 @@ export function applyTaskPlanAction(state, params, branchEntries) {
 }
 
 // Parse one literal command into argv for direct execution of a system binary.
-function literalArgv(command) {
+export function literalArgv(command) {
   if (typeof command !== "string" || !command.trim() || command.length > 4096 || /[\x00-\x1f\x7f$`\\;|&<>]/.test(command)) {
     throw new Error("Only one literal read command is allowed; shell operators, expansions, escapes and newlines are blocked");
   }

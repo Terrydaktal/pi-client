@@ -4,7 +4,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, type Message } from "@earendil-works/pi-ai";
-import { sliceHead } from "../tools/truncate.ts";
+import { sliceHead, sliceTail } from "../tools/truncate.ts";
 
 // ============================================================================
 // File Operation Tracking
@@ -118,13 +118,15 @@ function truncateForSummary(text: string, maxChars: number): string {
  * summarization request larger than the context it summarizes. Visible text,
  * tool calls, and tool results record what happened.
  */
-export function serializeConversation(messages: Message[]): string {
+export function serializeConversation(messages: Message[], sourceId?: string): string {
 	const parts: string[] = [];
+	const source = sourceId ? ` [entry ${sourceId}]` : "";
 
 	for (const msg of messages) {
 		if (msg.role === "user") {
 			const content = contentText(msg.content, "");
-			if (content) parts.push(`[User]: ${content}`);
+			const image = sourceId && Array.isArray(msg.content) && msg.content.some((block) => block.type === "image");
+			if (content || image) parts.push(`[User]${source}: ${content}${image ? "\n[Image in source entry]" : ""}`);
 		} else if (msg.role === "assistant") {
 			const toolCalls: string[] = [];
 
@@ -139,14 +141,24 @@ export function serializeConversation(messages: Message[]): string {
 			}
 
 			if (msg.content.some((block) => block.type === "text")) {
-				parts.push(`[Assistant]: ${contentText(msg.content)}`);
+				parts.push(`[Assistant]${source}: ${contentText(msg.content)}`);
 			}
 			if (toolCalls.length > 0) {
-				parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
+				parts.push(`[Assistant tool calls]${source}: ${toolCalls.join("; ")}`);
 			}
 		} else if (msg.role === "toolResult") {
 			const content = contentText(msg.content, "");
-			if (content) {
+			if (sourceId) {
+				const status = msg.isError ? "reported error" : "returned";
+				const image = msg.content.some((block) => block.type === "image");
+				const bounded =
+					content.length <= TOOL_RESULT_MAX_CHARS
+						? content
+						: `${sliceHead(content, 600)}\n[Middle omitted. See source entry or the named archive.]\n${sliceTail(content, 1400)}`;
+				parts.push(
+					`[Tool result: ${msg.toolName}, ${status}]${source}: ${bounded}${image ? "\n[Image in source entry]" : ""}`,
+				);
+			} else if (content) {
 				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
 			}
 		}

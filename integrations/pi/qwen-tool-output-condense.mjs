@@ -30,7 +30,7 @@ import {
 const MAX_CONTEXT_BYTES_ENV = "QWEN_PI_TOOL_RESULT_MAX_BYTES";
 const OUTPUT_DIR_ENV = "QWEN_PI_TOOL_RESULT_DIR";
 const FIXED_SLOT_RESUME_ENV = "QWEN_PI_FIXED_SLOT_RESUME";
-const LIVE_ARCHIVE_SCHEMA = "qwen-pi-live-tool-result-v1";
+export const LIVE_ARCHIVE_SCHEMA = "qwen-pi-live-tool-result-v1";
 const REHYDRATE_TOOL_NAME = canonicalToolName("qwen_rehydrate_tool_turn");
 const DEFAULT_OUTPUT_DIR = join(
     process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
@@ -466,7 +466,7 @@ function statusFor(event, text) {
     return "error";
 }
 
-function shellJobReceipt(event) {
+export function shellJobReceipt(event) {
     if (!isShellResult(event.toolName)) return;
     const job = event.details;
     if (!/^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|pi-[a-f0-9]{12})$/i.test(job?.job_id ?? "") ||
