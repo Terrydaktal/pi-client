@@ -53,8 +53,8 @@ test("Memory used/total GiB is shown after the fan without a repeated label and 
 	};
 	assert.equal(formatTemperatureStatus(parseTemperatureSample(JSON.stringify(sample), now)),
 		"99°C · 56°C · 80% fan · 28.5 / 32.0 GiB");
-	assert.equal(formatTemperatureStatus(parseTemperatureSample(JSON.stringify({ ...sample, utilization_percent: 0 }), now)),
-		"99°C · 56°C · 0% load · 80% fan · 28.5 / 32.0 GiB");
+	assert.equal(formatTemperatureStatus(parseTemperatureSample(JSON.stringify({ ...sample, utilization_percent: 67 }), now)),
+		"99°C · 56°C · 80% fan · 28.5 / 32.0 GiB");
 	for (const utilization_percent of [-1, 101, 12.5, "20"]) {
 		assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, utilization_percent }), now), /invalid/);
 	}

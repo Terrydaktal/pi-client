@@ -30,7 +30,7 @@ test("installed footer uses the same layout and provider-scoped cache readings f
   const { initTheme, theme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
   const { stripTerminalSequences, visibleWidth } = await mod("pi-tui/dist/index.js");
   initTheme("dark", false);
-  const temperature = "40°C · 38°C · 67% load · 25% fan · 28.5 / 31.9 GiB";
+  const temperature = "40°C · 38°C · 25% fan · 28.5 / 31.9 GiB";
   const qwen38Cache = "VRAM 60,000 · RAM 0 · Disk 58,000 · Cold 160";
   const qwen4Cache = "VRAM ? · RAM 1,000 · Disk 800 · Cold 248";
   const futureCache = "VRAM 700 · RAM 200 · Disk 300 · Cold 400";

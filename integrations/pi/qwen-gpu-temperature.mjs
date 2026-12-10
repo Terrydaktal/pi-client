@@ -92,7 +92,6 @@ export function formatTemperatureStatus(sample, theme, working = false) {
 	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius, theme, working ? 3 : 1)} · ` +
 		formatMilliCelsius(sample.edge_millicelsius, theme);
 	const parts = [temperatures];
-	if (Number.isSafeInteger(sample.utilization_percent)) parts.push(`${sample.utilization_percent}% load`);
 	if (Number.isSafeInteger(sample.fan_percent)) parts.push(`${sample.fan_percent}% fan`);
 	if (Number.isSafeInteger(sample.vram_used_bytes) && Number.isSafeInteger(sample.vram_total_bytes)) {
 		const gibibytes = value => (value / 1024 ** 3).toFixed(1);
