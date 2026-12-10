@@ -82,6 +82,7 @@ class PiBuildManifestTests(PiTestCase):
         for name in CLIENT["providerHelpers"]:
             (patch_root / "integrations/pi" / name).write_text("export {};\n")
         shutil.copy2(SOURCE_BUILDER, patch_root / "scripts")
+        shutil.copy2(ROOT / "scripts/fork_version.py", patch_root / "scripts")
         shutil.copy2(ROOT / "scripts/pi_client_manifest.py", patch_root / "scripts")
         for relative in ("package-lock.json", "integrations/pi/package.json", "integrations/pi/package-lock.json",
                          "integrations/pi/provenance.json"):
@@ -139,6 +140,22 @@ class PiBuildManifestTests(PiTestCase):
         before = path.read_bytes()
         assert run(installation, "--apply").returncode == 0
         assert path.read_bytes() == before
+
+    def test_fork_version_must_match_source_receipt_without_changing_npm_version(self) -> None:
+        runtime, patch_root, package = install_fixture(self.temporary_directory())
+        package_file = package / "package.json"
+        metadata = json.loads(package_file.read_bytes())
+        label = metadata["version"] + "-fork1.4.9-0"
+        package_file.write_text(json.dumps({**metadata, "piForkVersion": label}))
+        source = runtime / manifest.SOURCE_RECEIPT
+        source.write_text(json.dumps({"fork_version": label}))
+
+        value = manifest.build_manifest(runtime, patch_root)
+        assert value["version"] == metadata["version"]
+        assert value["fork_version"] == label
+        source.write_text(json.dumps({"fork_version": label + "0"}))
+        with self.assertRaisesRegex(ValueError, "invalid installed Pi fork version"):
+            manifest.build_manifest(runtime, patch_root)
 
     def test_check_is_read_only_and_detects_sdk_or_patcher_changes(self) -> None:
         for source in ['patch-pi-footer', 'pi-streaming-markdown.mjs']:

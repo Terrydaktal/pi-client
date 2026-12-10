@@ -282,13 +282,20 @@ export function createRunningBuildMonitor({
     return valid === true;
   }
 
+  function forkVersion(value, upstream) {
+    return typeof upstream === "string" && typeof value === "string" && value.length <= 128 && value.startsWith(`${upstream}-`) &&
+      /^fork(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:0|[1-9]\d*)$/.test(value.slice(upstream.length + 1))
+      ? value : undefined;
+  }
+
   async function packageInfo(entry, names) {
     const manifest = join(packageRootFor(entry), "package.json");
     const item = await content(manifest, names, { files: 0, bytes: 0 });
     if (item.text.length > 128 * 1024) throw new Error("Package manifest exceeds bound");
     const value = JSON.parse(item.text);
     if (value.name !== "@earendil-works/pi-coding-agent" || typeof value.version !== "string" || value.version.length > 128) throw new Error("Unknown Pi package");
-    return { package: value.name, version: value.version, package_manifest: manifest };
+    const fork = forkVersion(value.piForkVersion, value.version);
+    return { package: value.name, version: value.version, package_manifest: manifest, ...(fork ? { fork_version: fork } : {}) };
   }
 
   async function installedStatus(entry, identity, names) {
@@ -345,13 +352,17 @@ export function createRunningBuildMonitor({
         const source = await content(path, names, budget);
         if (source.hash !== manifest.source_build.sha256) changed = true;
       }
+      const fork = forkVersion(manifest.fork_version, manifest.version);
+      if (manifest.fork_version !== undefined &&
+          (!fork || !manifest.source_build || (await packageInfo(entry, names)).fork_version !== fork)) changed = true;
       for (const patch of manifest.patches) {
         const path = sourcePath(patch);
         if (!expected.delete(sourceKey(path))) throw new Error("Unknown patch source");
         const source = await content(path, names, budget);
         if (source.hash !== patch.sha256) changed = true;
       }
-      return { manifest_path: manifestPath, patches_status: changed ? "outdated" : "verified" };
+      return { manifest_path: manifestPath, patches_status: changed ? "outdated" : "verified",
+        ...(!changed && fork ? { fork_version: fork } : {}) };
     } catch {
       return { manifest_path: manifestPath, patches_status: "unknown" };
     }

@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "format": "UPSTREAM-forkREBASES.HISTORY_REWRITES.COMMITS-BUILD",
+  "initial_rebases": 1,
+  "initial_history_rewrites": 4,
+  "historical_rebase_count_is_complete": false,
+  "history_rewrite_count_is_complete": false,
+  "basis": "Initial counts cover completed operations verified from retained Pi commit objects, original branch logs and history maps on 2026-12-10.",
+  "rebase_evidence": [
+    {
+      "commit": "2289e7fd6f2b3c3b9032202bcaa4c639c2349b98",
+      "old_base": "914cf1472e715297caa30db4b9535d534a9eb718",
+      "new_base": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+      "operation": "Port the client from the pinned v0.84.2 SDK to the v1.8.0 source workspaces."
+    }
+  ],
+  "history_rewrite_evidence": [
+    {
+      "operation": "Reconstruct 59 client changes from Coherence and make that history the standalone fork's first-parent line. Preserve its original snapshot and tree in the merge.",
+      "evidence": "Original main branch log, recovery merge parents and projected commit inventory."
+    },
+    {
+      "operation": "Reconstruct the full downstream stack on the upstream ancestry of the same v0.84.2 SDK.",
+      "evidence": "Original main branch log and linear reconstruction inventory."
+    },
+    {
+      "operation": "Rewrite all 117 downstream commit subjects as Conventional Commits.",
+      "evidence": "Original main branch log and 117-entry commit map."
+    },
+    {
+      "new": "c4380dfd8b1acb382c73db2b003b4c1183d53a32",
+      "operation": "Reconstruct all 117 downstream commits for the public release from the upstream boundary.",
+      "evidence": "Publication replay script, verified original-to-public commit map and the public predecessor of f14f855a63d65b0c48564aff6cf2df881e5b37b0."
+    }
+  ],
+  "excluded_observations": [
+    "Initial extraction already used SDK v0.84.2. Restoring Git ancestry at that same version counted as a history reconstruction.",
+    "Public replay candidates and amendments to the final machine-configuration commit were part of the same publication.",
+    "Merge 77d217f2f4e6d1d5afc88d02198fea1dbfb25918 attached the published history to the v1.8.0 port."
+  ],
+  "events": []
+}

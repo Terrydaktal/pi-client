@@ -21,6 +21,7 @@ export interface Args {
 	resume?: boolean;
 	help?: boolean;
 	version?: boolean;
+	forkVersion?: boolean;
 	mode?: Mode;
 	name?: string;
 	noSession?: boolean;
@@ -137,6 +138,8 @@ export function parseArgs(args: string[]): Args {
 			result.help = true;
 		} else if (arg === "--version" || arg === "-v") {
 			result.version = true;
+		} else if (arg === "--fork-version") {
+			result.forkVersion = true;
 		} else if (arg === "--mode") {
 			const mode = args[i + 1];
 			if (mode === undefined || mode.startsWith("-")) {
@@ -395,6 +398,7 @@ ${chalk.bold("Options:")}
   --                             End option parsing; treat remaining arguments as messages/files
   --help, -h                     Show this help
   --version, -v                  Show version number
+  --fork-version                 Show the local fork build version
 
 Extensions can register additional flags (e.g., --plan from plan-mode extension).${extensionFlagsText}
 

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from fork_version import reserve as reserve_fork_build, source as fork_source
 from pi_client_manifest import CLIENT_DIR, MANIFEST, load_client_manifest
 
 
@@ -29,6 +30,7 @@ MODEL_DATA = Path("ai/src/providers/data")
 RECEIPT = "pi-source-build.json"
 SCHEMA = "coherence.pi.source-build.v1"
 SCOPE = Path("node_modules/@earendil-works")
+FORK_INPUTS = tuple(map(Path, ("FORK-BASE", "FORK-VERSION", "FORK-HISTORY.json", "scripts/fork_version.py")))
 
 
 def ignore(directory, names):
@@ -67,10 +69,12 @@ def workspace_fingerprint(root):
     return fingerprint((path.relative_to(root).as_posix(), path) for path in files)
 
 
-def release_input_paths(client):
+def release_input_paths(client, versioned):
     inputs = [Path("scripts/pi-build-from-source"), MANIFEST]
     inputs.extend(CLIENT_DIR / name for name in ("package.json", "package-lock.json", "provenance.json"))
     inputs.extend(CLIENT_DIR / name for name in client["providerHelpers"])
+    if versioned:
+        inputs.extend(FORK_INPUTS)
     return inputs
 
 
@@ -117,12 +121,14 @@ def source_commit(root):
 
 
 def source_identity(root, client):
+    fork = fork_source(root) if (root / "FORK-VERSION").exists() else None
     return {
         "workspace_fingerprint": workspace_fingerprint(root),
         "workspace_lock_sha256": file_hash(root / "package-lock.json"),
         "release_inputs_fingerprint": fingerprint(
-            (name.as_posix(), root / name) for name in release_input_paths(client)
+            (name.as_posix(), root / name) for name in release_input_paths(client, fork is not None)
         ),
+        **({"fork_source_version": fork["source_version"], "fork_source_commit": fork["source_commit"]} if fork else {}),
     }
 
 
@@ -138,6 +144,7 @@ def build_runtime(root, stage, client):
     if stage.is_symlink() or (stage.exists() and (not stage.is_dir() or any(stage.iterdir()))):
         raise ValueError(f"source build requires an empty staging directory: {stage}")
     stage.mkdir(parents=True, exist_ok=True)
+    fork_build = reserve_fork_build(root, stage) if "fork_source_version" in identity else None
     for name in ("package.json", "package-lock.json"):
         shutil.copy2(root / CLIENT_DIR / name, stage / name)
     npm_install(stage)
@@ -168,6 +175,16 @@ def build_runtime(root, stage, client):
 
         install_workspace_outputs(scope, build)
 
+    if fork_build:
+        if fork_build["source_version"] != identity["fork_source_version"] or fork_build["source_commit"] != identity["fork_source_commit"]:
+            raise ValueError("Pi fork identity changed before the build")
+        package_file = scope / "pi-coding-agent/package.json"
+        package = json.loads(package_file.read_text(encoding="utf-8"))
+        if not fork_build["build_version"].startswith(package["version"] + "-fork"):
+            raise ValueError("Pi fork base version differs from the npm package version")
+        package["piForkVersion"] = fork_build["build_version"]
+        package_file.write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
+
     if source_identity(root, client) != identity:
         raise ValueError("Pi inputs changed during the source build")
     receipt = {
@@ -175,6 +192,7 @@ def build_runtime(root, stage, client):
         "commit": source_commit(root),
         "legacy_patches": False,
         "artifact_fingerprint": artifact_fingerprint(stage),
+        **({"fork_version": fork_build["build_version"]} if fork_build else {}),
         **identity,
     }
     with (stage / RECEIPT).open("x", encoding="utf-8") as stream:
@@ -192,6 +210,11 @@ def verify_runtime(root, stage, client):
     for key, value in source_identity(root, client).items():
         if receipt.get(key) != value:
             raise ValueError(f"installed Pi does not match these build inputs: {key}")
+    if "fork_source_version" in receipt:
+        metadata = json.loads((stage / SCOPE / "pi-coding-agent/package.json").read_text(encoding="utf-8"))
+        version = receipt.get("fork_version")
+        if not isinstance(version, str) or version != metadata.get("piForkVersion") or not version.startswith(receipt["fork_source_version"] + "-"):
+            raise ValueError("installed Pi fork version differs from its build receipt")
     if receipt.get("artifact_fingerprint") != artifact_fingerprint(stage):
         raise ValueError("installed Pi SDK artifacts differ from the source build receipt")
 

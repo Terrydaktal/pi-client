@@ -211,6 +211,42 @@ test("monitor accepts a complete legacy installed build manifest", async (t) => 
   assert.equal(value.latest.status, "current");
 });
 
+test("monitor preserves the running fork label and verifies the installed label separately", async (t) => {
+  const f = await fixture(t), monitor = f.monitor();
+  const packagePath = join(f.packageRoot, "package.json");
+  const packageInfo = await json(packagePath);
+  const source = join(f.runtime, "pi-source-build.json");
+  const setBuild = async (build, manifestFork = build) => {
+    const data = JSON.stringify({ fork_version: manifestFork });
+    await write(packagePath, JSON.stringify({ ...packageInfo, piForkVersion: build }));
+    await write(source, data);
+    await write(f.manifestPath, JSON.stringify({ ...f.installed, fork_version: manifestFork,
+      source_build: { path: relative(f.packageRoot, source), sha256: hash(data) } }));
+  };
+  await setBuild("0.84.2-fork1.4.9-0");
+  await monitor.start();
+  const initial = await json(monitor.recordPath);
+  assert.equal(initial.version, "0.84.2");
+  assert.equal(initial.fork_version, "0.84.2-fork1.4.9-0");
+  assert.equal(initial.latest.fork_version, initial.fork_version);
+
+  await setBuild("0.84.2-fork1.4.9-1");
+  await write(f.extension, "export default function updatedExtension() {}\n");
+  await monitor.check();
+  const updated = await json(monitor.recordPath);
+  assert.equal(updated.fork_version, initial.fork_version);
+  assert.equal(updated.latest.fork_version, "0.84.2-fork1.4.9-1");
+  assert.equal(updated.latest.sdk_fingerprint, updated.running.sdk_fingerprint);
+  assert.equal(updated.latest.status, "restart_required");
+
+  await setBuild("0.84.2-fork1.4.9-1", "0.84.2-fork1.4.9-2");
+  await monitor.check();
+  const mismatch = await json(monitor.recordPath);
+  assert.equal(mismatch.fork_version, initial.fork_version);
+  assert.equal(mismatch.latest.fork_version, undefined);
+  assert.equal(mismatch.latest.patches_status, "outdated");
+});
+
 test("monitor verifies split patch helpers from the pinned client manifest", async (t) => {
   const helper = "pi_presentation_patch.py";
   const f = await fixture(t, [...streamingPatchSources, helper]);

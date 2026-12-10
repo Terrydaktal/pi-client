@@ -118,7 +118,7 @@ _VALUES = {
     "--agent-dir", "--tui-mode", "--use-theme",
 }
 _SWITCHES = {
-    "--help", "-h", "--version", "-v", "--continue", "-c", "--resume", "-r", "--no-session",
+    "--help", "-h", "--version", "-v", "--fork-version", "--continue", "-c", "--resume", "-r", "--no-session",
     "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne",
     "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes",
     "--no-context-files", "-nc", "--verbose", "--approve", "-a", "--no-approve", "-na",
@@ -129,7 +129,7 @@ _SESSION_SETUP = {
     "--no-session", "--name", "-n",
 }
 _PRINT = {"--print", "-p"}
-_OTHER_MODES = {"--help", "-h", "--version", "-v", "--list-models"} | _PRINT
+_OTHER_MODES = {"--help", "-h", "--version", "-v", "--fork-version", "--list-models"} | _PRINT
 _COMMANDS = {"config", "auth", "install", "uninstall", "remove", "update", "list"}
 
 

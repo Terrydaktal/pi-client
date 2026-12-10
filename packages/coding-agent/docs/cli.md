@@ -247,7 +247,9 @@ See [Configuration](configuration.md) for saved configuration, [Security](securi
 - `-h`, `--help`<br>
   Shows help, including flags registered by loaded extensions, then exits.
 - `-v`, `--version`<br>
-  Shows the Pi version, then exits.
+  Shows the upstream Pi package version, then exits.
+- `--fork-version`<br>
+  Shows the fork build version when the installation has one, then exits.
 
 Extensions may register additional long-form options. Unknown short options are rejected.
 

@@ -23,6 +23,15 @@ This repository owns the shared Pi interface, local tools, task plans, tool-resu
 
 ## Develop and package
 
+`pi --fork-version` reports the compiled fork label in the same format as the
+other forks, `UPSTREAM-forkREBASES.HISTORY_REWRITES.COMMITS-BUILD`. The SDK and
+`pi --version` retain the upstream package version. `FORK-BASE` marks the
+upstream commit excluded from the first-parent count. `FORK-VERSION` and
+`FORK-HISTORY.json` track the upstream version, ports, and history rewrites.
+`python3 scripts/fork_version.py source` reads the current identity, and `rebase` or
+`history` records a completed event. Each source build reserves a per-commit
+build number. The installed manifest and process receipt carry that exact label.
+
 Build and verify a disposable runtime after editing the TypeScript source.
 
 ```sh

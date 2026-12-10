@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -132,6 +133,15 @@ def build_manifest(runtime, patch_root, *, require_source=False):
         result["source_build"] = source_identity(receipt)
     elif require_source or not client["sdk"]["patchers"]:
         raise ValueError("source-built Pi SDK is missing its build receipt")
+    if "piForkVersion" in metadata:
+        fork_version = metadata["piForkVersion"]
+        number = r"(?:0|[1-9][0-9]*)"
+        fork_pattern = rf"{re.escape(metadata['version'])}-fork{number}\.{number}\.{number}-{number}"
+        source = json.loads(stable_read(receipt, limit=64 * 1024)) if "source_build" in result else None
+        if (not isinstance(fork_version, str) or len(fork_version) > 128 or not re.fullmatch(fork_pattern, fork_version)
+                or not isinstance(source, dict) or source.get("fork_version") != fork_version):
+            raise ValueError("invalid installed Pi fork version")
+        result["fork_version"] = fork_version
     return result
 
 
