@@ -80,6 +80,7 @@ import type {
 	ReadonlySessionManager,
 	SessionEntry,
 	SessionManager,
+	SessionProjection,
 	UsageEntry,
 } from "../session-manager.ts";
 import type { Settings } from "../settings-manager.ts";
@@ -858,6 +859,25 @@ export interface SessionBeforeCompactEvent {
 	signal: AbortSignal;
 }
 
+/** Count a proposed successor prompt before its checkpoint is committed. */
+export interface SessionCompactionCountEvent {
+	type: "session_compaction_count";
+	model: Model<any>;
+	thinkingLevel: ThinkingLevel;
+	/** Uncommitted branch and its canonical session projection. */
+	branchEntries: SessionEntry[];
+	projection: SessionProjection;
+	/** Projected history, announced system/tool changes, and pending input. */
+	messages: AgentMessage[];
+	context: TranscriptContext;
+	signal: AbortSignal;
+}
+
+export interface SessionCompactionCountResult {
+	/** Exact provider prompt count, including the assistant generation prefix. */
+	tokens: number;
+}
+
 /** Fired after context compaction succeeds */
 export interface SessionCompactEvent {
 	type: "session_compact";
@@ -929,6 +949,7 @@ export type SessionEvent =
 	| SessionBeforeSwitchEvent
 	| SessionBeforeForkEvent
 	| SessionBeforeCompactEvent
+	| SessionCompactionCountEvent
 	| SessionCompactEvent
 	| SessionCompactFailedEvent
 	| SessionShutdownEvent
@@ -1717,6 +1738,10 @@ export interface ExtensionAPI {
 	on(
 		event: "session_before_compact",
 		handler: ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>,
+	): () => void;
+	on(
+		event: "session_compaction_count",
+		handler: ExtensionHandler<SessionCompactionCountEvent, SessionCompactionCountResult>,
 	): () => void;
 	on(event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): () => void;
 	on(event: "session_compact_failed", handler: ExtensionHandler<SessionCompactFailedEvent>): () => void;

@@ -154,6 +154,8 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	fromHook?: boolean;
 	/** Complete prompt and tool state at this compaction boundary. */
 	systemMessage?: SystemMessage;
+	/** Retained tool results represented by a locator into this session's append-only transcript. */
+	archivedToolResultIds?: string[];
 }
 
 export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
@@ -766,18 +768,33 @@ export function buildSessionProjection(
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
 	}
-	const projectedEntries = contextEntries.map(
-		(sourceEntry, index): ProjectedSessionEntry => ({
-			sourceEntry,
-			// buildContextEntries() may retain an older compaction entry because its
-			// raw ID lies inside the newest retained range. Only the newest compaction
-			// at index zero contributes a checkpoint and summary.
-			messages:
-				sourceEntry.type === "compaction" && index > 0
-					? []
-					: projectContextEntry(sourceEntry, edits.get(sourceEntry.id)),
-		}),
-	);
+	const checkpoint = contextEntries[0];
+	const archivedResults = new Set(checkpoint?.type === "compaction" ? checkpoint.archivedToolResultIds : undefined);
+	const projectedEntries = contextEntries.map((sourceEntry, index): ProjectedSessionEntry => {
+		// buildContextEntries() may retain an older compaction entry because its
+		// raw ID lies inside the newest retained range. Only the newest compaction
+		// at index zero contributes a checkpoint and summary.
+		let messages =
+			sourceEntry.type === "compaction" && index > 0
+				? []
+				: projectContextEntry(sourceEntry, edits.get(sourceEntry.id));
+		if (!edits.has(sourceEntry.id) && archivedResults.has(sourceEntry.id)) {
+			messages = messages.map((message) =>
+				message.role === "toolResult"
+					? {
+							...message,
+							content: [
+								{
+									type: "text",
+									text: `[Tool result retained in the session transcript at entry ${JSON.stringify(sourceEntry.id)}. Retrieve it with pi_session_search(around_entry_id=${JSON.stringify(sourceEntry.id)}).]`,
+								},
+							],
+						}
+					: message,
+			);
+		}
+		return { sourceEntry, messages };
+	});
 	return {
 		entries: projectedEntries,
 		messages: projectedEntries.flatMap((entry) => entry.messages),
@@ -1665,13 +1682,35 @@ export class SessionManager {
 		usage?: Usage,
 		elapsedMs?: number,
 	): string {
-		if (firstKeptEntryId !== null && !this.getBranch().some((entry) => entry.id === firstKeptEntryId)) {
+		return this.appendPreparedCompaction(
+			this.prepareCompactionEntry(summary, firstKeptEntryId, tokensBefore, details, fromHook, usage, elapsedMs),
+		);
+	}
+
+	/** Build the exact entry for pre-publication projection, without advancing the current branch. */
+	prepareCompactionEntry<T = unknown>(
+		summary: string,
+		firstKeptEntryId: string | null,
+		tokensBefore: number,
+		details?: T,
+		fromHook?: boolean,
+		usage?: Usage,
+		elapsedMs?: number,
+	): CompactionEntry<T> {
+		const branch = this.getBranch();
+		const firstKeptIndex =
+			firstKeptEntryId === null ? branch.length : branch.findIndex((entry) => entry.id === firstKeptEntryId);
+		if (firstKeptIndex < 0) {
 			throw new Error("Compaction retained boundary is outside the selected branch");
 		}
+		const previouslyArchived = new Set(getLatestCompactionEntry(branch)?.archivedToolResultIds);
+		const archivedToolResultIds = branch
+			.slice(firstKeptIndex)
+			.flatMap((entry) => (previouslyArchived.has(entry.id) ? [entry.id] : []));
 		const timestamp = new Date().toISOString();
 		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
 		const id = generateId(this.byId);
-		const entry: CompactionEntry<T> = {
+		return {
 			type: "compaction",
 			id,
 			parentId: this.leafId,
@@ -1683,8 +1722,15 @@ export class SessionManager {
 			details,
 			usage,
 			fromHook,
+			...(archivedToolResultIds.length > 0 ? { archivedToolResultIds } : {}),
 			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 		};
+	}
+
+	appendPreparedCompaction(entry: CompactionEntry): string {
+		if (entry.parentId !== this.leafId || this.byId.has(entry.id)) {
+			throw new Error("The session branch changed during compaction");
+		}
 		this._appendEntry(entry);
 		return entry.id;
 	}

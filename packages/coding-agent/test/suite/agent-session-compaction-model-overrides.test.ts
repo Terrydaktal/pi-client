@@ -3,16 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionBeforeCompactEvent } from "../../src/core/extensions/index.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
-function seedHistory(harness: Harness, totalTokens = 650): string {
+function seedHistory(harness: Harness, totalTokens = 650, charsPerMessage = 400): string {
 	const model = harness.session.model!;
 	let recentUserId = "";
 	for (const label of ["old", "recent"]) {
 		recentUserId = harness.sessionManager.appendMessage({
 			role: "user",
-			content: [{ type: "text", text: label.padEnd(400, "x") }],
+			content: [{ type: "text", text: label.padEnd(charsPerMessage, "x") }],
 			timestamp: Date.now() - 2000,
 		});
-		const assistant = fauxAssistantMessage(label.padEnd(400, "y"), { timestamp: Date.now() - 1000 });
+		const assistant = fauxAssistantMessage(label.padEnd(charsPerMessage, "y"), { timestamp: Date.now() - 1000 });
 		harness.sessionManager.appendMessage({
 			...assistant,
 			api: model.api,
@@ -75,7 +75,7 @@ describe("AgentSession compaction model overrides", () => {
 								fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
 								fauxAssistantMessage("recovered"),
 							]
-						: [fauxAssistantMessage(path === "post-run" ? "z".repeat(8000) : "done")],
+						: [fauxAssistantMessage(path === "post-run" ? "z".repeat(6200) : "done")],
 				);
 				await harness.session.prompt("continue");
 			}
@@ -132,8 +132,8 @@ describe("AgentSession compaction model overrides", () => {
 		harness.setResponses([fauxAssistantMessage("small response"), fauxAssistantMessage("big response")]);
 		await harness.session.prompt("continue on small");
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
-		// Retain usage from the small model: the next check must use the active big model's policy.
-		seedHistory(harness, 2500);
+		// Retain the small model's messages while crossing the active big model's estimated threshold.
+		seedHistory(harness, 2500, 2400);
 		await harness.session.setModel(harness.getModel("big")!);
 		await harness.session.prompt("continue on big");
 		expect(harness.eventsOfType("compaction_end")).toHaveLength(1);

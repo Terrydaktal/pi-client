@@ -40,9 +40,13 @@ saved transcript, and the checkpoint and recent messages become the active
 context. Use `/history` to read the earlier transcript. A saved checkpoint is
 available when the chat reopens.
 
-The managed compaction flow carries a bounded task plan, source references, and
-relevant workspace evidence into the checkpoint. Archived tool output remains
-available through `rehydrate_tool_result`. [Task plans](PLAN_MODE.md)
+Pi checks the projected request against the context budget before saving the
+checkpoint. Pi may replace an oversized retained tool result with a reference
+to its original session entry. Use its entry ID with `pi_session_search`.
+Condensed tool output with a SHA-256
+archive reference remains available through `rehydrate_tool_result`.
+[Task plans](PLAN_MODE.md) · [Tool-result recovery](TOOL_REHYDRATION.md)
+
 
 ## Tools and timing receipts
 

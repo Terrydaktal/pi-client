@@ -117,6 +117,43 @@ async function fixture(t, respond = () => "Synthetic ordinary response.", {
 
 const branchRequest = (request) => request.system.includes("context summarization assistant");
 
+test("a reopened request can use or exclude an archived tool-result locator with a saved context policy", {
+  skip: !SessionManager?.prototype.prepareCompactionEntry, timeout: 8_000,
+}, async (t) => {
+  const f = await fixture(t);
+  const manager = f.sessionManager;
+  const hidden = "FIXTURE_EXCLUDED_USER";
+  const raw = "FIXTURE_ORIGINAL_TOOL_OUTPUT";
+  const hiddenId = f.user(hidden);
+  const callId = f.reply([{ type: "toolCall", id: "lookup-1", name: "lookup", arguments: {} }], "toolUse");
+  const resultId = manager.appendMessage({ role: "toolResult", toolCallId: "lookup-1", toolName: "lookup",
+    content: [text(raw)], timestamp: 3, isError: false });
+  manager.appendCustomEntry(CONTEXT_POLICY_ENTRY, { version: 1, preserveFutureThinking: false,
+    changes: [{ entryId: hiddenId, part: "message", excluded: true }] });
+  const checkpoint = manager.prepareCompactionEntry("Synthetic checkpoint.", hiddenId, 1024);
+  checkpoint.archivedToolResultIds = [resultId];
+  manager.appendPreparedCompaction(checkpoint);
+
+  const reopened = f.reopen();
+  const session = await f.open(reopened);
+  await session.prompt("Use the retained result.");
+  assert.equal(f.requests.length, 1);
+  const messages = f.requests[0].messages;
+  const result = messages.find((message) => message.role === "toolResult");
+  assert.equal(result?.toolCallId, "lookup-1");
+  assert.ok(result.content[0].text.includes(resultId));
+  assert.ok(result.content[0].text.includes("pi_session_search"));
+  assert.ok(!JSON.stringify(messages).includes(raw));
+  assert.ok(!JSON.stringify(messages).includes(hidden));
+  assert.deepEqual(reopened.getEntry(resultId).message.content, [text(raw)]);
+
+  reopened.appendCustomEntry(CONTEXT_POLICY_ENTRY, { version: 1, preserveFutureThinking: false,
+    changes: [{ entryId: callId, part: "message", excluded: true }] });
+  await session.prompt("Continue with the updated selection.");
+  assert.equal(f.requests.length, 2);
+  assert.ok(!JSON.stringify(f.requests[1].messages).includes("lookup-1"));
+});
+
 test("tree summaries and reopened requests share the saved exclusion policy", { skip: !available, timeout: 8_000 }, async (t) => {
   const hidden = "FIXTURE_TREE_USER_EXCLUDED";
   const deleted = "FIXTURE_TREE_ASSISTANT_DELETED";

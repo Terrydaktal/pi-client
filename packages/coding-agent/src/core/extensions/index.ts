@@ -167,6 +167,8 @@ export type {
 	SessionBoundaryDraft,
 	SessionCompactEvent,
 	SessionCompactFailedEvent,
+	SessionCompactionCountEvent,
+	SessionCompactionCountResult,
 	SessionEvent,
 	SessionInfoChangedEvent,
 	SessionShutdownEvent,

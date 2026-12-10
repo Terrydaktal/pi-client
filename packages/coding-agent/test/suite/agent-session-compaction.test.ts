@@ -441,7 +441,7 @@ describe("AgentSession compaction characterization", () => {
 
 	it("compacts and resumes after a length stop below the desired output limit", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 4000, maxTokens: 100 }],
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -489,7 +489,7 @@ describe("AgentSession compaction characterization", () => {
 			const order: string[] = [];
 			const observedSettings: unknown[] = [];
 			const harness = await createHarness({
-				models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+				models: [{ id: "faux-1", contextWindow: 3600, maxTokens: 100 }],
 				settings: {
 					compaction: modelOverride
 						? {
@@ -521,8 +521,8 @@ describe("AgentSession compaction characterization", () => {
 			harnesses.push(harness);
 			let resumedRequest = "";
 			harness.setResponses([
-				fauxAssistantMessage(`old-history:${"a".repeat(800)}`),
-				fauxAssistantMessage(`recent-history:${"b".repeat(800)}`),
+				fauxAssistantMessage(`old-history:${"a".repeat(2600)}`),
+				fauxAssistantMessage(`recent-history:${"b".repeat(2600)}`),
 				fauxAssistantMessage(fauxToolCall("large_result", {}), { stopReason: "toolUse" }),
 				(context) => {
 					order.push("provider");

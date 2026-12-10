@@ -215,11 +215,16 @@ function messageKey(message) {
 const messageIdentity = (message) => JSON.stringify([message.role, message.timestamp, message.api,
   message.provider, message.model, message.stopReason, message.toolCallId, canonicalToolName(message.toolName)]);
 
-export function contextEntries(ctx) {
+export function contextEntries(ctx, projection) {
   if (typeof ctx.sessionManager.buildContextEntries !== "function") {
     throw new Error("Context selection needs the patched Pi session-context API");
   }
-  const entries = ctx.sessionManager.buildContextEntries().filter((entry) => entry.type === "message");
+  // Match a request's archived or edited tool result against its model-visible content.
+  // Keep original assistant blocks for the picker and block exclusion indices.
+  const source = projection ? projection.entries.map(({ sourceEntry, messages }) =>
+    sourceEntry.type === "message" && messages[0]?.role === "toolResult" && messages[0] !== sourceEntry.message
+      ? { ...sourceEntry, message: messages[0] } : sourceEntry) : ctx.sessionManager.buildContextEntries();
+  const entries = source.filter((entry) => entry.type === "message");
   if (entries.some((entry) => !entry.message || typeof entry.message.role !== "string")) {
     throw new Error("Invalid message metadata; context retained");
   }
@@ -500,7 +505,8 @@ export function filterContext(messages, ctx, override) {
   const projectInterrupted = interruptedToolProjection(branch);
   if (!policy.active && !projectInterrupted) return projectCheckpointPlan(messages, ctx, branch, policy);
   const projectPlan = taskPlanHistoryProjection(branch, policy);
-  const entries = contextEntries(ctx), excluded = effectiveExclusions(entries, policy), queues = new Map(), selectedIdentities = new Set();
+  const entries = contextEntries(ctx, ctx.sessionManager.buildSessionProjection?.());
+  const excluded = effectiveExclusions(entries, policy), queues = new Map(), selectedIdentities = new Set();
   const available = new Map(entries.map((entry) => [entry.id, entry]));
   const roles = new Set(entries.map((entry) => entry.message.role));
   for (const entry of entries) {

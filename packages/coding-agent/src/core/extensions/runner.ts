@@ -85,6 +85,8 @@ import type {
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
 	SessionBoundaryDraft,
+	SessionCompactionCountEvent,
+	SessionCompactionCountResult,
 	SessionShutdownEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
@@ -1145,6 +1147,22 @@ export class ExtensionRunner {
 				if (result?.error) throw new Error(result.error);
 			}
 		}
+	}
+
+	async emitCompactionCount(event: SessionCompactionCountEvent): Promise<number | undefined> {
+		const ctx = this.createContext();
+		for (const { handlers } of snapshotEventHandlers(this.extensions, event.type)) {
+			for (const handler of handlers) {
+				event.signal.throwIfAborted();
+				const result = (await handler(event, ctx)) as SessionCompactionCountResult | undefined;
+				if (result === undefined) continue;
+				if (!Number.isSafeInteger(result?.tokens) || result.tokens < 0) {
+					throw new Error("Compaction tokenizer returned an invalid successor prompt count");
+				}
+				return result.tokens;
+			}
+		}
+		return undefined;
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
