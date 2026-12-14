@@ -49,11 +49,13 @@ async function runEditPane(ui, history, theme, highlightCode, scenario) {
   const { loadAllHighlightLanguages } = await load("pi-coding-agent/dist/utils/syntax-highlight.js");
   await loadAllHighlightLanguages();
   const pending = theme.getBgAnsi("toolPendingBg");
+  const isError = scenario === "edit-immutable-args";
+  const outcome = theme.getBgAnsi(isError ? "toolErrorBg" : "toolSuccessBg");
   const fallback = theme.getFgAnsi("mdCodeBlock");
   const markdown = Object.fromEntries(edits.flatMap(({ oldText, newText }) => [oldText, newText])
     .flatMap((value) => highlightCode(value, "markdown").map((line) => [stripVTControlCharacters(line), line])));
   const finishedHeading = `${theme.fg("toolTitle", "edit_file")} ${theme.fg("accent", editPath)}`;
-  await writeFile("palette.json", JSON.stringify({ pending, fallback, markdown, finishedHeading }));
+  await writeFile("palette.json", JSON.stringify({ pending, fallback, markdown, finishedHeading, outcome }));
 
   const args = {};
   const card = new ToolExecutionComponent("edit_file", "fixture", args, {}, undefined, ui, process.cwd());
@@ -68,11 +70,21 @@ async function runEditPane(ui, history, theme, highlightCode, scenario) {
   ui.renderNow();
   await continued;
 
+  const resultReady = new Promise((finish) => process.once("SIGUSR2", finish));
   const finalArgs = scenario === "edit-mutable-args" ? args : {};
   Object.assign(finalArgs, { edits, path: editPath });
   card.updateArgs(finalArgs, true, true);
   card.setArgsComplete();
   card.setCallTiming({ elapsedMs: 321 });
+  ui.renderNow();
+  await resultReady;
+
+  card.updateResult({
+    content: [{ type: "text", text: "Fixture edit result" }],
+    details: isError ? undefined : { diff: "-1 old fixture line\n+1 new fixture line" },
+    isError,
+    qwenToolElapsedMs: 321,
+  });
   ui.renderNow();
 }
 
@@ -467,8 +479,10 @@ if (process.argv[2] === "--fixture-pane") {
         const before = await waitForCapture(capture, prompt, (frame) => {
           assert.match(stripVTControlCharacters(frame), /> Quote New-5/);
         });
-        const { pending, fallback, markdown, finishedHeading } = JSON.parse(await readFile(join(work, "palette.json"), "utf8"));
+        const { pending, fallback, markdown, finishedHeading, outcome } =
+          JSON.parse(await readFile(join(work, "palette.json"), "utf8"));
         const pendingBg = colors(`${pending} `)[0][0];
+        const outcomeBg = colors(`${outcome} `)[0][0];
         const fallbackFg = colors(`${fallback} `, "foreground")[0][0];
         assert.ok(pendingBg && fallbackFg, "the fixture requires distinct background and fallback foreground styles");
         const beforeRows = stripVTControlCharacters(before).split("\n");
@@ -528,6 +542,31 @@ if (process.argv[2] === "--fixture-pane") {
           const start = row.search(/\S/);
           return expected.some((cell) => cell !== fallbackFg) && expected.every((cell, j) => copyForeground[i][start + j] === cell);
         }), "the open copy view must display the Markdown colours");
+
+        release();
+        await waitForCapture(capture, completed, (frame) => {
+          const rows = stripVTControlCharacters(frame).split("\n");
+          const background = colors(frame);
+          assert.deepEqual(rows.slice(0, heading), beforeRows.slice(0, heading));
+          for (let row = heading; row < historyTop; row++) {
+            assert.equal(background[row].length, 64, `repainted edit row ${row} lost its padding`);
+            assert.ok(background[row].every((cell) => cell === outcomeBg), `edit row ${row} kept the pending colour`);
+          }
+          const callRow = rows.findIndex((row) => row.includes(editCallComplete));
+          assert.ok(background[callRow].every((cell) => cell === outcomeBg), "the visible call must also show its outcome");
+          const receiptRow = rows.findIndex((row) => row.includes(completed));
+          const resultBg = background[receiptRow][0];
+          assert.ok(resultBg && resultBg !== pendingBg && resultBg !== outcomeBg, "the result needs a separate outcome shade");
+          assert.equal(rows[receiptRow + 1].trim(), "");
+          assert.deepEqual(background[receiptRow + 1], Array(64).fill(resultBg), "the final blank row belongs to the edit result");
+          const bodyRow = rows.findIndex((row) => row.includes(
+            scenario === "edit-mutable-args" ? "new fixture line" : "Fixture edit result",
+          ));
+          assert.equal(background[bodyRow]?.at(-1), resultBg, "the edit output and receipt must share their background");
+        });
+        assert.equal(copyPosition(), reading, "completion must preserve the selection and copy-mode viewport");
+        assert.equal(stripVTControlCharacters(copyView()), readingBefore);
+        assert.ok(colors(copyView()).some((row) => row.includes(outcomeBg)), "copy mode must show the completed edit colour");
       });
     }
   });

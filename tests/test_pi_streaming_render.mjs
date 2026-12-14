@@ -1885,8 +1885,8 @@ test("edit calls show full before-and-after code during streaming and replay", {
   assert.deepEqual(rows(legacy).filter(Boolean), [" edit fixture.ts", " Before", " old", " After", " new"]);
 });
 
-test("a failed edit result leaves one blank row before the next reasoning card live and on replay", { skip: !installed }, async () => {
-  const { makeMode } = await toolCardFixture();
+test("a failed edit result colours its final padding row live and on replay", { skip: !installed }, async () => {
+  const { makeMode, theme } = await toolCardFixture();
   const provider = "qwen4-r9700";
   const call = { type: "toolCall", id: "edit", name: "edit_file", arguments: { path: "fixture.txt" } };
   const assistant = { role: "assistant", provider, stopReason: "toolUse", content: [call],
@@ -1916,13 +1916,21 @@ test("a failed edit result leaves one blank row before the next reasoning card l
     const plain = rows.map(row => stripVTControlCharacters(row).trim());
     const label = "Tool Result 38ms · 4,570 tok prefilled in 759ms (prompt)";
     const timing = plain.indexOf(label);
-    assert.ok(timing > plain.indexOf("Edit source text is absent."));
+    const resultLine = plain.indexOf("Edit source text is absent.");
+    const callTiming = plain.indexOf("Tool Call 420ms");
+    assert.ok(timing > resultLine);
     assert.deepEqual(plain.slice(timing, timing + 4), [label, "", "", "Checking the failed edit."]);
-    assert.equal(rows[timing + 1], "", "the tool result ends with one unpainted row");
     assert.match(rows[timing + 2], /\x1b\[48[;:]/, "the reasoning card still supplies its own padding");
     assert.match(stripVTControlCharacters(rows[timing]), /^ Tool Result 38ms/);
-    assert.doesNotMatch(rows[timing], /\x1b\[48[;:]/, "the edit timing uses the same background as the result");
-    assert.equal(plain.indexOf("Edit source text is absent."), plain.indexOf("Tool Call 420ms") + 3);
+    const callBackground = theme.getBgAnsi("toolErrorBg").slice(2, -1);
+    const resultBackground = darkToolResultBackground(theme, true).slice(2, -1);
+    assert.ok(terminalCells(rows[callTiming]).every(cell => cell.background === callBackground));
+    for (const index of [resultLine, timing, timing + 1]) {
+      const cells = terminalCells(rows[index]);
+      assert.equal(cells.length, 80);
+      assert.ok(cells.every(cell => cell.background === resultBackground));
+    }
+    assert.equal(resultLine, callTiming + 3);
   }
 });
 

@@ -496,22 +496,27 @@ export function planScrollbackUpdate(
 	const next = current?.get(component);
 	if (!next) continue;
 	const archivedRows = Math.min(old.end, archiveEnd) - old.row;
-	const editSettled = next.complete === true || (old.pending === true && next.pending === false);
-	const editPreview = old.editPreviewPath !== undefined && Boolean(next.editPreviewPath) &&
+	const editFinished = old.editPreviewPath !== undefined && old.expanded === next.expanded &&
+	  old.pending === true && next.pending === false;
+	const editSettled = editFinished || next.complete === true;
+	const editPreview = editFinished || (old.editPreviewPath !== undefined && Boolean(next.editPreviewPath) &&
 	  old.expanded === next.expanded && !old.complete &&
-	  (old.editPreviewPath !== next.editPreviewPath || editSettled);
+	  (old.editPreviewPath !== next.editPreviewPath || editSettled));
 	if (editPreview) {
-	  // Syntax can change across the whole preview once the path arrives. Only
-	  // reuse this archive when the original preview and new one occupy the same rows.
-	  const redrawOnSettlement = editSettled && !canRepaint;
-	  if (next.end - next.row < archivedRows) return redrawOnSettlement ? { redraw: true } : undefined;
+	  // A late path can change syntax and a finished edit replaces the pending
+	  // colour. Keep the archive only where its rows align with the new preview.
+	  if (next.end - next.row < archivedRows) {
+		return editFinished || (editSettled && !canRepaint) ? { redraw: true } : undefined;
+	  }
 	  for (let i = 0; i < archivedRows; i++) {
 		const before = oldLines[old.row + i];
 		const after = newLines[next.row + i];
 		// A provisional path can already have changed the logical frame. Read the
 		// physical archive to catch rows that still carry the pathless preview.
-		if (redrawOnSettlement && physicalLines[old.row + offset + i] !== after) return { redraw: true };
-		if (before === undefined || after === undefined || !sameArchivedEditRow(before, after, i)) return;
+		if (editSettled && !canRepaint && physicalLines[old.row + offset + i] !== after) return { redraw: true };
+		if (before === undefined || after === undefined || !sameArchivedEditRow(before, after, i)) {
+		  return editFinished ? { redraw: true } : undefined;
+		}
 	  }
 	}
 	const receipts = editPreview ? changedReceipts(old, next) : compareCard(old, next, () => {
@@ -532,12 +537,15 @@ export function planScrollbackUpdate(
 	});
 	if (!receipts) continue;
 	const gap = old.row - oldRow;
-	if (gap !== next.row - newRow || !sameGap(gap)) return;
+	if (gap !== next.row - newRow || !sameGap(gap)) return editFinished ? { redraw: true } : undefined;
 	changed = true;
 	const receipt = archivedReceiptChanged(old, next, receipts, oldLines, newLines, archiveEnd);
 	// A missing footer or one that gained wrapped rows can shift the following
 	// cards. A fixed-size history repaint cannot safely make that change.
-	if (receipt && (!canRepaint || old.end - old.row !== next.end - next.row)) return { redraw: true };
+	const resized = old.end - old.row !== next.end - next.row;
+	if ((receipt && (!canRepaint || resized)) || (editFinished && resized && old.end <= archiveEnd)) {
+	  return { redraw: true };
+	}
 	// Path fragments can arrive in separate frames. Repaint once the tool call
 	// settles so two requests never race to replace the same archived heading.
 	if (receipt || (editPreview && editSettled) ||

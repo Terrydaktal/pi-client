@@ -10,12 +10,13 @@ import {
 	type TUI,
 	TuiMainScreen,
 } from "@earendil-works/pi-tui";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import chalk from "chalk";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { createEditTool, createEditToolDefinition } from "../src/core/tools/edit.ts";
 import { computeEditsDiff, type Edit } from "../src/core/tools/edit-diff.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
 class FakeTerminal implements Terminal {
 	columns = 80;
@@ -77,12 +78,17 @@ function createLargeEdits(lines: string[]): Edit[] {
 
 describe("edit tool TUI rendering", () => {
 	const tempDirs: string[] = [];
+	const previousChalkLevel = chalk.level;
 
 	beforeAll(() => {
+		chalk.level = 1;
 		const capabilities = getCapabilities();
 		setCapabilities({ ...capabilities, trueColor: true });
 		initTheme("dark");
 		setCapabilities(capabilities);
+	});
+	afterAll(() => {
+		chalk.level = previousChalkLevel;
 	});
 
 	afterEach(async () => {
@@ -92,7 +98,7 @@ describe("edit tool TUI rendering", () => {
 	it.each([
 		{ outcome: "success", isError: false },
 		{ outcome: "failure", isError: true },
-	])("keeps edit preview colors across the scrollback boundary on $outcome", async ({ isError }) => {
+	])("recolors the edit preview across the scrollback boundary on $outcome", async ({ isError }) => {
 		const terminal = new VirtualTerminal(42, 7);
 		const tui = new TuiMainScreen(terminal);
 		const newText = Array.from(
@@ -131,17 +137,39 @@ describe("edit tool TUI rendering", () => {
 
 		card.updateResult({
 			content: [{ type: "text", text: isError ? "Original text was not found" : "Updated the fixture" }],
+			details: isError ? undefined : { diff: "-1 The value is old\n+1 The value is new" },
 			qwenToolElapsedMs: 310,
 			isError,
 		});
 		tui.renderNow();
 		await terminal.flush();
 
-		expect(tui.fullRedraws).toBe(redraws);
-		expect(readPreview()).toEqual(pending);
-		const receiptRow = terminal.getScrollBuffer().findIndex((line) => line.trim() === "Tool Result 310ms");
+		const settled = readPreview();
+		const callBackground = settled[0]?.background;
+		expect(card.render(terminal.columns)[0]).toContain(theme.getBgAnsi(isError ? "toolErrorBg" : "toolSuccessBg"));
+		expect(callBackground).not.toBe(pending[0]?.background);
+		expect(settled).toEqual(pending.map((row) => ({ ...row, background: callBackground })));
+		const resultRows = terminal.getScrollBuffer();
+		const receiptRow = resultRows.findIndex((line) => line.trim() === "Tool Result 310ms");
 		expect(receiptRow).toBeGreaterThan(pending.at(-1)?.row ?? 0);
-		expect(terminal.getScrollBufferCell(receiptRow, 1)?.isBgDefault()).toBe(true);
+		const receiptCell = terminal.getScrollBufferCell(receiptRow, 1);
+		const resultBackground = receiptCell?.getBgColor();
+		expect(receiptCell?.isBgDefault()).toBe(false);
+		expect(resultBackground).not.toBe(callBackground);
+		const resultText = isError ? "Original text was not found" : "+1 The value is new";
+		const resultRow = resultRows.findIndex((line) => line.trim() === resultText);
+		expect(resultRow).toBeGreaterThan(pending.at(-1)?.row ?? 0);
+			expect(resultRows[receiptRow + 1].trim()).toBe("");
+			for (const row of [resultRow, receiptRow, receiptRow + 1]) {
+			expect(terminal.getScrollBufferCell(row, 0)?.getBgColor()).toBe(resultBackground);
+			expect(terminal.getScrollBufferCell(row, terminal.columns - 1)?.getBgColor()).toBe(resultBackground);
+		}
+		if (!isError) {
+			const changedColumn = resultRows[resultRow].indexOf("new");
+			expect(changedColumn).toBeGreaterThan(0);
+			expect(terminal.getScrollBufferCell(resultRow, changedColumn)?.isInverse()).toBeTruthy();
+		}
+		expect(tui.fullRedraws).toBe(redraws + 1);
 
 		card.setPrefilledTokens(32, 1, undefined, 62, "prompt");
 		tui.renderNow();
@@ -155,11 +183,11 @@ describe("edit tool TUI rendering", () => {
 			"",
 		]);
 		for (const row of [receiptRow, receiptRow + 1]) {
-			expect(terminal.getScrollBufferCell(row, 1)?.isBgDefault()).toBe(true);
-			expect(terminal.getScrollBufferCell(row, terminal.cols - 1)?.isBgDefault()).toBe(true);
+			expect(terminal.getScrollBufferCell(row, 1)?.getBgColor()).toBe(resultBackground);
+			expect(terminal.getScrollBufferCell(row, terminal.columns - 1)?.getBgColor()).toBe(resultBackground);
 		}
-		expect(tui.fullRedraws).toBe(redraws);
-		expect(readPreview()).toEqual(pending);
+		expect(tui.fullRedraws).toBe(redraws + 1);
+		expect(readPreview()).toEqual(settled);
 	});
 
 	it.each(["same frame", "separate frame"])(
@@ -227,7 +255,7 @@ describe("edit tool TUI rendering", () => {
 		},
 	);
 
-	it("renders the large diff in the call preview and does not full-redraw when the result settles", async () => {
+	it("renders the large diff without a full redraw when the edit card fits in the viewport", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "pi-edit-redraw-"));
 		tempDirs.push(dir);
 		const filePath = join(dir, "large-edit.txt");
@@ -245,6 +273,7 @@ describe("edit tool TUI rendering", () => {
 		}
 
 		const terminal = new FakeTerminal();
+		terminal.rows = 512;
 		const tui: TUI = new TuiMainScreen(terminal);
 		const root = new Container();
 		for (let i = 0; i < 200; i++) {

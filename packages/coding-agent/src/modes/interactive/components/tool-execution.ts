@@ -118,7 +118,7 @@ const failedToolResultBackground = shadeToolResultBackground("toolErrorBg");
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
 	private resultBox: Box;
-	private selfRenderContainer: Container;
+	private selfRenderContainer: Container | Box;
 	private callText = new Text("", 0, 0);
 	private callArgumentText: string | undefined;
 	private previousMultilineArgument?: { source: string; escaped: string; normalizeNewlines: boolean };
@@ -145,7 +145,7 @@ export class ToolExecutionComponent extends Container {
 	private shellCallRenderer: CallRenderer | undefined;
 	private writeCallRenderer: CallRenderer | undefined;
 	private readonly selfRenderedEdit: boolean;
-	private readonly editResultPadding?: Spacer;
+	private readonly editResultPadding?: Spacer | Box;
 	private writeCallComponent: TextComponent | undefined;
 	private writeCallWasComplete: boolean | undefined;
 	private callTimingComponent: Text | undefined;
@@ -202,10 +202,18 @@ export class ToolExecutionComponent extends Container {
 
 		const selfRendered = this.getRenderShell() === "self";
 		this.selfRenderedEdit = selfRendered && (toolName === "edit" || toolName === "edit_file");
-		if (this.selfRenderedEdit) this.editResultPadding = new Spacer(1);
 		this.contentBox = new Box(1, 1);
 		this.resultBox = new Box(1, selfRendered ? 0 : 1);
-		this.selfRenderContainer = new Container();
+		this.selfRenderContainer = this.selfRenderedEdit && ui.mode === "regular" ? new Box(0, 0) : new Container();
+		if (this.selfRenderedEdit) {
+			const spacer = new Spacer(1);
+			if (this.selfRenderContainer instanceof Box) {
+				this.editResultPadding = new Box(0, 0);
+				this.editResultPadding.addChild(spacer);
+			} else {
+				this.editResultPadding = spacer;
+			}
+		}
 
 		if (selfRendered) {
 			this.addChild(this.contentBox);
@@ -834,18 +842,19 @@ export class ToolExecutionComponent extends Container {
 
 		this.hideComponent = false;
 		const selfRendered = this.getRenderShell() === "self";
-		const regularEdit = this.selfRenderedEdit && this.ui.mode === "regular";
+		const selfRenderContainer = this.selfRenderContainer;
+		const regularEdit = selfRenderContainer instanceof Box;
 		const callContainer = this.contentBox;
-		const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
+		const resultContainer = selfRendered ? selfRenderContainer : this.resultBox;
 		const resultBackground = this.isPartial
 			? pendingToolBackground
 			: failed
 				? failedToolResultBackground
 				: successfulToolResultBackground;
 		resultContainer.clear();
-		// Long edit arguments can already be in the terminal's scrollback when the result arrives.
-		callContainer.setBgFn(regularEdit ? pendingToolBackground : bgFn);
+		callContainer.setBgFn(bgFn);
 		this.resultBox.setBgFn(resultBackground);
+		if (regularEdit) selfRenderContainer.setBgFn(resultBackground);
 		const call = this.renderToolCall();
 		const timing = this.callTiming ? `\n${theme.fg("muted", this.callTiming)}` : undefined;
 		if (callContainer.children[0] !== call || this.callTimingText !== timing) {
@@ -935,6 +944,7 @@ export class ToolExecutionComponent extends Container {
 		}
 		if (this.editResultPadding) {
 			this.removeChild(this.editResultPadding);
+			if (this.editResultPadding instanceof Box) this.editResultPadding.setBgFn(resultBackground);
 			if (this.result && !this.isPartial) this.addChild(this.editResultPadding);
 		}
 	}
