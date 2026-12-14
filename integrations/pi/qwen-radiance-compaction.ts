@@ -1,7 +1,7 @@
 // Static imports let Pi's extension loader resolve its own exact package aliases.
 // Keep the core adapter dependency-injected so its failure paths run in node:test.
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import * as piAi from "@earendil-works/pi-ai";
 import * as piCompat from "@earendil-works/pi-ai/compat";
 import { Text, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { installRadianceCompaction, usesCheckpointCompaction } from "./qwen-radiance-compaction.mjs";
@@ -23,7 +23,8 @@ export default function radianceCompaction(pi) {
   // Existing Pi installs still load the extension while the new SDK is staged.
   const projectSimpleOpenAICompletions = Reflect.get(piCompat, "projectSimpleOpenAICompletions");
   if (typeof projectSimpleOpenAICompletions === "function") {
-    setCacheReusePreviewProvider({ convertToLlm, projectSimpleOpenAICompletions });
+    setCacheReusePreviewProvider({ convertToLlm, projectSimpleOpenAICompletions,
+      getCurrentTools: Reflect.get(piAi, "getCurrentTools"), getToolStateChanges: Reflect.get(piAi, "getToolStateChanges") });
   }
   installRadianceConnection(pi, { streamSimpleOpenAICompletions });
   installToolListing(pi);
@@ -41,7 +42,7 @@ export default function radianceCompaction(pi) {
     } };
     const policy = contextPolicy(candidate);
     const messages = canonicalizeToolMessages(filterContext(event.messages, candidate, policy));
-    const context = normalizeContext({ messages: convertToLlm(messages) });
+    const context = piAi.normalizeContext({ messages: convertToLlm(messages) });
     const signal = AbortSignal.any([event.signal, AbortSignal.timeout(15000)]);
     const count = await createManagedPromptCounter(ctx, { streamSimpleOpenAICompletions }, signal, event.model);
     return { tokens: await count(context, event.thinkingLevel, policy.preserveFutureThinking) };

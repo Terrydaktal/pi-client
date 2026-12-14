@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { createQwen4CachePreview, formatQwen4CachePreview } from "../integrations/pi/qwen4-cache-preview.mjs";
 import { CacheResidencyTelemetry } from "../integrations/pi/qwen-cache-residency.mjs";
 import { CacheReusePreview, projectCacheReusePreviewRequest } from "../integrations/pi/qwen-cache-reuse-preview.mjs";
 import { createCacheReuseStatus, prepareCacheReusePreviewRequest,
@@ -566,4 +567,82 @@ test("installed provider projection matches real OpenAI-compatible serialization
   assert.equal(body, undefined);
   await streamSimpleOpenAICompletions(model, context, options).result();
   assert.deepEqual(body, JSON.parse(JSON.stringify(projected)));
+});
+
+test("idle cache preview replays the same tool declarations as generation", {
+  skip: !existsSync(join(sdk, "pi-agent-core/dist/agent-loop.js")), timeout: 5000,
+}, async (t) => {
+  const mod = (path) => import(pathToFileURL(join(sdk, path)));
+  const [{ runAgentLoop }, { getCurrentTools, getToolStateChanges },
+    { projectSimpleOpenAICompletions, streamSimpleOpenAICompletions }] = await Promise.all([
+    mod("pi-agent-core/dist/agent-loop.js"), mod("pi-ai/dist/index.js"), mod("pi-ai/dist/compat.js"),
+  ]);
+  const model = { id: "qwen4-35b-a3b-uncensored", provider: "qwen4-r9700", api: "openai-completions",
+    baseUrl: "http://fixture.invalid/v1", maxTokens: 4096, contextWindow: 16384, reasoning: true, input: ["text"],
+    compat: { thinkingFormat: "qwen-chat-template" } };
+  const apiKey = "synthetic";
+  const assistantRequest = { role: "user", content: [{ type: "text", text: "x" }], timestamp: 3 };
+  const systemPrompt = "Synthetic instructions";
+  const tool = (name, description = name) => ({ name, description, parameters: { type: "object", properties: {} } });
+  const search = tool("search"), archive = tool("archive", "Current archive schema"), plan = tool("plan");
+  const saved = [
+    { role: "system", content: systemPrompt, timestamp: 1, toolsAdded: [search, tool("archive", "Old schema"), plan] },
+    { role: "system", content: "", timestamp: 2, toolsRemoved: [{ name: "archive" }], toolsAdded: [archive] },
+  ];
+  const cases = [
+    { name: "redeclared tool remains in transcript order", messages: saved, tools: [search, archive, plan],
+      expected: [search, plan, archive] },
+    { name: "pending loadout changes are applied in declaration order", messages: saved,
+      tools: [tool("archive", "New schema"), search, tool("lookup")],
+      expected: [search, tool("archive", "New schema"), tool("lookup")] },
+    { name: "new session declares the active tools", messages: [{ role: "system", content: systemPrompt, timestamp: 1 }],
+      tools: [archive, plan], expected: [archive, plan] },
+    { name: "disabling every tool leaves no declarations", messages: saved, tools: [], expected: [] },
+  ];
+  for (const { name, messages, tools, expected } of cases) {
+    await t.test(name, async (st) => {
+      const pi = { getThinkingLevel: () => "high" };
+      const convertToLlm = (messages) => messages;
+      const original = structuredClone(messages);
+      let ordinary;
+      await runAgentLoop([assistantRequest], { messages, tools }, { model, convertToLlm, apiKey }, () => {}, undefined,
+        (selected, context, options) => streamSimpleOpenAICompletions(selected, context, {
+          ...options, reasoning: "high", maxRetries: 0,
+          fetch: async (_url, request) => {
+            ordinary = JSON.parse(request.body);
+            return Response.json({ error: { message: "synthetic rejection" } }, { status: 400 });
+          },
+        }));
+      assert.ok(ordinary, "generation reaches the simulated provider");
+      assert.deepEqual((ordinary.tools ?? []).map(({ function: declaration }) => declaration), expected);
+
+      const state = { messages, tools, systemPrompt, hooks: {} };
+      const ctx = {
+        model, isIdle: () => true, getCacheReusePreviewState: () => state,
+        sessionManager: { getSessionId: () => "synthetic", getLeafId: () => "tip" },
+        modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey }) },
+      };
+      const origin = new URL(model.baseUrl).origin;
+      const { promise: checked, resolve } = Promise.withResolvers();
+      let projected;
+      const preview = createQwen4CachePreview(pi, {
+        modelOrigin: () => origin, withSessionLabel: (body) => body,
+        provider: { convertToLlm, getCurrentTools, getToolStateChanges, projectSimpleOpenAICompletions },
+        onChange: (value) => { if (value.state !== "checking") resolve(value); },
+        fetchImpl: async (_url, { body }) => {
+          projected = JSON.parse(body);
+          const match = JSON.stringify(projected.tools) === JSON.stringify(ordinary.tools) ? 2048 : 0;
+          return Response.json({ input_tokens: 2112, matched_tokens: match, memory_matched_tokens: 0,
+            vram_tokens: 0, ram_tokens: 0, disk_saved_tokens: match, disk_restore_pending: Boolean(match) });
+        },
+      });
+      st.after(() => preview.reset());
+      preview.update(ctx, origin, "synthetic-revision");
+      const value = await checked;
+      assert.deepEqual(projected.tools, ordinary.tools);
+      assert.deepEqual(projected.messages, ordinary.messages);
+      assert.equal(formatQwen4CachePreview(value, undefined, 2112), "VRAM 0 · RAM 0 · Disk 2,048 · Cold 64");
+      assert.deepEqual(messages, original, "preview does not change the saved declarations");
+    });
+  }
 });

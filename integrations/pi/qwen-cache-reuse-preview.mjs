@@ -36,6 +36,15 @@ export function readCacheReusePreviewState(ctx, validate) {
   return ctx.getCacheReusePreviewState?.(allowedHooks, validate);
 }
 
+function projectToolDeclarations(state, { getCurrentTools, getToolStateChanges }) {
+  if (typeof getCurrentTools !== "function" || typeof getToolStateChanges !== "function") return state.tools;
+  // Generation keeps the transcript's tool order and declares only loadout changes.
+  const previous = getCurrentTools(state.messages);
+  const changes = getToolStateChanges(previous, state.tools);
+  if (!changes.toolsAdded.length && !changes.toolsRemoved.length) return previous;
+  return getCurrentTools([{ role: "system", toolsAdded: previous }, { role: "system", ...changes }]);
+}
+
 /** Project the existing context with a fixed user-message boundary. */
 export async function projectCacheReusePreviewRequest(pi, ctx, dependencies, signal, state) {
   const { convertToLlm, projectSimpleOpenAICompletions, auth: suppliedAuth, payloadTransforms } = dependencies;
@@ -72,7 +81,8 @@ export async function projectCacheReusePreviewRequest(pi, ctx, dependencies, sig
   const converted = await (state.convertToLlm ?? convertToLlm)(messages);
   if (signal?.aborted) return undefined;
   let payload = await projectSimpleOpenAICompletions(model, {
-    systemPrompt, messages: converted.filter(message => message.role !== "system"), tools: state.tools,
+    systemPrompt, messages: converted.filter(message => message.role !== "system"),
+    tools: projectToolDeclarations(state, dependencies),
   }, { ...auth, reasoning: pi.getThinkingLevel(), sessionId: ctx.sessionManager.getSessionId?.() });
   if (!payload || signal?.aborted) return undefined;
 
