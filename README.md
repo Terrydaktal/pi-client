@@ -50,6 +50,18 @@ runtime for the normal launchers. The installer checks whether the current
 workspaces and provider inputs match the installed build before reusing it.
 Building and running the offline suite require no inference backend.
 
+### External restart
+
+The desktop command extension exposes a private `request.json.sock` next to
+`QWEN_PI_RESTART_REQUEST` while running in a managed interactive session. It only
+accepts a bounded, exact-process/session restart, never arbitrary terminal input.
+The requester must match Pi's PID, start ticks, session and supervisor content
+fingerprint. Busy or queued work is refused. An accepted request saves the draft
+through the existing `/restart` handoff, replies, then shuts down gracefully so
+the Radiance supervisor can relaunch its child without replacing the pane.
+Application Launcher validates the peer credentials and supervisor files before
+using this endpoint. Legacy processes without it continue to use full replacement.
+
 ```sh
 scripts/pi-client-inventory --profile desktop
 scripts/pi-client-inventory --profile opsec

@@ -1,5 +1,7 @@
-import { closeSync, constants, fchmodSync, fstatSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute } from "node:path";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
 import { getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
 
 function writePrivateFile(path, content) {
@@ -37,6 +39,8 @@ function readRestartDraft(path) {
 
 export default function clientCommands(pi) {
   let startupProvider;
+  let control;
+  let currentContext;
   pi.registerCommand("exit", {
     description: "Quit Pi (alias for /quit)",
     handler(_args, ctx) {
@@ -45,9 +49,7 @@ export default function clientCommands(pi) {
     },
   });
 
-  pi.registerCommand("restart", {
-    description: "Restart Pi in this chat with the latest installed client",
-    handler(args, ctx) {
+  function restart(args, ctx, shutdown = () => ctx.shutdown()) {
       if (ctx.mode !== "tui") {
         ctx.ui.notify("/restart requires the Pi terminal UI.", "error");
         return;
@@ -57,6 +59,7 @@ export default function clientCommands(pi) {
       const reject = (message) => {
         if (args) ctx.ui.setEditorText(draft);
         ctx.ui.notify(message, "warning");
+        return false;
       };
       const request = process.env.QWEN_PI_RESTART_REQUEST;
       if (!request || !isAbsolute(request)) {
@@ -98,13 +101,20 @@ export default function clientCommands(pi) {
       } catch {
         return reject("Could not save the Pi restart request. Pi is still open.");
       }
-      ctx.shutdown();
-    },
+      shutdown();
+      return true;
+  }
+  pi.registerCommand("restart", {
+    description: "Restart Pi in this chat with the latest installed client",
+    handler: restart,
   });
 
   pi.on("session_start", (event, ctx) => {
+    currentContext = ctx;
     if (event.reason !== "startup" || ctx.mode !== "tui") return;
     startupProvider = ctx.model?.provider;
+    control?.close();
+    control = startRestartControl(() => currentContext, (shutdown) => restart("", currentContext, shutdown));
     const path = process.env.QWEN_PI_RESTART_RESTORE;
     if (!path) return;
     delete process.env.QWEN_PI_RESTART_RESTORE;
@@ -126,4 +136,62 @@ export default function clientCommands(pi) {
       ctx.ui.notify("Could not recover the Pi restart draft.", "warning");
     }
   });
+  pi.on("session_shutdown", () => control?.close());
+}
+
+// No PTY input injection: only an exact-session, idle, draft-preserving restart.
+export function startRestartControl(context, restart) {
+  let server, path;
+  try {
+    const request = process.env.QWEN_PI_RESTART_REQUEST;
+    const files = JSON.parse(process.env.QWEN_PI_BUILD_PROFILE_FILES ?? "null");
+    if (!request || !isAbsolute(request) || !Array.isArray(files) || !files.length || files.length > 64) return;
+    const directory = lstatSync(dirname(request));
+    if (!directory.isDirectory() || directory.uid !== process.getuid() || (directory.mode & 0o077)) return;
+    const hash = createHash("sha256");
+    for (const file of files) {
+      if (typeof file !== "string" || !isAbsolute(file)) return;
+      // The supervisor deliberately reselects the desktop profile on /restart.
+      if (basename(file) === "profile.json") continue;
+      const info = lstatSync(file);
+      if (!info.isFile() || info.size > 4 * 1024 * 1024 || info.uid !== process.getuid() || (info.mode & 0o022)) return;
+      hash.update(file).update("\0").update(createHash("sha256").update(readFileSync(file)).digest());
+    }
+    const fingerprint = hash.digest("hex");
+    const start = readFileSync(`/proc/${process.pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19];
+    path = `${request}.sock`;
+    server = createServer((socket) => {
+      let bytes = "";
+      socket.setEncoding("utf8").setTimeout(1500, () => socket.destroy());
+      socket.on("error", () => {});
+      socket.on("data", (chunk) => {
+        bytes += chunk;
+        if (Buffer.byteLength(bytes) > 4096) return socket.destroy();
+        if (!bytes.includes("\n")) return;
+        socket.removeAllListeners("data");
+        try {
+          const command = JSON.parse(bytes);
+          const ctx = context();
+          const identity = { schema: "coherence.pi.restart.v1", pid: process.pid, start_ticks: start,
+            session: ctx.sessionManager.getSessionFile(), supervisor_fingerprint: fingerprint };
+          if (command.action === "probe") return socket.end(`${JSON.stringify(identity)}\n`);
+          if (command.action !== "restart" || Object.keys(identity).some((key) => command[key] !== identity[key])) {
+            return socket.end(`${JSON.stringify({ ok: false, message: "Pi restart identity changed" })}\n`);
+          }
+          let shutdown;
+          const ok = restart(() => { shutdown = () => ctx.shutdown(); });
+          socket.end(`${JSON.stringify({ ok, message: ok ? "Restart requested" : "Pi is busy or cannot save its restart" })}\n`,
+            () => shutdown?.());
+        } catch {
+          socket.end(`${JSON.stringify({ ok: false, message: "Invalid Pi restart request" })}\n`);
+        }
+      });
+    });
+    server.on("error", () => {});
+    server.listen(path, () => chmodSync(path, 0o600));
+    server.unref();
+    return { close() { server.close(); } };
+  } catch {
+    server?.close();
+  }
 }

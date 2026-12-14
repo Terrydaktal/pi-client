@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { connect } from "node:net";
 import clientCommands from "../integrations/pi/qwen-client-commands.mjs";
 import { clearCompactionProgress, startCompactionProgress } from "../integrations/pi/qwen-radiance-compaction-progress.mjs";
 
@@ -14,11 +15,14 @@ function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "pi-client-restart-"));
   const request = join(directory, "request.json");
   const restore = join(directory, "restore.json");
-  const env = { QWEN_PI_RESTART_REQUEST: process.env.QWEN_PI_RESTART_REQUEST,
+  const env = { QWEN_PI_BUILD_PROFILE_FILES: process.env.QWEN_PI_BUILD_PROFILE_FILES,
+    QWEN_PI_RESTART_REQUEST: process.env.QWEN_PI_RESTART_REQUEST,
     QWEN_PI_RESTART_RESTORE: process.env.QWEN_PI_RESTART_RESTORE };
   process.env.QWEN_PI_RESTART_REQUEST = request;
   delete process.env.QWEN_PI_RESTART_RESTORE;
+  delete process.env.QWEN_PI_BUILD_PROFILE_FILES;
   t.after(() => {
+    handlers.get("session_shutdown")?.();
     for (const [key, value] of Object.entries(env)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
@@ -68,6 +72,45 @@ test("restart saves an unsaved chat with its original id, entries and private dr
   });
   assert.equal(readFileSync(session, "utf8"), `${before.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
   assert.equal(SessionManager.open(session).getSessionId(), manager.getSessionId());
+});
+
+function exchange(path, value) {
+  return new Promise((resolve, reject) => {
+    const socket = connect(path);
+    let bytes = "";
+    socket.setTimeout(2000, () => socket.destroy(new Error("restart control timed out")));
+    socket.on("error", reject);
+    socket.on("connect", () => socket.end(`${JSON.stringify(value)}\n`));
+    socket.on("data", (chunk) => { bytes += chunk; });
+    socket.on("end", () => { try { resolve(JSON.parse(bytes)); } catch (error) { reject(error); } });
+  });
+}
+
+test("external restart is exact-session, idle-only and preserves the unsent editor", async (t) => {
+  const f = fixture(t);
+  const profile = `${f.request}.py`;
+  writeFileSync(profile, "# supervisor fixture", { mode: 0o600 });
+  process.env.QWEN_PI_BUILD_PROFILE_FILES = JSON.stringify([profile]);
+  f.startup();
+  const path = `${f.request}.sock`;
+  // Listening and chmod complete asynchronously, before the first client connects.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  const identity = await exchange(path, { action: "probe" });
+  assert.equal(identity.pid, process.pid);
+  assert.equal(identity.session, f.ctx.sessionManager.getSessionFile());
+  assert.match(identity.supervisor_fingerprint, /^[a-f0-9]{64}$/);
+  for (const wrong of [{ pid: 1 }, { start_ticks: "0" }, { session: "/other" }, { supervisor_fingerprint: "0" }]) {
+    assert.equal((await exchange(path, { ...identity, ...wrong, action: "restart" })).ok, false);
+  }
+  f.state.idle = false;
+  assert.equal((await exchange(path, { ...identity, action: "restart" })).ok, false);
+  assert.deepEqual(f.actions, []);
+  f.state.idle = true;
+  f.state.editor = "Unsent draft\nsecond line";
+  assert.equal((await exchange(path, { ...identity, action: "restart" })).ok, true);
+  assert.deepEqual(f.actions, ["shutdown"]);
+  assert.equal(JSON.parse(readFileSync(f.request, "utf8")).draft, f.state.editor);
 });
 
 test("restart anchors the selected older branch without changing model context", (t) => {
