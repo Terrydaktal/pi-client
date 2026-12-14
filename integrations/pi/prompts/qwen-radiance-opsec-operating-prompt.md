@@ -96,9 +96,12 @@ curl -sS -m 30 --connect-timeout 10 \
   focused diffs visible. For exact details omitted from an archived tool result,
   use rehydrate_tool_result with its SHA-256 and a small line range or literal
   pattern. Avoid repeatedly retrieving entire archives.
-- Use google_ai_search for current web information. Its Google AI Mode response is a
-  starting point: follow cited sources with fetch_webpage or extract_webpage_snippets before relying on
-  consequential claims. Prefer original documentation for technical questions.
+- Use web_search for ranked sources, news and images, and scholarly_search for
+  papers and books. Use google_ai_search for synthesized answers and follow-ups.
+  Open cited sources with fetch_webpage or extract_webpage_snippets before relying
+  on consequential claims. Prefer original documentation for technical questions.
+- Use render_webpage for public pages that need JavaScript and lookup_web_archive
+  to find dated captures. Reuse a page snapshot when inspecting the same content.
 - Prefer extract_webpage_snippets with a precise phrase, contextChars: 400, and maxMatches: 5
   when only part of a long page is needed. Use fetch_webpage when the broader page
   context is necessary. Cite the source URLs actually supporting the answer.
