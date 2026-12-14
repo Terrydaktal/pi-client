@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -238,6 +240,89 @@ writeFileSync(${JSON.stringify(receipt)}, input);
     assert.equal(await readFile(receipt, "utf8"), expected);
   });
 }
+
+async function nativeConnectionServer(t, handleConnection) {
+  const directory = await mkdtemp(join(tmpdir(), "pi-model-socket-"));
+  const path = join(directory, "native.sock");
+  const clients = new Set();
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    clients.add(socket);
+    socket.once("close", () => clients.delete(socket));
+    handleConnection(socket);
+  });
+  t.after(async () => {
+    for (const socket of clients) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+  server.listen(path);
+  await once(server, "listening");
+  return path;
+}
+
+for (const [action, reuseExisting, expected] of [["quit", false, "keep-backend\n"], ["model switch", true, ""]]) {
+  test(`the supervisor socket holds a native lease until ${action}`, { timeout: 5_000 }, async (t) => {
+    const receipt = Promise.withResolvers();
+    const connectionSocket = await nativeConnectionServer(t, (socket) => {
+      let input = "";
+      let notified = false;
+      socket.setEncoding("utf8").on("data", (chunk) => {
+        input += chunk;
+        if (notified || !input.includes("\n")) return;
+        notified = true;
+        socket.write("COHERENCE_QWEN4_CONNECTION_STATE {\"state\":\"starting\",\"reason\":\"waiting-for-api\"}\n");
+        socket.write("COHERENCE_QWEN4_CONNECTION_READY\n");
+      });
+      socket.once("end", () => receipt.resolve({ socket, input }));
+    });
+    const pi = fixture({ launcher: null, connect: undefined, connectionSocket, reuseExisting,
+      background: false, startupFromResident: true, requestQwen38() {} });
+    await pi.startup(qwen4);
+    await pi.backend.requireNative(qwen4);
+
+    let finished = false;
+    const release = (action === "quit" ? pi.shutdown() : pi.select(qwen38, qwen4)).then((result) => {
+      finished = true;
+      return result;
+    });
+    const { socket, input } = await receipt.promise;
+    const [request, ...commands] = input.split("\n");
+    assert.deepEqual(JSON.parse(request), { backend: "qwen4", reuseExisting, startIfIdle: !reuseExisting });
+    assert.equal(commands.join("\n"), expected);
+    assert.equal(finished, false);
+    socket.end("COHERENCE_QWEN4_CONNECTION_STATE {\"state\":\"exit\",\"code\":0}\n");
+    assert.equal(await release, undefined);
+    if (action === "model switch") await pi.shutdown();
+  });
+}
+
+for (const [terminal, busy, expected] of [
+  [undefined, true, { message: /connection exited \(75\)/, reason: "qwen38-active" }],
+  [{ code: 75, detail: "GPU memory in use", reason: "gpu-busy" }, false, { message: "GPU memory in use", reason: "gpu-busy" }],
+  [{ code: 1, detail: "GPU probe failed" }, true, { message: "GPU probe failed", reason: undefined }],
+]) {
+  test(`the supervisor socket reports ${terminal ? `exit code ${terminal.code}` : "busy status on EOF"}`,
+    { timeout: 5_000 }, async (t) => {
+      const connectionSocket = await nativeConnectionServer(t, (socket) => {
+        socket.once("data", () => {
+          if (busy) socket.write("COHERENCE_QWEN4_CONNECTION_STATE {\"state\":\"busy\",\"reason\":\"qwen38-active\"}\n");
+          socket.end(terminal && `COHERENCE_QWEN4_CONNECTION_STATE ${JSON.stringify({ state: "exit", ...terminal })}\n`);
+        });
+      });
+      const pi = fixture({ connect: undefined, connectionSocket });
+      t.after(pi.shutdown);
+      await assert.rejects(pi.backend.startNative(qwen4), expected);
+    });
+}
+
+test("a missing supervisor socket reports a transport error", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-model-socket-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const connectionSocket = join(directory, "native.sock");
+  const pi = fixture({ connect: undefined, connectionSocket });
+  t.after(pi.shutdown);
+  await assert.rejects(pi.backend.startNative(qwen4), { code: "ENOENT", syscall: "connect" });
+});
 
 test("quit releases an in-progress connection even when readiness arrives during shutdown", async () => {
   const lease = deferredLease();

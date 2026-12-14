@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { piBackendFor } from "./pi-backends.mjs";
@@ -44,18 +45,29 @@ function errorText(error) {
   return detail.split("\n").slice(-3).join(" · ").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 700);
 }
 
-function connectService(launcher, reuseExisting, startIfIdle, onState, model) {
-  const args = ["--backend-profile", backend(model), "--backend-connection"];
-  if (reuseExisting) args.push("--reuse-existing");
-  else if (startIfIdle) args.push("--start-if-idle");
-  const child = spawn(launcher, args, { stdio: ["pipe", "pipe", "pipe"] });
-  let diagnostics = "", output = "", released = false, busyReason;
-  child.stdin.on("error", () => {}); // The launcher may exit before Pi closes its pipe.
-  child.stderr.setEncoding("utf8").on("data", (data) => { diagnostics = (diagnostics + data).slice(-4096); });
-  const closed = new Promise((resolve) => child.once("close", resolve));
+function connectService(launcher, reuseExisting, startIfIdle, onState, model, connectionSocket) {
+  let reader, writer, peer, closed;
+  let diagnostics = "", output = "", released = false, busyReason, socketExit;
+  if (connectionSocket) {
+    const socket = createConnection(connectionSocket);
+    reader = writer = peer = socket;
+    closed = new Promise((resolve) => socket.once("close", () => resolve()));
+    socket.write(`${JSON.stringify({ backend: backend(model), reuseExisting, startIfIdle: !reuseExisting && startIfIdle })}\n`);
+  } else {
+    const args = ["--backend-profile", backend(model), "--backend-connection"];
+    if (reuseExisting) args.push("--reuse-existing");
+    else if (startIfIdle) args.push("--start-if-idle");
+    const child = spawn(launcher, args, { stdio: ["pipe", "pipe", "pipe"] });
+    reader = child.stdout;
+    writer = child.stdin;
+    peer = child;
+    closed = new Promise((resolve) => child.once("close", resolve));
+    writer.on("error", () => {}); // The launcher may exit before Pi closes its pipe.
+    child.stderr.setEncoding("utf8").on("data", (data) => { diagnostics = (diagnostics + data).slice(-4096); });
+  }
   const ready = new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.stdout.setEncoding("utf8").on("data", (data) => {
+    peer.once("error", reject);
+    reader.setEncoding("utf8").on("data", (data) => {
       const lines = (output + data).split("\n");
       output = lines.pop().slice(-4096);
       for (const line of lines) {
@@ -65,12 +77,16 @@ function connectService(launcher, reuseExisting, startIfIdle, onState, model) {
           const state = JSON.parse(line.slice(connectionState.length));
           if (state.state === "busy") busyReason = state.reason;
           if (state.state === "starting") onState(state.reason);
+          if (connectionSocket && state.state === "exit" && Number.isInteger(state.code)) socketExit = state;
         } catch { /* A malformed status is never readiness or permission to switch. */ }
       }
     });
-    void closed.then((code) => {
-      reject(Object.assign(new Error(diagnostics.trim() || `${label(model)} connection exited (${code ?? "signal"})`), {
-        reason: code === 75 ? busyReason : undefined,
+    void closed.then((childCode) => {
+      const code = connectionSocket ? socketExit?.code ?? (busyReason ? 75 : undefined) : childCode;
+      const detail = typeof socketExit?.detail === "string" ? socketExit.detail.trim() : diagnostics.trim();
+      const outcome = code ?? (connectionSocket ? "EOF" : "signal");
+      reject(Object.assign(new Error(detail || `${label(model)} connection exited (${outcome})`), {
+        reason: code === 75 ? socketExit?.reason ?? busyReason : undefined,
       }));
     });
   });
@@ -80,7 +96,7 @@ function connectService(launcher, reuseExisting, startIfIdle, onState, model) {
     async release(options) {
       if (!released) {
         released = true;
-        child.stdin.end(options?.keepBackend ? "keep-backend\n" : undefined);
+        if (!writer.destroyed) writer.end(options?.keepBackend ? "keep-backend\n" : undefined);
       }
       await closed;
     },
@@ -146,6 +162,7 @@ async function waitForQwen38(model, maxWaitMs = 30_000) {
 
 export default function installModelSwitch(pi, {
   launcher = process.env.QWEN_PI_SERVICE_LAUNCHER ?? process.env.QWEN_PI_QWEN4_LAUNCHER,
+  connectionSocket = process.env.QWEN_PI_NATIVE_CONNECTION_SOCKET,
   helper = process.env.QWEN_PI_MODEL_BACKEND,
   restarting = Boolean(process.env.QWEN_PI_RESTART_RESTORE),
   startupBackend = process.env.QWEN_PI_STARTUP_BACKEND,
@@ -167,7 +184,7 @@ export default function installModelSwitch(pi, {
     const request = process.env.QWEN_PI_QWEN38_REQUEST;
     if (request) writeFileSync(request, "", { flag: "a", mode: 0o600 });
   },
-  connect = connectService,
+  connect = (...args) => connectService(...args, connectionSocket),
   healthy = serviceHealthy,
   requireQwen38 = requireRadianceConnection,
   readyQwen38 = waitForQwen38,
@@ -175,7 +192,7 @@ export default function installModelSwitch(pi, {
     maxBuffer: 65536,
   }),
 } = {}) {
-  if (!launcher || !helper) return;
+  if (!(connectionSocket || launcher) || !helper) return;
   // Pi reloads extension modules when the session changes. The connector belongs to the process.
   handoff ??= globalThis[handoffKey] ??= {};
   let current;
