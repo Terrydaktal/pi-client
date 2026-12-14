@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pin exact standalone search-wrapper runtime sources for Pi deployment.
+"""Pin standalone search-wrapper runtime sources for Pi deployment.
 
 The standalone repositories remain authoritative. This copies their runtime
-files byte for byte and records a digest for every file; --check detects drift.
+files, redacts the author's email from package metadata, and records a digest
+for every vendored file. Use --check to detect drift.
 No user data, npm dependencies, test captures or generated executables are copied.
 """
 
@@ -16,6 +17,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "integrations/pi/search-wrappers"
+SNAPSHOT_POLICY = "Runtime source snapshot with author email redaction. Hashes include uncommitted changes."
 
 
 def runtime_files(source: Path) -> dict[str, bytes]:
@@ -61,6 +63,12 @@ def snapshot(sources: dict[str, Path]) -> tuple[dict[str, bytes], dict]:
         source = source.resolve(strict=True)
         files = runtime_files(source)
         metadata = json.loads(files["package.json"])
+        author_email = metadata["author"]["email"].encode()
+        contact_files = ("package.json", "rust/Cargo.toml") if name == "find2fd" else ("package.json",)
+        for path in contact_files:
+            if files[path].count(author_email) != 1:
+                raise ValueError(f"expected one author email in {name}/{path}")
+            files[path] = files[path].replace(author_email, b"pi-contributor@example.invalid", 1)
         revision = subprocess.run(
             ["git", "-C", str(source), "rev-parse", "HEAD"],
             check=True, capture_output=True, text=True,
@@ -72,7 +80,7 @@ def snapshot(sources: dict[str, Path]) -> tuple[dict[str, bytes], dict]:
                                     for path, data in sorted(files.items())}}
         all_files.update({f"{name}/{path}": data for path, data in files.items()})
     manifest = {"schema": "coherence-search-wrapper-source-v1",
-                "policy": "Exact runtime source snapshot; hashes include uncommitted changes.",
+                "policy": SNAPSHOT_POLICY,
                 "packages": packages}
     return all_files, manifest
 

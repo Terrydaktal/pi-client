@@ -1,11 +1,11 @@
 {
   "schema": "coherence-search-wrapper-source-v1",
-  "policy": "Exact runtime source snapshot; hashes include uncommitted changes.",
+  "policy": "Runtime source snapshot with author email redaction. Hashes include uncommitted changes.",
   "packages": {
     "grep2rg": {
       "version": "0.1.0",
       "repository": "git+https://github.com/Terrydaktal/grep2rg.git",
-      "base_commit": "a372d3e364440951572f3bbad18595a60adef940",
+      "base_commit": "3c4309a18037ee957b3261012145da2b3a9c1898",
       "files": {
         "APP-VERSION": "51ff0d2f0d3a5d61edec31785532ea0d570f8c348d58b15b94ff9c2ca6e926a4",
         "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
@@ -18,7 +18,7 @@
         "build-support/app_version.rs": "383f4a0c7d7530e05330ff42f7ec214b3b612bf6d2330fa4cd892057ddf03010",
         "build-support/app_version_runtime.rs": "6644c7c8d8399e182ab86eedf62d742be5ba5e105728d035e0edf6293c824dcf",
         "native/grep2rg.c": "150e0526453a508974bfbefcd9c93f96832de18392643c9dfb02328d325ea31e",
-        "package.json": "19eb6343e45839511d26d663d629796ac4642c056189f35d735db5b1da6ceb3a",
+        "package.json": "c73f3c5a109868c101c280f2b167bdce83583cb8cbe7fa3cbb31da2a19a46342",
         "rust/Cargo.lock": "7d9c110224107e4a3361e04fed206aedce96056da7b4ceab274bae111ef0edf2",
         "rust/Cargo.toml": "65928462651ef0fc196ce4e25574a2a03d7ec8233e7ffe84bf15dcb9653b1420",
         "rust/build.rs": "369ffd05de306f3ae25c4f9991f92b3707e93f69446b73ff3a139782ed4e1ab1",
@@ -40,7 +40,7 @@
     "find2fd": {
       "version": "0.1.0",
       "repository": "git+https://github.com/Terrydaktal/find2fd.git",
-      "base_commit": "b85c5dd3659bde48416414d5e33e7e6d2c94f202",
+      "base_commit": "7a2bea4f5f3196599ec09338af00ee6b037b9701",
       "files": {
         "APP-VERSION": "51ff0d2f0d3a5d61edec31785532ea0d570f8c348d58b15b94ff9c2ca6e926a4",
         "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
@@ -52,9 +52,9 @@
         "build-support/app_version.py": "c69d2259d8c3d250eec8775916f07712a74c29f17bbc9e9d81be9bf3c02a0633",
         "build-support/app_version.rs": "383f4a0c7d7530e05330ff42f7ec214b3b612bf6d2330fa4cd892057ddf03010",
         "build-support/app_version_runtime.rs": "6644c7c8d8399e182ab86eedf62d742be5ba5e105728d035e0edf6293c824dcf",
-        "package.json": "1f3720e552a85f6f643ac2c44844e0531cc95eba41b73373c01f3af55d80cd89",
+        "package.json": "a9fde685ddca195b9c25b3a121139fb83efc9b9184384e0ca66320aa5cd2f70e",
         "rust/Cargo.lock": "0939785ea8b0bca804092481d9332cc239df508ae9d0229744a2e0578f2a2ccb",
-        "rust/Cargo.toml": "5815b758754a68da466a22d5e48d9e74c2238701ac61cd120a45d4bb05a0cde4",
+        "rust/Cargo.toml": "33507c491b9c0823bee2aa3d8b0e03e1e1c8fea26c28b568380baed8198f9b9c",
         "rust/build.rs": "369ffd05de306f3ae25c4f9991f92b3707e93f69446b73ff3a139782ed4e1ab1",
         "rust/src/main.rs": "470a3f22eba2890fe189ced6ac42494fc1564b6ba6026e3783d05b52309af239",
         "rust/src/tests.rs": "829bee65b438c4f4c515e521ef24840da5f26c6e5ff6b327bd85543112359018",
