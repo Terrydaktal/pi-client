@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -35,6 +35,9 @@ test("temperature samples are validated and formatted with both AMD sensors", ()
 	assert.equal(formatTemperatureStatus(sample), "36°C · 34°C · 25% fan");
 	assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, observed_at_ms: now - 20_000 }), now),
 		/stale/);
+	assert.equal(parseTemperatureSample(JSON.stringify({ ...sample, observed_at_ms: now + 1_000 }), now).observed_at_ms,
+		now + 1_000);
+	assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, observed_at_ms: now + 1_001 }), now), /invalid/);
 	assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, fan_percent: 101 }), now), /invalid/);
 	const legacy = parseTemperatureSample(JSON.stringify({
 		...sample,
@@ -148,22 +151,22 @@ function temperatureState(t) {
 	return { state, clients, sample };
 }
 
-test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) => {
-	const { state, clients } = temperatureState(t);
+test("extension reads GPU samples at 4 Hz and keeps one tmpfs client heartbeat", (t) => {
+	const { state, clients, sample } = temperatureState(t);
 
 	const handlers = new Map();
 	const statuses = [];
 	const gpuStatuses = [];
 	let now = Date.now();
 	t.mock.method(Date, "now", () => now);
-	let refreshIntervalMs;
-	let refreshCallback;
+	const intervals = new Map();
 	t.mock.method(globalThis, "setInterval", (callback, milliseconds) => {
-		refreshIntervalMs = milliseconds;
-		refreshCallback = callback;
-		return { unref() {} };
+		const timer = { milliseconds, unref() {} };
+		intervals.set(milliseconds, { callback, timer });
+		return timer;
 	});
-	t.mock.method(globalThis, "clearInterval", () => {});
+	t.mock.method(globalThis, "clearInterval", (timer) => intervals.delete(timer?.milliseconds));
+	const combined = { ...sample, observed_at_ms: sample.observed_at_ms - 1, junction_millicelsius: 41_000 };
 	const coverage = { gpu: 66_000, ram: 0, disk: 0, diskSaved: 0, cold: 160 };
 	let idle = true;
 	let gpuBusy = "GPU busy · 1 queued";
@@ -177,7 +180,7 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 	}, { residency: {
 		start() {}, stop() {}, bind() { bound++; },
 		read: () => ({ gpuBusy }),
-		readCombinedSnapshot: () => ({ scheduler: { requests: [{ state: "running", chat_id: "another-chat" }] } }),
+		readCombinedSnapshot: () => ({ temperature: combined, scheduler: { requests: [{ state: "running", chat_id: "another-chat" }] } }),
 		readBreakdown(tokens, _now, _preview, theme, working) {
 			reads++;
 			assert.equal(tokens, 66_160);
@@ -199,8 +202,13 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 	assert.equal(latest("qwen-gpu-temperature"), firstTemperature);
 	assert.equal(latest("qwen-cache-residency"), firstCoverage, "another chat generating does not keep this footer padded");
 	assert.equal(gpuStatuses.at(-1), "GPU busy · 1 queued");
-	assert.equal(refreshIntervalMs, 100);
-	assert.equal(readdirSync(clients).length, 1);
+	assert.deepEqual([...intervals.keys()], [100, 250]);
+	const refreshCallback = intervals.get(100).callback;
+	const sensorCallback = intervals.get(250).callback;
+	const markers = readdirSync(clients);
+	assert.equal(markers.length, 1);
+	const heartbeat = join(clients, markers[0]);
+	const firstHeartbeat = statSync(heartbeat).mtimeMs;
 	idle = false;
 	refreshCallback();
 	assert.equal(gpuStatuses.at(-1), undefined);
@@ -245,14 +253,16 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 		junction_millicelsius: 106_000, fan_percent: 32,
 		vram_used_bytes: 29 * 1024 ** 3, vram_total_bytes: 32 * 1024 ** 3,
 	}));
-	now += 500;
+	now += 200;
 	refreshCallback();
 	assert.equal(latest("qwen-cache-residency"), ramCoverage);
 	assert.equal(latest("qwen-gpu-temperature"), firstTemperature);
-	now += 500;
-	refreshCallback();
+	assert.equal(statSync(heartbeat).mtimeMs, firstHeartbeat);
+	now += 50;
+	sensorCallback();
 	assert.equal(latest("qwen-gpu-temperature"),
 		`${orange}106°C${foreground.dim} · ${foreground.warning}101°C${foreground.dim} · 32% fan · 29.0 / 32.0 GiB`);
+	assert.ok(statSync(heartbeat).mtimeMs > firstHeartbeat);
 	gpuBusy = "GPU busy · 2 queued";
 	refreshCallback();
 	assert.equal(gpuStatuses.at(-1), gpuBusy);
@@ -268,14 +278,15 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 	handlers.get("session_shutdown")();
 	assert.equal(gpuStatuses.at(-1), undefined);
 	assert.equal(readdirSync(clients).length, 0);
+	assert.equal(intervals.size, 0);
 	assert.deepEqual(statuses.at(-1), ["qwen-gpu-temperature", undefined]);
 });
 
 test("the GPU footer binds cache residency to a compatible model after switching", (t) => {
-	const { clients, sample } = temperatureState(t);
+	const { state, clients, sample } = temperatureState(t);
 	const handlers = new Map(), statuses = new Map();
 	const gpuStatuses = [];
-	const combined = { ...sample, junction_millicelsius: 42_000 };
+	const combined = { ...sample, observed_at_ms: sample.observed_at_ms + 1, junction_millicelsius: 42_000 };
 	const breakdown = "VRAM 66,000 · RAM 0 · Disk 0 · Cold 160";
 	const residency = {
 		start: t.mock.fn(), stop: t.mock.fn(), bind: t.mock.fn(),
@@ -332,10 +343,12 @@ test("the GPU footer binds cache residency to a compatible model after switching
 	}
 	assert.deepEqual(residencyCalls(), afterSwitch);
 
+	writeFileSync(join(state, "sample.json"), "invalid");
 	select(compatible);
 	assert.equal(gpu(), formatTemperatureStatus(combined));
 	assert.equal(cache(), breakdown);
 	assert.equal(residency.start.mock.callCount(), 2);
+	writeFileSync(join(state, "sample.json"), JSON.stringify(sample));
 	select(ctx({ provider: "unrelated", id: checkpointModel, api }));
 	assert.equal(gpu(), formatTemperatureStatus(sample));
 	assert.equal(cache(), undefined);

@@ -18,9 +18,10 @@ import { observeBackendGpuSample } from "./qwen-radiance-connection.mjs";
 import { BACKEND_GPU_STATUS_EVENT } from "./qwen-radiance-scheduler-telemetry.mjs";
 
 const STATUS_KEY = "qwen-gpu-temperature";
-const REFRESH_MS = 1_000;
+const TEMPERATURE_REFRESH_MS = 250;
 const FOOTER_REFRESH_MS = 100;
 const SAMPLE_STALE_MS = 15_000;
+const SAMPLE_FUTURE_TOLERANCE_MS = 1_000;
 const ENSURE_RETRY_MS = 10_000;
 const SAMPLE_SCHEMA_V1 = "urn:qwen-r9700:gpu-temperature:v1";
 const SAMPLE_SCHEMA_V2 = "urn:qwen-r9700:gpu-temperature:v2";
@@ -69,7 +70,7 @@ export function parseTemperatureSample(text, now = Date.now()) {
 		!Number.isSafeInteger(sample.junction_millicelsius) ||
 		(!legacy && (!Number.isSafeInteger(sample.fan_percent) ||
 			 sample.fan_percent < 0 || sample.fan_percent > 100)) ||
-		sample.observed_at_ms > now + REFRESH_MS || now - sample.observed_at_ms > SAMPLE_STALE_MS ||
+		sample.observed_at_ms > now + SAMPLE_FUTURE_TOLERANCE_MS || now - sample.observed_at_ms > SAMPLE_STALE_MS ||
 		sample.edge_millicelsius < 0 || sample.edge_millicelsius > 250_000 ||
 		sample.junction_millicelsius < 0 || sample.junction_millicelsius > 250_000) {
 		throw new Error("invalid or stale GPU temperature sample");
@@ -110,7 +111,8 @@ function configuration() {
 }
 
 export default function qwenGpuTemperature(pi, { residency = new CacheResidencyTelemetry() } = {}) {
-	let timer;
+	let footerTimer;
+	let temperatureTimer;
 	let markerPath;
 	let activeUi;
 	let lastStatus = UNKNOWN_STATUS;
@@ -119,7 +121,6 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	let cacheStatusKey;
 	let lastResidency;
 	let lastGpuStatus;
-	let lastTemperatureRefreshAt;
 	let lastTemperatureSample;
 	let lastTemperatureWorking;
 	const cacheReuse = createCacheReuseStatus(pi, () => queueMicrotask(() => {
@@ -158,11 +159,22 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		lastStatus = value;
 	}
 
-	function showTemperature(sample, working) {
+	function renderTemperature() {
+		const sample = lastTemperatureSample;
+		setStatus(sample && formatTemperatureStatus(sample, activeUi?.theme, lastTemperatureWorking));
+	}
+
+	function showTemperature(sample) {
 		lastTemperatureSample = sample;
-		lastTemperatureWorking = working;
 		observeBackendGpuSample(sample);
-		setStatus(sample && formatTemperatureStatus(sample, activeUi?.theme, working));
+		renderTemperature();
+	}
+
+	function refreshFooter() {
+		const working = cacheStatusKey ? refreshResidency() : activeContext?.isIdle?.() === false;
+		if (working === lastTemperatureWorking) return;
+		lastTemperatureWorking = working;
+		if (lastTemperatureSample) renderTemperature();
 	}
 
 	function ensureMonitor(config, now, force = false) {
@@ -180,43 +192,35 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		}
 	}
 
-	function refresh(config) {
+	function refreshTemperature(config) {
 		const now = Date.now();
-		const working = cacheStatusKey ? refreshResidency() : activeContext?.isIdle?.() === false;
-		if (lastTemperatureRefreshAt !== undefined && now >= lastTemperatureRefreshAt &&
-			now - lastTemperatureRefreshAt < REFRESH_MS) {
-			if (working !== lastTemperatureWorking) showTemperature(lastTemperatureSample, working);
-			return;
-		}
-		lastTemperatureRefreshAt = now;
 		try {
 			utimesSync(markerPath, now / 1_000, now / 1_000);
 		}
 		catch {
-			showTemperature(undefined, working);
+			showTemperature(undefined);
 			return;
 		}
+		let sample;
 		try {
-			let sample;
-			const combined = cacheStatusKey ? residency.readCombinedSnapshot?.(now) : undefined;
-			if (combined?.temperature !== null && combined?.temperature !== undefined) {
-				try {
-					sample = parseTemperatureSample(JSON.stringify(combined.temperature), now);
-				} catch {
-					// Fall through to the standalone temperature monitor sample.
-				}
-			}
-			if (!sample) {
-				const samplePath = join(config.stateDirectory, "sample.json");
-				validateSampleFile(samplePath);
-				sample = parseTemperatureSample(readFileSync(samplePath, "utf8"), now);
-			}
-			showTemperature(sample, working);
+			const samplePath = join(config.stateDirectory, "sample.json");
+			validateSampleFile(samplePath);
+			sample = parseTemperatureSample(readFileSync(samplePath, "utf8"), now);
 		}
 		catch {
-			showTemperature(undefined, working);
-			ensureMonitor(config, now);
+			// A combined snapshot can still supply a temperature reading.
 		}
+		try {
+			const combined = cacheStatusKey ? residency.readCombinedSnapshot?.(now)?.temperature : undefined;
+			if (combined && (!sample || combined.observed_at_ms >= sample.observed_at_ms)) {
+				sample = parseTemperatureSample(JSON.stringify(combined), now);
+			}
+		}
+		catch {
+			// Keep a valid standalone reading when the combined snapshot is invalid.
+		}
+		showTemperature(sample);
+		if (!sample) ensureMonitor(config, now);
 	}
 
 	function stop() {
@@ -230,10 +234,10 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		}
 		activeContext = undefined;
 		cacheStatusKey = undefined;
-		if (timer !== undefined) {
-			clearInterval(timer);
-			timer = undefined;
-		}
+		clearInterval(footerTimer);
+		clearInterval(temperatureTimer);
+		footerTimer = undefined;
+		temperatureTimer = undefined;
 		if (markerPath !== undefined) {
 			try {
 				unlinkSync(markerPath);
@@ -249,7 +253,6 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 		activeUi = undefined;
 		lastStatus = UNKNOWN_STATUS;
 		lastEnsureAt = 0;
-		lastTemperatureRefreshAt = undefined;
 		lastTemperatureSample = undefined;
 		lastTemperatureWorking = undefined;
 	}
@@ -283,9 +286,12 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 			residency.start(ctx);
 		}
 		ensureMonitor(config, Date.now(), true);
-		refresh(config);
-		timer = setInterval(() => refresh(config), FOOTER_REFRESH_MS);
-		timer.unref?.();
+		refreshFooter();
+		refreshTemperature(config);
+		footerTimer = setInterval(refreshFooter, FOOTER_REFRESH_MS);
+		footerTimer.unref?.();
+		temperatureTimer = setInterval(() => refreshTemperature(config), TEMPERATURE_REFRESH_MS);
+		temperatureTimer.unref?.();
 	}
 
 	pi.on("session_start", (_event, ctx) => start(ctx));
