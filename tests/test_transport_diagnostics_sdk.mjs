@@ -12,7 +12,7 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { TRANSPORT_ERROR } from "../integrations/pi/qwen-transport-diagnostics.mjs";
-import { readResponsePhaseDurations } from "../integrations/pi/qwen-response-receipts.mjs";
+import { createQueryPrefillRecorder, readResponsePhaseDurations, trackQuerySource } from "../integrations/pi/qwen-response-receipts.mjs";
 import { TRANSPORT_ERROR_ENTRY } from "../integrations/pi/qwen-radiance-errors.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
@@ -413,6 +413,81 @@ test("the installed SDK measures a tool batch across two response streams", inst
     payload.messages.at(-1).content[1].image_url.url = "data:image/png;base64,AQ==";
     return payload;
   } }))[key], undefined);
+});
+
+test("a queued user message keeps its count and the tool result shows the shared prompt time", installed, async (t) => {
+  const { SessionManager } = await mod("pi-coding-agent/dist/core/session-manager.js");
+  const { InteractiveMode } = await mod("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const { ToolExecutionComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
+  const { UserMessageComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/user-message.js");
+  const { initTheme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  initTheme("dark", false);
+  const directory = await mkdtemp(join(tmpdir(), "mixed-tool-prefill-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sessionManager = SessionManager.create(directory, join(directory, "sessions"));
+  const toolCallId = "fixture-lookup";
+  const owner = { role: "assistant", api: qwen4.api, provider: qwen4.provider, model: qwen4.id,
+    stopReason: "toolUse", content: [{ type: "toolCall", id: toolCallId, name: "lookup", arguments: {} }], timestamp: 2 };
+  const tool = { role: "toolResult", toolCallId, toolName: "lookup", isError: false,
+    content: [{ type: "text", text: "Fixture result" }], timestamp: 3 };
+  const user = { role: "user", content: "Summarize that result.", timestamp: 4 };
+  trackQuerySource(user);
+  const messages = [...context.messages, owner, tool, user];
+  for (const message of messages) sessionManager.appendMessage(message);
+
+  const toolCard = new ToolExecutionComponent("lookup", toolCallId, {}, {}, undefined,
+    { mode: "regular", requestRender() {} }, directory);
+  toolCard.updateResult({ ...tool, qwenToolElapsedMs: 6500 });
+  const userCard = new UserMessageComponent(user.content);
+  const live = { sessionManager, observedToolPrefills: new WeakSet(), toolResultCards: new WeakMap([[tool, toolCard]]),
+    userQueryCards: new WeakMap([[user, userCard]]) };
+  const saveQuery = createQueryPrefillRecorder({ appendEntry(type, data) {
+    sessionManager.appendCustomEntry(type, data);
+    InteractiveMode.prototype.applyQueryPrefill.call(live, data);
+  } });
+
+  const response = stream(qwen4, { ...context, messages }, { apiKey: "synthetic", maxRetries: 0, fetch: async (_url, init) => {
+    const wire = JSON.parse(init.body).messages;
+    assert.deepEqual(wire.slice(-3).map(row => row.role), ["assistant", "tool", "user"]);
+    const id = "chatcmpl-mixed-tool-prefill";
+    const usage = { prompt_tokens: 10330, completion_tokens: 0, total_tokens: 10330,
+      prompt_tokens_details: { cached_tokens: 10000 },
+      qwen_tool_prefill: { total_tokens: 330, prefix_tokens: 11, suffix_tokens: 17, shared_tokens: 2,
+        tools: [{ tool_call_id: toolCallId, tokens: 300 }], prefill_ms: 409 },
+      qwen_query_prefill: { messages: [{ message_index: wire.length - 1, tokens: 12 }], prefill_ms: 409 } };
+    const frames = [
+      { id, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }], usage },
+      { id, choices: [{ index: 0, delta: { content: "Done." }, finish_reason: "stop" }] },
+    ];
+    return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  } });
+  for await (const event of response) {
+    const message = event.partial ?? event.message;
+    InteractiveMode.prototype.applyToolPrefill.call(live, message);
+    saveQuery(message, live, user);
+  }
+  sessionManager.appendMessage(await response.result());
+  const visible = (card) => card.render(105).map(row => stripVTControlCharacters(row).trim());
+  assert.ok(visible(toolCard).includes("Tool Result 6.5s · 302 tok prefilled in 409ms (prompt)"));
+  assert.ok(visible(userCard).includes("Message · 12 tok prefilled"));
+
+  const reopened = SessionManager.open(sessionManager.getSessionFile());
+  const entries = reopened.getBranch();
+  const savedTool = entries.findLast(entry => entry.type === "message" && entry.message.role === "toolResult");
+  const savedUser = entries.findLast(entry => entry.type === "message" && entry.message.role === "user");
+  const reopenedCard = new UserMessageComponent(user.content);
+  const replay = Object.assign(Object.create(InteractiveMode.prototype), {
+    runtimeHost: { session: { sessionManager: reopened } }, chatContainer: { children: [] },
+    userQueryCards: new WeakMap([[savedUser.message, reopenedCard]]),
+    renderSessionItems(_items, _meta, _options, prefillByResult) {
+      assert.equal(prefillByResult.get(savedTool.message)?.prefillMs, 409);
+      assert.equal(prefillByResult.get(savedTool.message)?.prefillScope, "prompt");
+    },
+  });
+  replay.renderSessionEntries(reopened.buildContextEntries());
+  assert.ok(visible(reopenedCard).includes("Message · 12 tok prefilled"));
 });
 
 test("the installed SDK exposes actual query prefill before the first answer text", installed, async () => {

@@ -87,6 +87,7 @@ interface ToolPrefillObservation {
 	tokens: number;
 	toolTokens?: readonly { toolCallId: string; tokens: number }[];
 	sharedTokens?: number;
+	trailingUserMessages?: number;
 	prefillMs?: number;
 	prefillScope?: "prompt" | "batch";
 	batchElapsedMs?: number;
@@ -98,6 +99,7 @@ export interface ToolPrefillReceipt extends ToolBatchTimings {
 	batchSize: number;
 	toolTokens?: { toolCallId: string; toolResultEntryId: string; tokens: number }[];
 	sharedTokens?: number;
+	trailingUserMessages?: number;
 	prefillMs?: number;
 	prefillScope?: "prompt" | "batch";
 	batchElapsedMs?: number;
@@ -1499,7 +1501,7 @@ export class SessionManager {
 		const batch = this.getToolResultBatch(parentId, message);
 		if (batch && batch.results.length > 1) return SessionManager.toolBatchTimings(batch.owner.message, message);
 	}
-	private getToolResultBatch(parentId: string | null, lastResult?: ToolResultMessage) {
+	private getToolResultBatch(parentId: string | null, lastResult?: ToolResultMessage, trailingUserMessages = 0) {
 		let entry = parentId ? this.getEntry(parentId) : undefined;
 		const results: { id?: string; message: ToolResultMessage }[] = lastResult ? [{ message: lastResult }] : [];
 		for (let remaining = 512; entry && remaining > 0; remaining--) {
@@ -1507,6 +1509,11 @@ export class SessionManager {
 			entry = candidate.parentId ? this.getEntry(candidate.parentId) : undefined;
 			if (!sessionEntryToContextMessages(candidate).length) continue;
 			if (candidate.type !== "message") return;
+			if (trailingUserMessages > 0) {
+				if (candidate.message.role !== "user") return;
+				trailingUserMessages--;
+				continue;
+			}
 			if (candidate.message.role === "toolResult") {
 				if (results.length === 128) return;
 				results.push(candidate as SessionMessageEntry & { message: ToolResultMessage });
@@ -1537,6 +1544,7 @@ export class SessionManager {
 	getToolPrefillReceipt(observation: ToolPrefillObservation, parentId = this.leafId): ToolPrefillReceipt | undefined {
 		const ids = observation?.toolCallIds;
 		const tokens = observation?.tokens;
+		const trailingUserMessages = observation?.trailingUserMessages;
 		if (
 			!Array.isArray(ids) ||
 			ids.length < 1 ||
@@ -1544,11 +1552,13 @@ export class SessionManager {
 			!ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 512) ||
 			new Set(ids).size !== ids.length ||
 			!Number.isSafeInteger(tokens) ||
-			tokens < 0
+			tokens < 0 ||
+			(trailingUserMessages !== undefined &&
+				(!Number.isSafeInteger(trailingUserMessages) || trailingUserMessages < 1 || trailingUserMessages > 128))
 		) {
 			return undefined;
 		}
-		const batch = this.getToolResultBatch(parentId);
+		const batch = this.getToolResultBatch(parentId, undefined, trailingUserMessages);
 		if (
 			batch?.results.length !== ids.length ||
 			batch.results.some((result, index) => result.message.toolCallId !== ids[index])
@@ -1563,6 +1573,8 @@ export class SessionManager {
 			receipt.prefillMs = prefillMs;
 			if (prefillScope === "prompt" || prefillScope === "batch") receipt.prefillScope = prefillScope;
 		}
+		// A request that also prefills user input needs an exact tool breakdown.
+		const aggregate = trailingUserMessages === undefined ? receipt : undefined;
 		if (
 			!Array.isArray(toolTokens) ||
 			toolTokens.length !== ids.length ||
@@ -1571,17 +1583,17 @@ export class SessionManager {
 			sharedTokens < 0 ||
 			sharedTokens > tokens
 		)
-			return receipt;
+			return aggregate;
 		let left = tokens - sharedTokens;
 		const rows = [];
 		for (let index = 0; index < ids.length; index++) {
 			const row = toolTokens[index];
 			if (row?.toolCallId !== ids[index] || !Number.isSafeInteger(row.tokens) || row.tokens < 0 || row.tokens > left)
-				return receipt;
+				return aggregate;
 			left -= row.tokens;
 			rows.push({ toolCallId: ids[index], toolResultEntryId: results[index], tokens: row.tokens });
 		}
-		if (left !== 0) return receipt;
+		if (left !== 0) return aggregate;
 		const { batchElapsedMs } = observation;
 		if (
 			ids.length > 1 &&
@@ -1598,7 +1610,12 @@ export class SessionManager {
 				SessionManager.toolBatchTimings(batch.owner.message, batch.results[ids.length - 1].message),
 			);
 		}
-		return { ...receipt, toolTokens: rows, sharedTokens };
+		return {
+			...receipt,
+			toolTokens: rows,
+			sharedTokens,
+			...(trailingUserMessages === undefined ? {} : { trailingUserMessages }),
+		};
 	}
 	static toolPrefillCards(receipt: ToolPrefillReceipt): ToolPrefillCard[] {
 		const { toolResultEntryId, tokens, batchSize, toolTokens, sharedTokens, prefillMs, prefillScope } = receipt;

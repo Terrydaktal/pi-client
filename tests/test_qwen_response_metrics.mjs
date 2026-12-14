@@ -373,6 +373,38 @@ test("turn totals count each verified tool batch once across a retry and preserv
   assertScopedTotal(cached.message.qwenResponseMetrics.total, { completedAt: epoch(1700), elapsedMs: 400, tokens: 4, prefilledTokens: 0, unattributedMs: 400 });
 });
 
+test("a queued message counts verified tool results sent in the same request", () => {
+  for (const verified of [true, false]) {
+    const { emit, update } = fixture({ getToolPrefillReceipt: resolveToolPrefill });
+    emit("agent_start", 100);
+    emit("message_start", 100, { message: { role: "user", content: "Look up the fixture." } });
+    const first = assistant([{ type: "toolCall", id: "lookup", name: "lookup", arguments: {} }],
+      { output: 8 }, "toolUse");
+    emit("message_start", 200, { message: first });
+    emit("message_end", 300, { message: first });
+    emit("tool_execution_start", 310, { toolCallId: "lookup" });
+    emit("tool_execution_end", 790, { toolCallId: "lookup" });
+    emit("message_end", 800, { message: { role: "toolResult", toolCallId: "lookup",
+      content: [answer("Fixture response text")] } });
+
+    const message = { role: "user", content: "Summarize the result." };
+    emit("message_start", 810, { message });
+    const final = assistant([answer("Done")], { output: 4 }, "stop");
+    final[queryPrefill] = [{ message, tokens: 12 }];
+    final[providerTiming] = { phaseDurations: { prefillMs: 409 } };
+    if (verified) {
+      final[toolPrefill] = { ...scopedToolPrefill(["lookup"], [300], 2), trailingUserMessages: 1 };
+    }
+    emit("message_start", 820, { message: final });
+    update(1250, "usage_update", undefined, final);
+    const { total } = emit("message_end", 1500, { message: final }).message.qwenResponseMetrics;
+    assert.equal(total.prefilledTokens, verified ? 314 : 12);
+    assert.equal(total.prefillMs, 409);
+    assert.equal(total.prefillEstimated, undefined);
+    assert.equal(total.toolMs, 0, "tool execution finished before the queued turn started");
+  }
+});
+
 test("completed and stopped turns exclude replayed tokens and preserve full prefill and tool time", () => {
   for (const stopped of [false, true]) {
     const { emit, update } = fixture({ getToolPrefillReceipt: resolveToolPrefill });

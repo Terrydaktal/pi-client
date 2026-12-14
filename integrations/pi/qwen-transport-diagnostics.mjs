@@ -142,24 +142,35 @@ function trailingToolCallIds(messages, end = messages?.length) {
   if (ids.length && new Set(ids).size === ids.length) return Object.freeze(ids.reverse());
 }
 
-function trailingToolImageIds(messages, sources) {
+function completeTrailingToolCallIds(messages, end) {
+  const ids = trailingToolCallIds(messages, end);
+  if (!ids) return;
+  const owner = messages[end - ids.length - 1];
+  const calls = owner?.tool_calls;
+  if (owner?.role === "assistant" && Array.isArray(calls) && calls.length === ids.length &&
+      ids.every((id, index) => calls[index]?.id === id)) return ids;
+}
+
+function trailingUsersStart(messages) {
+  let start = messages.length;
+  while (messages[start - 1]?.role === "user") start--;
+  return start;
+}
+
+function trailingToolImageIds(messages, sources, sidecarIndex = messages?.length - 1, sourceEnd = sources?.length) {
   if (!Array.isArray(messages) || !Array.isArray(sources)) return;
-  const sidecar = messages.at(-1);
+  const sidecar = messages[sidecarIndex];
   const parts = sidecar?.content;
   if (sidecar?.role !== "user" || !Array.isArray(parts) || parts.length < 2 ||
       parts[0]?.type !== "text" || parts[0].text !== "Attached image(s) from tool result:") return;
-  const ids = trailingToolCallIds(messages, messages.length - 1);
+  const ids = completeTrailingToolCallIds(messages, sidecarIndex);
   if (!ids) return;
-  const owner = messages[messages.length - ids.length - 2];
-  const calls = owner?.tool_calls;
-  if (owner?.role !== "assistant" || !Array.isArray(calls) || calls.length !== ids.length ||
-      ids.some((id, index) => calls[index]?.id !== id)) return;
 
   // The converter sends one image message for the whole batch. Verify it
   // against the tool results so a real user image cannot claim those counts.
   let image = 1;
   for (let index = 0; index < ids.length; index++) {
-    const result = sources[sources.length - ids.length + index];
+    const result = sources[sourceEnd - ids.length + index];
     if (result?.role !== "toolResult" || result.toolCallId !== ids[index] || !Array.isArray(result.content)) return;
     for (const block of result.content) {
       if (block?.type !== "image") continue;
@@ -167,17 +178,18 @@ function trailingToolImageIds(messages, sources) {
       if (part?.type !== "image_url" || part.image_url?.url !== `data:${block.mimeType};base64,${block.data}`) return;
     }
   }
-  if (image === parts.length && sources.at(-ids.length - 1)?.role === "assistant") return ids;
+  if (image === parts.length && sources[sourceEnd - ids.length - 1]?.role === "assistant") return ids;
 }
 
 function toolBatchStartFromContext(messages) {
   if (!Array.isArray(messages)) return;
-  let firstResult = messages.length;
-  while (messages[firstResult - 1]?.role === "toolResult" && messages.length - firstResult < MAX_TOOL_BATCH) firstResult--;
+  const end = trailingUsersStart(messages);
+  let firstResult = end;
+  while (messages[firstResult - 1]?.role === "toolResult" && end - firstResult < MAX_TOOL_BATCH) firstResult--;
   const owner = messages[firstResult - 1];
   const batch = owner?.[TOOL_BATCH_START];
   if (owner?.role === "assistant" && Array.isArray(batch?.toolCallIds) &&
-      batch.toolCallIds.length === messages.length - firstResult &&
+      batch.toolCallIds.length === end - firstResult &&
       batch.toolCallIds.every((id, index) => messages[firstResult + index].toolCallId === id)) return batch;
 }
 
@@ -282,15 +294,17 @@ function observeServerPhases(phases, receipt) {
   }
 }
 
-function toolPrefillBreakdown(detail, toolCallIds, total) {
+function toolPrefillBreakdown(detail, toolCallIds, total, trailingUserMessages) {
   const prefix = detail?.prefix_tokens === undefined ? 0 : detail.prefix_tokens;
+  const suffix = detail?.suffix_tokens;
   if (detail?.total_tokens !== total || !Number.isSafeInteger(detail.shared_tokens) ||
       !Number.isSafeInteger(prefix) || prefix < 0 || prefix > total ||
-      detail.shared_tokens < 0 || detail.shared_tokens > total - prefix ||
+      (trailingUserMessages ? !validTokenCount(suffix) || suffix > total - prefix : suffix !== undefined) ||
+      detail.shared_tokens < 0 || detail.shared_tokens > total - prefix - (suffix ?? 0) ||
       !Array.isArray(detail.tools) || detail.tools.length !== toolCallIds.length) return;
 
   const counts = new Map(toolCallIds.map((id) => [id, undefined]));
-  const tokens = total - prefix;
+  const tokens = total - prefix - (suffix ?? 0);
   let remaining = tokens - detail.shared_tokens;
   for (const entry of detail.tools) {
     const id = entry?.tool_call_id;
@@ -301,12 +315,13 @@ function toolPrefillBreakdown(detail, toolCallIds, total) {
   }
   if (remaining !== 0) return;
   const timing = tokens > 0
-    ? prefillTiming(detail.prefill_ms, prefix > 0 ? "prompt" : toolCallIds.length > 1 ? "batch" : undefined)
+    ? prefillTiming(detail.prefill_ms, trailingUserMessages || prefix > 0 ? "prompt" : toolCallIds.length > 1 ? "batch" : undefined)
     : {};
   return {
     tokens,
     sharedTokens: detail.shared_tokens,
     toolTokens: Object.freeze(toolCallIds.map((toolCallId) => Object.freeze({ toolCallId, tokens: counts.get(toolCallId) }))),
+    ...(trailingUserMessages ? { trailingUserMessages } : {}),
     ...timing,
   };
 }
@@ -375,9 +390,9 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
   const toolPreviews = new WeakMap();
   let timing;
   let firstOutputAt, outputTokens = 0, sawFinish = false;
-  let toolCallIds, toolImageIds;
+  let toolCallIds, toolImageIds, trailingUserMessages = 0;
   let precedingToolBatch, completedToolBatchStart;
-  let sawToolPrefillBreakdown = false;
+  let sawToolPrefillBreakdown = false, toolPrefillSuffixTokens;
   let sourceMessages, boundUsers, queryMessages, queryStart, queryEnd;
   return {
     instrumentProvider(output, context) {
@@ -397,10 +412,26 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
     },
     trackToolPrefill(payload) {
       // Use the final provider payload, after prompt filtering and extension hooks.
-      toolImageIds = trailingToolImageIds(payload?.messages, sourceMessages);
-      toolCallIds = toolImageIds ?? trailingToolCallIds(payload?.messages);
+      const messages = payload?.messages;
+      toolImageIds = trailingToolImageIds(messages, sourceMessages);
+      toolCallIds = toolImageIds ?? trailingToolCallIds(messages);
+      trailingUserMessages = 0;
+      if (!toolCallIds && Array.isArray(messages) && messages.at(-1)?.role === "user") {
+        const firstUser = trailingUsersStart(messages);
+        const userCount = messages.length - firstUser;
+        const sourceEnd = Array.isArray(sourceMessages) ? trailingUsersStart(sourceMessages) : undefined;
+        if (userCount <= MAX_QUERY_BATCH) {
+          if (userCount > 1) toolImageIds = trailingToolImageIds(messages, sourceMessages, firstUser, sourceEnd);
+          const actualUserCount = userCount - (toolImageIds ? 1 : 0);
+          if (sourceEnd === undefined || sourceMessages.length - sourceEnd === actualUserCount) {
+            toolCallIds = toolImageIds ?? completeTrailingToolCallIds(messages, firstUser);
+            if (toolCallIds) trailingUserMessages = actualUserCount;
+          }
+        }
+      }
       sourceMessages = undefined;
       sawToolPrefillBreakdown = false;
+      toolPrefillSuffixTokens = undefined;
     },
     trackQueryPrefill(payload) {
       const messages = payload?.messages;
@@ -438,14 +469,18 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
         const message = queryMessages.get(index);
         if (message) receipts.push({ message, tokens });
       }
+      if (toolPrefillSuffixTokens !== undefined && input - cached - remaining > toolPrefillSuffixTokens) return;
       if (receipts.length) {
-        const scope = remaining > 0 ? "prompt" : rows.length > 1 ? "batch" : undefined;
+        const scope = trailingUserMessages || remaining > 0 ? "prompt" : rows.length > 1 ? "batch" : undefined;
         const promptTiming = prefillTiming(detail.prefill_ms, scope);
         // A template prefix can be the only uncached part of this prompt.
         if (timing && input > cached && promptTiming.prefillMs !== undefined) {
           timing.phaseDurations.prefillMs ??= promptTiming.prefillMs;
         }
-        const annotated = receipts.map((row) => Object.freeze(row.tokens > 0 ? { ...row, ...promptTiming } : row));
+        // The same measured interval belongs on the exact tool receipt when the request contains both.
+        const toolTimingOwnsPrompt = trailingUserMessages && output[TOOL_PREFILL]?.prefillMs !== undefined;
+        const annotated = receipts.map((row) => Object.freeze(row.tokens > 0 && !toolTimingOwnsPrompt
+          ? { ...row, ...promptTiming } : row));
         Object.defineProperty(output, QUERY_PREFILL, { value: Object.freeze(annotated) });
       }
     },
@@ -470,13 +505,14 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
       if (!Number.isSafeInteger(input) || input <= 0 || !Number.isSafeInteger(cached) ||
           cached < 0 || cached > input) return;
       const total = input - cached;
-      const breakdown = toolPrefillBreakdown(detail, toolCallIds, total);
+      const breakdown = toolPrefillBreakdown(detail, toolCallIds, total, trailingUserMessages);
       // An early role frame is authoritative only with a validated breakdown.
       // Only older responses without a breakdown can fall back to whole-request usage.
-      if (!breakdown && (toolImageIds || !allowWholePromptToolPrefill || !finalUsage || sawToolPrefillBreakdown)) return;
+      if (!breakdown && (trailingUserMessages || toolImageIds || !allowWholePromptToolPrefill || !finalUsage || sawToolPrefillBreakdown)) return;
       if (timing && breakdown && total > 0 && validDuration(detail.prefill_ms)) {
         timing.phaseDurations.prefillMs ??= detail.prefill_ms;
       }
+      if (breakdown && trailingUserMessages) toolPrefillSuffixTokens = detail.suffix_tokens;
       const batchElapsedMs = breakdown?.prefillMs === undefined ? undefined :
         elapsedBeforeToolPrefill(detail, precedingToolBatch, toolCallIds);
       Object.defineProperty(output, TOOL_PREFILL, {

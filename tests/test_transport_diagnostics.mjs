@@ -372,6 +372,85 @@ test("prefill uses explicit usage from the matching tool continuation", () => {
   assert.equal(cold[key].tokens, 100600);
 });
 
+test("mixed tool and queued-user prefill attributes counts to both and shares timing once", () => {
+  const toolKey = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const queryKey = Symbol.for("qwen-r9700:query-prefill:v1");
+  const timingKey = Symbol.for("qwen-r9700:tool-cycle-provider:v1");
+  const user = { role: "user", content: "Queued synthetic request" };
+  const messages = [
+    { role: "assistant", tool_calls: [{ id: "call-one" }] },
+    { role: "tool", tool_call_id: "call-one", content: "Synthetic result" },
+    user,
+  ];
+  const detail = { total_tokens: 60, prefix_tokens: 3, suffix_tokens: 18, shared_tokens: 4,
+    tools: [{ tool_call_id: "call-one", tokens: 35 }], prefill_ms: 409 };
+  const observe = (wire = messages, toolDetail = detail, uncached = 60, queryTokens = 12) => {
+    const capture = createTransportDiagnostics();
+    const output = { responseId: "mixed" };
+    capture.instrumentProvider(output, { messages: [{ role: "assistant" }, { role: "toolResult" }, user] });
+    const payload = { messages: wire };
+    capture.bindPayload(payload);
+    capture.trackToolPrefill(payload);
+    capture.trackQueryPrefill(payload);
+    const frame = { id: output.responseId, choices: [], usage: {
+      prompt_tokens: 1000 + uncached, prompt_tokens_details: { cached_tokens: 1000 },
+      qwen_tool_prefill: toolDetail,
+      qwen_query_prefill: { messages: [{ message_index: wire.length - 1, tokens: queryTokens }], prefill_ms: 409 },
+    } };
+    capture.observeToolPrefill(output, frame);
+    capture.observeQueryPrefill(output, frame);
+    return output;
+  };
+
+  const exact = observe();
+  assert.deepEqual(exact[toolKey], { toolCallIds: ["call-one"], tokens: 39, sharedTokens: 4,
+    toolTokens: [{ toolCallId: "call-one", tokens: 35 }], trailingUserMessages: 1, prefillMs: 409, prefillScope: "prompt" });
+  assert.deepEqual(exact[queryKey], [{ message: user, tokens: 12 }]);
+  assert.equal(exact[timingKey].phaseDurations.prefillMs, 409);
+  const oversizedQuery = observe(messages, detail, 60, 19);
+  assert.deepEqual(oversizedQuery[toolKey], exact[toolKey]);
+  assert.equal(oversizedQuery[queryKey], undefined);
+
+  for (const invalid of [null, { ...detail, suffix_tokens: undefined }, { ...detail, suffix_tokens: -1 },
+    { ...detail, suffix_tokens: 19 }, { ...detail, tools: [{ tool_call_id: "earlier-call", tokens: 35 }] }]) {
+    const legacy = observe(messages, invalid);
+    assert.equal(legacy[toolKey], undefined);
+    assert.deepEqual(legacy[queryKey], [{ message: user, tokens: 12, prefillMs: 409, prefillScope: "prompt" }]);
+  }
+
+  const unmatchedOwner = observe([{ role: "assistant", tool_calls: [{ id: "earlier-call" }] }, ...messages.slice(1)]);
+  assert.equal(unmatchedOwner[toolKey], undefined);
+  const cached = observe(messages, { total_tokens: 0, suffix_tokens: 0, shared_tokens: 0,
+    tools: [{ tool_call_id: "call-one", tokens: 0 }] }, 0, 0);
+  assert.deepEqual(cached[toolKey], { toolCallIds: ["call-one"], tokens: 0, sharedTokens: 0,
+    toolTokens: [{ toolCallId: "call-one", tokens: 0 }], trailingUserMessages: 1 });
+});
+
+test("mixed tool prefill requires provenance for a tool image sidecar before queued messages", () => {
+  const key = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const users = [{ role: "user", content: "First queued request" }, { role: "user", content: "Second queued request" }];
+  const owner = { role: "assistant", tool_calls: [{ id: "call-one" }] };
+  const image = { type: "image", mimeType: "image/png", data: "YQ==" };
+  const result = { role: "toolResult", toolCallId: "call-one", content: [image] };
+  const observe = (data) => {
+    const capture = createTransportDiagnostics();
+    const output = { responseId: "mixed-images" };
+    capture.instrumentProvider(output, { messages: [{ role: "assistant" }, result, ...users] });
+    const sidecar = { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:" },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${data}` } }] };
+    capture.trackToolPrefill({ messages: [owner, { role: "tool", tool_call_id: "call-one" }, sidecar, ...users] });
+    capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage: {
+      prompt_tokens: 1050, prompt_tokens_details: { cached_tokens: 1000 },
+      qwen_tool_prefill: { total_tokens: 50, suffix_tokens: 20, shared_tokens: 25,
+        tools: [{ tool_call_id: "call-one", tokens: 5 }], prefill_ms: 409 },
+    } });
+    return output[key];
+  };
+  assert.deepEqual(observe(image.data), { toolCallIds: ["call-one"], tokens: 30, sharedTokens: 25,
+    toolTokens: [{ toolCallId: "call-one", tokens: 5 }], trailingUserMessages: 2, prefillMs: 409, prefillScope: "prompt" });
+  assert.equal(observe("Yg=="), undefined);
+});
+
 test("exact tool prefill is scoped to the wire batch and conserved against final usage", () => {
   const key = Symbol.for("qwen-r9700:tool-prefill:v1");
   const ids = ["call-B", "__proto__"];

@@ -5162,8 +5162,12 @@ export class InteractiveMode {
 				receipt.batchSize <= 128
 			) {
 				let verified: typeof receipt | undefined = receipt;
-				if (receipt.toolTokens !== undefined || receipt.sharedTokens !== undefined) {
-					// Bind persisted counts to the original consecutive tool batch on this branch.
+				if (
+					receipt.toolTokens !== undefined ||
+					receipt.sharedTokens !== undefined ||
+					receipt.trailingUserMessages !== undefined
+				) {
+					// Bind persisted counts to the original tool batch and any trailing steering messages.
 					// Never follow arbitrary result entry IDs supplied by session data.
 					if (!Array.isArray(receipt.toolTokens) || receipt.toolTokens.length !== receipt.batchSize) continue;
 					if (!receipt.toolTokens.some((row) => toolResults.has(row?.toolResultEntryId))) continue;

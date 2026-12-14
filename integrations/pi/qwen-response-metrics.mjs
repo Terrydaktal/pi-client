@@ -287,10 +287,15 @@ function addToolPrefill(turn, tokens, interrupted) {
     turn.prefilledTokens = (turn.prefilledTokens ?? 0) + tokens;
   } else {
     if (interrupted) return;
-    turn.prefilledTokens = results.reduce((count, result) => count + toolResultTokenEstimate(result), turn.prefilledTokens ?? 0);
-    turn.prefillEstimated = true;
+    // A steering message can start a new turn before the tool results have
+    // been sent. Only the request's receipt proves those results were included.
+    if (!turn.requireToolPrefillReceipt) {
+      turn.prefilledTokens = results.reduce((count, result) => count + toolResultTokenEstimate(result), turn.prefilledTokens ?? 0);
+      turn.prefillEstimated = true;
+    }
   }
   results.length = 0;
+  turn.requireToolPrefillReceipt = false;
 }
 
 function observeToolCall(response, update, block, stopReason, now) {
@@ -431,7 +436,14 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
   pi.on("message_start", ({ message }) => {
     if (message?.role === "user") {
       trackQuerySource(message);
-      if (!turn || turn.userSeen || turn.seenAssistant) turn = newTurn();
+      if (!turn || turn.userSeen || turn.seenAssistant) {
+        const pendingToolResults = turn?.pendingToolResults;
+        turn = newTurn();
+        if (pendingToolResults?.length) {
+          turn.pendingToolResults = pendingToolResults;
+          turn.requireToolPrefillReceipt = true;
+        }
+      }
       const submittedAt = message[promptStart];
       if (Number.isFinite(submittedAt) && submittedAt >= 0 && submittedAt <= turn.startedAt) {
         let submissionMs = turn.startedAt - submittedAt;
