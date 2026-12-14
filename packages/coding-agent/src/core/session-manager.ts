@@ -660,6 +660,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 			entry.timestamp,
 			entry.elapsedMs,
 			entry.id,
+			(entry.details as { localCheckpoint?: boolean } | undefined)?.localCheckpoint === true,
 		);
 		return entry.systemMessage ? [entry.systemMessage, summary] : [summary];
 	}

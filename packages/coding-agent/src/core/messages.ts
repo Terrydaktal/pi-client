@@ -67,6 +67,7 @@ export interface CompactionSummaryMessage {
 	tokensBefore: number;
 	elapsedMs?: number;
 	compactionEntryId?: string;
+	localCheckpoint?: true;
 	timestamp: number;
 }
 
@@ -123,6 +124,7 @@ export function createCompactionSummaryMessage(
 	timestamp: string,
 	elapsedMs?: number,
 	compactionEntryId?: string,
+	localCheckpoint?: boolean,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
@@ -130,6 +132,7 @@ export function createCompactionSummaryMessage(
 		tokensBefore,
 		...(elapsedMs !== undefined ? { elapsedMs } : {}),
 		...(compactionEntryId !== undefined ? { compactionEntryId } : {}),
+		...(localCheckpoint ? { localCheckpoint: true } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }

@@ -170,6 +170,9 @@ test("cleanup runs after durable compaction and reports failure without losing t
   await handlers.get("session_compact")({}, ctx);
   assert.match(notices[0], /cleanup pending/);
   assert.ok(statuses.every(([_key, value]) => value === undefined), "cleanup failures notify without a pinned footer");
+  await handlers.get("session_compact")({ compactionEntry: { details: { localCheckpoint: true } } }, ctx);
+  assert.equal(compactCalls, 2, "a local checkpoint never retires a failed native transaction's cache");
+  assert.equal(notices.length, 1);
   assert.match(await readFile(path, "utf8"), /committed/);
 });
 

@@ -175,8 +175,9 @@ test("Qwen 3.8 replay selects the baseline, prompt and structured checkpoint pat
 			for await (const chunk of req) chunks.push(chunk);
 			const body = JSON.parse(Buffer.concat(chunks));
 			if (req.url === "/tokenize") {
-				if (body.add_generation_prompt && body.messages?.at(-1)?.content?.includes("COMPACTION_SUMMARY_COMPLETE")) {
-					instruction = body.messages.at(-1).content;
+				const last = body.messages?.at(-1)?.content;
+				if (body.add_generation_prompt && /(?:Write a checkpoint|This is a checkpoint request)/.test(last ?? "")) {
+					instruction = last;
 				}
 				const tokens = body.prompt ? (body.prompt.includes("</think>") ? [4, 6, 7] : [4, 5]) :
 					body.add_generation_prompt ? [1, 2, 3, 4, 5] : [1, 2];
@@ -192,7 +193,7 @@ test("Qwen 3.8 replay selects the baseline, prompt and structured checkpoint pat
 					: checkpointHeadings.map((heading) => `### ${heading}\nPrepare rollout with retention_hours 43.`).join("\n\n");
 				res.writeHead(200, { "content-type": "text/event-stream" });
 				for (const frame of [
-					{ choices: [{ index: 0, text: checkpoint + "\nCOMPACTION_SUMMARY_COMPLETE", finish_reason: "stop" }] },
+					{ choices: [{ index: 0, text: checkpoint, finish_reason: "stop" }] },
 					{ usage: { prompt_tokens: 6, completion_tokens: 300, total_tokens: 306 } },
 				]) res.write(`data: ${JSON.stringify(frame)}\n\n`);
 				return res.end("data: [DONE]\n\n");

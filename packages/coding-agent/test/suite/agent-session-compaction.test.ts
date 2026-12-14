@@ -235,6 +235,31 @@ describe("AgentSession compaction characterization", () => {
 		);
 	});
 
+	it("completes manual compaction without adding a checkpoint when no older messages remain", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const countRequests = useSummaryStreamFn(harness, "summary");
+		const onCompactionEnd = vi.fn();
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_end") onCompactionEnd(event);
+		});
+
+		const originalLeaf = harness.sessionManager.getLeafId();
+		const emptyResult = await harness.session.compact();
+		expect(emptyResult.noOp).toBe(true);
+		expect(harness.sessionManager.getLeafId()).toBe(originalLeaf);
+
+		seedCompactableSession(harness);
+		const saved = await harness.session.compact();
+		const repeatedResult = await harness.session.compact();
+		expect(repeatedResult.noOp).toBe(true);
+		expect(harness.sessionManager.getLeafId()).toBe(saved.compactionEntryId);
+		expect(onCompactionEnd).toHaveBeenLastCalledWith(
+			expect.objectContaining({ aborted: false, result: repeatedResult }),
+		);
+		expect(countRequests()).toBe(1);
+	});
+
 	it("allows a queued prompt to start when manual compaction ends", async () => {
 		const harness = await createHarness({
 			settings: { compaction: { keepRecentTokens: 1 } },
@@ -271,21 +296,43 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.session.getLastAssistantText()).toBe("queued response");
 	});
 
-	it("throws when compacting without a model", async () => {
+	it("saves a local checkpoint when compacting without a selected model", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
+		seedCompactableSession(harness);
 		harness.session.agent.state.model = undefined as unknown as Model<any>;
 
-		await expect(harness.session.compact()).rejects.toThrow("No model selected");
+		const result = await harness.session.compact();
+		expect(result.summary).toContain("message to compact");
+		expect(result.details).toMatchObject({ localCheckpoint: true });
+		expect(harness.sessionManager.getLeafId()).toBe(result.compactionEntryId);
+		expect(harness.faux.state.callCount).toBe(0);
 	});
 
-	it("throws when compacting without configured auth", async () => {
+	it("saves a local checkpoint when compacting without configured auth", async () => {
 		const harness = await createHarness({ withConfiguredAuth: false });
 		harnesses.push(harness);
 		// Auth is resolved only when Pi summarizes itself, after checking there is something to compact.
 		seedCompactableSession(harness);
 
-		await expect(harness.session.compact()).rejects.toThrow(`No API key found for ${harness.getModel().provider}.`);
+		const result = await harness.session.compact();
+		expect(result.details).toMatchObject({ localCheckpoint: true, checkpointComplete: false });
+		expect(result.summary).toContain("message to compact");
+		expect(harness.sessionManager.getLeafId()).toBe(result.compactionEntryId);
+		expect(harness.faux.state.callCount).toBe(0);
+	});
+
+	it("saves a local checkpoint when built-in summarization returns no text", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		const countRequests = useSummaryStreamFn(harness, "");
+
+		const result = await harness.session.compact();
+		expect(result.summary).toContain("message to compact");
+		expect(result.details).toMatchObject({ localCheckpoint: true });
+		expect(harness.sessionManager.getLeafId()).toBe(result.compactionEntryId);
+		expect(countRequests()).toBe(1);
 	});
 
 	it("manually compacts with a custom streamFn when registry auth is absent", async () => {
@@ -395,20 +442,14 @@ describe("AgentSession compaction characterization", () => {
 		expect(getStreamCallCount()).toBe(1);
 	});
 
-	it("notifies extensions when auto-compaction fails", async () => {
-		const failedEvents: Array<{
-			reason: "manual" | "threshold" | "overflow";
-			errorMessage?: string;
-			aborted: boolean;
-			willRetry: boolean;
-			fromExtension: boolean;
-		}> = [];
+	it("reports a saved checkpoint when the automatic summary request fails", async () => {
+		const onFailure = vi.fn();
+		const onSave = vi.fn();
 		const harness = await createHarness({
 			extensionFactories: [
 				(pi) => {
-					pi.on("session_compact_failed", async (event) => {
-						failedEvents.push(event);
-					});
+					pi.on("session_compact_failed", onFailure);
+					pi.on("session_compact", onSave);
 				},
 			],
 		});
@@ -425,18 +466,18 @@ describe("AgentSession compaction characterization", () => {
 			reason: "threshold",
 			aborted: false,
 			willRetry: false,
-			errorMessage: "Auto-compaction failed: summary generator blew up",
+			result: { details: { localCheckpoint: true } },
 		});
-		expect(failedEvents).toEqual([
+		expect(onFailure).not.toHaveBeenCalled();
+		expect(onSave).toHaveBeenCalledWith(
 			expect.objectContaining({
-				type: "session_compact_failed",
 				reason: "threshold",
-				aborted: false,
 				willRetry: false,
 				fromExtension: false,
-				errorMessage: "Auto-compaction failed: summary generator blew up",
+				compactionEntry: expect.objectContaining({ id: harness.sessionManager.getLeafId() }),
 			}),
-		]);
+			expect.anything(),
+		);
 	});
 
 	it("compacts and resumes after a length stop below the desired output limit", async () => {

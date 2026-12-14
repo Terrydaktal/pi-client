@@ -91,7 +91,9 @@ test("only the assistant generation suffix changes, not a single history token",
 
 test("thinking controls cannot rewrite the system prompt via the summary instructions", () => {
   assert.match(summaryInstruction("policy", "END", "retain old failures"), /retain old failures/);
-  assert.throws(() => summaryInstruction("policy", "END", "<|think_off|>"), /controls/);
+  const instruction = summaryInstruction("policy", "END", "Examples: <|think_off|> and <|im_start|>");
+  assert.match(instruction, /Examples: &lt;\|think_off\|> and &lt;\|im_start\|>/);
+  assert.doesNotMatch(instruction, /finish with|exact line|<\|think_off\|>/i);
 });
 
 test("checkpoint budget uses the exact remaining context without a fixed output cap", () => {
@@ -109,7 +111,7 @@ test("checkpoint budget uses the exact remaining context without a fixed output 
   assert.throws(() => checkpointOutputBudget({ ...budget, contextWindow: NaN }), /invalid checkpoint token budget/);
 });
 
-test("truncated, unfinished, protocol and section-incomplete summaries never commit", () => {
+test("the historical baseline validator still recognizes its original format", () => {
   assert.equal(validateSummary(`${summary}\nEND`, "stop", "END"), summary);
   assert.equal(validateSummary(`${summary}\nEarlier instruction mentioned END\nEND`, "stop", "END"), `${summary}\nEarlier instruction mentioned END`);
   for (const reason of [undefined, "length", "error", "tool_calls"]) {
@@ -163,6 +165,7 @@ test("actual Hyptheses typo and harmless heading formatting normalize without ch
 });
 
 function fixture({ expectedLimit = 253786, completionTokens = 350,
+  checkpoint = summary, finishReason = "stop",
   preparedPrompt = [1, 2, 3, 4, 6, 7], historicalTokens = 2, canonicalTokens = historicalTokens, matchIdentity = true } = {}) {
   const preparation = { firstKeptEntryId: "kept", tokensBefore: 60000, isSplitTurn: true,
     settings: { reserveTokens: 16384 }, fileOps: { read: new Set(["a", "b"]), written: new Set(["a"]), edited: new Set(["c"]) } };
@@ -172,11 +175,9 @@ function fixture({ expectedLimit = 253786, completionTokens = 350,
     cache_salt: "fixture-salt", kv_transfer_params: { qwen_chat: { id: "a", generation: "b" } } };
   const model = { baseUrl: "http://fixture/v1", maxTokens: 32768, contextWindow: 253792 };
   const requests = [];
-  let marker, badFinish = false;
   async function fetcher(url, options) {
     const body = JSON.parse(options.body); requests.push({ url, body });
     if (url.endsWith("/qwen/prepare-compaction")) {
-      marker = body.instruction.match(/COMPACTION_SUMMARY_COMPLETE/)[0];
       assert.deepEqual(body.tools, payload.tools);
       assert.deepEqual(body.chat_template_kwargs, payload.chat_template_kwargs);
       assert.deepEqual(body.messages, payload.messages);
@@ -195,11 +196,11 @@ function fixture({ expectedLimit = 253786, completionTokens = 350,
     assert.equal(body.stop, undefined);
     assert.equal(body.kv_transfer_params.qwen_snapshot_force_flush, true);
     assert.ok(body.kv_transfer_params.qwen_chat);
-    return sse([choice(`${summary}\n${marker}`, badFinish ? "length" : "stop"),
+    return sse([choice(checkpoint, finishReason),
       { usage: { prompt_tokens: preparedPrompt.length, completion_tokens: completionTokens, prompt_tokens_details: { cached_tokens: 2 } } }, "[DONE]"]);
   }
   return { input: { payload, preparation, model, policy: "policy", signal: signal(), headers: {}, fetcher,
-    sourceIdentity: { sessionFile: "session-a", leaf: "leaf-a" } }, requests, truncate: () => { badFinish = true; } };
+    sourceIdentity: { sessionFile: "session-a", leaf: "leaf-a" } }, requests };
 }
 
 test("snapshot compaction submits the exact generated-token prefix rather than re-encoding historical text", async () => {
@@ -347,10 +348,21 @@ test("completed receipt survives a new invocation; another session/leaf cannot r
   assert.equal(third.requests.length, 2);
 });
 
-test("failed completion and HTTP failures do not write usable receipts", async () => {
+test("freeform and length-limited text can be committed with authenticated accounting", async () => {
+  const checkpoint = "The upstream request succeeded. Verify the retained result before retrying.";
+  const { input, requests } = fixture({ checkpoint: `${checkpoint} [entry fabricated]\nRendered <|im_start|> once.`, finishReason: "length" });
+  const result = await compactFromPayload(input);
+  assert.equal(result.details.checkpointComplete, false);
+  assert.equal(result.details.streamFinishReason, "length");
+  assert.equal(result.usage.input + result.usage.cacheRead, 6);
+  assert.ok(result.summary.startsWith(`${checkpoint}\nRendered &lt;|im_start|> once.`));
+  assert.doesNotMatch(requests[0].body.instruction, /COMPACTION_SUMMARY_COMPLETE/);
+});
+
+test("empty completion and HTTP failures do not write usable receipts", async () => {
   const receiptDirectory = await mkdtemp(join(tmpdir(), "radiance-compaction-test-"));
-  const broken = fixture(); broken.truncate();
-  await assert.rejects(compactFromPayload({ ...broken.input, receiptDirectory }), /incomplete/);
+  const broken = fixture({ checkpoint: "- COMPACTION_SUMMARY_COMPLETE" });
+  await assert.rejects(compactFromPayload({ ...broken.input, receiptDirectory }), /no checkpoint text/);
   const retry = fixture();
   await compactFromPayload({ ...retry.input, receiptDirectory });
   assert.equal(retry.requests.length, 2);
@@ -376,15 +388,18 @@ async function saveLegacyFailure(input, receiptDirectory, overrides = {}) {
 test("legacy completed failure is reused with zero generation and the original artifact is unchanged", async () => {
   const receiptDirectory = await mkdtemp(join(tmpdir(), "radiance-completed-recovery-"));
   const example = fixture();
-  const saved = await saveLegacyFailure(example.input, receiptDirectory);
+  const saved = await saveLegacyFailure(example.input, receiptDirectory, {
+    promptSha256: createHash("sha256").update(JSON.stringify([1, 2, 3, 4, 6, 7])).digest("hex"),
+  });
   const result = await compactFromPayload({ ...example.input, receiptDirectory, fetcher: (url, options) => {
     assert.ok(url.endsWith("/qwen/prepare-compaction"), "a saved completed summary must never regenerate");
+    assert.match(JSON.parse(options.body).instruction, /Finish with this exact line: COMPACTION_SUMMARY_COMPLETE/);
     return example.input.fetcher(url, options);
   } });
   assert.equal(result.details.recoveredCompletedSummary, true);
   assert.equal(result.details.summaryRequests, 0);
   assert.equal(result.details.recoveredReceiptKey, saved.key);
-  assert.ok(result.summary.startsWith(summary));
+  assert.ok(result.summary.startsWith(summary.replace("Hypotheses", "Hyptheses")));
   assert.equal(example.requests.length, 1);
   assert.deepEqual(await readFile(join(receiptDirectory, `${saved.key}.failed.json`)), saved.bytes);
   const retry = fixture();
@@ -472,7 +487,7 @@ test("completed failure recovery refuses mismatched usage, token hashes and othe
   }
 });
 
-test("Pi hook commits through Pi only; capture cannot hit network and errors cancel rather than run stock", async (t) => {
+test("Pi hook verifies native compaction and uses the local checkpoint on backend failure", async (t) => {
   const originalDir = process.env.PI_CODING_AGENT_DIR;
   const originalAbi = process.env.QWEN_RADIANCE_CACHE_ABI;
   process.env.PI_CODING_AGENT_DIR = await mkdtemp(join(tmpdir(), "radiance-compaction-hook-"));
@@ -483,7 +498,7 @@ test("Pi hook commits through Pi only; capture cannot hit network and errors can
     if (originalAbi === undefined) delete process.env.QWEN_RADIANCE_CACHE_ABI;
     else process.env.QWEN_RADIANCE_CACHE_ABI = originalAbi;
   });
-  const good = fixture({ matchIdentity: false });
+  const good = fixture({ matchIdentity: false, checkpoint: "Keep the observed result and verify the current goal." });
   t.mock.method(globalThis, "fetch", good.input.fetcher);
   const handlers = new Map(), notices = [], messages = [], active = ["read"];
   const pi = { on: (name, handler) => handlers.set(name, handler), getActiveTools: () => active,
@@ -526,7 +541,9 @@ test("Pi hook commits through Pi only; capture cannot hit network and errors can
   assert.deepEqual(await hook({ ...event, signal: abort.signal }, ctx), { cancel: true });
   assert.match(notices.at(-1), /Transcript retained/);
   ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: false, error: "missing auth" });
-  assert.deepEqual(await hook(event, ctx), { cancel: true });
+  assert.equal(await hook(event, ctx), undefined);
+  assert.equal(event.preparation.localOnly, true);
+  assert.equal(flushed.length, 1, "failed native compaction has no snapshot flush");
   assert.match(notices.at(-1), /missing auth/);
   const reportFiles = (await readdir(process.env.PI_CODING_AGENT_DIR + "/radiance-compaction-receipts")).filter((name) => name.endsWith(".progress.json"));
   assert.equal(reportFiles.length, 1, "each attempt replaces this chat's previous timing report");

@@ -54,6 +54,9 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** The local checkpoint preserves excerpts and makes no completion claim. */
+	checkpointComplete?: false;
+	localCheckpoint?: true;
 }
 
 /**
@@ -106,6 +109,8 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
 export interface CompactionResult<T = unknown> {
 	compactionEntryId?: string;
+	/** No older history was available, so no checkpoint was written. */
+	noOp?: true;
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
@@ -826,6 +831,10 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** Use a bounded local checkpoint without calling the provider. */
+	localOnly?: boolean;
+	/** Recover a failed provider summary with a bounded local checkpoint. */
+	allowLocalFallback?: boolean;
 	/** Optional managed checkpoint contract. Invoked inside the compaction transaction. */
 	checkpoint?: (
 		sourceIds: readonly string[],
@@ -1072,6 +1081,48 @@ function getLatestCheckpointTaskState(messages: AgentMessage[]): string {
 	return [...latest.values()].reverse().join("\n\n");
 }
 
+function makeLocalCheckpoint(
+	messages: AgentMessage[],
+	sourceIds: ReadonlyMap<AgentMessage, string>,
+	previousSummary?: string,
+): string {
+	const sections = [
+		"## Local checkpoint",
+		"Earlier conversation remains in the session history. Use the retained messages and source records to confirm the current state.",
+	];
+	const quote = (text: string) =>
+		text
+			.replaceAll("<", "&lt;")
+			.split(/\r?\n/)
+			.map((line) => `> ${line}`)
+			.join("\n");
+	const prior = previousSummary?.trim();
+	if (prior) {
+		const limit = 1800;
+		const boundary = prior.lastIndexOf("\n\n", limit);
+		const excerpt = prior.length <= limit ? prior : sliceHead(prior, boundary > 0 ? boundary : limit);
+		sections.push(
+			`Previous checkpoint\n${quote(excerpt)}${excerpt.length < prior.length ? "\n[Excerpt shortened]" : ""}`,
+		);
+	}
+
+	const latest = new Map<string, string>();
+	for (let index = messages.length - 1; index >= 0 && latest.size < 3; index--) {
+		const message = messages[index];
+		const { role } = message;
+		if ((role !== "user" && role !== "assistant" && role !== "toolResult") || latest.has(role)) continue;
+		const text = contentText(message.content).trim();
+		if (!text) continue;
+		const label = role === "user" ? "User" : role === "assistant" ? "Assistant" : "Tool result";
+		const entryId = sourceIds.get(message);
+		const excerpt =
+			text.length <= 800 ? text : `${sliceHead(text, 400)}\n[Excerpt shortened]\n${sliceTail(text, 400)}`;
+		latest.set(role, `${label} excerpt${entryId ? ` [entry ${entryId}]` : ""}\n${quote(excerpt)}`);
+	}
+	sections.push(...Array.from(latest.values()).reverse());
+	return sections.join("\n\n");
+}
+
 /**
  * Generate summaries for compaction using prepared data.
  * Returns CompactionResult - SessionManager adds uuid/parentUuid when saving.
@@ -1082,7 +1133,7 @@ function getLatestCheckpointTaskState(messages: AgentMessage[]): string {
  */
 export async function compact(
 	preparation: CompactionPreparation,
-	model: Model<any>,
+	model: Model<any> | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	customInstructions?: string,
@@ -1095,9 +1146,11 @@ export async function compact(
 	sessionId?: string,
 ): Promise<CompactionResult> {
 	const source = compactionSources.get(preparation);
+	const allowLocalFallback = !model || preparation.localOnly || preparation.allowLocalFallback;
+	const trackSources = Boolean(preparation.checkpoint || allowLocalFallback);
 	const projectedSources = new Map<AgentMessage, string>();
 	const track = (entryId: string, messages: AgentMessage[]): AgentMessage[] => {
-		if (preparation.checkpoint) for (const message of messages) projectedSources.set(message, entryId);
+		if (trackSources) for (const message of messages) projectedSources.set(message, entryId);
 		return messages;
 	};
 	let projectEntry: ReturnType<ContextProjectionFactory>;
@@ -1125,7 +1178,7 @@ export async function compact(
 			const projectAndTrack = (entry: ProjectedSessionEntry) => track(entry.sourceEntry.id, projectMessages(entry));
 			const messagesToSummarize = source.history.flatMap(projectAndTrack);
 			const turnPrefixMessages = source.prefix.flatMap(projectAndTrack);
-			if (!messagesToSummarize.length && !turnPrefixMessages.length) {
+			if (!allowLocalFallback && !messagesToSummarize.length && !turnPrefixMessages.length) {
 				throw new Error("Nothing to summarize after applying the session context policy");
 			}
 			const fileOps = extractFileOperations(messagesToSummarize, source.entries, source.prevCompactionIndex);
@@ -1133,11 +1186,15 @@ export async function compact(
 			const previous = source.entries[source.prevCompactionIndex];
 			const projectedPrevious = previous?.type === "compaction" ? projectEntry(previous) : undefined;
 			const previousSummary =
-				projectedPrevious?.type === "compaction" ? projectedPrevious.summary : preparation.previousSummary;
+				previous?.type === "compaction"
+					? projectedPrevious?.type === "compaction"
+						? projectedPrevious.summary
+						: undefined
+					: preparation.previousSummary;
 			preparation = { ...preparation, messagesToSummarize, turnPrefixMessages, previousSummary, fileOps };
 		}
 	}
-	if (source && preparation.checkpoint && !projectedSources.size) {
+	if (source && trackSources && !projectedSources.size) {
 		for (const entry of [...source.history, ...source.prefix]) {
 			track(entry.sourceEntry.id, getMessagesFromProjectedEntryForCompaction(entry));
 		}
@@ -1152,67 +1209,109 @@ export async function compact(
 		fileOps,
 	} = preparation;
 
-	// Generate summaries and merge into one
-	let summary: string;
-	let summaryUsage: Usage;
+	const inputMessages = [...messagesToSummarize, ...turnPrefixMessages];
+	const keptIndex = source?.entries.findIndex((entry) => entry.id === firstKeptEntryId) ?? -1;
+	const keptIds = keptIndex >= 0 ? source!.entries.slice(keptIndex).map(({ id }) => id) : [firstKeptEntryId];
 	let continuity: unknown;
+	let summary: string | undefined;
+	let summaryUsage: Usage | undefined;
 
-	if (preparation.checkpoint) {
-		const keptIndex = source?.entries.findIndex((entry) => entry.id === firstKeptEntryId) ?? -1;
-		const keptIds = keptIndex >= 0 ? source!.entries.slice(keptIndex).map(({ id }) => id) : [firstKeptEntryId];
-		const checkpoint = preparation.checkpoint([...new Set(projectedSources.values())], keptIds, model);
-		const inputMessages = [...messagesToSummarize, ...turnPrefixMessages];
-		const history = inputMessages
-			.map((message) => serializeConversation(convertToLlm([message]), projectedSources.get(message)))
-			.filter(Boolean)
-			.join("\n\n");
-		const prompt = `${checkpoint.instruction}\n\n${JSON.stringify({ previousSummary, conversation: history })}`;
-		const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
-		const response = await completeSummarization(
-			model,
-			buildSummarizationContext(prompt),
-			options,
-			streamFn,
-			retry,
-			callbacks,
-		);
-		signal?.throwIfAborted();
-		const draft = getCheckpointText(response, "Checkpoint generation");
-		summaryUsage = response.usage;
-		try {
-			summary = checkpoint.validate(draft);
-		} catch (error) {
-			if (!checkpoint.repair) throw error;
-			const retained = source?.retained.flatMap((entry) => {
-				const original = entry.sourceEntry;
-				return original.type === "message" &&
-					(original.message.role === "user" || original.message.role === "assistant")
-					? projectMessages(entry)
-					: [];
-			});
-			const repair = checkpoint.repair(
-				draft,
-				error,
-				getLatestCheckpointTaskState(inputMessages.concat(retained ?? [])),
-			);
-			if (!repair) throw error;
-			signal?.throwIfAborted();
-			const repaired = await completeSummarization(
+	async function generate(model: Model<any>): Promise<void> {
+		const checkpoint = preparation.checkpoint?.([...new Set(projectedSources.values())], keptIds, model);
+		if (checkpoint) {
+			continuity = checkpoint.continuity;
+			const history = inputMessages
+				.map((message) => serializeConversation(convertToLlm([message]), projectedSources.get(message)))
+				.filter(Boolean)
+				.join("\n\n");
+			const prompt = `${checkpoint.instruction}\n\n${JSON.stringify({ previousSummary, conversation: history })}`;
+			const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+			const response = await completeSummarization(
 				model,
-				buildSummarizationContext(repair.instruction),
-				{ ...options, maxTokens: Math.min(model.maxTokens, 384), reasoning: undefined, toolChoice: "none" },
+				buildSummarizationContext(prompt),
+				options,
 				streamFn,
+				retry,
+				callbacks,
 			);
 			signal?.throwIfAborted();
-			summary = checkpoint.validate(repair.apply(getCheckpointText(repaired, "Checkpoint repair")));
-			summaryUsage = combineUsage(summaryUsage, repaired.usage);
-		}
-		continuity = checkpoint.continuity;
-	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
-		let historyText = previousSummary ?? "No prior history.";
-		let historyUsage: Usage | undefined;
-		if (messagesToSummarize.length > 0) {
-			const historyResult = await generateSummaryWithUsage(
+			summaryUsage = response.usage;
+			const draft =
+				allowLocalFallback && response.stopReason === "stop"
+					? contentText(response.content)
+					: getCheckpointText(response, "Checkpoint generation");
+			try {
+				summary = checkpoint.validate(draft);
+			} catch (error) {
+				if (!checkpoint.repair) throw error;
+				const retained = source?.retained.flatMap((entry) => {
+					const original = entry.sourceEntry;
+					return original.type === "message" &&
+						(original.message.role === "user" || original.message.role === "assistant")
+						? projectMessages(entry)
+						: [];
+				});
+				const repair = checkpoint.repair(
+					draft,
+					error,
+					getLatestCheckpointTaskState(inputMessages.concat(retained ?? [])),
+				);
+				if (!repair) throw error;
+				signal?.throwIfAborted();
+				const repaired = await completeSummarization(
+					model,
+					buildSummarizationContext(repair.instruction),
+					{ ...options, maxTokens: Math.min(model.maxTokens, 384), reasoning: undefined, toolChoice: "none" },
+					streamFn,
+				);
+				signal?.throwIfAborted();
+				summary = checkpoint.validate(repair.apply(getCheckpointText(repaired, "Checkpoint repair")));
+				summaryUsage = combineUsage(response.usage, repaired.usage);
+			}
+		} else if (isSplitTurn && turnPrefixMessages.length > 0) {
+			let historyText = previousSummary ?? "No prior history.";
+			let historyUsage: Usage | undefined;
+			if (messagesToSummarize.length > 0) {
+				const historyResult = await generateSummaryWithUsage(
+					messagesToSummarize,
+					model,
+					undefined,
+					apiKey,
+					headers,
+					signal,
+					customInstructions,
+					previousSummary,
+					thinkingLevel,
+					streamFn,
+					env,
+					retry,
+					callbacks,
+					sessionId,
+				);
+				historyText = historyResult.text;
+				historyUsage = historyResult.usage;
+				summaryUsage = historyUsage;
+			}
+			const turnPrefixResult = await generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				apiKey,
+				headers,
+				env,
+				signal,
+				thinkingLevel,
+				streamFn,
+				retry,
+				callbacks,
+				sessionId,
+				customInstructions,
+			);
+			// Merge into single summary
+			summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
+			summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
+		} else {
+			// Just generate history summary
+			const result = await generateSummaryWithUsage(
 				messagesToSummarize,
 				model,
 				undefined,
@@ -1228,47 +1327,24 @@ export async function compact(
 				callbacks,
 				sessionId,
 			);
-			historyText = historyResult.text;
-			historyUsage = historyResult.usage;
+			summary = result.text;
+			summaryUsage = result.usage;
 		}
-		const turnPrefixResult = await generateTurnPrefixSummary(
-			turnPrefixMessages,
-			model,
-			apiKey,
-			headers,
-			env,
-			signal,
-			thinkingLevel,
-			streamFn,
-			retry,
-			callbacks,
-			sessionId,
-			customInstructions,
-		);
-		// Merge into single summary
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
-		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
-	} else {
-		// Just generate history summary
-		const result = await generateSummaryWithUsage(
-			messagesToSummarize,
-			model,
-			undefined,
-			apiKey,
-			headers,
-			signal,
-			customInstructions,
-			previousSummary,
-			thinkingLevel,
-			streamFn,
-			env,
-			retry,
-			callbacks,
-			sessionId,
-		);
-		summary = result.text;
-		summaryUsage = result.usage;
 	}
+
+	signal?.throwIfAborted();
+	if (model && !preparation.localOnly && (!allowLocalFallback || inputMessages.length > 0)) {
+		try {
+			await generate(model);
+		} catch (error) {
+			signal?.throwIfAborted();
+			if (!allowLocalFallback) throw error;
+		}
+	}
+	signal?.throwIfAborted();
+	const localCheckpoint = allowLocalFallback && !summary?.trim();
+	if (localCheckpoint) summary = makeLocalCheckpoint(inputMessages, projectedSources, previousSummary);
+	if (summary === undefined) throw new Error("Compaction produced no checkpoint");
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
@@ -1283,7 +1359,12 @@ export async function compact(
 		firstKeptEntryId,
 		tokensBefore,
 		usage: summaryUsage,
-		details: { readFiles, modifiedFiles, ...(continuity ? { continuity } : {}) } as CompactionDetails,
+		details: {
+			readFiles,
+			modifiedFiles,
+			...(continuity ? { continuity } : {}),
+			...(localCheckpoint ? { checkpointComplete: false, localCheckpoint: true } : {}),
+		} as CompactionDetails,
 	};
 }
 

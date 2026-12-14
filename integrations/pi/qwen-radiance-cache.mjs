@@ -144,7 +144,9 @@ export default function radianceCache(pi, {
   });
   pi.on("session_compact", async (event, ctx) => {
     if (!applies(ctx)) return;
-    const progress = getCompactionProgress(ctx);
+    const localCheckpoint = event.compactionEntry?.details?.localCheckpoint === true;
+    const currentProgress = getCompactionProgress(ctx);
+    const progress = currentProgress?.running ? currentProgress : undefined;
     let flushed = false;
     try {
       // Pi has appended the compaction entry. Flush it and its directory before
@@ -155,17 +157,23 @@ export default function radianceCache(pi, {
       await flushTranscript(chat);
       flushed = true;
       progress?.markCommitted();
-      if (event.compactionEntry?.details?.snapshotTailFlushed !== true) {
+      // The local checkpoint has its own generation. Only native checkpoint
+      // transactions flush and retire the previous backend cache.
+      if (!localCheckpoint && event.compactionEntry?.details?.snapshotTailFlushed !== true) {
         await flushRadianceSnapshotTail(radiancePreCompactionIdentity(ctx), run);
       }
       durableGenerations.set(chat.id, chat.generation);
-      progress?.update({ phase: "cleanup" });
-      const result = await run(["compact", "--identity-json", JSON.stringify(chat)]);
+      if (!localCheckpoint) {
+        progress?.update({ phase: "cleanup" });
+        const result = await run(["compact", "--identity-json", JSON.stringify(chat)]);
+        progress?.update({ removedBytes: result.removed_file_bytes });
+      }
       ctx.ui.setStatus("qwen-cache", undefined);
-      progress?.update({ removedBytes: result.removed_file_bytes });
       await progress?.finish("complete");
     } catch (error) {
-      ctx.ui.notify(`Snapshot cleanup pending: ${error.message}. The next model request retries generation retirement.`, "warning");
+      const message = localCheckpoint ? `Could not confirm local checkpoint durability: ${error.message}`
+        : `Snapshot cleanup pending: ${error.message}. The next model request retries generation retirement.`;
+      ctx.ui.notify(message, "warning");
       await progress?.finish(flushed ? "cleanup_pending" : "commit_unconfirmed");
     }
     try {

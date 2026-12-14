@@ -134,6 +134,18 @@ A sibling's destination [entry sibling-42].` };
   assert.match(saved.summary, /Dispatch/, "only outgoing context is projected");
 });
 
+test("a local checkpoint revalidates transcript excerpts without a separate source record packet", () => {
+  const branch = [user("visible", "Keep the visible detail."), user("hidden", "Keep the private detail.")];
+  const saved = { type: "compaction", id: "local", details: { localCheckpoint: true, checkpointComplete: false },
+    summary: "Visible excerpt [entry visible].\n\nPrivate excerpt [entry hidden]." };
+  const omit = { type: "custom", id: "omit", customType: CONTEXT_POLICY_ENTRY, data: { version: 1, preserveFutureThinking: false,
+    changes: [{ entryId: "hidden", part: "message", excluded: true }] } };
+  const [projected] = filterContext([checkpoint(saved)], context([...branch, saved, omit], [saved]));
+  assert.match(projected.summary, /Partial checkpoint/);
+  assert.match(projected.summary, /Visible excerpt/);
+  assert.doesNotMatch(projected.summary, /Private excerpt|\[entry hidden\]/);
+});
+
 test("a completed checkpoint is reopened for verification if its result is excluded", () => {
   const visible = user("visible", "Validate the fixture.");
   const hidden = result("hidden", "read", "read-1", "Fixture signature verified.", false);

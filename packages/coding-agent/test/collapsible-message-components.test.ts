@@ -1,6 +1,7 @@
 import type { Box, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, test } from "vitest";
 import type { MarkdownTransformContext, MarkdownTransformer } from "../src/core/extensions/types.ts";
+import { sessionEntryToContextMessages } from "../src/core/session-manager.ts";
 import { BranchSummaryMessageComponent } from "../src/modes/interactive/components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "../src/modes/interactive/components/compaction-summary-message.ts";
 import { SkillInvocationMessageComponent } from "../src/modes/interactive/components/skill-invocation-message.ts";
@@ -50,6 +51,25 @@ describe("collapsible message components", () => {
 		expect(renderText(component)).toContain("compaction details");
 		clickRow(component, "[compaction]");
 		expect(renderText(component)).not.toContain("compaction details");
+	});
+
+	test("labels transcript-backed checkpoints when rendering a saved compaction", () => {
+		const [message] = sessionEntryToContextMessages({
+			type: "compaction",
+			id: "checkpoint",
+			parentId: "earlier",
+			timestamp: new Date().toISOString(),
+			summary: "Latest user request excerpt.",
+			firstKeptEntryId: "recent",
+			tokensBefore: 1234,
+			details: { localCheckpoint: true, checkpointComplete: false },
+		});
+		if (message?.role !== "compactionSummary") throw new Error("Expected a projected compaction summary");
+		const component = new CompactionSummaryMessageComponent(message);
+		expect(renderText(component)).toContain("Compacted locally from");
+		clickRow(component, "[compaction]");
+		expect(renderText(component)).toContain("Compacted locally from");
+		expect(renderText(component)).toContain("Latest user request excerpt.");
 	});
 
 	test("toggles a branch summary when clicked", () => {

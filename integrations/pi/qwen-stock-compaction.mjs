@@ -5,7 +5,7 @@ import { checkpointSummaryWithoutLegacyPlan, sessionEntryProjection } from "./qw
 import { createNativeCompactionRequest } from "./qwen-native-telemetry.mjs";
 import { activeNativePriorityChat, nativeAnswerOwner } from "./qwen-radiance-priority.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
-import { compactionVariant, resumeInstruction, stockResumeValidation, validateResume } from "./qwen-compaction-handoff.mjs";
+import { compactionVariant, resumeInstruction, validateStockResume } from "./qwen-compaction-handoff.mjs";
 import { captureContinuityRecords, renderContinuityRecords } from "./qwen-compaction-records.mjs";
 
 const sessions = globalThis[Symbol.for("coherence.pi.stock-compaction.sessions")] ??= new Map();
@@ -40,23 +40,23 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
   };
 
   pi.on("session_before_compact", (event, ctx) => {
+    if (event.preparation) {
+      contextProjections.set(event.preparation, branch => sessionEntryProjection(ctx, ctx.sessionManager.buildContextEntries(), branch));
+    }
     if (customCompaction?.(ctx.model)) return;
     if (event.preparation) {
       const previous = event.branchEntries?.findLast((entry) => entry.type === "compaction");
       if (previous && event.preparation.previousSummary === previous.summary) {
         event.preparation.previousSummary = checkpointSummaryWithoutLegacyPlan(previous);
       }
-      contextProjections.set(event.preparation, branch => sessionEntryProjection(ctx, ctx.sessionManager.buildContextEntries(), branch));
       if (variant !== "baseline" && piBackendFor(ctx.model)?.compaction === "stock" && ctx.sessionManager.buildContextEntries) {
-        event.preparation.checkpoint = (sourceIds, retainedEntryIds, model) => {
+        event.preparation.checkpoint = (sourceIds, retainedEntryIds) => {
           const records = variant === "structured" ? captureContinuityRecords(ctx, { retainedEntryIds }) : undefined;
           const allowed = new Set([...sourceIds, ...(records?.records.flatMap(record => record.sourceEntryIds) ?? [])]);
-          const validation = piBackendFor(model)?.managedBackend === "qwen4" ? stockResumeValidation(allowed)
-            : { validate: text => validateResume(text, allowed) };
           return {
             instruction: resumeInstruction({ firstKeptEntryId: event.preparation.firstKeptEntryId,
               focus: event.customInstructions, evidence: records && renderContinuityRecords(records, { maxChars: 3000 }) }),
-            ...validation,
+            validate: text => validateStockResume(text, allowed),
             ...(records ? { continuity: { records } } : {}),
           };
         };

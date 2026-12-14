@@ -88,7 +88,7 @@ import {
 	prepareCompaction,
 	shouldCompact,
 } from "./compaction/index.ts";
-import { getArchivableToolResultIds } from "./compaction/successor.ts";
+import { getArchivableToolResultIds, getShorterCompactionBoundary } from "./compaction/successor.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
@@ -242,6 +242,7 @@ export type AgentSessionEvent =
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
+			successorBlocked?: true;
 			errorMessage?: string;
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
@@ -474,6 +475,9 @@ function getNextCycleIndex(
 	return direction === "forward" ? (currentIndex + 1) % length : (currentIndex - 1 + length) % length;
 }
 
+class CompactionSuccessorTooLargeError extends Error {}
+const localCheckpointOnSuccessorOverflow = Symbol.for("qwen-r9700:local-checkpoint-on-successor-overflow:v1");
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -677,6 +681,7 @@ export class AgentSession {
 	private async _getSummarizationRequestAuth(
 		selectedModel: Model<any>,
 		signal?: AbortSignal,
+		propagateAuthError = false,
 	): Promise<{
 		model: Model<any>;
 		apiKey?: string;
@@ -711,7 +716,7 @@ export class AgentSession {
 				thinkingLevel,
 			};
 		} catch (error) {
-			if (signal?.aborted) throw error;
+			if (signal?.aborted || propagateAuthError) throw error;
 			return { model, thinkingLevel };
 		}
 	}
@@ -3366,7 +3371,7 @@ export class AgentSession {
 		return this._projectForcedPrompt(this._projectHiddenDeclarations([...messages, ...update, ...pending]));
 	}
 
-	/** Admit the exact checkpoint and its projected successor before appending anything to the branch. */
+	/** Prepare a checkpoint and return whether its successor can run before appending anything to the branch. */
 	private async _admitCompactionSuccessor(
 		entry: CompactionEntry,
 		model: Model<any>,
@@ -3374,14 +3379,28 @@ export class AgentSession {
 		signal: AbortSignal,
 		nextInput: AgentMessage[] = [],
 		thinkingLevel = this.thinkingLevel,
-	): Promise<void> {
+	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings(model);
 		const reserve = Math.max(1, settings.reserveTokens);
-		const promptBudget = model.contextWindow > 0 ? model.contextWindow - reserve : Number.POSITIVE_INFINITY;
+		const contextWindow = model.contextWindow > 0 ? model.contextWindow : Number.POSITIVE_INFINITY;
+		const promptBudget = contextWindow - reserve;
 		const branchEntries = [...this.sessionManager.getBranch(), entry];
 		const selectedModel = this.model;
+		const builtIn = !entry.fromHook;
+		const originalBoundary = entry.firstKeptEntryId;
+		const originalSummary = entry.summary;
+		const historyLocator = `More recent history remains in the saved transcript beginning at [entry ${originalBoundary}].`;
+		const markPartial = () => {
+			const details = entry.details && typeof entry.details === "object" ? entry.details : {};
+			entry.details = { ...details, checkpointComplete: false };
+		};
 		let consideredArchive = false;
-		for (let attempt = 0; attempt < 4; attempt++) {
+		let shortenedTail = false;
+		let summaryLimit = originalSummary.length;
+		const localCheckpoint =
+			builtIn && (entry.details as { localCheckpoint?: true } | undefined)?.localCheckpoint === true;
+		let exactCountingAvailable = !localCheckpoint && this._extensionRunner.hasHandlers("session_compaction_count");
+		for (let attempt = 0; attempt < (builtIn ? 8 : 4); attempt++) {
 			signal.throwIfAborted();
 			if (this.sessionManager.leafRevision !== sourceRevision)
 				throw new Error("The session branch changed during compaction");
@@ -3390,14 +3409,23 @@ export class AgentSession {
 				projection.messages.find((message) => message.role !== "system" && message.role !== "compactionSummary")
 					?.role === "toolResult"
 			) {
+				if (builtIn && !shortenedTail) {
+					entry.firstKeptEntryId = getShorterCompactionBoundary(projection, 1) ?? entry.id;
+					entry.summary = `${originalSummary}\n\n${historyLocator}`;
+					markPartial();
+					shortenedTail = true;
+					continue;
+				}
 				throw new Error("Compaction retained boundary splits a tool call from its result");
 			}
 			const pending = this._pendingCompactionInput(nextInput);
 			const tools = this.agent.state.tools;
 			const messages = this._successorMessages(projection, pending);
 			const context = normalizeContext({ messages: await this.agent.convertToLlm(messages) });
-			const exactTokens = this._extensionRunner.hasHandlers("session_compaction_count")
-				? await this._extensionRunner.emitCompactionCount({
+			let exactTokens: number | undefined;
+			if (exactCountingAvailable) {
+				try {
+					exactTokens = await this._extensionRunner.emitCompactionCount({
 						type: "session_compaction_count",
 						model,
 						thinkingLevel,
@@ -3406,8 +3434,13 @@ export class AgentSession {
 						messages,
 						context,
 						signal,
-					})
-				: undefined;
+					});
+				} catch (error) {
+					if (!builtIn) throw error;
+					signal.throwIfAborted();
+					exactCountingAvailable = false;
+				}
+			}
 			signal.throwIfAborted();
 			if (this.sessionManager.leafRevision !== sourceRevision)
 				throw new Error("The session branch changed during compaction");
@@ -3422,7 +3455,7 @@ export class AgentSession {
 
 			// Previous usage describes the old prefix. Count the new prompt from scratch and include framing.
 			const tokens = exactTokens ?? context.messages.reduce((sum, message) => sum + estimateTokens(message) + 4, 4);
-			if (tokens <= promptBudget) return;
+			if (tokens <= promptBudget) return true;
 
 			const archiveTool = getCurrentTools(context.messages).some((tool) => {
 				if (tool.name !== "pi_session_search" || !("properties" in tool.parameters)) return false;
@@ -3431,40 +3464,142 @@ export class AgentSession {
 			});
 			if (!consideredArchive && this.sessionManager.getSessionFile() && archiveTool) {
 				consideredArchive = true;
-				const archived = getArchivableToolResultIds(projection, Math.min(settings.keepRecentTokens, promptBudget));
+				const archived = getArchivableToolResultIds(
+					projection,
+					builtIn ? 0 : Math.min(settings.keepRecentTokens, promptBudget),
+				);
 				if (archived.length > 0) {
 					entry.archivedToolResultIds = [...new Set([...(entry.archivedToolResultIds ?? []), ...archived])];
 					continue;
 				}
 			}
+			if (builtIn) {
+				if (entry.firstKeptEntryId !== entry.id) {
+					entry.firstKeptEntryId = shortenedTail
+						? entry.id
+						: (getShorterCompactionBoundary(projection, tokens - promptBudget) ?? entry.id);
+					entry.summary = `${originalSummary}\n\n${historyLocator}`;
+					markPartial();
+					shortenedTail = true;
+					continue;
+				}
+				if (summaryLimit > 256) {
+					summaryLimit =
+						summaryLimit === originalSummary.length
+							? Math.max(
+									256,
+									Math.min(Math.floor(summaryLimit / 2), summaryLimit - Math.ceil(tokens - promptBudget) * 4),
+								)
+							: 256;
+					const excerpt = originalSummary.slice(0, summaryLimit).toWellFormed().trimEnd();
+					entry.summary = `${excerpt}\n\n${shortenedTail ? historyLocator : "More history remains in the saved transcript."}`;
+					markPartial();
+					continue;
+				}
+				// The configured reserve is a target. A request may still run with less room for output.
+				return tokens < contextWindow;
+			}
 			const measured = exactTokens === undefined ? "estimated at" : "uses";
-			throw new Error(
+			throw new CompactionSuccessorTooLargeError(
 				`Compaction successor prompt ${measured} ${tokens} tokens, exceeding the ${promptBudget}-token prompt budget (${reserve} reserved for the next response)`,
 			);
 		}
+		if (builtIn) return false;
 		throw new Error("Pending model input changed during compaction fit checks");
+	}
+
+	/** Prepare and check an uncommitted checkpoint. A managed native checkpoint may opt into local recovery. */
+	private async _prepareCompactionCandidate(options: {
+		preparation: CompactionPreparation;
+		extensionCompaction?: CompactionResult;
+		model: Model<any> | undefined;
+		successorModel?: Model<any>;
+		sourceRevision: number;
+		signal: AbortSignal;
+		reason: "manual" | "threshold" | "overflow";
+		customInstructions?: string;
+		nextInput?: AgentMessage[];
+		thinkingLevel?: ThinkingLevel;
+	}): Promise<{ candidate: CompactionResult; entry: CompactionEntry; successorFits: boolean }> {
+		const { preparation, extensionCompaction, model, sourceRevision, signal, reason, customInstructions } = options;
+		const selectedModel = this.model;
+		const generate = () => this._runDefaultCompaction(preparation, model, customInstructions, signal, reason);
+		const prepare = (result: CompactionResult, fromHook: boolean) => {
+			signal.throwIfAborted();
+			if (this.sessionManager.leafRevision !== sourceRevision)
+				throw new Error("The session branch changed during compaction");
+			return this.sessionManager.prepareCompactionEntry(
+				result.summary,
+				result.firstKeptEntryId,
+				result.tokensBefore,
+				result.details,
+				fromHook,
+				result.usage,
+			);
+		};
+		const admit = (entry: CompactionEntry) => {
+			const successorModel = options.successorModel ?? this._limitsModel() ?? model;
+			return successorModel
+				? this._admitCompactionSuccessor(
+						entry,
+						successorModel,
+						sourceRevision,
+						signal,
+						options.nextInput,
+						options.thinkingLevel,
+					)
+				: false;
+		};
+		let candidate = extensionCompaction ?? (await generate());
+		let entry = prepare(candidate, Boolean(extensionCompaction));
+		let successorFits: boolean;
+		try {
+			successorFits = await admit(entry);
+		} catch (error) {
+			if (
+				!(error instanceof CompactionSuccessorTooLargeError) ||
+				!extensionCompaction ||
+				Reflect.get(extensionCompaction, localCheckpointOnSuccessorOverflow) !== true
+			)
+				throw error;
+			preparation.localOnly = true;
+			candidate = await generate();
+			if (this.model !== selectedModel) throw new Error("The selected model changed during compaction fit checks");
+			entry = prepare(candidate, false);
+			successorFits = await admit(entry);
+		}
+		return { candidate, entry, successorFits };
 	}
 
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
-		model: Model<any>,
+		model: Model<any> | undefined,
 		customInstructions: string | undefined,
 		signal: AbortSignal,
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
-		const request = await this._getSummarizationRequestAuth(model, signal);
+		let request: Awaited<ReturnType<AgentSession["_getSummarizationRequestAuth"]>> | undefined;
+		preparation.allowLocalFallback = true;
+		if (model && !preparation.localOnly) {
+			try {
+				request = await this._getSummarizationRequestAuth(model, signal, true);
+			} catch {
+				signal.throwIfAborted();
+				preparation.localOnly = true;
+			}
+		}
 		return compact(
 			preparation,
-			request.model,
-			request.apiKey,
-			request.headers,
+			request?.model ?? model,
+			request?.apiKey,
+			request?.headers,
 			customInstructions,
 			signal,
-			request.thinkingLevel,
+			request?.thinkingLevel ?? this.thinkingLevel,
 			this.agent.streamFunction,
-			request.env,
+			request?.env,
 			this.settingsManager.getRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
@@ -3507,24 +3642,25 @@ export class AgentSession {
 
 		try {
 			const model = this.model;
-			if (!model) {
-				throw new Error(formatNoModelSelectedMessage());
-			}
-
 			const settings = this.settingsManager.getCompactionSettings(model);
 			const sourceRevision = this.sessionManager.leafRevision;
 			const pathEntries = this.sessionManager.getBranch();
 
 			const preparation = prepareCompaction(pathEntries, settings);
 			if (!preparation) {
-				// Check why we can't compact
-				const lastEntry = pathEntries[pathEntries.length - 1];
-				if (lastEntry?.type === "compaction") {
-					throw new Error("Already compacted");
-				}
-				throw new Error("Nothing to compact (session too small)");
+				const tokens = estimateMessagesTokens(this.agent.state.messages);
+				const result: CompactionResult = {
+					noOp: true,
+					summary: "",
+					firstKeptEntryId: pathEntries[0]?.id ?? "",
+					tokensBefore: tokens,
+					estimatedTokensAfter: tokens,
+				};
+				this._compactionAbortController.signal.throwIfAborted();
+				this._clearManualCompactionState();
+				this._emit({ type: "compaction_end", reason: "manual", result, aborted: false, willRetry: false });
+				return result;
 			}
-
 			let extensionCompaction: CompactionResult | undefined;
 
 			if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -3550,22 +3686,16 @@ export class AgentSession {
 			}
 
 			const signal = this._compactionAbortController.signal;
-			const candidate =
-				extensionCompaction ??
-				(await this._runDefaultCompaction(preparation, model, customInstructions, signal, "manual"));
-			signal.throwIfAborted();
-			if (this.sessionManager.leafRevision !== sourceRevision) {
-				throw new Error("The session branch changed during compaction");
-			}
-			const entry = this.sessionManager.prepareCompactionEntry(
-				candidate.summary,
-				candidate.firstKeptEntryId,
-				candidate.tokensBefore,
-				candidate.details,
-				fromExtension,
-				candidate.usage,
-			);
-			await this._admitCompactionSuccessor(entry, this._limitsModel() ?? model, sourceRevision, signal);
+			const { candidate, entry, successorFits } = await this._prepareCompactionCandidate({
+				preparation,
+				extensionCompaction,
+				model,
+				sourceRevision,
+				signal,
+				reason: "manual",
+				customInstructions,
+			});
+			fromExtension = entry.fromHook === true;
 			signal.throwIfAborted();
 			if (this.sessionManager.leafRevision !== sourceRevision) {
 				throw new Error("The session branch changed during compaction");
@@ -3590,6 +3720,8 @@ export class AgentSession {
 			const compactionResult: CompactionResult = {
 				...candidate,
 				compactionEntryId,
+				summary: entry.summary,
+				details: entry.details,
 				firstKeptEntryId: entry.firstKeptEntryId,
 				estimatedTokensAfter,
 			};
@@ -3601,6 +3733,7 @@ export class AgentSession {
 				result: compactionResult,
 				aborted: false,
 				willRetry: false,
+				...(successorFits ? {} : { successorBlocked: true }),
 			});
 			return compactionResult;
 		} catch (error) {
@@ -3897,29 +4030,18 @@ export class AgentSession {
 			}
 			abortController.signal.throwIfAborted();
 
-			const candidate =
-				extensionCompaction ??
-				(await this._runDefaultCompaction(preparation, model, undefined, abortController.signal, reason));
-			abortController.signal.throwIfAborted();
-			if (this.sessionManager.leafRevision !== sourceRevision) {
-				throw new Error("The session branch changed during compaction");
-			}
-			const entry = this.sessionManager.prepareCompactionEntry(
-				candidate.summary,
-				candidate.firstKeptEntryId,
-				candidate.tokensBefore,
-				candidate.details,
-				fromExtension,
-				candidate.usage,
-			);
-			await this._admitCompactionSuccessor(
-				entry,
-				successor?.model ?? this._limitsModel() ?? model,
+			const { candidate, entry, successorFits } = await this._prepareCompactionCandidate({
+				preparation,
+				extensionCompaction,
+				model,
+				successorModel: successor?.model,
 				sourceRevision,
-				abortController.signal,
-				successor?.nextInput,
-				successor?.thinkingLevel,
-			);
+				signal: abortController.signal,
+				reason,
+				nextInput: successor?.nextInput,
+				thinkingLevel: successor?.thinkingLevel,
+			});
+			fromExtension = entry.fromHook === true;
 			abortController.signal.throwIfAborted();
 			if (streamAttempt && !this._canContinueStreamCompaction(streamAttempt)) {
 				throw new DOMException("Compaction cancelled", "AbortError");
@@ -3936,6 +4058,7 @@ export class AgentSession {
 			const estimatedTokensAfter = estimateMessagesTokens(this.agent.state.messages);
 
 			const savedCompactionEntry = this.sessionManager.getEntry(compactionEntryId);
+			const retryAfterCompaction = willRetry && successorFits;
 
 			if (this._extensionRunner && savedCompactionEntry?.type === "compaction") {
 				await this._extensionRunner.emit({
@@ -3943,17 +4066,27 @@ export class AgentSession {
 					compactionEntry: savedCompactionEntry,
 					fromExtension,
 					reason,
-					willRetry,
+					willRetry: retryAfterCompaction,
 				});
 			}
 
 			const result: CompactionResult = {
 				...candidate,
 				compactionEntryId,
+				summary: entry.summary,
+				details: entry.details,
 				firstKeptEntryId: entry.firstKeptEntryId,
 				estimatedTokensAfter,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			this._emit({
+				type: "compaction_end",
+				reason,
+				result,
+				aborted: false,
+				willRetry: retryAfterCompaction,
+				...(successorFits ? {} : { successorBlocked: true }),
+			});
+			if (!successorFits) return false;
 
 			if (streamAttempt) {
 				if (!this._canContinueStreamCompaction(streamAttempt)) return false;

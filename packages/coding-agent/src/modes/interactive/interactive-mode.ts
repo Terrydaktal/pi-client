@@ -104,7 +104,7 @@ import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import type { CompactionSummaryMessage } from "../../core/messages.ts";
-import { createCompactionSummaryMessage, createCustomMessage } from "../../core/messages.ts";
+import { createCustomMessage } from "../../core/messages.ts";
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
@@ -3981,9 +3981,9 @@ export class InteractiveMode {
 					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
 					const retainedEntries = entries.slice(1);
 					this.renderSessionEntries(retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)));
-					this.addMessageToChat(
-						createCompactionSummaryMessage(event.entry.summary, event.entry.tokensBefore, event.entry.timestamp),
-					);
+					for (const message of sessionEntryToContextMessages(event.entry)) {
+						if (message.role === "compactionSummary") this.addMessageToChat(message);
+					}
 					if (event.entry.usage) {
 						this.addCompactionCostNotice({
 							type: "compaction_cost",
@@ -4281,6 +4281,8 @@ export class InteractiveMode {
 				this.clearStatusIndicator("compaction");
 				if (event.aborted) {
 					this.showStatus("Compaction cancelled");
+				} else if (event.result?.noOp) {
+					this.showStatus("No older messages to compact");
 				} else if (event.result) {
 					this.rebuildChatFromMessages();
 					this.footer.invalidate();
@@ -4291,7 +4293,15 @@ export class InteractiveMode {
 						this.chatContainer.addChild(new Text(theme.fg("error", event.errorMessage), 1, 0));
 					}
 				}
-				void this.flushCompactionQueue({ willRetry: event.willRetry });
+				if (event.successorBlocked) {
+					this.showStatus(
+						this.session.model
+							? "Context compacted. Pi is holding the next request because it may be too large for the model."
+							: "Context compacted. Select a model to continue.",
+					);
+				} else {
+					void this.flushCompactionQueue({ willRetry: event.willRetry });
+				}
 				this.ui.requestRender();
 				break;
 			}

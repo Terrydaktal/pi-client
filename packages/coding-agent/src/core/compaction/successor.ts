@@ -2,6 +2,27 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionProjection } from "../session-manager.ts";
 import { estimateTokens } from "./compaction.ts";
 
+/** Advance past whole messages. A retained assistant may own tools, but a tool result cannot start the tail. */
+export function getShorterCompactionBoundary(
+	projection: SessionProjection,
+	tokensToRemove: number,
+): string | undefined {
+	let removed = 0;
+	for (const { sourceEntry, messages } of projection.entries) {
+		if (sourceEntry.type === "compaction") continue;
+		if (
+			removed > 0 &&
+			removed >= tokensToRemove &&
+			messages.some(({ role }) => role === "user" || role === "assistant")
+		) {
+			return sourceEntry.id;
+		}
+		for (const message of messages) {
+			if (message.role !== "system") removed += estimateTokens(message) + 4;
+		}
+	}
+}
+
 /** Find complete retained tool groups whose results consume more than the retention budget. */
 export function getArchivableToolResultIds(projection: SessionProjection, retentionBudget: number): string[] {
 	const archivedIds: string[] = [];

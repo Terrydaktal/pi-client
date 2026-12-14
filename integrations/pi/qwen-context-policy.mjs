@@ -478,9 +478,10 @@ const resumeFallbacks = ["Deliverable: Consult the latest visible user request a
 /** Withhold prose dependent on a no-longer-visible structured checkpoint source. */
 export function checkpointSummaryForContext(entry, branch, policy) {
   const summary = checkpointSummaryWithoutLegacyPlan(entry);
+  const local = entry.details?.localCheckpoint === true;
   const label = entry.details?.checkpointComplete === false
     ? "Partial checkpoint. Confirm the current state from visible evidence before acting.\n\n" : "";
-  if (!entry.details?.continuity?.records || !summary.includes("[entry")) return label + summary;
+  if (!(local || entry.details?.continuity?.records) || !summary.includes("[entry")) return label + summary;
   const excluded = taskPlanSourceExclusions(branch, policy);
   const visible = new Set();
   const boundary = branch.findIndex((source) => source.id === entry.id);

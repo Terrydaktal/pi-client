@@ -10,9 +10,7 @@ import { pathToFileURL } from "node:url";
 import { TASK_PLAN_ENTRY, applyTaskPlanAction, replayTaskPlan } from "../integrations/pi/qwen-task-plan.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
-test("installed Pi auto-compacts a tool continuation with a bullet marker and visible stage updates", {
-  skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
-}, async (t) => {
+async function automaticCompactionFixture(t, { oversized = false } = {}) {
   const mod = (path) => import(pathToFileURL(join(root, path)));
   const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
   const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");
@@ -51,6 +49,9 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
     const body = JSON.parse(options.body);
     requests.push(String(url));
     if (String(url).endsWith("/tokenize")) {
+      if (oversized && JSON.stringify(body.messages ?? []).includes("Report the result.")) {
+        return Response.json({ tokens: Array(model.contextWindow).fill(1) });
+      }
       return Response.json({ tokens: body.prompt ? (body.prompt.includes("</think>") ? [4, 6, 7] : [4, 5]) :
         body.add_generation_prompt ? [1, 2, 3, 4, 5] : [1, 2] });
     }
@@ -118,14 +119,21 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
     assert.equal(requests.length, session.extensionRunner.emitCompactionCount ? 6 : 5);
     const entries = sessionManager.getEntries().filter((entry) => entry.type === "compaction");
     assert.equal(entries.length, 1);
-    assert.equal(entries[0].summary, checkpoint);
-    assert.ok(entries[0].details.continuity.records.records.some(record =>
-      record.sourceEntryIds.includes(source) && record.text === "Never modify fixture.lock."));
-    assert.ok(!entries[0].summary.includes(planGoal));
-    assert.equal(entries[0].details.continuity.appendedToSummary, false);
-    assert.ok(entries[0].details.continuity.packet.sourceIds.every((id) => sessionManager.getBranch().some((entry) => entry.id === id)),
-      "continuity provenance names entries on the selected branch");
-    assert.equal(entries[0].fromHook, true);
+    if (oversized) {
+      assert.equal(entries[0].details.localCheckpoint, true);
+      assert.notEqual(entries[0].fromHook, true);
+      assert.equal(entries[0].usage, undefined);
+      assert.equal((await readNativeReceipt(agentDir)).result.summary, checkpoint);
+    } else {
+      assert.equal(entries[0].summary, checkpoint);
+      assert.ok(entries[0].details.continuity.records.records.some(record =>
+        record.sourceEntryIds.includes(source) && record.text === "Never modify fixture.lock."));
+      assert.ok(!entries[0].summary.includes(planGoal));
+      assert.equal(entries[0].details.continuity.appendedToSummary, false);
+      assert.ok(entries[0].details.continuity.packet.sourceIds.every((id) => sessionManager.getBranch().some((entry) => entry.id === id)),
+        "continuity provenance names entries on the selected branch");
+      assert.equal(entries[0].fromHook, true);
+    }
     assert.equal(sessionManager.buildSessionContext().messages.at(-1).content[0].text, "Synthetic task complete.");
     assert.equal(events.filter((event) => event.type === "compaction_start" && event.reason === "threshold").length, 1);
     assert.equal(events.filter((event) => event.type === "compaction_end" && !event.aborted).length, 1);
@@ -142,9 +150,24 @@ test("installed Pi auto-compacts a tool continuation with a bullet marker and vi
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     unsubscribe(); session.dispose();
   }
-});
+}
 
-async function manualCutoffFixture(t, { usage, cancel = false }) {
+async function readNativeReceipt(agentDir) {
+  const directory = join(agentDir, "radiance-compaction-receipts");
+  const name = (await readdir(directory)).find((file) => /^[a-f0-9]{64}\.json$/.test(file));
+  assert.ok(name, "the generated native checkpoint remains available in its own receipt");
+  return JSON.parse(await readFile(join(directory, name), "utf8"));
+}
+
+test("installed Pi auto-compacts a tool continuation with a bullet marker and visible stage updates", {
+  skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
+}, (t) => automaticCompactionFixture(t));
+
+test("automatic legacy compaction continues after replacing an oversized native checkpoint locally", {
+  skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
+}, (t) => automaticCompactionFixture(t, { oversized: true }));
+
+async function manualCutoffFixture(t, { usage, cancel = false, unavailable = false, oversized = false }) {
   const mod = (path) => import(pathToFileURL(join(root, path)));
   const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
   const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");
@@ -180,13 +203,25 @@ async function manualCutoffFixture(t, { usage, cancel = false }) {
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.ok(String(url).startsWith("http://fixture.invalid/"), "unexpected network destination");
     requests.push(String(url));
+    if (unavailable) return new Response("Synthetic backend outage", { status: 503 });
     const body = JSON.parse(options.body);
     if (String(url).endsWith("/tokenize")) {
+      if (oversized && JSON.stringify(body.messages ?? []).includes("Keep this exact unfinished checkpoint: αβ")) {
+        return Response.json({ tokens: Array(model.contextWindow).fill(1) });
+      }
       return Response.json({ tokens: body.prompt ? (body.prompt.includes("</think>") ? [4, 6, 7] : [4, 5]) :
         body.add_generation_prompt ? [1, 2, 3, 4, 5] : [1, 2] });
     }
     assert.equal(String(url), "http://fixture.invalid/v1/completions");
     assert.deepEqual(body.prompt, [1, 2, 3, 4, 6, 7]);
+    if (oversized) {
+      const frames = [
+        { choices: [{ index: 0, text: checkpoint, finish_reason: "stop" }] },
+        { usage: { prompt_tokens: 6, completion_tokens: 37 } },
+      ];
+      return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+        { headers: { "Content-Type": "text/event-stream" } });
+    }
     const frame = { choices: [{ index: 0, text: checkpoint, finish_reason: null }], ...(usage ? { usage } : {}) };
     return new Response(new ReadableStream({
       start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`)); },
@@ -217,7 +252,7 @@ async function manualCutoffFixture(t, { usage, cancel = false }) {
     notify: (value) => notices.push(value),
     setWorkingMessage(message) {
       messages.push(message);
-      if (!requested && message?.includes("Alt+C finish now")) {
+      if (!oversized && !requested && message?.includes("Alt+C finish now")) {
         requested = true;
         finishShortcut.handler(session.extensionRunner.createContext());
         if (cancel) session.abortCompaction();
@@ -227,6 +262,39 @@ async function manualCutoffFixture(t, { usage, cancel = false }) {
   return { session, sessionManager, SessionManager, agentDir, checkpoint, requests, events, messages, notices,
     originalMessages, requested: () => requested, streamCancelled: () => streamCancelled };
 }
+
+test("Pi saves a transcript-backed checkpoint when the legacy backend is unavailable", {
+  skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
+}, async (t) => {
+  const f = await manualCutoffFixture(t, { unavailable: true });
+  const result = await f.session.compact();
+  assert.equal(result.details.localCheckpoint, true);
+  assert.equal(result.details.checkpointComplete, false);
+  assert.equal(result.usage, undefined);
+  assert.match(result.summary, /User excerpt \[entry [\w-]+\]\n> Synthetic request 1\./);
+  assert.ok(f.notices.some((notice) => notice.includes("local checkpoint")));
+  assert.deepEqual(f.requests, Array(4).fill("http://fixture.invalid/tokenize"),
+    "only native prefix preparation attempts provider requests");
+  const entries = f.SessionManager.open(f.sessionManager.getSessionFile(), join(f.agentDir, "sessions")).getEntries();
+  const saved = entries.filter((entry) => entry.type === "compaction");
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].summary, result.summary);
+  assert.equal(JSON.stringify(entries.filter((entry) => entry.type === "message")), f.originalMessages);
+});
+
+test("manual legacy compaction saves a local checkpoint when the native successor exceeds the budget", {
+  skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
+}, async (t) => {
+  const f = await manualCutoffFixture(t, { oversized: true });
+  const result = await f.session.compact();
+  assert.equal(result.details.localCheckpoint, true);
+  assert.equal(result.usage, undefined);
+  assert.equal((await readNativeReceipt(f.agentDir)).result.summary, f.checkpoint.trim());
+  assert.equal(f.requests.filter((url) => url.endsWith("/completions")).length, 1);
+  const entries = f.SessionManager.open(f.sessionManager.getSessionFile(), join(f.agentDir, "sessions")).getEntries();
+  assert.deepEqual(entries.filter((entry) => entry.type === "compaction").map((entry) => entry.summary), [result.summary]);
+  assert.equal(JSON.stringify(entries.filter((entry) => entry.type === "message")), f.originalMessages);
+});
 
 for (const usage of [undefined, { prompt_tokens: 6, completion_tokens: 37, prompt_tokens_details: { cached_tokens: 2 } }]) {
   test(`installed Pi appends the exact incomplete Alt+C checkpoint with ${usage ? "observed" : "undefined"} usage`, {

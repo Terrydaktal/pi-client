@@ -160,3 +160,99 @@ it("publishes a paired archive locator only after the shortened automatic succes
 		}),
 	);
 });
+
+it("fits a built-in checkpoint even when the latest raw message is too large", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-compaction-large-tail-"));
+	directories.push(directory);
+	const sessionManager = SessionManager.create(directory, directory);
+	const retained = "oversized newest message ".repeat(1000);
+	const observed: boolean[] = [];
+	const harness = await createHarness({
+		models,
+		settings,
+		sessionManager,
+		extensionFactories: [
+			(pi) => {
+				pi.on("session_compaction_count", ({ messages }) => {
+					const hasRawTail = messages.some((message) => message.role === "user" && message.content === retained);
+					observed.push(hasRawTail);
+					return { tokens: hasRawTail ? 6000 : 2500 };
+				});
+			},
+		],
+	});
+	harnesses.push(harness);
+	sessionManager.appendMessage({ role: "user", content: "Original request", timestamp: 1 });
+	const retainedId = sessionManager.appendMessage({ role: "user", content: retained, timestamp: 2 });
+	harness.session.agent.state.messages = sessionManager.buildSessionProjection().messages;
+	harness.setResponses([fauxAssistantMessage("A synthetic checkpoint.")]);
+
+	const result = await harness.session.compact();
+	expect(observed).toEqual([true, false]);
+	expect(result).toMatchObject({ firstKeptEntryId: result.compactionEntryId, details: { checkpointComplete: false } });
+	expect(result.summary).toContain(`[entry ${retainedId}]`);
+	const reopened = SessionManager.open(sessionManager.getSessionFile()!);
+	expect(reopened.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+	expect(reopened.getEntry(retainedId)).toMatchObject({ message: { content: retained } });
+	expect(reopened.buildSessionProjection().messages).not.toContainEqual(
+		expect.objectContaining({ content: retained }),
+	);
+});
+
+it("uses the estimated built-in successor size when the tokenizer is unavailable", async () => {
+	const harness = await createHarness({
+		models,
+		settings,
+		extensionFactories: [
+			(pi) => {
+				pi.on("session_compaction_count", () => {
+					throw new Error("Synthetic tokenizer offline");
+				});
+			},
+		],
+	});
+	harnesses.push(harness);
+	seedHistory(harness);
+	harness.setResponses([fauxAssistantMessage("A synthetic checkpoint.")]);
+
+	await expect(harness.session.compact()).resolves.toMatchObject({ summary: "A synthetic checkpoint." });
+	expect(harness.eventsOfType("compaction_end").at(-1)).not.toHaveProperty("successorBlocked");
+});
+
+it("saves a built-in checkpoint and suppresses automatic retry when pending input cannot fit", async () => {
+	const pending = "A synthetic oversized pending request";
+	const harness = await createHarness({
+		models,
+		settings,
+		extensionFactories: [
+			(pi) => {
+				pi.on("session_compaction_count", ({ messages }) => {
+					expect(messages.some((message) => message.role === "user" && message.content === pending)).toBe(true);
+					return { tokens: 5000 };
+				});
+			},
+		],
+	});
+	harnesses.push(harness);
+	seedHistory(harness);
+	harness.setResponses([fauxAssistantMessage("A synthetic checkpoint.")]);
+	const auto = harness.session as unknown as {
+		_runAutoCompaction(
+			reason: "overflow",
+			willRetry: boolean,
+			streamAttempt: undefined,
+			successor: { nextInput: [{ role: "user"; content: string; timestamp: number }] },
+		): Promise<boolean>;
+	};
+	await expect(
+		auto._runAutoCompaction("overflow", true, undefined, {
+			nextInput: [{ role: "user", content: pending, timestamp: 3 }],
+		}),
+	).resolves.toBe(false);
+	expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+		result: { compactionEntryId: harness.sessionManager.getLeafId() },
+		aborted: false,
+		willRetry: false,
+		successorBlocked: true,
+	});
+});

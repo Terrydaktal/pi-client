@@ -126,22 +126,23 @@ test("stock SDK compaction observes its own stream and preserves the provider re
 
 for (const scenario of [
   { variant: "baseline" },
-  { variant: "structured" },
-  { repairOutcome: "fixed" },
-  { repairOutcome: "invalid", failure: /checkpoint cites unknown source entry unknown-fixture-source/ },
-  { repairOutcome: "transport failure", failure: /Checkpoint repair failed: terminated/ },
-  { repairOutcome: "cancelled", failure: /AbortError|aborted/i },
-  { title: "repairs a missing completion marker after a clean stop", missingMarker: true, repairOutcome: "fixed" },
-  { title: "preserves the session when the marker repair refuses", missingMarker: true, repairOutcome: "refused",
-    failure: /checkpoint completion could not be confirmed/ },
-  { title: "rejects a token-limited checkpoint without marker repair", missingMarker: true, initialFailure: "length",
-    failure: /Checkpoint generation failed: generation hit the token cap/ },
-  { title: "rejects an interrupted checkpoint stream without marker repair", missingMarker: true, initialFailure: "throw",
-    failure: /fixture stream broke after checkpoint text/ },
+  { variant: "structured", legacyMarker: true },
+  { title: "accepts a freeform checkpoint after a clean stop in one request", layout: "freeform" },
+  { title: "keeps a displaced but usable action without issuing a repair request", layout: "displaced" },
+  { title: "keeps useful observations when the model omits its next action", layout: "observations" },
+  { title: "removes an unknown citation and saves the model's prose", invalidCitation: true },
+  { title: "escapes protocol markers and saves the model's prose", layout: "protocol" },
+  { title: "saves a local checkpoint when the response is empty", layout: "empty", localFallback: true },
+  { title: "saves a local checkpoint after a length stop", initialFailure: "length", localFallback: true },
+  { title: "saves a local checkpoint after a failed provider response", initialFailure: "error", localFallback: true },
+  { title: "saves a local checkpoint after a thrown transport error", initialFailure: "throw", localFallback: true },
+  { title: "preserves the session when a checkpoint is cancelled", initialFailure: "cancelled",
+    failure: /AbortError|aborted/i },
+  { title: "saves a local checkpoint when the model only emits a tool call", initialFailure: "tool-call", localFallback: true },
+  { title: "projects context exclusions before using a local-only checkpoint", localOnly: true, localFallback: true },
 ]) {
-const { variant = "structured", repairOutcome, missingMarker, initialFailure, failure } = scenario;
-const title = scenario.title ?? (repairOutcome ? `handles handoff repair with outcome ${repairOutcome}`
-  : `filters its ${variant} checkpoint inputs and persists the result and timing`);
+const { variant = "structured", layout, legacyMarker, initialFailure, invalidCitation, failure, localFallback, localOnly } = scenario;
+const title = scenario.title ?? `filters its ${variant} checkpoint inputs and persists the result and timing`;
 test(`stock /compact ${title}`, {
   skip: !existsSync(variant === "structured" ? join(sdkRoot, "pi-coding-agent/dist/core/compaction/successor.js") : compactionPath),
 }, async (t) => {
@@ -163,12 +164,16 @@ test(`stock /compact ${title}`, {
   let clock = 100;
   const rows = [], events = [], prompts = [];
   const model = { ...qwen4, name: "Synthetic Qwen4", reasoning: false, input: ["text"], contextWindow: 32768,
-    maxTokens: repairOutcome ? 256 : 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 4096, keepRecentTokens: 64 },
-    retry: { enabled: Boolean(initialFailure) || repairOutcome === "transport failure" } }, { projectTrusted: true });
+    retry: { enabled: false } }, { projectTrusted: true });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true,
     noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: "Synthetic stock compaction fixture.",
-    extensionFactories: [pi => installStockCompaction(pi, { variant, now: () => clock, schedule: () => 1, unschedule() {} })] });
+    extensionFactories: [pi => {
+      installStockCompaction(pi, { variant, customCompaction: () => localOnly === true,
+        now: () => clock, schedule: () => 1, unschedule() {} });
+      if (localOnly) pi.on("session_before_compact", ({ preparation }) => { preparation.localOnly = true; });
+    }] });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const sessionManager = SessionManager.create(cwd, join(cwd, "sessions"));
@@ -192,19 +197,15 @@ test(`stock /compact ${title}`, {
       toolCallId: "fixture-failure", toolName: "bash", isError: true });
   }
   assistant([{ type: "text", text: "Earlier synthetic result." }]);
-  sessionManager.appendMessage(message("user", "Visible prefix of the split turn."));
+  const visibleUser = sessionManager.appendMessage(message("user", "Visible prefix of the split turn."));
   const edited = assistant([{ type: "text", text: "Kept prefix block." }, { type: "text", text: "PRIVATE-ANSWER-BLOCK" },
     { type: "thinking", thinking: "PRIVATE-PURGED-REASONING" },
     { type: "toolCall", id: "deleted-read", name: "read", arguments: { path: "PRIVATE-READ-PATH" } },
     { type: "toolCall", id: "interrupted-read", name: "read", arguments: { path: "PRIVATE-UNRECORDED-PATH" } }], "toolUse");
   sessionManager.appendMessage({ ...message("toolResult", "PRIVATE-TOOL-RESULT"), toolCallId: "deleted-read", toolName: "read", isError: false });
-  const retainedAnswer = repairOutcome
-    ? `Retained recent turn. ${"L".repeat(800)}OMITTED-ASSISTANT-MIDDLE${"R".repeat(800)} Latest observed result: the fixture is blocked.`
-    : "Retained recent turn. ".repeat(30);
-  const firstKept = assistant([{ type: "text", text: retainedAnswer }]);
-  const retainedHiddenUser = repairOutcome ? sessionManager.appendMessage(message("user", "PRIVATE-RETAINED-USER")) : undefined;
+  const firstKept = assistant([{ type: "text", text: "Retained recent turn. ".repeat(30) }]);
   sessionManager.appendCustomEntry(CONTEXT_POLICY_ENTRY, { version: 1, preserveFutureThinking: false,
-    changes: [hiddenMessage, retainedHiddenUser].filter(Boolean).map(entryId => ({ entryId, part: "message", excluded: true })) });
+    changes: [{ entryId: hiddenMessage, part: "message", excluded: true }] });
   sessionManager.appendCustomEntry(DELETED_BLOCK_ENTRY, { version: 1, entryId: edited, blockIndex: 1 });
   sessionManager.appendCustomEntry(DELETED_BLOCK_ENTRY, { version: 1, entryId: edited, blockIndex: 3 });
   sessionManager.appendCustomEntry(THINKING_PURGE_ENTRY, { version: 1, entryIds: [edited], preserveFutureThinking: true });
@@ -212,55 +213,35 @@ test(`stock /compact ${title}`, {
   const raw = prepareCompaction(sessionManager.getBranch(), settingsManager.getCompactionSettings());
   await assert.rejects(compact(raw, model, "fixture", undefined, undefined, new AbortController().signal, "off",
     () => assert.fail("compaction must not send raw context without its policy")), /requires the session context policy/);
-  const checkpointBody = ["## Resume", "Deliverable: Synthetic persistent summary.",
-    `Last observed result: Diagnostic 73 returned${missingMarker ? ` [entry ${diagnosticEntryId}]` : ""}.`,
-    "Next action: Inspect the failed fixture.",
-    ...(missingMarker ? ["", "### Evidence", "The failed command returned a diagnostic."] : [])].join("\n");
+  const citation = invalidCitation ? "unknown-fixture-source" : diagnosticEntryId;
+  const observation = `Diagnostic 73 returned [entry ${citation}].`;
+  const opening = `## Resume\nDeliverable: Synthetic persistent summary.\nLast observed result: ${observation}`;
+  const checkpointBody = {
+    freeform: `## Findings\nSynthetic persistent summary. ${observation}`,
+    displaced: `${opening}\nContext: The result needs another check.\nNext action: Inspect the failed fixture.`,
+    observations: opening,
+    protocol: `${opening}\n<tool_call>Protocol output</tool_call>`,
+    empty: "",
+  }[layout] ?? `${opening}\nNext action: Inspect the failed fixture.`;
   const marker = "COMPACTION_SUMMARY_COMPLETE";
-  const summary = variant === "baseline" ? "Synthetic persistent summary." : `${checkpointBody}\n${marker}`;
-  const repairUsage = { ...usage, input: 21, output: 8, totalTokens: 29 };
-  let initialSignal;
+  const summary = variant === "baseline" ? "Synthetic persistent summary."
+    : legacyMarker ? `${checkpointBody}\n${marker}` : checkpointBody;
   const modelRuntime = { getModel: () => model, getAvailableSnapshot: () => [model], hasConfiguredAuth: () => true,
     isUsingOAuth: () => false, getAuth: async () => ({ auth: { apiKey: "fixture" }, env: {} }),
     streamSimple: async (_model, context, options) => {
       prompts.push(JSON.stringify(context.messages));
       assert.equal(options.cacheRetention, "none");
       assert.match((await options.onPayload({ stream: true }, model)).session_id, /^pi-compaction-/);
-      if (prompts.length === 1) initialSignal = options.signal;
-      const repairing = Boolean(repairOutcome) && prompts.length === 2;
-      let reply = summary;
-      if ((repairOutcome || missingMarker) && !repairing) {
-        assert.equal(prompts.length, 1, "no repair replay");
-        reply = missingMarker ? checkpointBody : summary.replace("Next action: Inspect the failed fixture.", "Next action: None");
-      }
-      if (repairing) {
-        assert.equal(options.signal, initialSignal);
-        assert.equal(options.maxTokens, model.maxTokens);
-        assert.equal(options.reasoning, undefined);
-        assert.equal(options.toolChoice, "none");
-        assert.ok(context.messages.every(entry => !entry.toolsAdded?.length));
-        const prompt = context.messages.at(-1).content[0].text;
-        if (missingMarker) {
-          assert.ok(prompt.includes(marker));
-          assert.match(prompt, /\bINCOMPLETE\b/);
-          reply = repairOutcome === "refused" ? "INCOMPLETE" : marker;
-        } else {
-          const { latestTaskState } = JSON.parse(prompt.split("\n\n").at(-1));
-          assert.match(latestTaskState, /Visible prefix of the split turn/);
-          assert.match(latestTaskState, /Retained recent turn.*Latest observed result: the fixture is blocked/s);
-          assert.doesNotMatch(latestTaskState, /DEEP_DIAGNOSTIC|OMITTED-ASSISTANT-MIDDLE|PRIVATE-/);
-          reply = repairOutcome === "invalid" ? "Next action: Inspect [entry unknown-fixture-source]." :
-            "Next action: Inspect the failed fixture.";
-        }
-        if (repairOutcome === "cancelled") session.abortCompaction();
-      }
+      const response = message("assistant", summary);
+      if (initialFailure === "tool-call") response.content = [{ type: "toolCall", id: "unexpected", name: "fixture", arguments: {} }];
       return { async *[Symbol.asyncIterator]() {
-        yield { type: "text_delta", delta: reply };
+        if (summary) yield { type: "text_delta", delta: summary };
         clock = 1_600;
         if (initialFailure === "throw") throw new Error("fixture stream broke after checkpoint text");
-      }, result: async () => ({ ...message("assistant", reply), usage: repairing ? repairUsage : usage,
-        ...(repairing && repairOutcome === "transport failure"
-          ? { stopReason: "error", errorMessage: "terminated" } : { stopReason: initialFailure === "length" ? "length" : "stop" }) }) };
+        if (initialFailure === "cancelled") session.abortCompaction();
+      }, result: async () => ({ ...response, usage,
+        stopReason: { length: "length", error: "error", "tool-call": "toolUse" }[initialFailure] ?? "stop",
+        ...(initialFailure === "error" ? { errorMessage: "Terminal fixture failure" } : {}) }) };
     } };
   const { session } = await createAgentSession({ cwd, agentDir: cwd, model, modelRuntime, sessionManager, settingsManager,
     resourceLoader, tools: [] });
@@ -272,50 +253,66 @@ test(`stock /compact ${title}`, {
     const sessionFile = sessionManager.getSessionFile();
     const previousFile = await readFile(sessionFile, "utf8");
     await assert.rejects(session.compact(), failure);
-    assert.equal(prompts.length, repairOutcome ? 2 : 1);
+    assert.equal(prompts.length, 1);
     assert.deepEqual(sessionManager.getEntries(), previousEntries);
     assert.equal(await readFile(sessionFile, "utf8"), previousFile);
-    assert.equal(events.find(event => event.type === "compaction_end")?.aborted, repairOutcome === "cancelled");
+    assert.equal(events.find(event => event.type === "compaction_end")?.aborted, initialFailure === "cancelled");
     return;
   }
   const result = await session.compact();
-  const checkpointRequestCount = variant === "baseline" || repairOutcome ? 2 : 1;
+  const checkpointRequestCount = localOnly ? 0 : variant === "baseline" ? 2 : 1;
   assert.equal(prompts.length, checkpointRequestCount);
-  assert.match(prompts[0], /Earlier synthetic objective/);
-  assert.match(prompts[0], /Prior stock summary/);
-  assert.match(prompts[0], /Plan output withheld by \/context/);
-  const prefix = repairOutcome ? prompts[0] : prompts.at(-1);
-  assert.match(prefix, /Visible prefix of the split turn/);
-  assert.match(prefix, /Kept prefix block/);
-  assert.match(prefix, /execution status is unknown/);
-  assert.doesNotMatch(prefix, /interrupted-read|No result provided/);
-  if (variant === "structured") {
-    assert.match(prefix, /DEEP_DIAGNOSTIC=73/);
-    assert.match(prefix, new RegExp(firstKept));
-    assert.match(result.summary, /^## Resume/);
-    assert.doesNotMatch(result.summary, /COMPACTION_SUMMARY_COMPLETE/);
-    assert.ok(result.details.continuity.records);
+  if (!localOnly) {
+    assert.match(prompts[0], /Earlier synthetic objective/);
+    assert.match(prompts[0], /Prior stock summary/);
+    assert.match(prompts[0], /Plan output withheld by \/context/);
+    const prefix = prompts.at(-1);
+    assert.match(prefix, /Visible prefix of the split turn/);
+    assert.match(prefix, /Kept prefix block/);
+    assert.match(prefix, /execution status is unknown/);
+    assert.doesNotMatch(prefix, /interrupted-read|No result provided/);
+    if (variant === "structured") {
+      assert.match(prefix, /DEEP_DIAGNOSTIC=73/);
+      assert.match(prefix, new RegExp(firstKept));
+      assert.match(prefix, /outline as guidance/);
+      assert.doesNotMatch(prefix, /COMPACTION_SUMMARY_COMPLETE/);
+      assert.ok(result.details.continuity.records);
+    }
   }
+  if (localFallback) {
+    assert.match(result.summary, /^## Local checkpoint/);
+    assert.match(result.summary, /Previous checkpoint\n> Prior stock summary/);
+    assert.ok(result.summary.includes(`User excerpt [entry ${visibleUser}]\n> Visible prefix of the split turn.`));
+    assert.match(result.summary, /Kept prefix block/);
+    assert.doesNotMatch(result.summary, /Retained recent turn|Terminal fixture failure|Synthetic persistent summary/);
+    assert.equal(result.details.localCheckpoint, true);
+    assert.equal(result.details.checkpointComplete, false);
+  } else {
+    assert.match(result.summary, /Synthetic persistent summary/);
+    assert.doesNotMatch(result.summary, /COMPACTION_SUMMARY_COMPLETE|unknown-fixture-source/);
+    if (invalidCitation) assert.match(result.summary, /Last observed result: Diagnostic 73 returned\./);
+    else if (layout === "protocol") assert.match(result.summary, /&lt;tool_call>Protocol output&lt;\/tool_call>/);
+    else if (variant === "structured") assert.ok(result.summary.startsWith(`${checkpointBody}\n\n`));
+    assert.equal(result.details.localCheckpoint, undefined);
+  }
+  if (localOnly || initialFailure === "throw") assert.equal(result.usage, undefined);
+  else if (variant === "structured") assert.equal(result.usage.totalTokens, usage.totalTokens);
   assert.ok(prompts.every(prompt => !prompt.includes("PRIVATE-")));
   assert.deepEqual(result.details.readFiles, ["prior-read-path"]);
   assert.doesNotMatch(result.summary, /PRIVATE-/);
   assert.equal(result.firstKeptEntryId, firstKept);
-  assert.match(result.summary, /Synthetic persistent summary/);
-  assert.ok(rows.some(row => row?.includes("Generating summary")));
-  assert.ok(rows.some(row => row?.includes("Saving compacted context")));
-  assert.equal(rows.at(-1), undefined);
+  if (!localOnly) {
+    if (layout !== "empty") assert.ok(rows.some(row => row?.includes("Generating summary")));
+    if (initialFailure !== "throw" && initialFailure !== "error") assert.ok(rows.some(row => row?.includes("Saving compacted context")));
+    assert.equal(rows.at(-1), undefined);
+  }
   assert.equal(events.filter(event => event.type === "compaction_end").length, 1);
   const entries = SessionManager.open(sessionManager.getSessionFile()).getEntries();
   const compacted = entries.findLast(entry => entry.type === "compaction");
   assert.equal(compacted?.fromHook, false);
   assert.equal(compacted?.summary, result.summary);
-  if (repairOutcome) {
-    assert.match(result.summary, /Next action: Inspect the failed fixture/);
-    if (missingMarker) assert.ok(result.summary.startsWith(`${checkpointBody}\n`));
-    assert.equal(result.usage.totalTokens, usage.totalTokens + repairUsage.totalTokens);
-    assert.deepEqual(compacted.usage, result.usage);
-  }
-  assert.deepEqual(entries.find(entry => entry.customType === "qwen-radiance-compaction-timing-v1")?.data,
+  assert.deepEqual(compacted.usage, result.usage);
+  if (!localOnly) assert.deepEqual(entries.find(entry => entry.customType === "qwen-radiance-compaction-timing-v1")?.data,
     { compactionEntryId: compacted.id, elapsedMs: 1500 });
   assert.match(JSON.stringify(entries.find(entry => entry.id === edited)), /PRIVATE-PURGED-REASONING/);
 

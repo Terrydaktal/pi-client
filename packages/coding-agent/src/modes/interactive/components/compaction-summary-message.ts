@@ -70,12 +70,14 @@ export class CompactionSummaryMessageComponent extends Box {
 						: `${Math.floor(elapsedMs / 60000)}m ${Math.floor((elapsedMs % 60000) / 1000)}s`
 				: undefined;
 		const timing = elapsed ? ` in ${elapsed}` : "";
+		const action = this.message.localCheckpoint ? "Compacted locally" : "Compacted";
+		const completion = `${action} from ${tokenStr} tokens${timing}`;
 		const label = theme.fg("customMessageLabel", `\x1b[1m[compaction]\x1b[22m`);
 		content.addChild(new Text(label, 0, 0));
 		content.addChild(new Spacer(1));
 
 		if (this.expanded) {
-			const header = `**Compacted from ${tokenStr} tokens${timing}**\n\n`;
+			const header = `**${completion}**\n\n`;
 			const transform = createMarkdownTransform(
 				"summary",
 				() => false,
@@ -97,7 +99,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		} else {
 			content.addChild(
 				new Text(
-					theme.fg("customMessageText", `Compacted from ${tokenStr} tokens${timing} (`) +
+					theme.fg("customMessageText", `${completion} (`) +
 						theme.fg("dim", keyText("app.tools.expand")) +
 						theme.fg("customMessageText", " to expand)"),
 					0,
