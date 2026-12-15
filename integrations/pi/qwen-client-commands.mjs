@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
+import { registerViewerKeys } from "./qwen-viewer-keys.mjs";
 
 function writePrivateFile(path, content) {
   const fd = openSync(path, "wx", 0o600);
@@ -38,6 +39,8 @@ function readRestartDraft(path) {
 }
 
 export default function clientCommands(pi) {
+  let removeViewerKeys;
+  pi.on("session_shutdown", () => removeViewerKeys?.());
   let startupProvider;
   let control;
   let currentContext;
@@ -110,6 +113,7 @@ export default function clientCommands(pi) {
   });
 
   pi.on("session_start", (event, ctx) => {
+    if (ctx.mode === "tui") removeViewerKeys = registerViewerKeys(ctx.ui);
     currentContext = ctx;
     if (event.reason !== "startup" || ctx.mode !== "tui") return;
     startupProvider = ctx.model?.provider;
