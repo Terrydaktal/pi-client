@@ -16,7 +16,8 @@ function fixture(run, options = {}) {
   }, ...options.ctx };
   install({ registerCommand: (key, value) => commands.set(key, value), on: (key, handler) => events.set(key, handler),
     events: { emit: (event, payload) => emitted.push({ event, payload }) } }, {
-    run, sleep: async (ms) => { sleeps.push(ms); await options.onSleep?.(ms); }, now: options.now || (() => 0),
+    run, fetchImpl: options.fetchImpl, sleep: async (ms) => { sleeps.push(ms); await options.onSleep?.(ms); },
+    now: options.now || (() => 0),
     setIntervalFn: (callback, ms) => { const id = ++timerId; timers.set(id, { callback, ms }); return id; },
     clearIntervalFn: (id) => timers.delete(id),
     readLocal: options.readLocal || (async () => ({})), wall: options.wall || (() => 1_000_000),
@@ -50,7 +51,8 @@ test("/backend start uses the selected fleet controller and reports GPU deferral
     else globalThis[managedBackendKey] = previous;
   });
   const controller = globalThis[managedBackendKey] = { startNative, nativeStatus: () => "API ready" };
-  const f = fixture(async () => assert.fail("must not use the legacy controller"), { ctx: { model, signal } });
+  const f = fixture(async () => assert.fail("must not use the legacy controller"), { ctx: { model, signal },
+    fetchImpl: async () => Response.json({ model: model.id, status: "ok" }) });
   await f.command("start");
   assert.deepEqual(startNative.mock.calls[0].arguments, [model, { signal }]);
   assert.deepEqual(f.notices.at(-1), { kind: "info", text: "Qwen4 · API ready" });
@@ -58,6 +60,28 @@ test("/backend start uses the selected fleet controller and reports GPU deferral
   controller.nativeStatus = () => "GPU in use · backend offline";
   await f.command("start");
   assert.deepEqual(f.notices.at(-1), { kind: "warning", text: "Qwen4 · GPU in use · backend offline" });
+});
+
+test("native /backend status distinguishes a stopped model from an unreachable API", async () => {
+  const model = { provider: "qwen4-r9700", id: "qwen4-35b-a3b-uncensored", api: "openai-completions",
+    baseUrl: "http://127.0.0.1:18084/v1" };
+  let fetchHealth = () => Response.json({ model: model.id, status: "cold" }, { status: 503 });
+  const f = fixture(async () => assert.fail("must not use the legacy controller"), { ctx: { model },
+    fetchImpl: async (url) => {
+      assert.equal(url.pathname, "/health");
+      assert.equal(url.searchParams.get("model"), model.id);
+      return fetchHealth();
+    } });
+  await f.command("status");
+  assert.equal(f.notices.at(-1).text, "Qwen4 · Model unloaded");
+
+  fetchHealth = () => Response.json({ error: "unavailable" }, { status: 503 });
+  await f.command("status");
+  assert.equal(f.notices.at(-1).text, "Qwen4 · Backend API unavailable (HTTP 503)");
+
+  fetchHealth = () => { throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }); };
+  await f.command("status");
+  assert.equal(f.notices.at(-1).text, "Qwen4 · Backend API connection refused");
 });
 
 test("start waits for actual readiness, reporting changed host stages", async () => {

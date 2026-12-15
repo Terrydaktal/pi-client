@@ -261,6 +261,7 @@ test("an unloaded model reports available service and empty memory without tryin
   h.data["/stats"] = () => new Response("", { status: 409 });
   h.data["/health"] = () => Response.json({ model: id, status: state }, { status: 503 });
   h.emit("session_start");
+  assert.equal(h.connections.at(-1), "Waiting for backend API");
   await settle();
   assert.equal(h.connections.at(-1), "Model unloaded");
   assert.equal(h.statuses.at(-1), "VRAM 0 · RAM 0 · Disk ? · Cold ?");
@@ -272,20 +273,73 @@ test("an unloaded model reports available service and empty memory without tryin
   assert.match(h.messages.at(-1), /^Qwen loading model and preparing GPU •/);
 });
 
-test("an unavailable Qwen4 shows live GPU use with no invented cache counts", async (t) => {
+test("scoped lifecycle health takes priority over a managed connection status", async (t) => {
+  let now = 10_000;
+  t.mock.method(performance, "now", () => now);
+  const previous = globalThis[managedBackendKey];
+  globalThis[managedBackendKey] = { nativeStatus: () => "Waiting for backend API" };
+  t.after(() => {
+    if (previous === undefined) delete globalThis[managedBackendKey];
+    else globalThis[managedBackendKey] = previous;
+  });
+  const h = harness(t);
+  h.data["/stats"] = undefined;
+  h.data["/health"] = () => Response.json({ model: id, status: "parked" }, { status: 503 });
+  h.emit("session_start");
+  await settle();
+  assert.equal(h.connections.at(-1), "Model parked");
+
+  for (const [state, label] of [["closing", "Model worker stopping"], ["failed", "Model load failed"]]) {
+    h.data["/health"] = () => Response.json({ model: id, status: state }, { status: 503 });
+    now += 5_000;
+    await h.tick();
+    assert.equal(h.connections.at(-1), label);
+  }
+});
+
+test("native health distinguishes HTTP, transport, and wrong-model failures", async (t) => {
+  let now = 10_000;
+  t.mock.method(performance, "now", () => now);
+  const h = harness(t);
+  h.data["/stats"] = undefined;
+  h.data["/health"] = () => new Response("", { status: 502 });
+  h.emit("session_start");
+  await settle();
+  assert.equal(h.connections.at(-1), "Backend API unavailable (HTTP 502)");
+
+  const rejected = (code) => () => {
+    throw new TypeError("fetch failed", { cause: { code } });
+  };
+  for (const [health, label] of [
+    [rejected("ECONNREFUSED"), "Backend API connection refused"],
+    [rejected("UND_ERR_SOCKET"), "Backend API connection closed"],
+    [() => Response.json({ model: "another-model", status: "cold" }, { status: 503 }),
+      "Backend API reports a different model"],
+    [() => Response.json({ model: id, status: "cold" }), "Backend API health response invalid"],
+  ]) {
+    h.data["/health"] = health;
+    now += 5_000;
+    await h.tick();
+    assert.equal(h.connections.at(-1), label);
+  }
+});
+
+test("an unavailable Qwen4 shows recent GPU use with no invented cache counts", async (t) => {
+  let now = 10_000;
+  t.mock.method(Date, "now", () => now);
   t.after(() => observeBackendGpuSample(undefined));
-  observeBackendGpuSample({ observed_at_ms: Date.now(), vram_used_bytes: 18 * 1024 ** 3, utilization_percent: 0 });
+  observeBackendGpuSample({ observed_at_ms: now, vram_used_bytes: 18 * 1024 ** 3, utilization_percent: 0 });
   const h = harness(t);
   h.data["/stats"] = undefined;
   h.emit("session_start");
   await settle();
   assert.deepEqual(h.paths, ["/stats", "/health"]);
-  assert.equal(h.connections.at(-1), "GPU in use · backend unavailable");
+  assert.equal(h.connections.at(-1), "Backend API unavailable (HTTP 503) · GPU in use");
   assert.equal(h.statuses.at(-1), "Cache preview offline");
 
-  observeBackendGpuSample(undefined);
+  now += 4_001;
   await h.tick();
-  assert.equal(h.connections.at(-1), "Backend unavailable");
+  assert.equal(h.connections.at(-1), "Backend API unavailable (HTTP 503)");
 });
 
 test("stats timeout leaves a fresh deadline for model health", async (t) => {

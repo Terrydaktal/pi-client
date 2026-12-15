@@ -66,9 +66,9 @@ test("explicit native start retries an attach-only launch under the GPU admissio
   attach.reject(new Error("backend offline"));
   await assert.rejects(start, busy);
   observeBackendGpuSample({ observed_at_ms: Date.now(), vram_used_bytes: 5 * 1024 ** 3, utilization_percent: 0 });
-  assert.equal(pi.backend.nativeStatus(qwen4), "GPU in use · backend offline");
+  assert.equal(pi.backend.nativeStatus(qwen4), "Startup deferred · GPU in use");
   observeBackendGpuSample({ observed_at_ms: Date.now(), vram_used_bytes: 1024 ** 2, utilization_percent: 0 });
-  assert.equal(pi.backend.nativeStatus(qwen4), "Backend offline · VRAM below startup limit");
+  assert.equal(pi.backend.nativeStatus(qwen4), "Startup deferred · GPU was busy");
   assert.equal(pi.backend.nativeStatus(qwen4, { apiAvailable: true }), undefined);
   await pi.backend.startNative(qwen4);
   assert.equal(pi.backend.nativeStatus(qwen4), undefined);
@@ -117,6 +117,7 @@ test("Escape cancels a pending Qwen4 prompt before busy startup can trigger hand
     await delay(0);
     assert.equal(attempts.length, 1);
     assert.match(pi.backend.nativeStatus(), /^Another model is active/);
+    assert.equal(pi.backend.nativeStatus(qwen4, { apiAvailable: true }), undefined);
   } finally { await pi.shutdown(); }
 });
 

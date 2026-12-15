@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { piBackendFor } from "./pi-backends.mjs";
 import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
-import { BACKEND_OPERATION_EVENT, formatUnavailableStatus, managedBackendKey, requireRadianceConnection } from "./qwen-radiance-connection.mjs";
+import { BACKEND_OPERATION_EVENT, managedBackendKey, recentGpuInUse, requireRadianceConnection } from "./qwen-radiance-connection.mjs";
 
 const exec = promisify(execFile);
 const connectionReady = "COHERENCE_QWEN4_CONNECTION_READY";
@@ -232,13 +232,16 @@ export default function installModelSwitch(pi, {
     return model;
   }
 
-  function setStatus(model, text, gpuDeferred = false) {
-    status = { backend: backend(model), text, gpuDeferred };
+  function setStatus(model, text, failure) {
+    status = { backend: backend(model), text, failure };
   }
 
   function nativeStatus(model, { apiAvailable = false } = {}) {
     if (model && status?.backend !== backend(model)) return undefined;
-    if (status?.gpuDeferred) return apiAvailable ? undefined : formatUnavailableStatus({ failure_kind: "gpu_busy" });
+    if (apiAvailable && status?.failure) return undefined;
+    if (status?.failure === "gpu-busy") {
+      return recentGpuInUse() ? "Startup deferred · GPU in use" : "Startup deferred · GPU was busy";
+    }
     return status?.text;
   }
 
@@ -312,11 +315,10 @@ export default function installModelSwitch(pi, {
     signal?.throwIfAborted();
     const attempt = { backend: backend(model), startIfIdle, attachOnly };
     attempt.promise = openService(model, attachOnly, startIfIdle, signal).catch((error) => {
-      const gpuDeferred = error.reason === "gpu-busy";
       const text = otherModelActive(error) ? "Another model is active · use /model to switch"
         : error.reason === "operation-in-progress" || error.reason === "backend-transition" ? "Backend operation in progress"
-          : gpuDeferred || attachOnly ? "Backend offline" : "Backend start failed";
-      setStatus(model, text, gpuDeferred);
+          : attachOnly ? undefined : "Backend start failed";
+      setStatus(model, text, error.reason || "connection-failed");
       throw error;
     }).finally(() => {
       if (starting === attempt) starting = undefined;
@@ -373,11 +375,11 @@ export default function installModelSwitch(pi, {
         const transition = starting?.backend === backend(model) ? starting.promise : undefined;
         if (transition) {
           setStatus(model, "Prompt cancelled · backend connection still in progress");
-          const show = (text) => {
-            if (!shuttingDown && !pendingPrompt && status?.backend === backend(model)) setStatus(model, text);
+          const show = (text, failure) => {
+            if (!shuttingDown && !pendingPrompt && status?.backend === backend(model)) setStatus(model, text, failure);
           };
           void transition.then(() => show("Backend ready · cancelled prompt discarded"),
-            () => show(`${nativeStatus(model) ?? "Backend connection failed"} · cancelled prompt discarded`));
+            () => show(`${nativeStatus(model) ?? "Backend connection failed"} · cancelled prompt discarded`, status?.failure));
         }
       }
       throw error;

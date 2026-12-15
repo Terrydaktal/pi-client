@@ -55,14 +55,26 @@ export function observeBackendGpuSample(sample) {
   hardwareSample = sample;
 }
 
-export function formatUnavailableStatus(record, now = Date.now(), useHardware = true) {
-  const sample = useHardware && hardwareSample?.observed_at_ms <= now + 1000 &&
+function recentGpuSample(now) {
+  return hardwareSample?.observed_at_ms <= now + 1000 &&
     now - hardwareSample.observed_at_ms <= GPU_SAMPLE_MAX_AGE_MS ? hardwareSample : undefined;
-  const gpuInUse = sample && (sample.vram_used_bytes >= GPU_STARTUP_LIMIT_BYTES || sample.utilization_percent >= 10);
+}
+
+function gpuInUse(sample) {
+  return sample && (sample.vram_used_bytes >= GPU_STARTUP_LIMIT_BYTES || sample.utilization_percent >= 10);
+}
+
+export function recentGpuInUse(now = Date.now()) {
+  return Boolean(gpuInUse(recentGpuSample(now)));
+}
+
+export function formatUnavailableStatus(record, now = Date.now(), useHardware = true) {
+  const sample = useHardware ? recentGpuSample(now) : undefined;
+  const inUse = gpuInUse(sample);
   const failure = record?.failure_kind;
-  let status = FAILURE_LABELS.get(failure) ?? (gpuInUse ? "GPU in use · backend unavailable" : "Backend unavailable");
+  let status = FAILURE_LABELS.get(failure) ?? (inUse ? "GPU in use · backend unavailable" : "Backend unavailable");
   if (failure === "gpu_busy") {
-    if (gpuInUse) status = "GPU in use · backend offline";
+    if (inUse) status = "GPU in use · backend offline";
     else if (Number.isSafeInteger(sample?.vram_used_bytes)) status = "Backend offline · VRAM below startup limit";
     else status = "Backend offline · previous startup deferred";
   }

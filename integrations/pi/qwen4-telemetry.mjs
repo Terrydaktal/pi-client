@@ -7,11 +7,12 @@ import { OUTPUT_IDLE_MS, createGenerationMeter, formatFinishedProgress, formatGe
   formatRunningTools, reportedOutputTokens, withContinuousUsage } from "./qwen-progress.mjs";
 import { formatGenerationStats, formatGpuBusy, formatPrefillRate, REQUEST_PHASE_LABELS,
   requestPhaseStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
-import { formatUnavailableStatus, managedBackend, WAITING_FOR_API } from "./qwen-radiance-connection.mjs";
+import { managedBackend, recentGpuInUse, WAITING_FOR_API } from "./qwen-radiance-connection.mjs";
 import { formatCompactionCacheBreakdown } from "./qwen-cache-residency.mjs";
 import { getStockCompactionProgress } from "./qwen-stock-compaction.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
 import { nativeCacheLoadStatus, nativeSessionLabel as sessionLabel, nativeTelemetryOrigin, nativeTelemetrySessions } from "./qwen-native-telemetry.mjs";
+import { readNativeHealth } from "./qwen-native-health.mjs";
 import { nativeAnswerOwner } from "./qwen-radiance-priority.mjs";
 import { PROMPT_PROGRESS } from "./qwen-transport-diagnostics.mjs";
 
@@ -22,8 +23,6 @@ const responseGraceMs = 30_000;
 const requestContexts = globalThis[Symbol.for("qwen.radiance.request.context")] ??= new Map();
 const nativeContexts = new Map();
 const pollingClients = new WeakMap();
-const modelStatus = new Map([["cold", "Model unloaded"], ["parked", "Model parked"],
-  ["loading", "Loading model and preparing GPU"], ["closing", "Stopping backend"], ["failed", "Backend start failed"]]);
 const count = (n) => Number.isSafeInteger(n) && n >= 0;
 const number = (n) => Number.isFinite(n) && n >= 0;
 const workerBoot = (stats) => stats?.worker_boot ?? stats?.started_at;
@@ -165,10 +164,10 @@ function progress(state, request, now) {
     elapsedSeconds, label });
 }
 
-async function read(url, fetchImpl, modelStateStatus) {
+async function read(url, fetchImpl) {
   try {
     const response = await fetchImpl(url, { signal: AbortSignal.timeout(1800), redirect: "error" });
-    if (!response.ok && response.status !== modelStateStatus) { await response.body?.cancel(); return; }
+    if (!response.ok) { await response.body?.cancel(); return; }
     return await readCacheReusePreviewResult(response, { includeErrors: true, maxBytes: 1024 * 1024 });
   } catch { return; }
 }
@@ -327,9 +326,9 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     }
     const managed = state.managedConnection === "systemd-fleet";
     const managedStatus = managed ? managedBackend()?.nativeStatus?.(state.model, { apiAvailable: state.serverAvailable }) : undefined;
-    const backend = managedStatus ?? modelStatus.get(state.modelState) ??
+    const backend = (state.modelState ? state.health.text : undefined) ?? managedStatus ??
       (state.serverAvailable === undefined ? WAITING_FOR_API : !state.serverAvailable
-      ? formatUnavailableStatus(undefined, Date.now(), managed)
+      ? `${state.health.text}${managed && recentGpuInUse() ? " · GPU in use" : ""}`
       : !compacting && !state.agentRunning && !phase && state.serverStats?.requests?.some?.(row => row?.state === "decode" && row.session_id !== state.label)
         ? formatGpuBusy(state.serverStats.waiting) : undefined);
     if (backend !== state.backend) {
@@ -397,7 +396,6 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     const generation = state.requestGeneration;
     const query = `?${new URLSearchParams({ model: state.modelId })}`;
     const statsUrl = state.origin + "/stats" + query;
-    const healthUrl = state.origin + "/health" + query;
     try {
       const live = state.requestOpen || getStockCompactionProgress(state.ctx)?.running;
       const freshness = urgent ? 0 : live ? pollMs / 2 : inventoryIntervalMs;
@@ -405,15 +403,15 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
         const received = await read(statsUrl, fetchImpl);
         if (received?.model === state.modelId) return { stats: received };
         // The frontend serves health while the model is unloaded.
-        return { health: await read(healthUrl, fetchImpl, 503) };
+        return { health: await readNativeHealth(state.origin, state.modelId, { fetchImpl }) };
       });
       if (state !== active) return;
       getStockCompactionProgress(state.ctx)?.observeRequestStats(stats);
       state.serverStats = stats;
       state.sample.stats = generation === state.requestGeneration ? stats : undefined;
-      state.modelState = health?.model === state.modelId && modelStatus.has(health.status) ? health.status : undefined;
-      state.serverAvailable = stats !== undefined || state.modelState !== undefined ||
-        (health?.model === state.modelId && health.status === "ok");
+      state.health = health;
+      state.modelState = health?.modelState;
+      state.serverAvailable = stats !== undefined || health?.apiAvailable === true;
       if (!stats || workerBoot(stats) !== state.serverStart) {
         state.sample.sessions = undefined;
         state.serverStart = workerBoot(stats);

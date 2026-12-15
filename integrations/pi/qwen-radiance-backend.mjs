@@ -5,8 +5,8 @@ import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge
 import { backendStatusDetails, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackend } from "./qwen-radiance-connection.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
-import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
 import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
+import { readNativeHealth } from "./qwen-native-health.mjs";
 
 const exec = promisify(execFile);
 export const BACKEND_SCHEMA = "urn:coherence:backend-control:v1";
@@ -99,26 +99,17 @@ export function backendStatusText(report) {
   return statusLabel(`Backend: ${report.state}${details.length ? ` · ${details.join(" · ")}` : ""}`, 700);
 }
 
-async function nativeStatus(ctx) {
+async function nativeStatus(ctx, fetchImpl) {
   const { model } = ctx;
-  const status = managedBackend()?.nativeStatus?.(model);
   const origin = nativeTelemetryOrigin(model);
-  if (origin) {
-    try {
-      const url = new URL("/health", origin);
-      url.searchParams.set("model", model.id);
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000), redirect: "error" });
-      const state = await readCacheReusePreviewResult(response, { includeErrors: true });
-      if (response.ok) return "API ready";
-      if (response.status === 503 && state?.model === model.id &&
-          ["cold", "parked", "loading", "closing", "failed"].includes(state.status)) return `Model ${state.status}`;
-    } catch { /* Fall back to the local connection status. */ }
-  }
-  return status ?? "Backend unavailable";
+  const health = origin && await readNativeHealth(origin, model.id, { fetchImpl, timeoutMs: 2000 });
+  if (health?.apiAvailable) return health.text;
+  return managedBackend()?.nativeStatus?.(model) ?? health?.text ?? "Backend API not configured";
 }
 
 export default function installBackend(pi, {
   run = backendCommand,
+  fetchImpl = fetch,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => performance.now(),
   setIntervalFn = setInterval,
@@ -168,7 +159,7 @@ export default function installBackend(pi, {
           }
           if (ctx.signal?.aborted) return;
         }
-        return ctx.ui.notify(`${label} · ${await nativeStatus(ctx)}`, "info");
+        return ctx.ui.notify(`${label} · ${await nativeStatus(ctx, fetchImpl)}`, "info");
       }
       if (pending && action !== "status") return ctx.ui.notify("A backend operation is already pending. Use /backend status.", "warning");
       const mutation = action !== "status";
