@@ -69,7 +69,7 @@ export function installRunningBuildTitle(TerminalClass, {
   let terminal, rawTitle, renderedTitle, renderedTerminal, workingDirectory, disposed = false;
   const render = () => {
     if (disposed || !terminal || rawTitle === undefined) return;
-    const next = strikeAppTitle(expandTitleCwd(rawTitle, workingDirectory), monitor.outdated);
+    const next = strikeAppTitle(expandTitleCwd(rawTitle, workingDirectory), monitor.outdated, monitor.reloadRequired);
     if (renderedTitle === next && renderedTerminal === terminal) return;
     original.call(terminal, next);
     renderedTitle = next;

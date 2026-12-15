@@ -27,12 +27,12 @@ const packageRootFor = (entry) => {
   return basename(directory) === "bundle" ? dirname(dirname(directory)) : dirname(directory);
 };
 const cleanTitle = (text) => String(text ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, "").trim();
-const strike = (text) => [...text].map((c) => `${c}\u0336`).join("");
 
-/** Strike the application label; preserve the useful dynamic title and disabled titles. */
-export function strikeAppTitle(title, outdated) {
+/** The desktop renders a low line yellow (reload) and a strike red (update). */
+export function strikeAppTitle(title, outdated, reloadRequired = false) {
   const text = cleanTitle(title);
   if (!text || !outdated) return text;
+  const strike = (label) => [...label].map((c) => c + (reloadRequired ? "\u0332" : "\u0336")).join("");
   const leading = /^(π|Pi|pi)(?=$|[\s:|/—–-])/u;
   return leading.test(text) ? text.replace(leading, strike) : `${text} - ${strike("π")}`;
 }
@@ -65,6 +65,7 @@ export function createRunningBuildMonitor({
   watchFactory = watch,
 } = {}) {
   let outdated = false;
+  let reloadRequired = false;
   let stopped = false;
   let started = false;
   let baseline;
@@ -377,7 +378,9 @@ export function createRunningBuildMonitor({
       : installed.patches_status === "outdated" ? "installation_update_required" : changed ? "restart_required" : "current";
     const reason = status === "unknown" ? "Current installation could not be verified"
       : status === "installation_update_required" ? "Installed code or patch sources differ from the verified installation manifest"
-        : status === "restart_required" ? "Running code, selected extensions or launch profile differs from the current installation"
+        : status === "restart_required" ? (reloadRequired
+          ? "Selected extensions or launch profile changed; the installed Pi SDK matches"
+          : "Running Pi code or release differs from the current installation")
           : "Verified installation and captured startup identity agree";
     try {
       await recorder.publish({ ...runningIdentity, latest: { ...installed, entry_point: latestEntry ?? "",
@@ -412,8 +415,11 @@ export function createRunningBuildMonitor({
       const identity = await snapshot(candidate, names, currentRoots.map(remap), profiles.map(remap));
       if (!await validCli(candidate, names)) throw new Error("incomplete CLI candidate");
       const next = releaseChanged || identity.fingerprint !== baseline.fingerprint;
-      if (!stopped && next !== outdated) {
+      const reload = identity.sdk_fingerprint === baseline.sdk_fingerprint
+        && identity.extensions_fingerprint !== baseline.extensions_fingerprint;
+      if (!stopped && (next !== outdated || reload !== reloadRequired)) {
         outdated = next;
+        reloadRequired = reload;
         try { onChange(outdated); } catch { /* Display failures cannot stop monitoring. */ }
       }
       await publish(identity, names);
@@ -479,5 +485,6 @@ export function createRunningBuildMonitor({
     syntaxCache.clear();
   }
 
-  return { start, check, stop, get ready() { return readyPromise ?? start(); }, get outdated() { return outdated; }, get recordPath() { return recorder?.path; }, get identityError() { return recorder?.error ?? identityError; } };
+  return { start, check, stop, get ready() { return readyPromise ?? start(); }, get outdated() { return outdated; },
+    get reloadRequired() { return reloadRequired; }, get recordPath() { return recorder?.path; }, get identityError() { return recorder?.error ?? identityError; } };
 }

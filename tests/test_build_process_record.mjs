@@ -6,6 +6,7 @@ import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { createBuildProcessRecord, processStartTicks } from "../integrations/pi/qwen-build-process-record.mjs";
 import { createRunningBuildMonitor } from "../integrations/pi/qwen-running-build.mjs";
+import { installRunningBuildTitle } from "../integrations/pi/qwen-running-build-title.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const legacyPatchSources = [
@@ -297,16 +298,41 @@ test("extension and launch-profile changes require restart without alleging an S
   const f = await fixture(t), monitor = f.monitor(); await monitor.start();
   const original = await json(monitor.recordPath), source = await readFile(f.extension, "utf8");
   await write(f.extension, "export default function changedExtension() {}\n"); await monitor.check();
+  assert.equal(monitor.reloadRequired, true);
   let value = await json(monitor.recordPath);
   assert.equal(value.latest.status, "restart_required"); assert.equal(value.latest.patches_status, "verified");
   assert.notEqual(value.latest.extensions_fingerprint, original.running.extensions_fingerprint);
   assert.equal(value.latest.sdk_fingerprint, original.running.sdk_fingerprint);
   await write(f.extension, source); await monitor.check();
+  assert.equal(monitor.reloadRequired, false);
   assert.equal((await json(monitor.recordPath)).latest.status, "current");
   await write(f.profile, "export const profile = 'changed';\n"); await monitor.check();
+  assert.equal(monitor.reloadRequired, true);
   value = await json(monitor.recordPath);
   assert.equal(value.latest.status, "restart_required");
   assert.deepEqual(value.running, original.running);
+});
+
+test("title moves between current, reload and update while the startup identity stays pinned", async (t) => {
+  const f = await fixture(t);
+  const titles = [];
+  class Terminal { setTitle(title) { titles.push(title); } }
+  const guard = installRunningBuildTitle(Terminal, {
+    registerExitHook: false, monitorFactory: ({ onChange }) => f.monitor({ onChange }),
+  });
+  t.after(() => guard.dispose());
+  await guard.start();
+  const terminal = new Terminal();
+  terminal.setTitle("π - project");
+  const cli = await readFile(f.cli), profile = await readFile(f.profile);
+  const change = async (path, contents) => { await write(path, contents); await guard.monitor.check(); };
+  await change(f.profile, "new profile");
+  await change(f.cli, "export const newer = true;\n");
+  await change(f.cli, cli);
+  terminal.setTitle("Pi - next");
+  await change(f.profile, profile);
+  assert.deepEqual(titles, ["π - project", "π\u0332 - project", "π\u0336 - project",
+    "π\u0332 - project", "P\u0332i\u0332 - next", "Pi - next"]);
 });
 
 test("patch-source drift requires installing updates even when loaded SDK bytes match", async (t) => {

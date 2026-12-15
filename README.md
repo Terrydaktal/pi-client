@@ -452,8 +452,11 @@ profile determine which are available.
 - **Running versus installed build (extension, integration).** Pi fingerprints the loaded entry
   point, compiled packages, selected extension roots and their literal local imports, and launch
   profile. It publishes a private PID-and-start-time receipt with independent SDK and extension
-  fingerprints. The title expands the working directory and strikes through Pi when the installed
-  client differs. Application Launcher and compatible terminal windows can use the receipt to show
+  fingerprints. The title expands the working directory and marks Pi with a low line for
+  extension or launch-profile changes, or a strike for SDK changes. Patched Breeze renders
+  those markers yellow and red. Both actions restart through the verified launcher. A
+  profile change cannot be applied by Pi's in-process `/reload` alone.
+  Application Launcher and compatible terminal windows can use the receipt to show
   current, restart required, installation update required, or unknown. Package metadata alone cannot
   identify code already loaded in a running process.
   [Build monitor](integrations/pi/qwen-running-build.mjs) ·
