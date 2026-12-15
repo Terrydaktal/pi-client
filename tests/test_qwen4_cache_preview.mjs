@@ -51,6 +51,66 @@ test("a transient native preview failure retries the same revision using its exi
   assert.deepEqual(calls, ["{}", "{}"]);
 });
 
+test("failed retries and an outage retain the success time only for the same branch", async (t) => {
+  const observedAt = Date.UTC(2026, 11, 14, 8);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: observedAt });
+  const origin = "http://127.0.0.1:18084";
+  const state = { messages: [], tools: [], systemPrompt: "", hooks: {} };
+  let leaf = "root";
+  let available = true;
+  let attempts = 0;
+  const ctx = {
+    isIdle: () => true, model: { api: "openai-completions", baseUrl: origin + "/v1" },
+    getCacheReusePreviewState: () => state,
+    sessionManager: { getSessionId: () => "synthetic", getLeafId: () => leaf },
+    modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true }) },
+  };
+  const preview = createQwen4CachePreview({ getThinkingLevel: () => "medium" }, {
+    retryDelays: [500], modelOrigin: () => origin, withSessionLabel: payload => payload,
+    provider: { convertToLlm: messages => messages, projectSimpleOpenAICompletions: () => ({}) },
+    fetchImpl: async () => {
+      attempts++;
+      if (!available) return new Response("", { status: 503 });
+      return Response.json({ input_tokens: 128, matched_tokens: 96, memory_matched_tokens: 80,
+        vram_tokens: 48, ram_tokens: 32, disk_saved_tokens: 88 });
+    },
+  });
+  t.after(() => preview.reset());
+
+  preview.update(ctx, origin, "initial");
+  await settle();
+  assert.equal(preview.read().observedAt, observedAt);
+
+  available = false;
+  t.mock.timers.tick(34_358_000);
+  preview.update(ctx, origin, "changed cache");
+  await settle();
+  assert.equal(preview.read().state, "recovering");
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(attempts, 3);
+  assert.equal(preview.read().lastMatch.observedAt, observedAt);
+  assert.equal(formatQwen4CachePreview(preview.read()),
+    "VRAM 48 · RAM 32 · Disk 88 · Cold 32 · Cache preview recovering · Last successful preview 9h 32m ago");
+
+  preview.pause(ctx, true);
+  assert.equal(formatQwen4CachePreview(preview.read()),
+    "VRAM 48 · RAM 32 · Disk 88 · Cold 32 · Cache preview offline · Last successful preview 9h 32m ago");
+
+  leaf = "other branch";
+  preview.pause(ctx, true);
+  assert.equal(formatQwen4CachePreview(preview.read()), "Cache preview offline");
+  preview.update(ctx, origin, "changed cache");
+  await settle();
+  assert.equal(formatQwen4CachePreview(preview.read()), "VRAM ? · RAM ? · Disk ? · Cold ? · Cache preview recovering");
+
+  available = true;
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(preview.read().state, "matched");
+  assert.equal(preview.read().observedAt, Date.now());
+});
+
 test("native preview accepts a compact response and cancels an oversized body", async () => {
   const origin = "http://127.0.0.1:18084";
   const data = JSON.stringify({ input_tokens: 128, matched_tokens: 96, memory_matched_tokens: 80 });
@@ -138,6 +198,22 @@ test("idle Qwen4 previews use the shared Cold colors and verified disk coverage"
   assert.equal(format({ ...match, diskRestorePending: true, memoryMatchedTokens: 0, matchedTokens: 110_592,
     diskSavedTokens: 110_592, totalTokens: 113_000 }, 112_000),
     "VRAM [warning]0[/warning][dim] · RAM 0 · Disk 110,592 · Cold 1,408[/dim]");
+});
+
+test("the idle native preview formats the age of valid successes at readable scales", () => {
+  const now = Date.UTC(2026, 11, 14, 18);
+  const matched = { state: "matched", totalTokens: 128, matchedTokens: 96, memoryMatchedTokens: 80 };
+  const format = (observedAt) => formatQwen4CachePreview({ state: "offline", lastMatch: { ...matched, observedAt } },
+    undefined, undefined, now);
+  const offline = "VRAM ? · RAM ? · Disk ? · Cold 32 · Cache preview offline";
+
+  for (const [seconds, age] of [[0, "0s"], [59, "59s"], [60, "1m"], [3600, "1h"],
+    [34_358, "9h 32m"], [86_400, "1d"], [183_600, "2d 3h"]]) {
+    assert.equal(format(now - seconds * 1000), `${offline} · Last successful preview ${age} ago`);
+  }
+  for (const invalid of [undefined, NaN, Infinity, "yesterday", -1, now + 1]) {
+    assert.equal(format(invalid), offline);
+  }
 });
 
 test("working Qwen4 footer follows this request's confirmed progress", () => {

@@ -431,7 +431,8 @@ profile determine which are available.
   without including the unsent draft. Supported workers report real reusable tokens, prefetch
   snapshots, or prewarm tool grammar. During a live Qwen4 request the footer can retain the previous
   valid reading with a **last measured** label until a new observation arrives. Idle previews can
-  report offline, recovering or unsupported with the age of a previous check. Unknown stays distinct
+  report offline, recovering or unsupported. A retained result shows the age of the last successful
+  preview. Unknown stays distinct
   from confirmed cold context. [Cache status](integrations/pi/qwen-cache-preview-status.mjs) ·
   [Preview projection](integrations/pi/qwen-cache-reuse-preview.mjs) ·
   [Residency](integrations/pi/qwen-cache-residency.mjs)

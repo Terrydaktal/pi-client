@@ -342,6 +342,29 @@ test("an unavailable Qwen4 shows recent GPU use with no invented cache counts", 
   assert.equal(h.connections.at(-1), "Backend API unavailable (HTTP 503)");
 });
 
+test("an idle preview keeps its last successful readings and age when the backend goes offline", async (t) => {
+  let now = 10_000;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(performance, "now", () => now);
+  const h = harness(t);
+  h.data["/stats"].requests = [];
+  h.data[h.previewPath] = { input_tokens: 2048, matched_tokens: 1536, memory_matched_tokens: 1024,
+    vram_tokens: 768, ram_tokens: 256, disk_saved_tokens: 1536 };
+  const cache = "VRAM 768 · RAM 256 · Disk 1,536 · Cold 512";
+  h.emit("session_start");
+  await settle();
+  assert.equal(h.statuses.at(-1), cache);
+
+  h.data["/stats"] = undefined;
+  now += 6_000;
+  await h.tick();
+  assert.equal(h.statuses.at(-1), `${cache} · Cache preview offline · Last successful preview 6s ago`);
+  now += 5_000;
+  await h.tick();
+  assert.equal(h.statuses.at(-1), `${cache} · Cache preview offline · Last successful preview 11s ago`);
+  assert.equal(h.previews.length, 1);
+});
+
 test("stats timeout leaves a fresh deadline for model health", async (t) => {
   const h = harness(t);
   h.data["/stats"] = (options) => {

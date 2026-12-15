@@ -37,13 +37,28 @@ export function formatQwen4RequestCache(theme, current, lastMeasured) {
   return !current && lastMeasured ? `${breakdown} · last measured` : breakdown;
 }
 
-export function formatQwen4CachePreview(preview, theme, contextTokens) {
+function formatPreviewAge(observedAt, now) {
+  if (!count(observedAt) || !count(now) || observedAt > now) return undefined;
+  const seconds = Math.floor((now - observedAt) / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  if (hours < 24) return remainingMinutes ? `${hours}h ${remainingMinutes}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remainingHours = hours % 24;
+  return remainingHours ? `${days}d ${remainingHours}h` : `${days}d`;
+}
+
+export function formatQwen4CachePreview(preview, theme, contextTokens, now = Date.now()) {
   if (preview?.state === "recovering" || preview?.state === "offline") {
     const last = preview.lastMatch;
     if (preview.state === "offline" && !last) return "Cache preview offline";
-    const age = last ? ` · Last checked ${Math.max(0, Math.floor((Date.now() - last.observedAt) / 1000))}s ago` : "";
+    const age = formatPreviewAge(last?.observedAt, now);
+    const lastSuccess = age ? ` · Last successful preview ${age} ago` : "";
     const status = preview.state === "offline" ? "Cache preview offline" : "Cache preview recovering";
-    return `${formatQwen4CachePreview(last, theme, contextTokens)} · ${status}${age}`;
+    return `${formatQwen4CachePreview(last, theme, contextTokens, now)} · ${status}${lastSuccess}`;
   }
   const { memoryMatchedTokens, vramTokens, ramTokens, diskSavedTokens } = preview ?? {};
   const value = {
