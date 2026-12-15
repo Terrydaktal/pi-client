@@ -562,10 +562,14 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
             typeof block.id !== "string" || !block.id) continue;
         if (entry.field !== undefined) {
           const { field, delta, reset } = entry;
-          if (entry.text === undefined && PREVIEW_FIELDS.get(name)?.includes(field) &&
+          // Older servers send raw text only for known fields. Structured
+          // fragments are explicitly tagged and handled by the JSON parser.
+          const structured = entry.format === "json" && typeof field === "string" &&
+            field.length > 0 && field.length <= 1024 && !/[\u0000-\u001f\u007f]/u.test(field);
+          if (entry.text === undefined && (structured || (entry.format === undefined && PREVIEW_FIELDS.get(name)?.includes(field))) &&
               typeof delta === "string" && delta.length <= MAX_PREVIEW_DELTA &&
               typeof reset === "boolean" && (reset || delta)) {
-            updates.push(Object.freeze({ id: block.id, name, field, delta, reset }));
+            updates.push(Object.freeze({ id: block.id, name, field, delta, reset, ...(structured ? { format: "json" } : {}) }));
           }
         } else {
           const text = previewText(entry.text);

@@ -4046,7 +4046,7 @@ export class InteractiveMode {
 						for (const preview of observed[toolArgumentPreviewsKey] ?? []) {
 							const tool = this.pendingTools.get(preview.id);
 							if (!tool || tool.toolName !== preview.name) continue;
-							if ("field" in preview) tool.appendArgumentPreview(preview.field, preview.delta, preview.reset);
+							if ("field" in preview) tool.appendArgumentPreview(preview.field, preview.delta, preview.reset, preview.format);
 							else tool.setArgumentPreview(preview.text);
 						}
 						if (observed[generatedBlockTokensKey]) {

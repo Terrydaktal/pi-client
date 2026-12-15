@@ -89,3 +89,29 @@ test("clears an unfinished serialized edit when the arguments finish", () => {
 	card.setArgsComplete();
 	expect(renderRows(card).filter(Boolean)).toEqual([" edit fixture.txt"]);
 });
+
+test.each(["manage_task_plan", "extension_tool"])(
+	"streams structured fields on %s without changing actual args",
+	(name) => {
+		const args = { goal: "test" };
+		const card = new ToolExecutionComponent(name, "call", args, {}, undefined, tui, process.cwd());
+		const text = () => renderRows(card).join("\n");
+		card.appendArgumentPreview("steps", '[{"title":"first', true, "json");
+		expect(text()).toContain('"goal":"test","steps":[{"title":"first');
+		card.appendArgumentPreview("steps", '"},{"title":"second', false, "json");
+		expect(text()).toContain("second");
+		expect(args).toEqual({ goal: "test" });
+		card.updateArgs({ ...args, steps: ["confirmed"] }, true);
+		card.setArgumentPreview("");
+		expect(text()).not.toContain("second");
+		card.appendArgumentPreview("filters", '{"names":["abc', true, "json");
+		expect(text()).toContain('"steps":["confirmed"],"filters":{"names":["abc');
+		card.appendArgumentPreview("steps", "stale", false, "json");
+		expect(text()).not.toContain("stale");
+		card.updateArgs({ ...args, filters: {} }, true, true);
+		card.setArgsComplete();
+		card.appendArgumentPreview("filters", '{"late":true}', true, "json");
+		expect(text()).not.toMatch(/abc|late|second/);
+		expect(text()).toContain('"filters":{}');
+	},
+);

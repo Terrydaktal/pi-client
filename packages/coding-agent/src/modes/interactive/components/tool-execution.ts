@@ -35,7 +35,7 @@ type ToolBatchPrefill = NonNullable<ToolPrefillCard["batchPrefill"]>;
 type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
 export type ToolArgumentPreview =
 	| { id: string; name: string; text: string }
-	| { id: string; name: string; field: string; delta: string; reset: boolean };
+	| { id: string; name: string; field: string; delta: string; reset: boolean; format?: "json" };
 type TextComponent = Component & { streamingWrapState?: object; [WRITE_CALL_PREVIEW]?: boolean };
 
 const FALLBACK_PREVIEW_LINES = 10;
@@ -389,13 +389,16 @@ export class ToolExecutionComponent extends Container {
 		if (field) {
 			const value = field.parser ? field.parser.snapshot() : field.text;
 			if (value !== undefined && (!field.parser || (value !== null && typeof value === "object"))) {
-				display[field.field] = value;
+				return { ...display, [field.field]: value };
 			}
 		}
 		return display;
 	}
 
 	private renderToolCall(): Component {
+		// A specialized renderer may omit arbitrary structured fields. Show the
+		// live object until the tool's own renderer can take over again.
+		if (this.fieldPreview?.parser && !this.isEditArrayPreview()) return this.renderJsonCall();
 		if (this.shellCallRenderer) {
 			const { command, timeout, cwd, idle_timeout } = this.displayArguments();
 			// Canonical streaming deltas already contain the decoded shell string.
@@ -492,7 +495,16 @@ export class ToolExecutionComponent extends Container {
 			this.setCallText(text);
 			return this.callText;
 		}
-		this.callArgumentText ??= escapeControls(JSON.stringify(this.args) ?? "");
+		return this.renderJsonCall();
+	}
+
+	private isEditArrayPreview(): boolean {
+		return (this.toolName === "edit" || this.toolName === "edit_file") && this.fieldPreview?.field === "edits";
+	}
+
+	private renderJsonCall(): Component {
+		const args = this.fieldPreview ? this.displayArguments() : this.args;
+		this.callArgumentText ??= escapeControls(JSON.stringify(args) ?? "");
 		let text = theme.fg("toolTitle", theme.bold(escapeControls(this.toolName)));
 		if (this.callArgumentText && this.callArgumentText !== "{}") {
 			text += `\n${theme.fg("text", this.callArgumentText)}`;
@@ -553,10 +565,11 @@ export class ToolExecutionComponent extends Container {
 		this.ui.requestRender();
 	}
 
-	appendArgumentPreview(field: string, delta: string, reset: boolean): void {
+	appendArgumentPreview(field: string, delta: string, reset: boolean, format?: "json"): void {
 		if (this.argsComplete || !this.isPartial || this.executionStarted) return;
 		if (reset) {
-			this.fieldPreview = { field, text: "", ...(field === "edits" ? { parser: new StreamingJsonParser() } : {}) };
+			const structured = format === "json" || field === "edits";
+			this.fieldPreview = { field, text: "", parser: structured ? new StreamingJsonParser() : undefined };
 			this.argumentPreview = undefined;
 		}
 		const pending = this.fieldPreview;

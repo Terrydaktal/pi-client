@@ -227,7 +227,7 @@ test("buffered tool arguments update the live preview without changing the final
   }
 });
 
-test("SSE streams buffered edit code to its announced card and keeps canonical execution and history", workspaceClient, async (t) => {
+async function toolPreviewFixture(t) {
   const [{ stream }, { InteractiveMode }, { initTheme }, { SessionManager }, { createEditToolDefinition }] = await Promise.all([
     mod("pi-ai/dist/api/openai-completions.js"),
     mod("pi-coding-agent/dist/modes/interactive/interactive-mode.js"),
@@ -257,6 +257,54 @@ test("SSE streams buffered edit code to its announced card and keeps canonical e
     settingsManager: { value: { getShowImages: () => false, getImageWidthCells: () => 80 } },
   });
 
+  return { stream, mode, cards, directory, sessions, createEditToolDefinition };
+}
+
+test("native SSE previews consecutive array and object arguments without changing the final call", workspaceClient, async (t) => {
+  const { stream, mode, cards } = await toolPreviewFixture(t);
+  const name = "manage_task_plan", id = "plan", index = 2;
+  const frame = (args, preview, finish_reason = null) => ({
+    id: "chatcmpl-plan", choices: [{ index: 0, finish_reason, delta: args === null ? {} :
+      { tool_calls: [{ index, id, type: "function", function: { name, arguments: args } }] } }],
+    usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20,
+      ...(preview && { qwen_tool_argument_previews: [{ index, name, ...preview }] }) },
+  });
+  const draft = (field, delta, reset = true) => frame(null, { field, delta, reset, format: "json" });
+  const frames = [
+    frame('{"goal":"example","steps":'),
+    draft("steps", '[{"title":"first'),
+    draft("steps", ' draft"}]', false),
+    frame('["confirmed"],"relevantFileSources":'),
+    frame(null, { text: "" }),
+    draft("relevantFileSources", '{"file":["draft source'),
+    frame('{}}'),
+    frame(null, { text: "" }),
+    frame(null, null, "tool_calls"),
+  ];
+  const body = frames.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
+  const response = stream(qwen4, context, { apiKey: "synthetic", maxRetries: 0,
+    fetch: async () => new Response(body, { headers: { "Content-Type": "text/event-stream" } }) });
+  const rows = [];
+  for await (const event of response) {
+    if (!("partial" in event)) continue;
+    await mode.handleEvent({ type: "message_update", message: event.partial, assistantMessageEvent: event });
+    if (event[Symbol.for("qwen-r9700:tool-argument-previews:v1")]) {
+      rows.push(stripVTControlCharacters(cards[0].render(160).join("")));
+      assert.doesNotMatch(JSON.stringify(event.partial), /draft/);
+    }
+  }
+  assert.match(rows[0], /first/);
+  assert.match(rows[1], /first draft/);
+  assert.doesNotMatch(rows[2], /draft/);
+  assert.match(rows[3], /confirmed.*draft source/);
+  assert.doesNotMatch(rows[4], /draft/);
+  const result = await response.result();
+  assert.deepEqual(result.content.find((c) => c.type === "toolCall").arguments,
+    { goal: "example", steps: ["confirmed"], relevantFileSources: {} });
+});
+
+test("SSE streams buffered edit code to its announced card and keeps canonical execution and history", workspaceClient, async (t) => {
+  const { stream, mode, cards, directory, sessions, createEditToolDefinition } = await toolPreviewFixture(t);
   const index = 7, id = "buffered-edit-call", name = "edit_file";
   const path = "fixture.txt";
   const canonical = { path, edits: [{ oldText: "original", newText: "confirmed\nreplacement" }] };

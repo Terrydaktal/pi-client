@@ -357,7 +357,9 @@ profile determine which are available.
   spacing in live and restored views.
   [Assistant and tool components](packages/coding-agent/src/modes/interactive/components/)
 - **Inspect an action as the model writes it (Pi source).** Edit, write, and shell inputs stream
-  into their cards before execution. Write cards reuse unchanged syntax-highlighted rows and show
+  into their cards before execution. With Qwen4, arrays and nested objects also appear progressively
+  across tools, including task-plan steps. Only final arguments reach execution and history.
+  Write cards reuse unchanged syntax-highlighted rows and show
   the proposed code. Edit cards show Before and After previews and then the completed diff with
   stable line numbers, indentation, wrapping and colors. Small edits can retain intraline
   highlights, and rewritten lines use whole-line colors. Completed edit padding paints in the result
