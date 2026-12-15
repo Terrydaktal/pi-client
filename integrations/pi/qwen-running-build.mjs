@@ -1,10 +1,10 @@
 /** Local installed-code identity. No network, session, provider-config or token work. */
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { watch } from "node:fs";
-import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { constants, watch } from "node:fs";
+import { lstat, open, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBuildProcessRecord } from "./qwen-build-process-record.mjs";
 
@@ -27,6 +27,26 @@ const packageRootFor = (entry) => {
   return basename(directory) === "bundle" ? dirname(dirname(directory)) : dirname(directory);
 };
 const cleanTitle = (text) => String(text ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, "").trim();
+
+// Match the supervisor's private client.json and same-checkout restart policy.
+async function selectedRuntime({ config, clientRoot }) {
+  const file = await open(config, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || info.size > 65536)
+      throw new Error("unsafe desktop selector");
+    const selection = JSON.parse(await file.readFile("utf8"));
+    for (const key of ["clientRoot", "runtimeRoot", "operatingPrompt", "recoveryConfig"]) {
+      if (key !== "clientRoot" && key !== "runtimeRoot" && !Object.hasOwn(selection, key)) continue;
+      const path = selection[key];
+      if (typeof path !== "string" || !isAbsolute(path) || /[\r\n\0]/u.test(path))
+        throw new Error("invalid desktop selector");
+    }
+    if (await realpath(selection.clientRoot) !== await realpath(clientRoot))
+      throw new Error("desktop checkout changed");
+    return resolve(selection.runtimeRoot);
+  } finally { await file.close(); }
+}
 
 /** The desktop renders a low line yellow (reload) and a strike red (update). */
 export function strikeAppTitle(title, outdated, reloadRequired = false) {
@@ -51,6 +71,7 @@ export function createRunningBuildMonitor({
   entrypoint = process.argv[1],
   launcher = process.env.QWEN_PI_LATEST_LAUNCHER ?? join(homedir(), ".local", "bin", "pi"),
   releaseRoot = process.env.QWEN_PI_RUNNING_RELEASE,
+  desktop,
   extensionRoots = [],
   extensionRootProvider,
   profileFiles = [],
@@ -81,6 +102,8 @@ export function createRunningBuildMonitor({
   let wantedWatches = new Map();
   const loadedEntry = entrypoint ? asPath(entrypoint) : undefined;
   const stableLauncher = asPath(launcher);
+  const desktopDir = desktop && join(desktop.runtimeRoot, "install/desktop");
+  const bundled = path => desktopDir && path.startsWith(`${desktopDir}/releases/`);
   const configuredRoots = extensionRoots.map(asPath);
   let roots = [];
   let runningIdentity;
@@ -94,6 +117,8 @@ export function createRunningBuildMonitor({
     const selected = [];
     const paths = [...new Set([...configuredRoots, ...(extensionRootProvider ? await extensionRootProvider() : [])].map(asPath))];
     for (const path of paths) {
+      // An old deployment can be retired while this process is still running.
+      if (bundled(path) && CODE.has(extname(path))) { selected.push(path); continue; }
       const info = await stat(path);
       if (!info.isDirectory()) { selected.push(path); continue; }
       // Pi also accepts extension package directories. Resolve their conventional
@@ -159,7 +184,7 @@ export function createRunningBuildMonitor({
     return entry;
   }
 
-  async function snapshot(entry, names, selectedRoots = roots, selectedProfiles = profiles) {
+  async function snapshot(entry, names, selectedRoots = roots, selectedProfiles = profiles, desktopProfile) {
     const budget = { files: 0, bytes: 0, directories: 0 };
     const pieces = [];
     const sdkFiles = [];
@@ -216,8 +241,14 @@ export function createRunningBuildMonitor({
       }
     }
     for (let i = 0; i < selectedRoots.length; i += 1) {
-      extensionPieces.push(`root/${i}\0${selectedRoots[i]}`);
-      await extension(selectedRoots[i], `extension/${i}`);
+      const root = selectedRoots[i];
+      // Compare the same logical extension across immutable deployment paths.
+      extensionPieces.push(`root/${i}\0${root}`);
+      if (desktopProfile && bundled(root)) {
+        const name = relative(join(desktopDir, "releases"), root).split("/").slice(1).join("/");
+        if (Object.hasOwn(desktopProfile.files, name))
+          await extension(join(desktopProfile.path, name), `extension/${i}`);
+      } else await extension(root, `extension/${i}`);
     }
     for (let i = 0; i < selectedProfiles.length; i += 1) await put(selectedProfiles[i], `profile/${i}`);
     const digest = (text) => createHash("sha256").update(text).digest("hex");
@@ -369,12 +400,11 @@ export function createRunningBuildMonitor({
     }
   }
 
-  async function publish(identity, names, error = false) {
+  async function publish(identity, installed) {
     if (!recorder || !runningIdentity || stopped) return;
-    const installed = identity && !error ? await installedStatus(latestEntry, identity, names)
-      : { manifest_path: latestEntry ? join(packageRootFor(latestEntry), "coherence-build.json") : "", patches_status: "unknown" };
+    installed ??= { manifest_path: latestEntry ? join(packageRootFor(latestEntry), "coherence-build.json") : "", patches_status: "unknown" };
     const changed = identity && (identity.sdk_fingerprint !== baseline.sdk_fingerprint || identity.extensions_fingerprint !== baseline.extensions_fingerprint || outdated);
-    const status = error || installed.patches_status === "unknown" ? "unknown"
+    const status = installed.patches_status === "unknown" ? "unknown"
       : installed.patches_status === "outdated" ? "installation_update_required" : changed ? "restart_required" : "current";
     const reason = status === "unknown" ? "Current installation could not be verified"
       : status === "installation_update_required" ? "Installed code or patch sources differ from the verified installation manifest"
@@ -392,9 +422,19 @@ export function createRunningBuildMonitor({
   async function inspect() {
     const names = new Map();
     // Keep launch indirections under observation even while a replacement is absent.
-    addWatch(stableLauncher, names);
+    addWatch(desktop ? desktop.config : stableLauncher, names);
     try {
-      const target = await traceLinks(stableLauncher, names);
+      let launcherPath = stableLauncher, desktopProfile;
+      if (desktop) {
+        const runtime = await selectedRuntime(desktop);
+        launcherPath = join(runtime, "bin/pi");
+        const path = await traceLinks(join(runtime, "install/desktop/current"), names);
+        const receipt = await content(join(path, "profile.json"), names, { files: 0, bytes: 0 });
+        const { files } = JSON.parse(receipt.text);
+        if (!files || typeof files !== "object" || Array.isArray(files)) throw new Error("invalid desktop profile");
+        desktopProfile = { path, files };
+      }
+      const target = await traceLinks(launcherPath, names);
       let candidate = target;
       let releaseChanged = false;
       if (releaseRoot) {
@@ -408,12 +448,19 @@ export function createRunningBuildMonitor({
         candidate = join(packageRoot, entry);
         releaseChanged = candidateRoot !== baselineRelease;
       }
+      // Release directories are immutable. Don't retain one SDK in memory per update.
+      if (desktop && candidate !== (latestEntry ?? loadedEntry)) cache.clear();
       latestEntry = candidate;
       const currentRoots = extensionRootProvider ? await loadedExtensionRoots() : roots;
       const remap = (path) => releaseRoot && baselineRelease && path.startsWith(`${baselineRelease}/`)
         ? join(dirname(dirname(target)), relative(baselineRelease, path)) : path;
-      const identity = await snapshot(candidate, names, currentRoots.map(remap), profiles.map(remap));
+      const selectedProfiles = profiles.map(path => desktopProfile && path === join(desktopDir, "current/profile.json")
+        ? join(desktopProfile.path, "profile.json") : remap(path));
+      const identity = await snapshot(candidate, names, currentRoots.map(remap), selectedProfiles, desktopProfile);
       if (!await validCli(candidate, names)) throw new Error("incomplete CLI candidate");
+      const installed = desktop || (recorder && runningIdentity) ? await installedStatus(candidate, identity, names) : undefined;
+      if (desktop && installed.patches_status === "unknown") throw new Error("unverified desktop installation");
+      if (runningIdentity || !recorder) identityError = undefined;
       const next = releaseChanged || identity.fingerprint !== baseline.fingerprint;
       const reload = identity.sdk_fingerprint === baseline.sdk_fingerprint
         && identity.extensions_fingerprint !== baseline.extensions_fingerprint;
@@ -422,12 +469,12 @@ export function createRunningBuildMonitor({
         reloadRequired = reload;
         try { onChange(outdated); } catch { /* Display failures cannot stop monitoring. */ }
       }
-      await publish(identity, names);
+      await publish(identity, installed);
     } catch (error) {
       identityError = failure("current installation", error);
       // Unknown candidates preserve the title marker but publish explicit unknown
       // evidence rather than letting an old "current" receipt remain authoritative.
-      await publish(undefined, names, true);
+      await publish();
     }
     updateWatches(names);
     return outdated;
@@ -440,6 +487,10 @@ export function createRunningBuildMonitor({
       if (!loadedEntry || stopped) return;
       const names = new Map();
       try {
+        if (desktop?.legacy) {
+          const selected = await selectedRuntime(desktop).catch(() => undefined);
+          if (selected !== resolve(desktop.runtimeRoot)) desktop = undefined;
+        }
         roots = await loadedExtensionRoots();
         baselineRelease = releaseRoot ? await realpath(asPath(releaseRoot)) : undefined;
         baseline = await snapshot(loadedEntry, names);

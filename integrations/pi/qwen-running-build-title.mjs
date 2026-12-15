@@ -45,6 +45,19 @@ export function launchProfileFiles(env = process.env) {
   return env.QWEN_PI_BUILD_PROFILE ? [env.QWEN_PI_BUILD_PROFILE] : [];
 }
 
+export function desktopSelection(env = process.env, files = launchProfileFiles(env)) {
+  const runtimeRoot = env.QWEN_PI_STAGED_ROOT, clientRoot = env.COHERENCE_PI_CLIENT_ROOT;
+  const config = env.QWEN_PI_DESKTOP_CONFIG;
+  if (env.QWEN_PI_RUNNING_RELEASE || !isAbsolute(runtimeRoot ?? "") || !isAbsolute(clientRoot ?? "") ||
+      env.QWEN_PI_LATEST_LAUNCHER !== resolve(runtimeRoot, "bin/pi")) return;
+  if (config !== undefined) return isAbsolute(config) ? { config, runtimeRoot, clientRoot } : undefined;
+  // Supervisors already holding a tunnel predate the explicit selector marker.
+  if (basename(env.QWEN_PI_BUILD_PROFILE ?? "") !== "pi-remote-qwen-radiance" ||
+      !files.includes(resolve(runtimeRoot, "install/desktop/current/profile.json"))) return;
+  return { runtimeRoot, clientRoot, legacy: true,
+    config: resolve(env.XDG_CONFIG_HOME || resolve(homedir(), ".config"), "qwen-r9700/pi-radiance/client.json") };
+}
+
 async function discoveredExtensions() {
   if (process.argv.includes("--no-extensions")) return [];
   const directory = resolve(process.env.PI_CODING_AGENT_DIR ?? `${homedir()}/.pi/agent`, "extensions");
@@ -106,9 +119,10 @@ export function registerRunningBuildTitle(pi, getTerminalClass) {
     if (!ctx.hasUI || ctx.mode === "rpc") return;
     const entrypoint = await runningEntrypointPath();
     const terminalClass = await getTerminalClass(entrypoint);
+    const profileFiles = launchProfileFiles();
     const guard = installRunningBuildTitle(terminalClass, { monitorOptions: {
       entrypoint, recordBuild: true, extensionRootProvider: discoveredExtensions,
-      profileFiles: launchProfileFiles(),
+      profileFiles, desktop: desktopSelection(process.env, profileFiles),
     } });
     guard.setCwd(ctx.sessionManager?.getCwd?.() ?? ctx.cwd);
     // Identity I/O never blocks session admission or model generation.

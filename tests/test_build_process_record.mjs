@@ -6,7 +6,7 @@ import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { createBuildProcessRecord, processStartTicks } from "../integrations/pi/qwen-build-process-record.mjs";
 import { createRunningBuildMonitor } from "../integrations/pi/qwen-running-build.mjs";
-import { installRunningBuildTitle } from "../integrations/pi/qwen-running-build-title.mjs";
+import { desktopSelection, installRunningBuildTitle } from "../integrations/pi/qwen-running-build-title.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const legacyPatchSources = [
@@ -186,6 +186,98 @@ async function fixture(t, patchSources = streamingPatchSources) {
   };
   return { root, runtimeDir, runtime, scope, packageRoot, cli, extension, profile, launcher, patches, installed, manifestPath, manifest, monitor };
 }
+
+async function desktopFixture(t, label) {
+  const f = await fixture(t);
+  const dir = join(f.root, "install/desktop"), release = join(dir, "releases", label);
+  const bundled = join(release, "integrations/pi/title.mjs");
+  await write(bundled, "export const title = 1;");
+  await write(join(release, "profile.json"), JSON.stringify({ files: { "integrations/pi/title.mjs": [] } }));
+  await symlink(release, join(dir, "current"));
+  await mkdir(join(f.root, "bin"));
+  const launcher = join(f.root, "bin/pi");
+  await symlink(f.cli, launcher);
+  return { ...f, launcher, bundled, receipt: join(dir, "current/profile.json") };
+}
+
+test("desktop title follows atomic selector changes across releases, incomplete installs and rollback", async t => {
+  const first = await desktopFixture(t, "one"), second = await desktopFixture(t, "two");
+  const config = join(first.root, "client.json");
+  const select = async (runtimeRoot, clientRoot = first.root) => {
+    await writeFile(config + ".tmp", JSON.stringify({ runtimeRoot, clientRoot }), { mode: 0o600 });
+    await rename(config + ".tmp", config);
+  };
+  await select(first.root);
+  const env = { QWEN_PI_STAGED_ROOT: first.root, COHERENCE_PI_CLIENT_ROOT: first.root,
+    QWEN_PI_LATEST_LAUNCHER: first.launcher, QWEN_PI_DESKTOP_CONFIG: config };
+  const monitor = first.monitor({ launcher: first.launcher, desktop: desktopSelection(env),
+    extensionRoots: [first.bundled, first.extension], extensionRootProvider: async () => [],
+    profileFiles: [first.receipt, first.profile], watchFactory: undefined, debounceMs: 10 });
+  await monitor.start();
+  const latest = async () => (await json(monitor.recordPath)).latest;
+  assert.equal((await latest()).status, "current");
+  await select(second.root);
+  // Use the real directory watcher, with polling disabled for the test's duration.
+  for (let i = 0; i < 100 && (await latest()).entry_point !== second.cli; i++)
+    await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await latest()).entry_point, second.cli);
+  assert.equal(monitor.outdated, false, "identical content in a new directory");
+  await write(second.bundled, "export const title = 2;");
+  await monitor.check();
+  assert.equal(monitor.outdated, true);
+  assert.equal(monitor.reloadRequired, true);
+  await write(second.cli, "export const updated = true;");
+  await second.manifest();
+  await monitor.check();
+  assert.equal(monitor.outdated, true);
+  assert.equal(monitor.reloadRequired, false);
+  assert.equal((await latest()).status, "restart_required");
+  assert.equal((await json(monitor.recordPath)).running.sdk_fingerprint, first.installed.sdk_fingerprint);
+  for (const invalidate of [
+    () => select(join(first.root, "absent")),
+    () => select(first.root, second.root),
+    () => write(config, "{"),
+    async () => { await select(first.root); await chmod(config, 0o644); },
+    async () => { await select(second.root); await rm(second.bundled); },
+    async () => { await rm(first.manifestPath); await select(first.root); },
+  ]) {
+    await invalidate();
+    await monitor.check();
+    assert.equal((await latest()).status, "unknown");
+    assert.equal(monitor.outdated, true);
+    assert.equal(monitor.reloadRequired, false);
+  }
+  await first.manifest();
+  await monitor.check();
+  assert.equal(monitor.outdated, false);
+  assert.equal((await latest()).status, "current");
+});
+
+test("older desktop supervisors can adopt the selector while pinned and independent launches stay local", async t => {
+  const first = await desktopFixture(t, "one"), second = await desktopFixture(t, "two");
+  const env = { QWEN_PI_STAGED_ROOT: first.root, COHERENCE_PI_CLIENT_ROOT: first.root,
+    QWEN_PI_LATEST_LAUNCHER: first.launcher, QWEN_PI_BUILD_PROFILE: "/scripts/pi-remote-qwen-radiance",
+    XDG_CONFIG_HOME: first.root, QWEN_PI_BUILD_PROFILE_FILES: JSON.stringify([first.receipt]) };
+  const desktop = desktopSelection(env);
+  assert.equal(desktop.legacy, true);
+  assert.equal(desktopSelection({ ...env, QWEN_PI_DESKTOP_CONFIG: "" }), undefined);
+  assert.equal(desktopSelection({ ...env, QWEN_PI_RUNNING_RELEASE: "/vm" }), undefined);
+  assert.equal(desktopSelection(env, [first.bundled]), undefined);
+  const select = async stage => {
+    await write(desktop.config, JSON.stringify({ runtimeRoot: stage.root, clientRoot: first.root }));
+    await chmod(desktop.config, 0o600);
+  };
+  await select(first);
+  const options = { desktop, launcher: first.launcher, profileFiles: [first.receipt], recordBuild: false };
+  const managed = first.monitor(options);
+  await managed.start();
+  await select(second);
+  await write(second.cli, "export const updated = true;");
+  assert.equal(await managed.check(), true);
+  const overridden = first.monitor(options);
+  await overridden.start();
+  assert.equal(overridden.outdated, false);
+});
 
 test("monitor publishes current installed identity with independently computed SDK fingerprint", async (t) => {
   const f = await fixture(t), monitor = f.monitor();

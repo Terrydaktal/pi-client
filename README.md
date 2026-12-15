@@ -454,7 +454,11 @@ profile determine which are available.
   profile. It publishes a private PID-and-start-time receipt with independent SDK and extension
   fingerprints. The title expands the working directory and marks Pi with a low line for
   extension or launch-profile changes, or a strike for SDK changes. Patched Breeze renders
-  those markers yellow and red. Both actions restart through the verified launcher. A
+  those markers yellow and red. Managed desktop sessions watch the same private
+  `client.json` as `/restart` and compare the selected SDK and desktop profile with
+  the code loaded at startup. Explicit staging and pinned profiles keep their own
+  launch targets. An unreadable selection preserves the last warning and reports
+  unknown in the receipt. Both actions restart through the verified launcher. A
   profile change cannot be applied by Pi's in-process `/reload` alone.
   Application Launcher and compatible terminal windows can use the receipt to show
   current, restart required, installation update required, or unknown. Package metadata alone cannot
