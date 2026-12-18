@@ -174,8 +174,8 @@ rather than a configured default. This command runs locally, sends no model
 request and does not change which tools are enabled. Normal Pi and Pi-opsec use
 the same command through the shared Coherence extension.
 
-Radiance loads the standalone `pi-session-search`, `pi-web-search`, and
-`pi-archive-search` checkouts under `~/Dev`. The archive tool searches existing
+Radiance loads `pi-session-search`, `pi-web-tools` and `pi-archive-search` when
+present under `~/Dev` or `PI_TOOLS_ROOT`. The archive tool searches existing
 Telegram, diary, Aibackman, and Backman indexes using the local Pi client's private
 `~/.config/pi-search-tools/archive-sources.json` (or
 `PI_ARCHIVE_SOURCES_FILE`). It does not replace `pi_session_search` for Pi

@@ -128,12 +128,13 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   choices take precedence. The desktop model list annotates or groups managed choices and shows
   transition status. Connection reuse tracks the active session and releases it on switch or
   shutdown. A compatible supervisor handles backend leases through its private socket, removing the
-  extra launcher subprocess for that path. Coherence supplies the serving process, GPU admission and
+  extra launcher subprocess for that path. aimgr supplies the serving process, GPU admission and
   shared SSH forward. [Model switching](integrations/pi/qwen-model-switch.mjs) ·
   [Model picker](packages/coding-agent/src/modes/interactive/components/model-selector.ts)
 - **Backend controls and actionable failure reports (extension, integration).** `/backend` shows
-  status and can start the supported managed service. The legacy profile also supports a graceful
-  stop with snapshot flush. `/backend-error` retrieves bounded related diagnostics. Ordinary
+  status and can start or stop the selected worker. Qwen4 stop uses the shared SSH tunnel
+  and aimgr’s worker API. Qwen3.8 retains graceful stop with snapshot flush.
+  `/backend-error` retrieves bounded related diagnostics. Ordinary
   connection and inference failures distinguish the local relay or tunnel from backend or model
   errors when evidence is available, and discard unrelated host events. The user can see whether the
   next action is starting the service, waiting for admission, or investigating a failed request.
@@ -142,9 +143,9 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
 - **Per-chat priority for the whole answer (extension, Pi source, integration).** `/priority`
   persists the selected level in the chat. Level 0 uses ordinary scheduling, 1 gives precedence at
   supported admission boundaries, and 2 can request safe preemption on workers that advertise it.
-  The client negotiates the native worker’s range, holds the lease across tool calls and retries
-  with heartbeats, and releases it when the answer settles. Exact scheduling and preemption come
-  from the selected worker. [Priority integration](integrations/pi/qwen-radiance-priority.mjs)
+  Pi uses `/v1/chat/scheduling?model=<id>` for both managed Qwen models. It checks the
+  supported levels, renews the lease through tool calls and releases it when the answer settles.
+  aimgr translates the request and the selected worker enforces it. [Priority integration](integrations/pi/qwen-radiance-priority.mjs)
 - **Managed cache controls (extension, integration).** The legacy snapshot profile relates cache
   generations to the verified transcript and model, can report saved or resident cache state, and
   offers `/cache flush` to persist the current tail. Native Qwen4 uses its own session labels, exact
@@ -302,8 +303,8 @@ profile determine which are available.
   and snippets. Image-only pages can require OCR elsewhere. The web extension owns PDF parsing, and
   the usual resource loader handles any separately installed skills.
 - **Shared Pi code, different external providers (profile, integration).** The ordinary desktop
-  launcher loads `pi-web-tools` and can add `pi-session-search`, `pi-archive-search`,
-  `pi-youtube-tools`, and local audit tools from their own checkouts. A pinned desktop release
+  launcher loads [optional desktop tools](#optional-desktop-tools) directly from
+  their checkouts. A pinned desktop release
   follows its sealed extension list. The current Opsec bundle pairs its guest web service with
   `pi-session-search`. Private-archive and YouTube extension loading is a desktop launcher feature.
   Current web deployments activate all seven web tools even though the checked-in defaults name the
@@ -569,21 +570,62 @@ Use `python3 scripts/fork_version.py source` to inspect the source identity. The
 `history` subcommands record completed maintenance events. The per-build suffix is assigned when the
 source runtime is built.
 
-Coherence’s `scripts/install-pi-coding-agent` builds and activates the desktop runtime for its
-standard launchers. Its source selection uses the local `.pi-client-source` file or
-`COHERENCE_PI_CLIENT_ROOT`. Hosted verification uses Coherence’s configured client commit. Source
-builds and simulated verification require no inference backend.
+The [Radiance launcher](launchers/radiance/README.md) builds the desktop runtime directly
+from this repository. Local builds and simulated verification work without a backend checkout
+or a running GPU worker.
 
 ```sh
+launchers/radiance/scripts/install-pi-coding-agent
+launchers/radiance/scripts/pi-remote-qwen-radiance --dry-run
 scripts/pi-client-inventory --profile desktop
 scripts/pi-client-inventory --profile opsec
 ```
 
-The inventory returns Pi-owned relative release paths as JSON. `--sources` maps those paths to
-source files and adds external release assets. Windows transport defaults to
-`~/Dev/pi-windows-tools` and can be selected with `PI_WINDOWS_SSH_TOOLS_ROOT`. The production
-backend registry and host helpers come from Coherence. This repository’s `backend-lifecycle.json` is
-a reference fixture. Sessions and user state live outside the source checkout.
+The inventory lists the Pi files for each profile. Use `--sources` to see the source paths.
+
+### Optional desktop tools
+
+The desktop launcher looks for six independent checkouts in `~/Dev`. Set
+`PI_TOOLS_ROOT` to an absolute directory to keep them elsewhere. Pi starts
+with any subset of these checkouts, including none.
+
+| Checkout | Adds |
+| --- | --- |
+| `pi-web-tools` | Web search and page retrieval |
+| `pi-session-search` | Search across Pi conversations |
+| `pi-archive-search` | Search local archive indexes |
+| `pi-youtube-tools` | YouTube transcripts and video information |
+| `pi-formal-english-audit` | Formal English checks |
+| [pi-windows-tools](https://github.com/Terrydaktal/pi-windows-tools) | `run_remote_windows_command` and `copy_windows_file` |
+
+Run `/restart` after adding, updating or removing a checkout. Check `/tools` to see
+what loaded. A pinned launch keeps its recorded extension list. The Opsec bundle
+includes a copy of the Windows transport and its licence when available so the
+guest can run without access to the desktop checkouts.
+
+Existing overrides for individual tools take precedence over `PI_TOOLS_ROOT`.
+These include `PI_WINDOWS_SSH_TOOLS_ROOT`, `QWEN_PI_SEARCH_TOOLS_ROOT`,
+`QWEN_PI_SEARCHTOOL_EXTENSION` and `QWEN_PI_SESSION_SEARCH_EXTENSION`.
+An explicitly selected extension must exist.
+
+## How Pi talks to a model
+
+Upstream Pi v1.8.0 selects an adapter from the model configuration. This fork keeps that
+choice. The Radiance profile selects `openai-completions` for both Qwen models.
+
+| Operation | Upstream Pi | Managed Qwen profile |
+|---|---|---|
+| Send messages and receive streamed text and tool calls | The chosen provider's API, such as OpenAI Chat Completions, OpenAI Responses or Anthropic Messages | OpenAI Chat Completions via `POST /v1/chat/completions` on aimgr |
+| Execute a tool | Pi dispatches a registered local tool or extension | Same dispatch, with the fork's additional tools |
+| Summarise context | Pi asks its selected model for a summary | Pi also uses model-specific preparation and cache reuse checks |
+| Check the server and preview a cache | Provider-specific support | aimgr routes under `/v1/chat/` for health, tokenisation, scheduling and cache operations |
+| Inspect GPU scheduling across workloads | Provider-specific support | Read-only `GET /v1/manager/scheduling` for queues, waits and handover state |
+| Display GPU and worker activity | No built-in aimgr feed | `/v1/manager/telemetry` and `/v1/manager/telemetry/stream` |
+| Switch models | Select another configured provider or model | Pi requests a GPU handover through aimgr’s worker API over the shared SSH tunnel. Older managers and dedicated connections use an SSH command. |
+
+The normal desktop route is Pi → `127.0.0.1:18000` → SSH → the AI host's
+`127.0.0.1:18000` → aimgr → the selected worker. The endpoint mapping for earlier direct
+worker connections is in [qwen-api.mjs](integrations/pi/qwen-api.mjs).
 
 See the [client guide](docs/PI.md), [filesystem search guide](docs/SEARCH_WRAPPERS.md),
 [task plan guide](docs/PLAN_MODE.md), and [tool-result recovery guide](docs/TOOL_REHYDRATION.md).
