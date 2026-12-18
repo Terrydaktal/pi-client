@@ -1,0 +1,55 @@
+{
+  "providers": {
+    "qwen4-r9700": {
+      "name": "Qwen4 on R9700",
+      "baseUrl": "http://127.0.0.1:18084/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": true,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+          "enable_thinking": {
+            "$var": "thinking.enabled"
+          },
+          "preserve_thinking": true,
+          "reasoning_effort": {
+            "$var": "thinking.effort",
+            "omitWhenOff": true
+          }
+        },
+        "supportsStrictMode": false,
+        "supportsOpenAIGrammarTools": false,
+        "supportsLongCacheRetention": false
+      },
+      "models": [
+        {
+          "id": "qwen4-35b-a3b-uncensored",
+          "name": "Qwen4 35B A3B Uncensored",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          },
+          "input": ["text", "image"],
+          "contextWindow": 1048576,
+          "maxTokens": 200000,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Install a verified desktop profile from the shared Coherence Pi inventory."""
+
+import argparse
+import fcntl
+import hashlib
+import inspect
+import json
+import os
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from pi_client_source_root import client_source_root, load_client_module
+from pi_model_backend import MANAGER_ROOT, load_profiles
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE_ROOT = ROOT.parents[1] if ROOT.parts[-2:] == ("launchers", "radiance") else ROOT
+SCHEMA = "coherence.pi.desktop-profile.v1"
+HOST_HELPERS = (
+    "scripts/qwen-radiance-cache",
+    "src/qwen_r9700_lab/radiance_backend.py",
+    "src/qwen_r9700_lab/radiance_error_report.py",
+)
+OPTIONAL_BINARIES = (
+    "integrations/pi/search-wrappers/grep2rg/bin/grep2rg-native",
+    "integrations/pi/search-wrappers/grep2rg/rust/target/release/grep2rg-rust",
+    "integrations/pi/search-wrappers/find2fd/rust/target/release/find2fd-rust",
+)
+
+
+def owned_file(path, *, installed=False):
+    info = path.lstat()
+    if (
+        path.resolve() != path
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o022
+    ):
+        raise ValueError(f"unsafe Pi profile file: {path}")
+    mode = stat.S_IMODE(info.st_mode) if installed else 0o700 if info.st_mode & stat.S_IXUSR else 0o600
+    return path.read_bytes(), mode
+
+
+def client_source_paths(client, manifest):
+    command = [sys.executable, client / "scripts/pi-client-inventory", "--root", client, "--profile", "desktop"]
+    if manifest.load_client_manifest(client).get("windowsSshTools"):
+        files = json.loads(subprocess.check_output([*command, "--sources"]))
+        if not isinstance(files, dict) or not all(isinstance(path, str) for path in files.values()):
+            raise ValueError("invalid Pi client source mapping")
+        paths = {name: Path(files[name]) for name in manifest.names(list(files), directories=True)}
+    else:
+        files = json.loads(subprocess.check_output(command))
+        paths = {name: client / name for name in manifest.names(files, directories=True)}
+    for name in OPTIONAL_BINARIES:
+        binary = client / name
+        if binary.exists() or binary.is_symlink():
+            paths[name] = binary
+    return paths
+
+
+def backend_paths(client_dir, profiles):
+    names = {"backend-lifecycle.json", "models-radiance-public-clean-snapshot.json"}
+    names.update(row["modelFile"] for row in profiles.values() if "modelFile" in row)
+    return {str(client_dir / name) for name in names}
+
+
+def source_inventory():
+    client = client_source_root(ROOT)
+    manifest = load_client_module(client, "pi_client_manifest")
+    paths = client_source_paths(client, manifest)
+    for name in backend_paths(manifest.CLIENT_DIR, load_profiles()):
+        paths[name] = (PROFILE_ROOT if Path(name).name == "backend-lifecycle.json" else ROOT) / name
+    sources = {name: owned_file(path) for name, path in paths.items()}
+    helpers = host_helper_paths()
+    for target in helpers.values():
+        owned_file(Path(target))
+    return sources, helpers
+
+
+def host_helper_paths():
+    return {name: str(MANAGER_ROOT / name) for name in HOST_HELPERS}
+
+
+def file_record(source):
+    data, mode = source
+    return [hashlib.sha256(data).hexdigest(), mode]
+
+
+def verify_helpers(release, helpers):
+    for name, target in helpers.items():
+        path = release / name
+        if (
+            not isinstance(target, str)
+            or not Path(target).is_absolute()
+            or path.parent.resolve() != path.parent
+            or path.lstat().st_uid != os.getuid()
+            or path.readlink() != Path(target)
+        ):
+            raise ValueError(f"desktop Pi control helper differs from the receipt: {name}")
+
+
+def verify_release(release, client_manifest, *, refresh_host_helpers=False):
+    if (not release.is_absolute() or release.resolve(strict=True) != release
+            or release.parent.name != "releases" or not re.fullmatch(r"[0-9a-f]{64}", release.name)):
+        raise ValueError("invalid installed desktop Pi profile")
+    receipt, _ = owned_file(release / "profile.json")
+    if hashlib.sha256(receipt).hexdigest() != release.name:
+        raise ValueError("desktop Pi profile receipt differs from the selected release")
+    manifest = json.loads(receipt)
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
+        raise ValueError("invalid desktop Pi profile receipt schema")
+    files = manifest.get("files")
+    helpers = manifest.get("host_helpers")
+    if not isinstance(files, dict) or not isinstance(helpers, dict) or str(client_manifest.MANIFEST) not in files:
+        raise ValueError("invalid desktop Pi profile receipt inventory")
+    client_manifest.names([*files, *helpers, "profile.json"], directories=True)
+    sources = {}
+    for name, expected in files.items():
+        source = owned_file(release / name, installed=True)
+        if source[1] not in (0o600, 0o700) or file_record(source) != expected:
+            raise ValueError(f"desktop Pi profile file differs from the receipt: {name}")
+        sources[name] = source
+    verify_helpers(release, helpers)
+    # Verify the installed link text above before accepting a relocation. The
+    # old paths must point at the exact same three files under aimgr.
+    previous_root = MANAGER_ROOT.parent / "inference"
+    if helpers == {name: str(previous_root / name) for name in HOST_HELPERS}:
+        current = host_helper_paths()
+        if any(Path(target).resolve(strict=True) != Path(current[name]) for name, target in helpers.items()):
+            raise ValueError("desktop Pi control helper changed during migration")
+        helpers = current
+    if refresh_host_helpers and helpers != host_helper_paths():
+        # Upgrade only the old checkout spelling after verifying every link against
+        # its installed receipt. The next profile records canonical helper paths.
+        previous = ROOT.with_name("vllm-coherence")
+        if (ROOT.name != "coherence" or not previous.is_symlink()
+                or previous.resolve(strict=True) != ROOT
+                or helpers != {name: str(previous / name) for name in HOST_HELPERS}):
+            raise ValueError("desktop Pi host helpers differ from the managed checkout")
+        helpers = host_helper_paths()
+    helper_digests = manifest.get("helper_sha256")
+    if helper_digests is not None:
+        if not isinstance(helper_digests, dict) or helper_digests.keys() != helpers.keys():
+            raise ValueError("invalid desktop Pi helper inventory")
+        for name, target in helpers.items():
+            actual = hashlib.sha256(owned_file(Path(target))[0]).hexdigest()
+            if actual != helper_digests[name] and not refresh_host_helpers:
+                raise ValueError(f"desktop Pi host helper differs from the receipt: {name}")
+    return sources, helpers
+
+
+def verify_pinned_client(release, entry, fingerprint, extensions, client, manifest, sources):
+    install_root = release.parents[2]
+    managed_root = Path.home() / ".local/share/qwen-r9700/pi"
+    if release.parents[1].name != "desktop" or (install_root != managed_root and install_root.name != "install"):
+        raise ValueError("pinned desktop Pi profile is outside an installed desktop tree")
+    manifest.load_client_manifest(release)
+
+    if not entry.is_absolute() or entry.resolve(strict=True) != entry or not os.access(entry, os.X_OK):
+        raise ValueError("pinned Pi entry must be an absolute, direct executable path")
+    entry_point = next(
+        (point for point in (Path("dist/bundle/cli.js"), Path("dist/cli.js"))
+         if entry.parts[-len(point.parts):] == point.parts),
+        None,
+    )
+    if entry_point is None or len(entry.parts) < len(entry_point.parts) + 5:
+        raise ValueError("invalid pinned Pi entry point")
+    package = entry.parents[len(entry_point.parts) - 1]
+    runtime = package.parents[2]
+    if package.relative_to(runtime).as_posix() != f"node_modules/{manifest.PACKAGE}":
+        raise ValueError("invalid pinned Pi SDK package path")
+    if runtime.parent != install_root and not (
+        install_root.name == "install"
+        and runtime.parent.name == "install"
+        and runtime.parent.parents[1] == install_root.parent / "releases"
+    ):
+        raise ValueError("pinned Pi SDK is outside the desktop installation and its retained releases")
+
+    metadata = json.loads(owned_file(package / "package.json")[0])
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("bin"), dict):
+        raise TypeError("invalid pinned Pi SDK package metadata")
+    version = metadata.get("version", "")
+    binary = metadata["bin"].get("pi")
+    receipt = json.loads(owned_file(package / "coherence-build.json")[0])
+    if (not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            or metadata.get("name") != manifest.PACKAGE
+            or not isinstance(binary, str) or binary.removeprefix("./") != entry_point.as_posix()
+            or (runtime.name != version and not re.fullmatch(rf"\.pi-{re.escape(version)}\.source\.[a-zA-Z0-9]+", runtime.name))
+            or not isinstance(receipt, dict) or receipt.get("schema") != "coherence.pi.installed-build.v1"
+            or receipt.get("package") != manifest.PACKAGE or receipt.get("version") != version
+            or receipt.get("entry_point") != entry_point.as_posix()
+            or receipt.get("patches_verified") is not True
+            or receipt.get("sdk_fingerprint") != fingerprint):
+        raise ValueError("pinned Pi SDK build receipt does not match the selected runtime")
+
+    # The installation's SDK identity is independent of the refreshed client
+    # inventory. Use the installer's SDK walk without consulting moving sources.
+    checker = client / "scripts/pi-build-manifest"
+    owned_file(checker)
+    sys.path.insert(0, str(checker.parent))
+    try:
+        inventory = runpy.run_path(str(checker))["sdk_inventory"]
+        if "entry_point" in inspect.signature(inventory).parameters:
+            files, measured = inventory(runtime, entry_point.as_posix())
+        elif entry_point == Path("dist/cli.js"):
+            files, measured = inventory(runtime)
+        else:
+            raise ValueError("the selected Pi client source cannot verify a bundled SDK")
+    finally:
+        del sys.path[0]
+    if measured != fingerprint or receipt.get("sdk_files") != files:
+        raise ValueError("pinned Pi SDK files differ from the build receipt")
+
+    used = set()
+    selected_profile = False
+    for extension in extensions:
+        if not extension.is_absolute() or any(char in str(extension) for char in "\r\n"):
+            raise ValueError("pinned Pi extensions must be absolute paths")
+        selected = extension.resolve(strict=True)
+        info = selected.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or selected in used):
+            raise ValueError(f"unsafe or duplicate pinned Pi extension: {extension}")
+        used.add(selected)
+        if selected.is_relative_to(release.parent):
+            if (not selected.is_relative_to(release)
+                    or selected.relative_to(release).as_posix() not in sources):
+                raise ValueError(f"pinned Pi extension is missing from the selected profile receipt: {extension}")
+            selected_profile = True
+    if not selected_profile:
+        raise ValueError("pinned Pi extensions must include a member of the selected desktop profile")
+
+
+def current_inventory(profile_root, client_manifest, *, refresh_host_helpers=False):
+    current = profile_root / "current"
+    if not current.is_symlink():
+        raise ValueError("refresh requires an installed desktop Pi profile")
+    release = current.resolve(strict=True)
+    if release.parent != profile_root / "releases":
+        raise ValueError("invalid installed desktop Pi profile")
+    sources, helpers = verify_release(release, client_manifest, refresh_host_helpers=refresh_host_helpers)
+    return release, sources, helpers
+
+
+def prompt_inventory(profile_root):
+    client = client_source_root(ROOT)
+    client_manifest = load_client_module(client, "pi_client_manifest")
+    release, sources, helpers = current_inventory(profile_root, client_manifest)
+    installed_name = client_manifest.load_client_manifest(release)["operatingPrompts"]["desktop"]
+    source_name = client_manifest.load_client_manifest(client)["operatingPrompts"]["desktop"]
+    prompt = (client_manifest.CLIENT_DIR / installed_name).as_posix()
+    if source_name != installed_name or prompt not in sources:
+        raise ValueError("reinstall the full desktop profile to change the operating prompt path")
+    data, _ = owned_file(client / prompt)
+    sources[prompt] = (data, sources[prompt][1])
+    return release, sources, helpers
+
+
+def refreshed_client_inventory(profile_root):
+    client = client_source_root(ROOT)
+    manifest = load_client_module(client, "pi_client_manifest")
+    # The managed checkout's helpers are live symlinks. Refresh can record a
+    # new digest for those targets after verifying the installed profile.
+    release, installed, helpers = current_inventory(profile_root, manifest, refresh_host_helpers=True)
+    profiles = load_profiles(release)
+    managed = backend_paths(manifest.CLIENT_DIR, profiles)
+    # Keep the installed SDK patch files and model routing configuration.
+    sources = {
+        name: source for name, source in installed.items()
+        if name in managed or not Path(name).is_relative_to(manifest.CLIENT_DIR)
+    }
+    # The supervisor checks the engine checkout's release on each connection.
+    # Refresh a release-only change without replacing pinned SDK or model files.
+    current_profiles = load_profiles()
+    if "qwen4" in profiles and "qwen4" in current_profiles:
+        updated = {**profiles, "qwen4": {**profiles["qwen4"], "release": current_profiles["qwen4"]["release"]}}
+        if updated != profiles and updated == current_profiles:
+            lifecycle = manifest.CLIENT_DIR / "backend-lifecycle.json"
+            sources[str(lifecycle)] = owned_file(PROFILE_ROOT / lifecycle)
+    for name, path in client_source_paths(client, manifest).items():
+        if name not in managed and Path(name).is_relative_to(manifest.CLIENT_DIR):
+            sources[name] = owned_file(path)
+    manifest_name = str(manifest.MANIFEST)
+    manifest_bytes, mode = sources[manifest_name]
+    candidate = json.loads(manifest_bytes)
+    current = manifest.load_client_manifest(release)
+    if not isinstance(candidate, dict) or candidate.get("sdk") != current["sdk"]:
+        raise ValueError("Pi SDK pin changed; run scripts/install-pi-coding-agent")
+    if candidate.get("patchHelpers") != current["patchHelpers"]:
+        candidate["patchHelpers"] = current["patchHelpers"]
+        if candidate == current:
+            sources[manifest_name] = installed[manifest_name]
+        else:
+            sources[manifest_name] = ((json.dumps(candidate, indent=2) + "\n").encode(), mode)
+    return release, sources, helpers
+
+
+def publish(profile_root, sources, helpers, *, verified_release=None):
+    manifest = {
+        "schema": SCHEMA,
+        "files": {name: file_record(source) for name, source in sources.items()},
+        "host_helpers": helpers,
+        "helper_sha256": {name: hashlib.sha256(owned_file(Path(target))[0]).hexdigest()
+                          for name, target in helpers.items()},
+    }
+    receipt = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+    releases = profile_root / "releases"
+    release = releases / hashlib.sha256(receipt).hexdigest()
+    current = profile_root / "current"
+    if current.exists() and not current.is_symlink():
+        raise ValueError("refusing to replace a regular desktop profile path")
+    target = Path("releases") / release.name
+    if release == verified_release and current.readlink() == target:
+        # The selected release and every member were verified under this
+        # same update lock. Its receipt already describes the refreshed bytes.
+        return release
+    if not release.exists():
+        with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as temporary:
+            staging = Path(temporary)
+            for name, (data, mode) in sources.items():
+                path = staging / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(mode)
+            for name, helper in helpers.items():
+                path = staging / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(helper)
+            (staging / "profile.json").write_bytes(receipt)
+            try:
+                staging.rename(release)
+            except OSError:
+                if not release.exists():
+                    raise
+                # A concurrent install must pass the same byte checks below.
+    if release.is_symlink() or owned_file(release / "profile.json")[0] != receipt:
+        raise ValueError("desktop Pi profile receipt differs from the selected release")
+    client = client_source_root(ROOT)
+    verify_release(release, load_client_module(client, "pi_client_manifest"))
+    if current.is_symlink() and current.readlink() == target:
+        return release
+    with tempfile.TemporaryDirectory(
+        prefix=".activate-", dir=profile_root
+    ) as temporary:
+        link = Path(temporary) / "current"
+        link.symlink_to(target)
+        link.replace(current)
+    return release
+
+
+def select_install_root(requested_root, *, staging):
+    managed_root = Path.home() / ".local/share/qwen-r9700/pi"
+    install_root = managed_root if requested_root is None else requested_root
+    if not install_root.is_absolute() or install_root.resolve() != install_root:
+        raise ValueError("Pi install root must be an absolute, direct path")
+    if staging and (
+        install_root == managed_root
+        or install_root in managed_root.parents
+        or managed_root in install_root.parents
+    ):
+        raise ValueError(
+            f"the staging root overlaps the managed Pi install root {managed_root}. Choose an isolated directory."
+        )
+    if not staging and install_root != managed_root:
+        raise ValueError(f"the managed Pi launcher uses {managed_root}. Use --staging for an isolated installation.")
+    return install_root
+
+
+def install(install_root, *, refresh_client=False, refresh_prompt=False):
+    profile_root = install_root / "desktop"
+    releases = profile_root / "releases"
+    if releases.resolve() != releases:
+        raise ValueError("desktop profile directory cannot be redirected")
+    releases.mkdir(parents=True, exist_ok=True)
+
+    lock_path = profile_root / ".update.lock"
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(descriptor, "wb") as lock:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("unsafe desktop Pi profile lock")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.samestat(info, lock_path.lstat()):
+            raise ValueError("desktop Pi profile lock was replaced")
+        if refresh_client or refresh_prompt:
+            refresh = refreshed_client_inventory if refresh_client else prompt_inventory
+            release, sources, helpers = refresh(profile_root)
+            return publish(profile_root, sources, helpers, verified_release=release)
+        sources, helpers = source_inventory()
+        return publish(profile_root, sources, helpers)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--install-root", type=Path,
+                        help="Pi install root (default: ~/.local/share/qwen-r9700/pi)")
+    parser.add_argument("--staging", action="store_true",
+                        help="publish to an explicit isolated install root")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--refresh-client", action="store_true",
+                      help="refresh desktop client files using the installed SDK and backend profile")
+    mode.add_argument("--refresh-prompt", action="store_true",
+                      help="update the desktop operating prompt in the installed profile")
+    mode.add_argument("--print-install-root", action="store_true",
+                      help="print the validated install root without changing any files")
+    mode.add_argument("--verify-profile", type=Path,
+                      help="verify the receipt and members of a selected release without publishing it")
+    parser.add_argument("--pinned-pi-entry", type=Path)
+    parser.add_argument("--pinned-sdk-fingerprint")
+    parser.add_argument("--pinned-extension", type=Path, action="append", default=[])
+    args = parser.parse_args()
+    if args.staging and args.install_root is None:
+        parser.error("--staging requires --install-root")
+    verify_pin = args.pinned_pi_entry is not None or args.pinned_sdk_fingerprint is not None or args.pinned_extension
+    if verify_pin and not (
+        args.verify_profile and args.pinned_pi_entry and args.pinned_extension
+        and re.fullmatch(r"[0-9a-f]{64}", args.pinned_sdk_fingerprint or "")
+    ):
+        parser.error("pin verification requires a profile, SDK entry, SHA-256 fingerprint and extensions")
+    os.umask(0o077)
+    try:
+        if args.verify_profile:
+            client = client_source_root(ROOT)
+            manifest = load_client_module(client, "pi_client_manifest")
+            sources, _ = verify_release(args.verify_profile, manifest)
+            if verify_pin:
+                verify_pinned_client(args.verify_profile, args.pinned_pi_entry, args.pinned_sdk_fingerprint,
+                                     args.pinned_extension, client, manifest, sources)
+        else:
+            install_root = select_install_root(args.install_root, staging=args.staging)
+            if args.print_install_root:
+                print(install_root)
+            else:
+                print(install(install_root, refresh_client=args.refresh_client, refresh_prompt=args.refresh_prompt))
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"install-pi-client-profile: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

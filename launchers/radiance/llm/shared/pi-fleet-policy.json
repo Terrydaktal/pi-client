@@ -1,0 +1,6 @@
+{
+  "ttl": "0s",
+  "park": "unload",
+  "max-num-seqs": 1,
+  "coherence-chat-scheduling": true
+}
