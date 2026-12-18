@@ -1,4 +1,5 @@
 import { createRunningBuildMonitor, strikeAppTitle } from "./qwen-running-build.mjs";
+import { windowsTransportPath } from "./qwen-windows-ssh-source.mjs";
 import { readdir, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -25,13 +26,17 @@ export function expandTitleCwd(title, cwd, home = homedir()) {
   return title.slice(0, title.length - name.length) + display;
 }
 
-function extensionRoots(args = process.argv) {
+export function extensionInputs(args = process.argv, env = process.env) {
   const roots = [fileURLToPath(import.meta.url)];
   for (let index = 0; index < args.length; index++) {
     if (["--extension", "-e"].includes(args[index]) && args[index + 1]) roots.push(args[++index]);
     else if (args[index].startsWith("--extension=")) roots.push(args[index].slice("--extension=".length));
   }
-  return roots;
+  // ApplicationLauncher restores every root with --extension. The adapter
+  // imports the transport as a library, so only fingerprint it as a dependency.
+  const transport = roots.some(path => basename(path) === "qwen-windows-ssh.ts")
+    ? windowsTransportPath(env) : undefined;
+  return { extensionRoots: roots, extensionDependencies: transport ? [transport] : [] };
 }
 
 export function launchProfileFiles(env = process.env) {
@@ -88,7 +93,7 @@ export function installRunningBuildTitle(TerminalClass, {
     renderedTitle = next;
     renderedTerminal = terminal;
   };
-  const monitor = monitorFactory({ extensionRoots: extensionRoots(), ...monitorOptions, onChange: render });
+  const monitor = monitorFactory({ ...extensionInputs(), ...monitorOptions, onChange: render });
   const wrapper = function (title) {
     terminal = this;
     rawTitle = String(title);

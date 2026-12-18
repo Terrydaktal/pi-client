@@ -65,7 +65,7 @@ const asPath = (path) => path instanceof URL || String(path).startsWith("file:")
  * Unknown candidates retain the last established state. Call start before changing
  * installed files; preserve this object across extension reloads. SDK scope is the
  * compiled dist JS of sibling @earendil-works packages, plus explicit extension
- * roots and their literal local imports. Other dependencies are outside this scope.
+ * roots, declared dependencies and their literal local imports. Other dependencies are outside this scope.
  */
 export function createRunningBuildMonitor({
   entrypoint = process.argv[1],
@@ -73,6 +73,7 @@ export function createRunningBuildMonitor({
   releaseRoot = process.env.QWEN_PI_RUNNING_RELEASE,
   desktop,
   extensionRoots = [],
+  extensionDependencies = [],
   extensionRootProvider,
   profileFiles = [],
   recordBuild = false,
@@ -105,6 +106,7 @@ export function createRunningBuildMonitor({
   const desktopDir = desktop && join(desktop.runtimeRoot, "install/desktop");
   const bundled = path => desktopDir && path.startsWith(`${desktopDir}/releases/`);
   const configuredRoots = extensionRoots.map(asPath);
+  const dependencies = extensionDependencies.map(asPath);
   let roots = [];
   let runningIdentity;
   let latestEntry;
@@ -250,6 +252,7 @@ export function createRunningBuildMonitor({
           await extension(join(desktopProfile.path, name), `extension/${i}`);
       } else await extension(root, `extension/${i}`);
     }
+    for (const [i, path] of dependencies.entries()) await extension(path, `extension/dependency/${i}`);
     for (let i = 0; i < selectedProfiles.length; i += 1) await put(selectedProfiles[i], `profile/${i}`);
     const digest = (text) => createHash("sha256").update(text).digest("hex");
     sdkFiles.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));

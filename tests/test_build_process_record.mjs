@@ -187,6 +187,22 @@ async function fixture(t, patchSources = streamingPatchSources) {
   return { root, runtimeDir, runtime, scope, packageRoot, cli, extension, profile, launcher, patches, installed, manifestPath, manifest, monitor };
 }
 
+test("a Windows transport edit changes the fingerprint without adding a launchable extension", async t => {
+  const f = await fixture(t);
+  const transport = join(f.root, "pi-windows-tools", "index.mjs");
+  await write(transport, "export const fixture = 1;");
+  const monitor = f.monitor({ extensionDependencies: [transport] });
+  await monitor.start();
+  const { running } = await json(monitor.recordPath);
+  assert.deepEqual(running.extensions, [f.extension]);
+  assert.equal(monitor.outdated, false);
+  await write(transport, "export const fixture = 2;");
+  await monitor.check();
+  assert.equal(monitor.outdated, true);
+  assert.equal(monitor.reloadRequired, true);
+  assert.deepEqual((await json(monitor.recordPath)).running.extensions, [f.extension]);
+});
+
 async function desktopFixture(t, label) {
   const f = await fixture(t);
   const dir = join(f.root, "install/desktop"), release = join(dir, "releases", label);
