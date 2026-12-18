@@ -118,8 +118,15 @@ export function createQwen4CachePreview(pi, {
             method: "POST", headers, body: JSON.stringify(hint), redirect: "error",
             signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
           });
-          if (response.status === 503) attempt.retryAt = Date.now() + 5000;
-          await response.body?.cancel();
+          // A busy engine can acknowledge the hint without queuing any reads.
+          // Retry on a later idle preview, never poll from a background timer.
+          if (response.ok) {
+            const result = await response.json();
+            if (result?.scheduled === false) attempt.retryAt = Date.now() + 5000;
+          } else {
+            if (response.status === 503 || response.status === 429) attempt.retryAt = Date.now() + 5000;
+            await response.body?.cancel();
+          }
         } catch { attempt.retryAt = Date.now() + 5000; }
       })();
     }

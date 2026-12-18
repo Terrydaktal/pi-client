@@ -145,7 +145,7 @@ test("native preview accepts a compact response and cancels an oversized body", 
   assert.equal(canceled, true);
 });
 
-test("opening a native preview sends one snapshot hint with only the model and session ID", async () => {
+test("opening a native preview sends one snapshot hint with only the model and session ID", async (t) => {
   const origin = "http://127.0.0.1:18084", label = "coherence-" + "a".repeat(64);
   const state = { messages: [], tools: [], systemPrompt: "private context", hooks: {} };
   const ctx = {
@@ -154,12 +154,15 @@ test("opening a native preview sends one snapshot hint with only the model and s
     sessionManager: { getSessionId: () => "saved", getLeafId: () => "last" },
     modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "local" }) },
   };
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
   const requests = [];
   const preview = createQwen4CachePreview({ getThinkingLevel: () => "medium" }, {
     modelOrigin: () => origin, withSessionLabel: (payload) => ({ ...payload, session_id: label }),
     provider: { convertToLlm: (messages) => messages, projectSimpleOpenAICompletions: () => ({}) },
     fetchImpl: async (url, options) => {
       requests.push({ url, options });
+      if (url.endsWith("/prefetch-snapshot")) return Response.json({ scheduled: requests.length > 1 });
       return Response.json({ input_tokens: 128, matched_tokens: 96, memory_matched_tokens: 80 });
     },
   });
@@ -171,10 +174,17 @@ test("opening a native preview sends one snapshot hint with only the model and s
   assert.equal(hints.length, 1);
   assert.deepEqual(JSON.parse(hints[0].options.body), { model: "model", session_id: label });
   assert.equal(hints[0].options.headers.get("Authorization"), "Bearer local");
+  clock += 5100;
+  preview.update(ctx, origin, "after busy engine", 1);
+  await settle();
+  clock += 5100;
+  preview.update(ctx, origin, "already scheduled", 1);
+  await settle();
+  assert.equal(requests.filter(({ url }) => url.endsWith("/prefetch-snapshot")).length, 2);
   preview.reset();
   preview.update(ctx, origin, "new boot", 2);
   await settle();
-  assert.equal(requests.filter(({ url }) => url.endsWith("/prefetch-snapshot")).length, 2);
+  assert.equal(requests.filter(({ url }) => url.endsWith("/prefetch-snapshot")).length, 3);
 });
 
 test("idle Qwen4 previews use the shared Cold colors and verified disk coverage", () => {
