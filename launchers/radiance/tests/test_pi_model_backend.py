@@ -15,7 +15,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "scripts/pi_model_backend.py"
 SPEC = importlib.util.spec_from_file_location("pi_model_backend", SOURCE)
 client = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(client)
-SPEC = importlib.util.spec_from_file_location("chat_backend", client.MANAGER_ROOT / "workers/chat_backend.py")
+SPEC = importlib.util.spec_from_file_location("chat_backend", Path(radiance_backend.__file__).resolve().parents[2] / "workers/chat_backend.py")
 handoff = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(handoff)
 
@@ -495,7 +495,8 @@ def test_current_does_not_create_remote_control_state(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("flags", "deadline"), [([], client.CURRENT_SSH_SECONDS), (["--timeout", "1.2"], 1.2)])
-def test_current_ssh_authenticates_and_times_out_once(monkeypatch, capsys, flags, deadline):
+def test_current_ssh_authenticates_and_times_out_once(monkeypatch, capsys, flags, deadline, tmp_path):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["pi_model_backend.py", "current", "--host", "lewis@ai", *flags])
     remote = Mock(side_effect=subprocess.TimeoutExpired("ssh", deadline))
     monkeypatch.setattr(client.subprocess, "run", remote)
@@ -529,3 +530,15 @@ def test_service_handoff_can_require_the_existing_control_socket(tmp_path, monke
     assert "StrictHostKeyChecking=yes" in argv
     request = json.loads(options["input"])
     assert request["target"] == "fixture-model" and request["start_service"] and not request["if_free"]
+
+
+def test_managed_client_matches_manager_release(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    from aimgr_client import digest
+
+    argv, payload, _ = client.remote_command("qwen4", host="ai", start_service=True)
+    req = json.loads(payload)
+    assert argv[-2:] == ["~/.local/bin/aimgr", "request"]
+    assert req["schema"] == "urn:aimgr:control:v1"
+    assert req["contract"] == digest(radiance_backend.legacy_contract(client.ROOT, profiles=PROFILES))
+    assert req["profiles"] == digest(PROFILES)

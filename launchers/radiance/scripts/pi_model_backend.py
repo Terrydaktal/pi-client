@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -13,7 +12,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MANAGER_ROOT = Path(os.environ.get("AIMGR_ROOT", (ROOT / "src").resolve().parent)).resolve()
+sys.path.insert(0, str(ROOT / "client"))
+from aimgr_client import FLEET_ADAPTER, pi_backend_profiles, request
+
 CURRENT_SSH_SECONDS = 4
 STOP_SECONDS = 150
 START_SECONDS = 900
@@ -31,9 +32,6 @@ ERRORS = (
 
 
 def load_profile_snapshot(root=ROOT):
-    sys.path.insert(0, str(ROOT / "src"))
-    from qwen_r9700_lab.radiance_backend import pi_backend_profiles
-
     return pi_backend_profiles(root)
 
 
@@ -43,47 +41,12 @@ def load_profiles(root=ROOT):
 
 def remote_command(target, *, host, start_service=False, if_free=False,
                    control_socket=None, profiles=None, current_timeout=None):
-    """Prepare the authenticated SSH call shared by the CLI and Pi supervisor."""
+    """Prepare the management call shared by the CLI and Pi supervisor."""
     if profiles is None:
         profiles = load_profiles(ROOT)
-    from qwen_r9700_lab.radiance_backend import (
-        FLEET_ADAPTER,
-        legacy_contract,
-        portable_source,
-    )
-
-    contract = legacy_contract(ROOT, profiles=profiles)
     current = target == "current"
-    managed = host in ("ai", "lewis@ai")
-    if managed:
-        # Send intent and release pins. No client-provided commands run in the manager.
-        program = json.dumps({
-            "action": "current" if current else "handoff", "target": target,
-            "start_service": start_service, "if_free": if_free,
-            "contract": hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest(),
-            "profiles": hashlib.sha256(json.dumps(profiles, sort_keys=True).encode()).hexdigest(),
-        })
-    else:
-        controller = portable_source()
-        helper = (MANAGER_ROOT / "workers/chat_backend.py").read_text()
-        if current:
-            call = f"helper.current_on_host(backend, {contract!r}, {profiles!r})"
-        else:
-            call = (
-                f"helper.on_host(backend, {contract!r}, {profiles!r}, {target!r}, "
-                f"{start_service!r}, {if_free!r})"
-            )
-        # Load the controller as a module on the model host. The profile and
-        # contract arrive on stdin with the source, independent of host installs.
-        program = (
-            "import types\n"
-            "backend = types.ModuleType('radiance_backend')\n"
-            f"exec(compile({controller!r}, 'radiance_backend.py', 'exec'), backend.__dict__)\n"
-            "helper = types.ModuleType('pi_model_backend')\n"
-            "helper.__file__ = '/opt/coherence/scripts/pi_model_backend.py'\n"
-            f"exec(compile({helper!r}, 'pi_model_backend.py', 'exec'), helper.__dict__)\n"
-            f"raise SystemExit({call})\n"
-        )
+    program = request(profiles, "current" if current else "handoff", target,
+                      start_service=start_service, if_free=if_free)
     if current:
         timeout = current_timeout or CURRENT_SSH_SECONDS
     elif if_free and profiles[target]["adapter"] == FLEET_ADAPTER:
@@ -101,7 +64,7 @@ def remote_command(target, *, host, start_service=False, if_free=False,
         *(["-o", "ConnectionAttempts=1"] if current else []),
         *(["-S", str(control_socket), "-o", "ProxyCommand=false"] if control_socket else []),
         host,
-        *(["~/.local/bin/aimgr", "request"] if managed else ["/usr/bin/python3", "-"]),
+        "~/.local/bin/aimgr", "request",
     ]
     return argv, program, timeout
 
@@ -128,9 +91,6 @@ def main():
         parser.error("--control-socket requires --if-free or --start-service and an absolute path")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", args.host):
         parser.error("invalid SSH host")
-
-    sys.path.insert(0, str(ROOT / "src"))
-    from qwen_r9700_lab.radiance_backend import FLEET_ADAPTER
 
     try:
         if args.target == "profiles":

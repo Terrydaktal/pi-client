@@ -8,8 +8,8 @@ import yaml
 from check_pi_fleet_config import check_config, json_mapping
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-from qwen_r9700_lab.radiance_backend import (
+sys.path.insert(0, str(ROOT / "client"))
+from aimgr_client import (
     FLEET_ADAPTER,
     pi_backend_profiles,
 )
