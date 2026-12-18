@@ -76,6 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", help="current, profiles, or a configured backend")
     parser.add_argument("--host", default="ai")
+    parser.add_argument("--unload", action="store_true", help="unload a managed fleet worker")
     parser.add_argument("--start-service", action="store_true")
     parser.add_argument("--start-qwen4", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--if-free", action="store_true")
@@ -83,6 +84,9 @@ def main():
     parser.add_argument("--timeout", type=float, help="set the SSH deadline for current, in seconds")
     args = parser.parse_args()
     current = args.target == "current"
+    if args.unload and (args.target in ("profiles", "current") or args.start_service
+                        or args.start_qwen4 or args.if_free or args.control_socket):
+        parser.error("--unload requires a single fleet target")
     if current and args.if_free:
         parser.error("--if-free requires a target backend")
     if args.timeout is not None and (not current or not 0 < args.timeout <= CURRENT_SSH_SECONDS):
@@ -105,6 +109,12 @@ def main():
         if not current and args.target not in profiles:
             parser.error(f"unknown backend {args.target!r}; choose from {', '.join(profiles)}")
         fleet = not current and profiles[args.target]["adapter"] == FLEET_ADAPTER
+        if args.unload:
+            if not fleet:
+                parser.error("--unload requires a fleet worker")
+            if not worker_http.available(args.host):
+                raise ValueError("Unloading requires the shared tunnel and an aimgr version with worker controls")
+            return worker_http.run(json.loads(request(profiles, "unload", args.target)))
         if start_service and not fleet:
             parser.error("--start-service requires a systemd fleet backend")
         if fleet and args.if_free and not start_service:
@@ -127,7 +137,7 @@ def main():
             check=False,
         )
     except ERRORS as error:
-        action = "GPU ownership probe" if current else "Model startup" if args.if_free else "Model hand-off"
+        action = "Model unload" if args.unload else "GPU ownership probe" if current else "Model startup" if args.if_free else "Model hand-off"
         print(f"{action} failed: {error}", file=sys.stderr)
         return 2
     if args.if_free and result.returncode in {DEFERRED, GPU_BUSY}:

@@ -559,3 +559,18 @@ def test_shared_tunnel_worker_transport(monkeypatch):
             assert body["mode"] == "pinned"
             assert body["profiles"] == req["profiles"] and body["contract"] == req["contract"]
             assert body["start_service"] == (target == "qwen4")
+    run = Mock(return_value=75)
+    monkeypatch.setattr(http, "run", run)
+    monkeypatch.setattr(sys, "argv", ["pi_model_backend.py", "qwen4", "--unload"])
+    assert client.main() == 75
+    path, body = http.route(run.call_args.args[0])
+    assert path == "/v1/manager/workers/qwen4/unload"
+    assert body["mode"] == "pinned" and len(body["contract"]) == len(body["profiles"]) == 64
+
+
+def test_native_unload_requires_shared_tunnel(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["pi_model_backend.py", "qwen4", "--unload"])
+    monkeypatch.setattr(client.subprocess, "run", Mock(side_effect=AssertionError("unexpected SSH")))
+    assert client.main() == 2
+    assert "shared tunnel" in capsys.readouterr().err

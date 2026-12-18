@@ -615,3 +615,19 @@ test("aimgr checks a parked Qwen4 with one scoped health request", async (t) => 
   await pi.backend.requireNative(qwen4);
   assert.deepEqual(paths, ["/v1/chat/health", "/v1/chat/models"]);
 });
+
+test("native stop releases only after the manager accepts the unload", async () => {
+  let busy = true;
+  const pi = fixture({ unloadService: async (name) => {
+    assert.equal(name, "qwen4");
+    if (busy) throw new Error("busy");
+  } });
+  await pi.backend.startNative(qwen4);
+  await assert.rejects(pi.backend.stopNative(qwen4), /busy/);
+  assert.deepEqual(pi.calls, ["open Qwen4"]);
+  busy = false;
+  await pi.backend.stopNative(qwen4);
+  assert.deepEqual(pi.calls, ["open Qwen4", "close Qwen4"]);
+  assert.equal(pi.backend.nativeStatus(qwen4), "Backend stopped");
+  await pi.shutdown();
+});

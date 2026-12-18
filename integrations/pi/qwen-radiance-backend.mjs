@@ -193,7 +193,7 @@ export default function installBackend(pi, {
     pending = undefined;
   });
   pi.registerCommand("backend", {
-    description: "Show or start the selected backend. Qwen3.8 also supports stop.",
+    description: "Show, start or stop the selected backend.",
     getArgumentCompletions: (prefix) => [...ACTIONS].filter((value) => value.startsWith(prefix))
       .map((value) => ({ value, label: value })),
     handler: async (args, ctx) => {
@@ -203,7 +203,17 @@ export default function installBackend(pi, {
       const modelId = ctx.model?.id;
       if (profile?.managedConnection === "systemd-fleet") {
         const label = profile.managedLabel;
-        if (action === "stop") return ctx.ui.notify(`/backend stop is unavailable for ${label}.`, "warning");
+        if (action === "stop") {
+          const backend = managedBackend();
+          if (!backend?.stopNative) return ctx.ui.notify(`/backend stop is unavailable for ${label}.`, "warning");
+          try {
+            await backend.stopNative(ctx.model, { signal: ctx.signal });
+            if (!ctx.signal?.aborted) ctx.ui.notify(`${label} · Stopped`, "info");
+          } catch (error) {
+            if (!ctx.signal?.aborted) ctx.ui.notify(`${label} · ${statusLabel(error.stderr?.trim() || error.message, 300)}`, "error");
+          }
+          return;
+        }
         if (action === "start") {
           const backend = managedBackend();
           if (!backend?.startNative) return ctx.ui.notify(`${label} startup is unavailable in this Pi session.`, "error");

@@ -61,6 +61,10 @@ test("/backend start uses the selected fleet controller and reports GPU deferral
   await f.command("start");
   assert.deepEqual(startNative.mock.calls[0].arguments, [model, { signal }]);
   assert.deepEqual(f.notices.at(-1), { kind: "info", text: "Qwen4 · API ready" });
+  controller.stopNative = t.mock.fn();
+  await f.command("stop");
+  assert.deepEqual(controller.stopNative.mock.calls[0].arguments, [model, { signal }]);
+  assert.deepEqual(f.notices.at(-1), { kind: "info", text: "Qwen4 · Stopped" });
   controller.startNative = async () => { throw Object.assign(new Error("GPU busy"), { reason: "gpu-busy" }); };
   controller.nativeStatus = () => "GPU in use · backend offline";
   await f.command("start");

@@ -209,6 +209,8 @@ export default function installModelSwitch(pi, {
   healthy = serviceHealthy,
   requireQwen38 = requireRadianceConnection,
   readyQwen38 = waitForQwen38,
+  unloadService = (name, signal) => exec("/usr/bin/python3", [helper, name, "--unload", "--host",
+    process.env.QWEN_RADIANCE_CACHE_HOST ?? "ai"], { signal, timeout: 180000, maxBuffer: 65536 }),
   startQwen38 = () => exec("/usr/bin/python3", [helper, "qwen38", "--host", "ai"], {
     maxBuffer: 65536,
   }),
@@ -219,7 +221,7 @@ export default function installModelSwitch(pi, {
   let current;
   let connecting;
   let shuttingDown = false;
-  let starting;
+  let starting, stopping = false;
   let status;
   let pendingPrompt;
   let automaticModel = startupIfIdle;
@@ -321,6 +323,7 @@ export default function installModelSwitch(pi, {
   }
 
   async function activateService(model, attachOnly = false, startIfIdle = false, signal) {
+    if (stopping) throw new Error("Backend unload in progress");
     while (starting) {
       const existing = starting;
       const same = existing.backend === backend(model);
@@ -415,9 +418,24 @@ export default function installModelSwitch(pi, {
     }
   }
 
+  async function stopNative(model, { signal } = {}) {
+    requireServiceProfile(model);
+    signal?.throwIfAborted();
+    if (starting || stopping || pendingPrompt) throw new Error("Backend operation in progress");
+    stopping = true;
+    try {
+      const name = backend(model);
+      await unloadService(name, signal);
+      if (current?.backend === name) await release(keepBackend);
+      setStatus(model, "Backend stopped", "offline");
+    } finally {
+      stopping = false;
+    }
+  }
+
   const controls = {
     supports: (model) => background && Boolean(backend(model)), preparePrompt, requireNative, newSessionModel,
-    nativeStatus,
+    nativeStatus, stopNative,
     startNative: (model, { signal } = {}) => activateService(model, false, true, signal),
   };
   globalThis[managedBackendKey] = controls;
