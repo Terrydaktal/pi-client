@@ -130,7 +130,7 @@ import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./m
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
-import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import { matchPromptTemplate, type PromptTemplate, parseCommandArgs, substituteArgs } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -477,6 +477,8 @@ function getNextCycleIndex(
 
 class CompactionSuccessorTooLargeError extends Error {}
 const localCheckpointOnSuccessorOverflow = Symbol.for("qwen-r9700:local-checkpoint-on-successor-overflow:v1");
+
+export const UNKNOWN_SLASH_COMMAND = "Unknown slash command. Type / to see available commands.";
 
 export class AgentSession {
 	readonly agent: Agent;
@@ -2655,12 +2657,11 @@ export class AgentSession {
 		const { text: currentText, images: currentImages } = processedInput;
 
 		// Expand skill commands (/skill:name args) and prompt templates (/template args)
-		let expandedText = currentText;
-		if (expandPromptTemplates) {
-			expandedText = this._expandSkillCommand(expandedText);
-			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+		const expandedText = expandPromptTemplates ? this._expandPromptCommand(currentText) : currentText;
+		if (expandedText === undefined) {
+			preflightResult?.("handled");
+			return undefined;
 		}
-
 		return { text: expandedText, images: currentImages };
 	}
 
@@ -2734,21 +2735,28 @@ export class AgentSession {
 		}
 	}
 
-	/**
-	 * Expand skill commands (/skill:name args) to their full content.
-	 * Returns the expanded text, or the original text if not a skill command or skill not found.
-	 * Emits errors via extension runner if file read fails.
-	 */
-	private _expandSkillCommand(text: string): string {
-		if (!text.startsWith("/skill:")) return text;
+	/** Resolve from the live resources so reloading commands takes effect immediately. */
+	private _resolvePromptCommand(text: string) {
+		if (text.startsWith("/skill:") && this.settingsManager.getEnableSkillCommands()) {
+			const [name] = text.split(/\s/, 1);
+			const skill = this.resourceLoader.getSkills().skills.find((s) => s.name === name.slice(7));
+			if (skill) return { skill, args: text.slice(name.length).trim() };
+		}
+		return matchPromptTemplate(text, this.promptTemplates);
+	}
 
-		const spaceIndex = text.indexOf(" ");
-		const skillName = spaceIndex === -1 ? text.slice(7) : text.slice(7, spaceIndex);
-		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1).trim();
+	isPromptCommand(text: string): boolean {
+		return this._resolvePromptCommand(text) !== undefined;
+	}
 
-		const skill = this.resourceLoader.getSkills().skills.find((s) => s.name === skillName);
-		if (!skill) return text; // Unknown skill, pass through
+	/** Never let an unresolved slash command fall through to the model or a queue. */
+	private _expandPromptCommand(text: string): string | undefined {
+		if (!text.startsWith("/")) return text;
+		const command = this._resolvePromptCommand(text);
+		if (!command) throw new Error(UNKNOWN_SLASH_COMMAND);
+		if ("template" in command) return substituteArgs(command.template.content, parseCommandArgs(command.args));
 
+		const { skill, args } = command;
 		try {
 			const content = readFileSync(skill.filePath, "utf-8");
 			const body = stripFrontmatter(content).trim();
@@ -2761,7 +2769,7 @@ export class AgentSession {
 				event: "skill_expansion",
 				error: err instanceof Error ? err.message : String(err),
 			});
-			return text; // Return original on error
+			return undefined;
 		}
 	}
 
@@ -2783,8 +2791,8 @@ export class AgentSession {
 		);
 		if (!processedInput) return "handled";
 
-		let expandedText = this._expandSkillCommand(processedInput.text);
-		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+		const expandedText = this._expandPromptCommand(processedInput.text);
+		if (expandedText === undefined) return "handled";
 
 		if (behavior === "steer") {
 			await this._queueSteer(expandedText, processedInput.images);

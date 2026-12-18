@@ -318,24 +318,19 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPr
 	return { templates, diagnostics };
 }
 
+/** Match the command itself, even when its expansion would equal the input. */
+export function matchPromptTemplate(text: string, templates: readonly PromptTemplate[]) {
+	const match = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
+	if (!match) return undefined;
+	const template = templates.find((t) => t.name === match[1]);
+	return template && { template, args: match[2] ?? "" };
+}
+
 /**
  * Expand a prompt template if it matches a template name.
  * Returns the expanded content or the original text if not a template.
  */
 export function expandPromptTemplate(text: string, templates: PromptTemplate[]): string {
-	if (!text.startsWith("/")) return text;
-
-	const match = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
-	if (!match) return text;
-
-	const templateName = match[1];
-	const argsString = match[2] ?? "";
-
-	const template = templates.find((t) => t.name === templateName);
-	if (template) {
-		const args = parseCommandArgs(argsString);
-		return substituteArgs(template.content, args);
-	}
-
-	return text;
+	const match = matchPromptTemplate(text, templates);
+	return match ? substituteArgs(match.template.content, parseCommandArgs(match.args)) : text;
 }

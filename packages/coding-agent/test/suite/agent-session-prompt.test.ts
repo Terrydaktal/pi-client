@@ -243,6 +243,7 @@ describe("AgentSession prompt characterization", () => {
 			},
 		]);
 
+		expect(harness.session.isPromptCommand("/skill:test explain this")).toBe(true);
 		await harness.session.prompt("/skill:test explain this");
 
 		expect(expandedPrompt).toContain('<skill name="test" location="');
@@ -278,6 +279,7 @@ describe("AgentSession prompt characterization", () => {
 			},
 		]);
 
+		expect(harness.session.isPromptCommand("/review src/index.ts")).toBe(true);
 		await harness.session.prompt("/review src/index.ts");
 
 		expect(expandedPrompt).toBe("Review this code: src/index.ts");
@@ -314,6 +316,26 @@ describe("AgentSession prompt characterization", () => {
 		await harness.session.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
 
 		expect(expandedPrompt).toBe("Review this code: src/index.ts");
+	});
+
+	it("rejects unknown commands without using the provider, modifying the chat or queueing input", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("ok")]);
+		const { session } = harness;
+		const preflightResult = vi.fn();
+		for (const text of ["/", "/ back", "//", "/backed status", "/skill:missing", "/tmp/foo", "/oops\nmore"]) {
+			await expect(session.prompt(text, { preflightResult })).rejects.toThrow("Unknown slash command");
+			await expect(session.steer(text)).rejects.toThrow("Unknown slash command");
+			await expect(session.followUp(text)).rejects.toThrow("Unknown slash command");
+		}
+		expect(preflightResult).not.toHaveBeenCalled();
+		expect(session.messages).toEqual([]);
+		expect(session.getSteeringMessages()).toEqual([]);
+		expect(session.getFollowUpMessages()).toEqual([]);
+		expect(harness.getPendingResponseCount()).toBe(1);
+		await session.prompt("Read /tmp/foo");
+		expect(getMessageText(session.messages[1]!)).toBe("Read /tmp/foo");
 	});
 
 	it("dispatches extension commands without consuming a provider response", async () => {

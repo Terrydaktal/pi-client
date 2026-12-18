@@ -81,6 +81,33 @@ describe("InteractiveMode startup input", () => {
 		expect(context.editor.addToHistory).toHaveBeenCalledWith("early prompt");
 	});
 
+	it.each(["idle", "streaming", "compacting"])("keeps invalid commands local while %s", async (mode) => {
+		const context = Object.assign(Object.setPrototypeOf(createSubmitContext(), InteractiveMode.prototype), {
+			showError: vi.fn(),
+			queueCompactionMessage: vi.fn(),
+		});
+		context.session.isStreaming = mode === "streaming";
+		context.session.isCompacting = mode === "compacting";
+		context.session.extensionRunner = { getCommand: () => undefined };
+		context.session.isPromptCommand = () => false;
+		context.setupEditorSubmitHandler();
+		context.editor.onSubmit = context.defaultEditor.onSubmit;
+		for (const text of ["/", "/bakend status", "/quit extra", "/skill:missing", "/tmp/foo"]) {
+			context.editor.getText = () => text;
+			await context.editor.onSubmit(text);
+			expect(context.editor.setText).toHaveBeenLastCalledWith(text);
+			await context.handleFollowUp();
+			expect(context.editor.setText).toHaveBeenLastCalledWith(text);
+			expect(context.showError).toHaveBeenLastCalledWith(expect.stringContaining("Unknown slash command"));
+		}
+		expect(context.showError).toHaveBeenCalledTimes(10);
+		expect(context.waitForManagedBackend).not.toHaveBeenCalled();
+		expect(context.editor.addToHistory).not.toHaveBeenCalled();
+		expect(context.pendingUserInputs).toEqual([]);
+		expect(context.queueCompactionMessage).not.toHaveBeenCalled();
+		expect(context.session.prompt).not.toHaveBeenCalled();
+	});
+
 	it("returns queued startup input before installing a new input callback", async () => {
 		const context: InputContext = {
 			pendingUserInputs: ["queued prompt"],

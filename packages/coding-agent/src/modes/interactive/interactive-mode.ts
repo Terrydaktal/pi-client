@@ -73,6 +73,7 @@ import {
 	type AgentSessionEvent,
 	parseSkillBlock,
 	resolveTreeNavigationTarget,
+	UNKNOWN_SLASH_COMMAND,
 } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
@@ -1613,7 +1614,7 @@ export class InteractiveMode {
 		// Process initial messages
 		if (initialMessage) {
 			try {
-				if (await this.waitForManagedBackend(initialMessage)) {
+				if (!this.rejectUnknownCommand(initialMessage) && (await this.waitForManagedBackend(initialMessage))) {
 					await this.session.prompt(initialMessage, { images: initialImages });
 				}
 			} catch (error: unknown) {
@@ -1625,7 +1626,7 @@ export class InteractiveMode {
 		if (initialMessages) {
 			for (const message of initialMessages) {
 				try {
-					if (await this.waitForManagedBackend(message)) {
+					if (!this.rejectUnknownCommand(message) && (await this.waitForManagedBackend(message))) {
 						await this.session.prompt(message);
 					}
 				} catch (error: unknown) {
@@ -3864,6 +3865,8 @@ export class InteractiveMode {
 				}
 			}
 
+			if (text.startsWith("/") && this.rejectUnknownCommand(text)) return;
+
 			// Queue input during compaction (extension commands execute immediately)
 			if (this.session.isCompacting) {
 				if (this.isExtensionCommand(text)) {
@@ -5644,6 +5647,8 @@ export class InteractiveMode {
 			await this.editor.onSubmit(text);
 			return;
 		}
+		if (text.startsWith("/") && this.rejectUnknownCommand(text)) return;
+
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
 			if (this.isExtensionCommand(text)) {
@@ -6025,6 +6030,14 @@ export class InteractiveMode {
 		this.editor.setText("");
 		this.updatePendingMessagesDisplay();
 		this.showStatus("Queued message for after compaction");
+	}
+
+	/** Built-ins have already run. Check before waking the backend or adding to any queue. */
+	private rejectUnknownCommand(text: string): boolean {
+		if (!text.startsWith("/") || this.isExtensionCommand(text) || this.session.isPromptCommand(text)) return false;
+		this.editor.setText(text);
+		this.showError(UNKNOWN_SLASH_COMMAND);
+		return true;
 	}
 
 	private isExtensionCommand(text: string): boolean {
