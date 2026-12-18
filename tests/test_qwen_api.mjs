@@ -6,7 +6,7 @@ test("aimgr routes apply to both shared and dedicated SSH forwards", () => {
   const forwards = { env: { QWEN_AIMGR_PORTS: "8015,18084" } };
   for (const [operation, path] of Object.entries({
     health: "health", models: "models", stats: "stats", sessions: "sessions",
-    tokenize: "tokenize", priority: "priority", prepareCompaction: "prepare-compaction",
+    tokenize: "tokenize", scheduling: "scheduling", prepareCompaction: "prepare-compaction",
     completeText: "text-completions", preview: "cache/preview", prefetch: "cache/prefetch-snapshot",
     checkReuse: "cache/check-reuse", warmGrammar: "warm-tool-grammar",
   })) {

@@ -1,16 +1,16 @@
-import { chatUrl } from "./qwen-api.mjs";
+import { chatUrl, isAimgr } from "./qwen-api.mjs";
 import { randomBytes } from "node:crypto";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
-import { nativeChatId, nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
+import { localTelemetryOrigin, nativeChatId, nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
 
 export const PRIORITY_ENTRY = "qwen-radiance-priority-v1";
-const NATIVE_PRIORITY_SCHEMA = "urn:qwen-r9700:chat-scheduling:v1";
+const SCHEDULING_SCHEMA = "urn:qwen-r9700:chat-scheduling:v1";
 const nativeLeases = globalThis[Symbol.for("coherence.pi.native-priority-owners")] ??= new WeakMap();
 const radianceAnswers = globalThis[Symbol.for("coherence.pi.radiance-answer-owners")] ??= new WeakMap();
 const installed = globalThis[Symbol.for("coherence.pi.priority-installations")] ??= new WeakSet();
 const supportsRadianceLease = (ctx) => piBackendFor(ctx.model)?.answerPriority === "radiance-lease" &&
-  Boolean(process.env.QWEN_RADIANCE_CACHE_ABI);
+  (isAimgr(ctx.model.baseUrl) || Boolean(process.env.QWEN_RADIANCE_CACHE_ABI));
 const modelKey = (model) => JSON.stringify([model?.provider, model?.id, model?.api, model?.baseUrl]);
 const descriptions = [
   "normal scheduling",
@@ -18,7 +18,7 @@ const descriptions = [
   "interrupt a lower-priority chat at the next safe GPU step and keep the GPU until this answer finishes",
 ];
 const nonce = () => randomBytes(16).toString("hex");
-const maxPriority = (s) => s.native ? (s.control?.maxPriority ?? 0) : 2;
+const maxPriority = (s) => s.scheduling ? (s.control?.maxPriority ?? 0) : 2;
 const availablePriority = (s) => s.priority <= maxPriority(s) ? s.priority : 0;
 
 export function savedPriority(ctx, chatId) {
@@ -46,61 +46,79 @@ export function radianceRequestOwnership(ctx, chat) {
       ? owner.answer : undefined };
 }
 
-async function nativePriorityControl(ctx, model, chat, fetcher) {
-  const origin = nativeTelemetryOrigin(model);
-  if (!origin) return;
-  const url = new URL("/v1/chat/scheduling", origin);
-  url.searchParams.set("model", model.id);
-  let headers, maxPriority;
-  try {
-    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-    if (!auth?.ok || nativeTelemetryOrigin({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }) !== origin) return;
-    headers = new Headers(auth.headers);
-    if (auth.apiKey) headers.set("Authorization", `Bearer ${auth.apiKey}`);
-    const response = await fetcher(url, { headers, redirect: "error", signal: AbortSignal.timeout(1200) });
-    if (!response.ok) { await response.body?.cancel(); return; }
-    const feature = await response.json();
-    if (feature?.schema !== NATIVE_PRIORITY_SCHEMA || ![1, 2].includes(feature.max_priority) ||
-        feature.tool_grace_seconds !== 2 || feature.request_ownership !== true) return;
-    maxPriority = feature.max_priority;
-  } catch { return; }
-
-  headers.set("Content-Type", "application/json");
-  async function send(update) {
-    const response = await fetcher(url, { method: "POST", headers, body: JSON.stringify({ ...update, chat_id: chat.id }),
-      redirect: "error", signal: AbortSignal.timeout(6500) });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw Object.assign(new Error(response.status === 409 ? "Another Pi window owns this chat's priority." :
-        "Native scheduling update was rejected."), { status: response.status });
-    }
-    const result = await response.json();
-    if (result?.applied !== true || result.priority !== update.priority)
-      throw new Error("Backend did not confirm the priority update");
-    return result;
+async function postScheduling(fetcher, url, headers, chat, update) {
+  const response = await fetcher(url, { method: "POST", headers, body: JSON.stringify({ ...update, chat_id: chat.id }),
+    redirect: "error", signal: AbortSignal.timeout(6500) });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error(response.status === 409 ? "Another Pi window owns this chat's priority." :
+      "Chat scheduling update was rejected."), { status: response.status });
   }
-  return { maxPriority, send };
-}
-
-export async function sendPriority(ctx, chat, update, fetcher = fetch) {
-  let result;
-  if (radianceBridgeUrl()) {
-    result = await radianceBridgeRequest({ operation: "priority", chat, update }, { timeout: 6500, fetcher });
-  } else {
-    const base = new URL(ctx.model.baseUrl);
-    if (base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !/^\/v1\/?$/.test(base.pathname))
-      throw new Error("Priority needs the Radiance local API connection");
-    const response = await fetcher(new URL(chatUrl(base, "priority")), {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...update, chat_id: chat.id, abi: process.env.QWEN_RADIANCE_CACHE_ABI }),
-      redirect: "error", signal: AbortSignal.timeout(6500),
-    });
-    result = await response.json();
-    if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Backend does not support priority yet");
-  }
+  const result = await response.json();
   if (result?.applied !== true || result.priority !== update.priority)
     throw new Error("Backend did not confirm the priority update");
   return result;
+}
+
+function schedulingOrigin(model) {
+  return isAimgr(model.baseUrl) ? localTelemetryOrigin(model) : nativeTelemetryOrigin(model);
+}
+
+async function schedulingControl(ctx, model, chat, fetcher) {
+  const origin = schedulingOrigin(model);
+  if (!origin || !model.id) return;
+  const url = new URL(chatUrl(origin, "scheduling", { model: model.id }));
+  try {
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    if (!auth?.ok || schedulingOrigin({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }) !== origin) return;
+    const headers = new Headers(auth.headers);
+    if (auth.apiKey) headers.set("Authorization", `Bearer ${auth.apiKey}`);
+    const response = await fetcher(url, { headers, redirect: "error", signal: AbortSignal.timeout(1200) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      // Old gateways expose only the write-only route for this adapter.
+      // Negotiate before the first write, never replay a failed mutation.
+      if ([404, 405].includes(response.status) && isAimgr(origin) && process.env.QWEN_RADIANCE_CACHE_ABI &&
+          piBackendFor(model)?.answerPriority === "radiance-lease") {
+        return { maxPriority: 2, send: (update) => legacyPriority(model, chat, update, fetcher) };
+      }
+      return;
+    }
+    const feature = await response.json();
+    if (feature?.schema !== SCHEDULING_SCHEMA || ![1, 2].includes(feature.max_priority) ||
+        feature.tool_grace_seconds !== 2 || feature.request_ownership !== true) return;
+    headers.set("Content-Type", "application/json");
+    return { maxPriority: feature.max_priority, send: (update) => postScheduling(fetcher, url, headers, chat, update) };
+  } catch { return; }
+}
+
+async function legacyPriority(model, chat, update, fetcher) {
+  const base = new URL(model.baseUrl);
+  if (base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !/^\/v1\/?$/.test(base.pathname))
+    throw new Error("Priority needs the Radiance local API connection");
+  const response = await fetcher(new URL(chatUrl(base, "legacyPriority")), {
+    method: "POST", headers: { "Content-Type": "application/json" }, redirect: "error",
+    body: JSON.stringify({ ...update, chat_id: chat.id, abi: process.env.QWEN_RADIANCE_CACHE_ABI }),
+    signal: AbortSignal.timeout(6500),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Backend does not support priority yet");
+  if (result?.applied !== true || result.priority !== update.priority) throw new Error("Backend did not confirm the priority update");
+  return result;
+}
+
+export async function sendPriority(ctx, chat, update, fetcher = fetch) {
+  if (radianceBridgeUrl()) {
+    const result = await radianceBridgeRequest({ operation: "priority", chat, update }, { timeout: 6500, fetcher });
+    if (result?.applied !== true || result.priority !== update.priority) throw new Error("Backend did not confirm the priority update");
+    return result;
+  }
+  if (isAimgr(ctx.model.baseUrl)) {
+    const control = await schedulingControl(ctx, ctx.model, chat, fetcher);
+    if (!control) throw new Error("Scheduling endpoint unavailable");
+    return control.send(update);
+  }
+  return legacyPriority(ctx.model, chat, update, fetcher);
 }
 
 // Installed by the existing cache extension so host and Whonix load the same
@@ -114,8 +132,10 @@ export default function installPriority(pi, { identity, send = sendPriority,
   function select(ctx) {
     if (piBackendFor(ctx.model)?.answerPriority === "native-lease") {
       const id = nativeTelemetryOrigin(ctx.model) && nativeChatId(ctx);
-      if (id) return { chat: { id }, native: true };
-    } else if (identity && supports(ctx)) return { chat: identity(ctx) };
+      if (id) return { chat: { id }, native: true, scheduling: true };
+    } else if (identity && supports(ctx)) {
+      return { chat: identity(ctx), scheduling: !radianceBridgeUrl() && isAimgr(ctx.model.baseUrl) };
+    }
   }
 
   function make(ctx, selection) {
@@ -140,9 +160,9 @@ export default function installPriority(pi, { identity, send = sendPriority,
     if (!s.native) radianceAnswers.set(s.ctx.sessionManager, s);
   }
 
-  async function confirmNativeControl(s, refresh = false) {
-    if (!s.native || (s.control && !refresh)) return true;
-    const probe = s.probe ??= nativePriorityControl(s.ctx, s.model, s.chat, fetcher);
+  async function confirmScheduling(s, refresh = false) {
+    if (!s.scheduling || (s.control && !refresh)) return true;
+    const probe = s.probe ??= schedulingControl(s.ctx, s.model, s.chat, fetcher);
     const control = await probe;
     if (s.probe === probe) {
       s.probe = undefined;
@@ -167,9 +187,10 @@ export default function installPriority(pi, { identity, send = sendPriority,
     // takes longer than a tool. The backend also rejects stale sequence numbers.
     s.pending++;
     const operation = s.queue.catch(() => {}).then(async () => {
-      if (!s.native) return send({ ...ctx, model }, chat, update);
+      if (!s.scheduling) return send({ ...ctx, model }, chat, update);
       const sentAt = performance.now();
       const result = await control.send(update);
+      if (!s.native) return result;
       if (update.active && s.active && s.answer === update.answer) {
         s.confirmedPriority = update.priority;
         s.confirmedUntil = sentAt + 60_000;
@@ -228,10 +249,10 @@ export default function installPriority(pi, { identity, send = sendPriority,
     if (s !== state || s.active) return;
     beginAnswer(s);
     if (!s.native && !s.priority) return;
-    if (!await confirmNativeControl(s) || s !== state || !s.active) return;
+    if (!await confirmScheduling(s) || s !== state || !s.active) return;
     try { await sync(s); }
     catch (error) {
-      const conflict = s.native ? error.status === 409 : error.message === "this chat has an active answer in another Pi window";
+      const conflict = error.status === 409 || error.message === "this chat has an active answer in another Pi window";
       if (conflict && s.active && s === state) {
         s.leasePriority = 0;
         s.sequence = 0; // A denied first acquisition does not register an owner.
@@ -253,7 +274,7 @@ export default function installPriority(pi, { identity, send = sendPriority,
           if (!selection) throw new Error("/priority requires answer-priority support and a saved chat");
           const s = await current(ctx, selection);
           const refresh = value === "2" && s.control?.maxPriority === 1;
-          if (!await confirmNativeControl(s, refresh)) return notify(ctx, "The selected backend has no confirmed answer-priority endpoint", "warning");
+          if (!await confirmScheduling(s, refresh)) return notify(ctx, "The selected backend has no confirmed answer-priority endpoint", "warning");
           if (s !== state) throw new Error("The selected chat or model changed");
           if (Number(value) > maxPriority(s)) return notify(ctx, "Usage for this backend is /priority [0|1]", "warning");
           if (!value) {

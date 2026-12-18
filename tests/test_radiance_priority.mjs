@@ -391,3 +391,58 @@ test("HTTP control uses the selected Pi port and carries no inference contents",
   assert.equal(seen.url, process.env.QWEN_RADIANCE_BRIDGE_URL);
   assert.deepEqual(seen.body, { operation: "priority", chat: f.ctx.chat, update });
 });
+
+test("managed Qwen3.8 negotiates the same leases as Qwen4 without a client cache ABI", async (t) => {
+  const calls = [];
+  const f = fixture(t, { fetcher: async (url, options) => {
+    assert.equal(url.pathname, "/v1/chat/scheduling");
+    assert.equal(url.searchParams.get("model"), f.ctx.model.id);
+    assert.equal(options.redirect, "error");
+    if (!options.body) return Response.json({ schema: "urn:qwen-r9700:chat-scheduling:v1",
+      max_priority: 2, tool_grace_seconds: 2, request_ownership: true });
+    const update = JSON.parse(options.body);
+    assert.deepEqual(Object.keys(update).sort(), ["active", "answer", "chat_id", "client", "priority", "sequence"]);
+    calls.push(update);
+    return Response.json({ applied: true, priority: update.priority });
+  } });
+  delete process.env.QWEN_RADIANCE_CACHE_ABI;
+  f.ctx.model.baseUrl = "http://127.0.0.1:18000/v1";
+  f.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: true }) };
+  await f.command("2");
+  await f.event("agent_start");
+  assert.equal(radianceRequestOwnership(f.ctx, f.ctx.chat).qwen_answer, calls[1].answer);
+  await f.event("agent_settled");
+  assert.deepEqual(calls.map(({ active, priority }) => [active, priority]), [[false, 2], [true, 2], [false, 2]]);
+  assert.equal(calls[1].chat_id, f.ctx.chat.id);
+  assert.equal(calls[1].answer, calls[2].answer);
+  assert.equal(f.sent.length, 0);
+});
+
+test("a rejected managed scheduling write is never replayed on a compatibility route", async (t) => {
+  const f = fixture(t);
+  f.ctx.model.baseUrl = "http://127.0.0.1:18000/v1";
+  f.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: true }) };
+  const calls = [];
+  const fetcher = async (url, options) => {
+    calls.push(url.pathname);
+    if (options.body) return new Response(null, { status: 404 });
+    return Response.json({ schema: "urn:qwen-r9700:chat-scheduling:v1",
+      max_priority: 2, tool_grace_seconds: 2, request_ownership: true });
+  };
+  await assert.rejects(sendPriority(f.ctx, f.ctx.chat, { priority: 1 }, fetcher), /rejected/);
+  assert.deepEqual(calls, ["/v1/chat/scheduling", "/v1/chat/scheduling"]);
+});
+
+test("an older gateway can negotiate the previous Qwen3.8 endpoint before writing", async (t) => {
+  const f = fixture(t);
+  f.ctx.model.baseUrl = "http://127.0.0.1:18000/v1";
+  f.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: true }) };
+  const calls = [];
+  await sendPriority(f.ctx, f.ctx.chat, { priority: 1 }, async (url, options) => {
+    calls.push([options.method ?? "GET", url.pathname]);
+    if (!options.body) return new Response(null, { status: 404 });
+    assert.equal(JSON.parse(options.body).abi, "a".repeat(64));
+    return Response.json({ applied: true, priority: 1 });
+  });
+  assert.deepEqual(calls, [["GET", "/v1/chat/scheduling"], ["POST", "/v1/chat/priority"]]);
+});
