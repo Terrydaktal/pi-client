@@ -7,6 +7,21 @@ on:
 permissions:
   contents: read
 jobs:
+  standalone-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Pi without backend, engine or extension checkouts
+        run: |
+          python3 launchers/radiance/tests/test_standalone_client.py
+          launchers/radiance/scripts/install-pi-coding-agent --install-root "$RUNNER_TEMP/pi" --bin-dir "$RUNNER_TEMP/bin"
   search:
     runs-on: ubuntu-latest
     timeout-minutes: 20
