@@ -1,0 +1,295 @@
+name: CPU verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults: &coherence_run_defaults
+      run:
+        shell: bash
+        working-directory: inference
+    env: &pi_windows_env
+      COHERENCE_PI_CLIENT_ROOT: ${{ github.workspace }}/pi-client
+      PI_WINDOWS_SSH_TOOLS_ROOT: ${{ github.workspace }}/pi-windows-tools
+    steps:
+      - &require_windows_ssh_tools_pin
+        name: Require a pinned Windows SSH Tools source
+        id: windows_ssh_tools_pin
+        working-directory: ${{ github.workspace }}
+        env:
+          PI_CLIENT_REPOSITORY: ${{ github.repository }}
+          WINDOWS_SSH_TOOLS_REPOSITORY: ${{ vars.WINDOWS_SSH_TOOLS_REPOSITORY }}
+          WINDOWS_SSH_TOOLS_COMMIT: ${{ vars.WINDOWS_SSH_TOOLS_COMMIT }}
+        run: |
+          repository=${WINDOWS_SSH_TOOLS_REPOSITORY,,}
+          pi_repository=${PI_CLIENT_REPOSITORY,,}
+          if [[ ! $WINDOWS_SSH_TOOLS_REPOSITORY =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ||
+                ${repository%.git} == "${GITHUB_REPOSITORY,,}" ||
+                ${repository%.git} == "${pi_repository%.git}" ||
+                ! $WINDOWS_SSH_TOOLS_COMMIT =~ ^[0-9a-fA-F]{40}$ ]]; then
+            printf '%s\n' '::error::Set WINDOWS_SSH_TOOLS_REPOSITORY to the separate Windows SSH Tools owner/repository and WINDOWS_SSH_TOOLS_COMMIT to its full commit SHA.'
+            exit 1
+          fi
+          printf 'repository=%s\ncommit=%s\n' "$WINDOWS_SSH_TOOLS_REPOSITORY" "${WINDOWS_SSH_TOOLS_COMMIT,,}" >> "$GITHUB_OUTPUT"
+      - &checkout_aimgr
+        uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/aimgr
+          ref: ${{ vars.AIMGR_REVISION || 'main' }}
+          path: aimgr
+          persist-credentials: false
+      - &checkout_qwen38
+        uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/qwen3.8-r9700
+          ref: ${{ vars.QWEN38_REVISION || 'main' }}
+          path: qwen3.8-r9700
+          persist-credentials: false
+      - &checkout_qwen4
+        uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/qwen4-r9700
+          ref: ${{ vars.QWEN4_REVISION || 'main' }}
+          path: qwen4-r9700
+          persist-credentials: false
+      - &checkout_image_inference
+        uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/image-inference
+          ref: ${{ vars.IMAGE_INFERENCE_REVISION || 'main' }}
+          path: image-inference
+          persist-credentials: false
+      - &checkout_text_inference
+        uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/text-inference
+          ref: ${{ vars.TEXT_INFERENCE_REVISION || 'main' }}
+          path: text-inference
+          persist-credentials: false
+      - &checkout_pi_client
+        uses: actions/checkout@v4
+        with:
+          path: pi-client
+          # pi-build-from-source verifies ancestry against the pinned upstream commit.
+          fetch-depth: 0
+          persist-credentials: false
+      - &link_workspace
+        name: Connect engine and launcher integration paths
+        working-directory: ${{ github.workspace }}
+        run: python3 aimgr/tools/link_workspace.py --legacy
+      - &verify_pi_client
+        name: Verify the selected Pi client checkout
+        env:
+          PI_CLIENT_COMMIT: ${{ github.sha }}
+        run: |
+          if [[ $(git -C "$COHERENCE_PI_CLIENT_ROOT" rev-parse --verify HEAD) != "$PI_CLIENT_COMMIT" ]]; then
+            printf '%s\n' '::error::The Pi client checkout does not match PI_CLIENT_COMMIT.'
+            exit 1
+          fi
+          if [[ $(scripts/pi-client-source-root) != "$(realpath -- "$COHERENCE_PI_CLIENT_ROOT")" ]]; then
+            printf '%s\n' '::error::Coherence did not select the verified Pi client checkout.'
+            exit 1
+          fi
+      - &checkout_windows_ssh_tools
+        name: Check out the pinned Windows SSH Tools
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.windows_ssh_tools_pin.outputs.repository }}
+          ref: ${{ steps.windows_ssh_tools_pin.outputs.commit }}
+          path: pi-windows-tools
+          token: ${{ github.event_name != 'pull_request' && secrets.PI_CLIENT_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - &verify_windows_ssh_tools
+        name: Verify the selected Windows SSH Tools checkout
+        env:
+          WINDOWS_SSH_TOOLS_COMMIT: ${{ steps.windows_ssh_tools_pin.outputs.commit }}
+        run: |
+          checkout=$(realpath -- "$PI_WINDOWS_SSH_TOOLS_ROOT")
+          if [[ $(git -C "$checkout" rev-parse --show-toplevel) != "$checkout" ||
+                $(git -C "$checkout" rev-parse --verify HEAD) != "$WINDOWS_SSH_TOOLS_COMMIT" ]]; then
+            printf '%s\n' '::error::The Windows SSH Tools checkout does not match WINDOWS_SSH_TOOLS_COMMIT.'
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - &search_dependencies
+        name: Install independent GNU oracles and launcher dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y grep findutils ripgrep fd-find strace tmux build-essential
+          mkdir -p "$RUNNER_TEMP/search-bin"
+          ln -s "$(command -v fdfind)" "$RUNNER_TEMP/search-bin/fd"
+          echo "$RUNNER_TEMP/search-bin" >>"$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v6
+      - &install_pinned_pi
+        name: Install the pinned desktop Pi build
+        run: |
+          scripts/install-pi-coding-agent --install-root "$RUNNER_TEMP/pi" --bin-dir "$RUNNER_TEMP/pi-bin"
+          version=$(jq -er '.sdk.version' "$COHERENCE_PI_CLIENT_ROOT/integrations/pi/client-manifest.json")
+          sdk_root="$RUNNER_TEMP/pi/$version/node_modules/@earendil-works"
+          cp "$sdk_root/pi-coding-agent/coherence-build.json" "$RUNNER_TEMP/pi-build.json"
+          echo "QWEN_TEST_PI_ROOT=$sdk_root" >> "$GITHUB_ENV"
+      - name: Build both shipping Rust engines and the explicit legacy C adapter
+        run: |
+          wrappers="$COHERENCE_PI_CLIENT_ROOT/integrations/pi/search-wrappers"
+          cargo build --release --locked --manifest-path "$wrappers/grep2rg/rust/Cargo.toml"
+          cargo build --release --locked --manifest-path "$wrappers/find2fd/rust/Cargo.toml"
+          node "$wrappers/grep2rg/tools/build-native.mjs"
+      - name: Verify Rust units, combined Pi dispatch and bounded filename searches
+        run: |
+          wrappers="$COHERENCE_PI_CLIENT_ROOT/integrations/pi/search-wrappers"
+          cargo test --locked --manifest-path "$wrappers/grep2rg/rust/Cargo.toml" --bin grep2rg-rust
+          cargo test --locked --manifest-path "$wrappers/find2fd/rust/Cargo.toml" --bin find2fd-rust
+          node --test --test-reporter=tap \
+            tests/test_shell_search_wrappers.mjs tests/test_files_only_search.mjs tests/test_dedicated_search.mjs \
+            tests/test_qwen_file_mutations.mjs tests/test_running_build.mjs tests/test_running_build_title.mjs \
+            tests/test_running_build_title_sdk.mjs tests/test_running_build_title_tmux.mjs \
+            tests/test_build_process_record.mjs > "$RUNNER_TEMP/search-tests.tap" 2>&1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pi-search-verification
+          path: ${{ runner.temp }}/search-tests.tap
+          if-no-files-found: warn
+          retention-days: 7
+  pi-receipts:
+    name: Patched Pi rendering and response receipts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults: *coherence_run_defaults
+    env: *pi_windows_env
+    steps:
+      - *require_windows_ssh_tools_pin
+      - *checkout_aimgr
+      - *checkout_qwen38
+      - *checkout_qwen4
+      - *checkout_image_inference
+      - *checkout_text_inference
+      - *checkout_pi_client
+      - *link_workspace
+      - *verify_pi_client
+      - *checkout_windows_ssh_tools
+      - *verify_windows_ssh_tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run the Windows SSH Tools verification suite
+        working-directory: pi-windows-tools
+        run: |
+          command -v pwsh
+          report="$RUNNER_TEMP/pi-windows-tools-tests.tap"
+          node --test --test-reporter=tap | tee "$report"
+          grep -Eq '^# pass [1-9][0-9]*$' "$report"
+          # Only the live Windows SSH tests may skip on a hosted Linux runner.
+          live_skips=$(grep -Ec '^ok [0-9]+ - .* # SKIP Set PI_WINDOWS_TEST_HOST( |$)' "$report" || true)
+          grep -Fx "# skipped $live_skips" "$report"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - *install_pinned_pi
+      - name: Authenticate the staged desktop profile and SDK
+        run: |
+          release=$(scripts/install-pi-client-profile --staging --install-root "$RUNNER_TEMP/pi")
+          scripts/install-pi-client-profile --verify-profile "$release"
+          "$COHERENCE_PI_CLIENT_ROOT/scripts/pi-build-manifest" --check \
+            --runtime "$(dirname "$(dirname "$QWEN_TEST_PI_ROOT")")" --patch-root "$COHERENCE_PI_CLIENT_ROOT"
+          cp "$release/profile.json" "$RUNNER_TEMP/pi-desktop-profile.json"
+      - *search_dependencies
+      - name: Run the Pi client verification suite with the patched SDK
+        env:
+          # Renderer fixtures invoke uv in a subprocess with a workstation cache path.
+          UV_NO_CACHE: 'true'
+        run: |
+          report="$RUNNER_TEMP/pi-client-tests.tap"
+          "$COHERENCE_PI_CLIENT_ROOT/scripts/verify-pi-client" --test-reporter=tap | tee "$report"
+          grep -Eq '^# pass [1-9][0-9]*$' "$report"
+          # The hosted runner has stock tmux. Only the fork-specific repaint check may skip.
+          fork_skips=$(grep -Ec '^ok [0-9]+ - long tool calls repaint above the viewport in tmux copy mode # SKIP tmux lacks repaint-pane-history$' "$report" || true)
+          grep -Fx "# skipped $fork_skips" "$report"
+      - name: Verify Coherence shell policy and the backend compaction spinner
+        env:
+          PI_CODING_AGENT_DIR: ${{ runner.temp }}/receipt-test-agent
+        run: |
+          report="$RUNNER_TEMP/pi-receipts.tap"
+          node --test --test-concurrency=2 --test-reporter=tap \
+            tests/test_pi_shell_policy.mjs \
+            tests/test_radiance_compaction_spinner.mjs | tee "$report"
+          grep -Eq '^# pass [1-9][0-9]*$' "$report"
+          grep -Fx '# skipped 0' "$report"
+      - name: Verify offline backend status and model request admission
+        run: |
+          report="$RUNNER_TEMP/offline-pi-tests.tap"
+          node --test --test-reporter=tap \
+            tests/test_radiance_connection.mjs tests/test_radiance_backend.mjs tests/test_backend_status.mjs | tee "$report"
+          grep -Eq '^# pass [1-9][0-9]*$' "$report"
+          grep -Fx '# skipped 0' "$report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pi-response-receipts
+          path: |
+            ${{ runner.temp }}/pi-client-tests.tap
+            ${{ runner.temp }}/pi-windows-tools-tests.tap
+            ${{ runner.temp }}/pi-receipts.tap
+            ${{ runner.temp }}/offline-pi-tests.tap
+            ${{ runner.temp }}/pi-build.json
+            ${{ runner.temp }}/pi-desktop-profile.json
+          retention-days: 7
+  backend-checks:
+    name: Generated backend configurations and publication checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults: *coherence_run_defaults
+    steps:
+      - *checkout_aimgr
+      - *checkout_qwen38
+      - *checkout_qwen4
+      - *checkout_image_inference
+      - *checkout_text_inference
+      - *checkout_pi_client
+      - *link_workspace
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Verify generated Pi fleet configurations
+        run: uv run --frozen --extra cpu-tests --python 3.12 python tools/pi_fleet_profile.py check
+      - run: python3 tools/check_publication.py
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults: *coherence_run_defaults
+    env: *pi_windows_env
+    steps:
+      - *require_windows_ssh_tools_pin
+      - *checkout_aimgr
+      - *checkout_qwen38
+      - *checkout_qwen4
+      - *checkout_image_inference
+      - *checkout_text_inference
+      - *checkout_pi_client
+      - *link_workspace
+      - *verify_pi_client
+      - *checkout_windows_ssh_tools
+      - *verify_windows_ssh_tools
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - *install_pinned_pi
+      - run: uv sync --frozen --extra cpu-tests --python 3.12
+      - run: uv run --frozen --extra cpu-tests pytest -q --junitxml="$RUNNER_TEMP/test-results.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-results
+          path: ${{ runner.temp }}/test-results.xml
