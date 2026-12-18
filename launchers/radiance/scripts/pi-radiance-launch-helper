@@ -498,7 +498,6 @@ readonly launcher_source="$project_root/llm/qwen3.8/launch_public_clean_snapshot
 readonly patch_source="$project_root/llm/qwen3.8/patch_streaming_snapshot.py"
 readonly install_script="$project_root/scripts/install-pi-coding-agent"
 readonly deploy_script="$project_root/scripts/deploy-pi-models-config"
-readonly cache_residency_probe="$project_root/src/qwen_r9700_lab/radiance_cache_residency.py"
 telemetry_root=$project_root/scripts
 if [[ -d $project_root/telemetry ]]; then
 	telemetry_root=$project_root/telemetry
@@ -538,7 +537,7 @@ desktop_operating_prompt() {
 	$(stat -c '%u:%h' -- "$scheduler_status_helper") == "$EUID:1" ]] ||
 	die "scheduler status helper is missing or unsafe: $scheduler_status_helper"
 [[ -f $models_source && ! -L $models_source ]] || die 'Pi model configuration is missing or unsafe'
-for config_file in "$settings_source" "$cache_residency_probe"; do
+for config_file in "$settings_source" "$project_root/client/aimgr-v1.json"; do
 	[[ -f $config_file && ! -L $config_file &&
 		$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
 		die "Pi configuration dependency is missing or unsafe: $config_file"
@@ -578,63 +577,67 @@ else
 fi
 jq -e '.defaultTools | type == "array" and length > 0 and all(.[]; type == "string")' \
 	"$settings_source" >/dev/null || die 'Pi default tool configuration is invalid'
-[[ -f $abi_source && ! -L $abi_source ]] || die 'snapshot ABI is missing or unsafe'
 [[ -f $history_program && ! -L $history_program && -x $history_program &&
 	$(stat -c '%u:%h' -- "$history_program") == "$EUID:1" ]] ||
 	die "project session history helper is missing or unsafe: $history_program"
-abi_digest=$(sha256sum -- "$abi_source") || die 'cannot hash local snapshot ABI'
-[[ ${abi_digest%% *} == "$SNAPSHOT_ABI" ]] || die 'local snapshot ABI hash mismatch'
-[[ $(jq -r '.storage.data_abi' "$abi_source") == "$SNAPSHOT_DATA_ABI" ]] || die 'local snapshot data ABI mismatch'
-model_context_window=$(jq -er '.serving.max_model_len | select(type == "number" and floor == . and . > 0)' "$abi_source") ||
-	die 'invalid context window in pinned snapshot manifest'
-readonly model_context_window
-if ((! local_preparation)); then
-	[[ -f $launcher_source && ! -L $launcher_source ]] || die 'server launcher is missing or unsafe'
-	[[ -f $patch_source && ! -L $patch_source ]] || die 'snapshot patch is missing or unsafe'
-	# A development candidate may update local source while the authenticated
-	# deployed release remains active. Candidate hashes never replace remote pins.
-	verify_runtime_sources=$((reuse_existing == 0))
-	candidate_modules='{}'
-	if ((verify_runtime_sources)); then
-		declare -a candidate_sources=()
-		for candidate_source in "${abi_source%/*}"/{cache-preview,tool-cycle-timing,tool-batch-timing,chat-scheduling,disk-preview-candidate}-release.json; do
-			if [[ -f $candidate_source && ! -L $candidate_source ]]; then
-				candidate_sources+=("$candidate_source")
-			fi
-		done
-		if ((${#candidate_sources[@]})); then
-			candidate_modules=$(jq -sce --arg parent "$SNAPSHOT_ABI" '
+readonly client_pins="$project_root/client/aimgr-v1.json"
+readonly CLIENT_PINS_SHA256=a08286a33f612bf53ade6ffa11ed28251cca596b165697c0d3de43b0a789270e
+[[ $(sha256sum -- "$client_pins" | awk '{print $1}') == "$CLIENT_PINS_SHA256" ]] || die 'aimgr client release hash mismatch'
+if [[ $forward_port != 18000 || (-d $project_root/llm/qwen3.8 && $preflight_only == 1) ]]; then
+	[[ -f $abi_source && ! -L $abi_source ]] || die 'snapshot ABI is missing or unsafe'
+	abi_digest=$(sha256sum -- "$abi_source") || die 'cannot hash local snapshot ABI'
+	[[ ${abi_digest%% *} == "$SNAPSHOT_ABI" ]] || die 'local snapshot ABI hash mismatch'
+	[[ $(jq -r '.storage.data_abi' "$abi_source") == "$SNAPSHOT_DATA_ABI" ]] || die 'local snapshot data ABI mismatch'
+	model_context_window=$(jq -er '.serving.max_model_len | select(type == "number" and floor == . and . > 0)' "$abi_source") ||
+		die 'invalid context window in pinned snapshot manifest'
+	readonly model_context_window
+	if ((! local_preparation)); then
+		[[ -f $launcher_source && ! -L $launcher_source ]] || die 'server launcher is missing or unsafe'
+		[[ -f $patch_source && ! -L $patch_source ]] || die 'snapshot patch is missing or unsafe'
+		# A development candidate may update local source while the authenticated
+		# deployed release remains active. Candidate hashes never replace remote pins.
+		verify_runtime_sources=$((reuse_existing == 0))
+		candidate_modules='{}'
+		if ((verify_runtime_sources)); then
+			declare -a candidate_sources=()
+			for candidate_source in "${abi_source%/*}"/{cache-preview,tool-cycle-timing,tool-batch-timing,chat-scheduling,disk-preview-candidate}-release.json; do
+				if [[ -f $candidate_source && ! -L $candidate_source ]]; then
+					candidate_sources+=("$candidate_source")
+				fi
+			done
+			if ((${#candidate_sources[@]})); then
+				candidate_modules=$(jq -sce --arg parent "$SNAPSHOT_ABI" '
 		  [.[] | select(.parent_runtime_abi == $parent) | .files
 		  | if type == "object" and all(to_entries[];
 		    (.key | test("^[a-zA-Z0-9_]+[.]py$"))
 		    and (.value | type == "string" and test("^[a-f0-9]{64}$")))
 		    then . else error("invalid candidate module inventory") end]
 		  | add // {}' "${candidate_sources[@]}") || die 'invalid runtime release candidate'
+			fi
 		fi
-	fi
-	matches_runtime_source() {
-		local module=$1 path=$2 expected=$3 observed
-		observed=$(sha256sum -- "$path" | awk '{print $1}') || return 1
-		[[ $observed == "$expected" ]] ||
-			jq -e --arg module "$module" --arg digest "$observed" '.[$module] == $digest' <<<"$candidate_modules" >/dev/null
-	}
-	# Reuse runs only the already-deployed backend, not these development sources.
-	# Its complete remote file manifest and live container are still authenticated
-	# below. Starting a backend also requires matching local release sources.
-	if ((verify_runtime_sources)); then
-		[[ $(sha256sum -- "$launcher_source" | awk '{print $1}') == "$REMOTE_LAUNCHER_SHA256" ]] || die 'local server launcher hash mismatch'
-		[[ $(sha256sum -- "$patch_source" | awk '{print $1}') == "$SNAPSHOT_PATCH_SHA256" ]] || die 'local snapshot patch hash mismatch'
-	fi
-	# A split workspace uses the sibling's source package. A standalone
-	# release keeps its modules in the existing project tree.
-	engine_root=$project_root
-	if [[ -L $project_root/llm/qwen3.8 ]]; then
-		engine_root=$(cd -P -- "$project_root/llm/qwen3.8/../.." && pwd -P) || die 'cannot resolve Qwen3.8 source root'
-		[[ $engine_root -ef $project_root/../qwen3.8-r9700 ||
-			$engine_root -ef ${QWEN38_ROOT:-$project_root/src/../../qwen3.8-r9700} ]] || die 'unexpected Qwen3.8 source root'
-	fi
-	declare -a chat_storage_preflight=()
-	module_inventory=$(jq -er '
+		matches_runtime_source() {
+			local module=$1 path=$2 expected=$3 observed
+			observed=$(sha256sum -- "$path" | awk '{print $1}') || return 1
+			[[ $observed == "$expected" ]] ||
+				jq -e --arg module "$module" --arg digest "$observed" '.[$module] == $digest' <<<"$candidate_modules" >/dev/null
+		}
+		# Reuse runs only the already-deployed backend, not these development sources.
+		# Its complete remote file manifest and live container are still authenticated
+		# below. Starting a backend also requires matching local release sources.
+		if ((verify_runtime_sources)); then
+			[[ $(sha256sum -- "$launcher_source" | awk '{print $1}') == "$REMOTE_LAUNCHER_SHA256" ]] || die 'local server launcher hash mismatch'
+			[[ $(sha256sum -- "$patch_source" | awk '{print $1}') == "$SNAPSHOT_PATCH_SHA256" ]] || die 'local snapshot patch hash mismatch'
+		fi
+		# A split workspace uses the sibling's source package. A standalone
+		# release keeps its modules in the existing project tree.
+		engine_root=$project_root
+		if [[ -L $project_root/llm/qwen3.8 ]]; then
+			engine_root=$(cd -P -- "$project_root/llm/qwen3.8/../.." && pwd -P) || die 'cannot resolve Qwen3.8 source root'
+			[[ $engine_root -ef $project_root/../qwen3.8-r9700 ||
+				$engine_root -ef ${QWEN38_ROOT:-$project_root/src/../../qwen3.8-r9700} ]] || die 'unexpected Qwen3.8 source root'
+		fi
+		declare -a chat_storage_preflight=()
+		module_inventory=$(jq -er '
   .runtime.chat_storage.modules
   | if type == "object" and length > 0
       and all(to_entries[];
@@ -643,26 +646,46 @@ if ((! local_preparation)); then
     then to_entries[] | [.key, .value] | @tsv
     else error("invalid or empty chat storage module inventory") end
 ' "$abi_source") || die 'invalid chat storage module inventory'
-	while IFS=$'\t' read -r module expected; do
-		if ((verify_runtime_sources)); then
-			path="$engine_root/src/qwen_r9700_lab/$module"
-			if [[ ! -e $path && ! -L $path ]]; then path="${launcher_source%/*}/$module"; fi
-			[[ -f $path && ! -L $path ]] || die "missing chat storage module: $module"
-			matches_runtime_source "$module" "$path" "$expected" || die "chat storage module hash mismatch: $module"
-		fi
-		chat_storage_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
-	done <<<"$module_inventory"
-	declare -a release_preflight=()
-	while IFS=$'\t' read -r module expected; do
-		path="${launcher_source%/*}/$module"
-		if ((verify_runtime_sources)); then
-			if [[ ! -f $path || -L $path ]] || ! matches_runtime_source "$module" "$path" "$expected"; then
-				die "release integration hash mismatch: $module"
+		while IFS=$'\t' read -r module expected; do
+			if ((verify_runtime_sources)); then
+				path="$engine_root/src/qwen_r9700_lab/$module"
+				if [[ ! -e $path && ! -L $path ]]; then path="${launcher_source%/*}/$module"; fi
+				[[ -f $path && ! -L $path ]] || die "missing chat storage module: $module"
+				matches_runtime_source "$module" "$path" "$expected" || die "chat storage module hash mismatch: $module"
 			fi
-		fi
-		release_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
-	done < <(jq -r '.runtime.release_files | to_entries[] | [.key, .value] | @tsv' "$abi_source")
+			chat_storage_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
+		done <<<"$module_inventory"
+		declare -a release_preflight=()
+		while IFS=$'\t' read -r module expected; do
+			path="${launcher_source%/*}/$module"
+			if ((verify_runtime_sources)); then
+				if [[ ! -f $path || -L $path ]] || ! matches_runtime_source "$module" "$path" "$expected"; then
+					die "release integration hash mismatch: $module"
+				fi
+			fi
+			release_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
+		done < <(jq -r '.runtime.release_files | to_entries[] | [.key, .value] | @tsv' "$abi_source")
+	fi
+	release_manifest=$abi_source
+else
+	model_context_window=$(jq -er --arg runtime "$SNAPSHOT_ABI" --arg data "$SNAPSHOT_DATA_ABI" '
+        select(.schema == "urn:aimgr:release:v1") | .qwen38
+        | select(.runtime_abi == $runtime and .data_abi == $data)
+        | .max_model_len | select(type == "number" and floor == . and . > 0)' "$client_pins") ||
+		die 'aimgr client release does not match launcher'
+	readonly model_context_window
+	release_manifest=$client_pins
+	declare -a chat_storage_preflight=() release_preflight=()
+	if ((! local_preparation)); then
+		module_inventory=$(jq -er --arg dir "$REMOTE_ROOT/radiance-vllm-mxfp4/" '
+            .qwen38.files | to_entries[] | select(.key | startswith($dir))
+            | [.key, .value] | @tsv' "$client_pins") || die 'missing release inventory'
+		while IFS=$'\t' read -r path expected; do
+			release_preflight+=("$path" "$expected")
+		done <<<"$module_inventory"
+	fi
 fi
+
 jq -e --arg model "$MODEL_ID" '
   [.providers["qwen-r9700"].models[] | select(.id == $model)] as $models
   | ($models | length) == 1
@@ -995,7 +1018,7 @@ if ((local_preparation)); then
 	exit 0
 fi
 
-readonly backend_controller="$project_root/src/qwen_r9700_lab/radiance_backend.py"
+readonly backend_controller="$project_root/client/backend.py"
 remote_launcher="$REMOTE_ROOT/launch_public_clean_snapshot_server.sh"
 remote_patch="$REMOTE_ROOT/radiance-vllm-mxfp4/patch_streaming_snapshot.py"
 remote_abi="/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8/$SNAPSHOT_ABI/abi.json"
@@ -1031,7 +1054,8 @@ authenticate_remote_release
 
 wait_for_backend() {
 	local compatible_abis
-	compatible_abis=$(jq -r '.runtime.memory_report.compatible_runtime_abis | join(",")' "$abi_source")
+	compatible_abis=$(jq -er '(.qwen38.compatible_runtime_abis // .runtime.memory_report.compatible_runtime_abis // []) | join(",")' "$release_manifest") ||
+		die "invalid compatible runtime ABI list"
 	ssh -T "$remote_host" /usr/bin/bash -s -- \
 		"$CONTAINER" "$MODEL_ID" "$IMAGE_ID" "$REMOTE_PORT" \
 		"$SNAPSHOT_DATA_ABI" "$reuse_existing" "$SNAPSHOT_ABI" "$model_context_window" "$1" "$REMOTE_CACHE" \
@@ -1275,15 +1299,9 @@ check_tunnel_and_warmup() {
 	if [[ ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
 		# Attach to the shared host warmup. The same operation also handles an
 		# engine started directly outside the backend controller.
-		if [[ $remote_host == ai || $remote_host == lewis@ai ]]; then
-			ssh -T "$remote_host" /usr/bin/python3 .local/share/aimgr/current/radiance_backend.py --startup-warmup \
-				"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" ||
-				die 'Radiance startup warmup failed'
-		else
-			ssh -T "$remote_host" /usr/bin/python3 - --startup-warmup \
-				"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" \
-				<"$backend_controller" || die 'Radiance startup warmup failed'
-		fi
+		ssh -T "$remote_host" /usr/bin/python3 .local/share/aimgr/current/radiance_backend.py --startup-warmup \
+			"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" ||
+			die 'Radiance startup warmup failed'
 	fi
 
 	printf 'Radiance unrestricted backend ready; local API 127.0.0.1:%s; snapshot ABI %s; backend log %s\n' \

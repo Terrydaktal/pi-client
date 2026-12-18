@@ -16,11 +16,14 @@ import tempfile
 from pathlib import Path
 
 from pi_client_source_root import client_source_root, load_client_module
-from pi_model_backend import MANAGER_ROOT, load_profiles
+from pi_model_backend import load_profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE_ROOT = ROOT.parents[1] if ROOT.parts[-2:] == ("launchers", "radiance") else ROOT
 SCHEMA = "coherence.pi.desktop-profile.v1"
+ORIGINAL_CLIENT_FILES = ("aimgr_client.py", "aimgr-v1.json", "backend.py", "cache", "error_report.py")
+CLIENT_FILES = ORIGINAL_CLIENT_FILES
+# Only profiles made before the v1 client contained links to a manager checkout.
 HOST_HELPERS = (
     "scripts/qwen-radiance-cache",
     "src/qwen_r9700_lab/radiance_backend.py",
@@ -76,14 +79,12 @@ def source_inventory():
     for name in backend_paths(manifest.CLIENT_DIR, load_profiles()):
         paths[name] = (PROFILE_ROOT if Path(name).name == "backend-lifecycle.json" else ROOT) / name
     sources = {name: owned_file(path) for name, path in paths.items()}
-    helpers = host_helper_paths()
-    for target in helpers.values():
-        owned_file(Path(target))
-    return sources, helpers
+    sources.update(client_helpers())
+    return sources, {}
 
 
-def host_helper_paths():
-    return {name: str(MANAGER_ROOT / name) for name in HOST_HELPERS}
+def client_helpers():
+    return {"client/" + name: owned_file(ROOT / "client" / name) for name in CLIENT_FILES}
 
 
 def file_record(source):
@@ -126,23 +127,15 @@ def verify_release(release, client_manifest, *, refresh_host_helpers=False):
             raise ValueError(f"desktop Pi profile file differs from the receipt: {name}")
         sources[name] = source
     verify_helpers(release, helpers)
-    # Verify the installed link text above before accepting a relocation. The
-    # old paths must point at the exact same three files under aimgr.
-    previous_root = MANAGER_ROOT.parent / "inference"
-    if helpers == {name: str(previous_root / name) for name in HOST_HELPERS}:
-        current = host_helper_paths()
-        if any(Path(target).resolve(strict=True) != Path(current[name]) for name, target in helpers.items()):
-            raise ValueError("desktop Pi control helper changed during migration")
-        helpers = current
-    if refresh_host_helpers and helpers != host_helper_paths():
-        # Upgrade only the old checkout spelling after verifying every link against
-        # its installed receipt. The next profile records canonical helper paths.
-        previous = ROOT.with_name("vllm-coherence")
-        if (ROOT.name != "coherence" or not previous.is_symlink()
-                or previous.resolve(strict=True) != ROOT
-                or helpers != {name: str(previous / name) for name in HOST_HELPERS}):
-            raise ValueError("desktop Pi host helpers differ from the managed checkout")
-        helpers = host_helper_paths()
+    if helpers:
+        if set(helpers) != set(HOST_HELPERS):
+            raise ValueError("invalid legacy desktop helper inventory")
+        # A refresh replaces the old links without following or executing them.
+        # Strict verification of a pinned legacy release still checks its targets.
+        if refresh_host_helpers:
+            return sources, {}
+    elif not all("client/" + name in files for name in ORIGINAL_CLIENT_FILES):
+        raise ValueError("missing packaged aimgr client")
     helper_digests = manifest.get("helper_sha256")
     if helper_digests is not None:
         if not isinstance(helper_digests, dict) or helper_digests.keys() != helpers.keys():
@@ -264,8 +257,6 @@ def prompt_inventory(profile_root):
 def refreshed_client_inventory(profile_root):
     client = client_source_root(ROOT)
     manifest = load_client_module(client, "pi_client_manifest")
-    # The managed checkout's helpers are live symlinks. Refresh can record a
-    # new digest for those targets after verifying the installed profile.
     release, installed, helpers = current_inventory(profile_root, manifest, refresh_host_helpers=True)
     profiles = load_profiles(release)
     managed = backend_paths(manifest.CLIENT_DIR, profiles)
@@ -274,7 +265,8 @@ def refreshed_client_inventory(profile_root):
         name: source for name, source in installed.items()
         if name in managed or not Path(name).is_relative_to(manifest.CLIENT_DIR)
     }
-    # The supervisor checks the engine checkout's release on each connection.
+    sources.update(client_helpers())
+    # The supervisor checks the service release on each connection.
     # Refresh a release-only change without replacing pinned SDK or model files.
     current_profiles = load_profiles()
     if "qwen4" in profiles and "qwen4" in current_profiles:

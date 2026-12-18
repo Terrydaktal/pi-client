@@ -188,7 +188,7 @@ def preflight_fixture(tmp_path):
 def run_local_preflight(variables, reuse):
     source = LAUNCH_HELPER.read_text()
     start = source.index('abi_digest=$(sha256sum -- "$abi_source"')
-    end = source.index("\njq -e --arg model", start)
+    end = source.index("release_manifest=$abi_source", start)
     setup = "\n".join(f"{key}={shlex.quote(value)}" for key, value in variables.items())
     script = (
         "set -euo pipefail\n"
@@ -343,7 +343,7 @@ def test_reuse_always_checks_remote_hashes_before_preflight_exit(tmp_path, tampe
     setup = "\n".join(f"{key}={shlex.quote(value)}" for key, value in variables.items())
     release_hash = digest(files["release_integration.py"])
     local_start = source.index('abi_digest=$(sha256sum -- "$abi_source"')
-    local_end = source.index("\njq -e --arg model", local_start)
+    local_end = source.index("release_manifest=$abi_source", local_start)
     script = (
         "set -euo pipefail\n"
         + setup
@@ -508,7 +508,7 @@ def test_actual_remote_authentication_keeps_complete_compatibility_list_over_ssh
         "connection_worker": "0",
         "SNAPSHOT_ABI": current,
         "model_context_window": window,
-        "abi_source": str(abi),
+        "release_manifest": str(abi),
         "remote_host": "fixture-host",
     }
     source = LAUNCH_HELPER.read_text()

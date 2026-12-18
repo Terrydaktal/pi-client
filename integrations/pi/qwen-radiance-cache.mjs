@@ -14,7 +14,7 @@ export { radianceIdentityPath, radianceChatIdentity, radiancePreCompactionIdenti
 
 const exec = promisify(execFile);
 const program = process.env.QWEN_RADIANCE_CACHE_HELPER ||
-  resolve(dirname(fileURLToPath(import.meta.url)), "../../scripts/qwen-radiance-cache");
+  resolve(dirname(fileURLToPath(import.meta.url)), "../../client/cache");
 const ACTIVITY_SCHEMA = "urn:qwen-r9700:radiance-active-pi:v1";
 let activityFile;
 

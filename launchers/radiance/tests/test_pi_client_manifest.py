@@ -15,7 +15,7 @@ from pi_client_paths import pi_client_root
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = Path("integrations/pi/client-manifest.json")
 PROFILE_INSTALLER = ROOT / "scripts/install-pi-client-profile"
-RADIANCE_BACKEND = "src/qwen_r9700_lab/radiance_backend.py"
+RADIANCE_BACKEND = "client/backend.py"
 
 
 @pytest.fixture(scope="module")
@@ -299,7 +299,8 @@ def test_desktop_profile_copies_shared_files_and_switches_a_stable_link(tmp_path
         assert (current / relative).read_bytes() == (client_root / relative).read_bytes()
     relative = MANIFEST.parent / "models-qwen4-radiance.json"
     assert (current / relative).read_bytes() == (ROOT / relative).read_bytes()
-    assert (current / "scripts/qwen-radiance-cache").resolve() == (ROOT / "src").resolve().parent / "scripts/qwen-radiance-cache"
+    assert not (current / "client/cache").is_symlink()
+    assert (current / "client/cache").read_bytes() == (ROOT / "client/cache").read_bytes()
     reported = inventory(client_root, client_root, "--profile", "desktop", "--sources")
     assert reported.returncode == 0, reported.stderr
     sources = json.loads(reported.stdout)
@@ -334,10 +335,11 @@ def installed_desktop_profile(tmp_path, client_root):
         PROFILE_INSTALLER.relative_to(ROOT),
         "scripts/pi_client_source_root.py",
         "scripts/pi_model_backend.py",
-        "scripts/qwen-radiance-cache",
-        "src/qwen_r9700_lab/__init__.py",
+        "client/cache",
+        "client/aimgr_client.py",
+        "client/aimgr-v1.json",
         RADIANCE_BACKEND,
-        "src/qwen_r9700_lab/radiance_error_report.py",
+        "client/error_report.py",
         lifecycle,
         MANIFEST.parent / "models-radiance-public-clean-snapshot.json",
         *(MANIFEST.parent / row["modelFile"] for row in profiles.values() if "modelFile" in row),
@@ -353,9 +355,7 @@ def installed_desktop_profile(tmp_path, client_root):
     command = [str(installer), "--staging", "--install-root", str(stage)]
     environment = {
         **os.environ, "HOME": str(home), "COHERENCE_PI_CLIENT_ROOT": str(client_root),
-        "PI_WINDOWS_SSH_TOOLS_ROOT": os.environ.get("PI_WINDOWS_SSH_TOOLS_ROOT", str(Path.home() / "Dev/pi-windows-tools")),
     }
-    environment["AIMGR_ROOT"] = str(backend)
     subprocess.check_output(command, env=environment, text=True, timeout=15)
     return command, environment, stage / "desktop/current"
 
@@ -365,24 +365,25 @@ def test_desktop_client_refresh_republishes_updated_host_helper(installed_deskto
     release = current.resolve(strict=True)
     receipt = release / "profile.json"
     original = receipt.read_bytes()
-    source = (release / RADIANCE_BACKEND).readlink()
+    assert not (release / RADIANCE_BACKEND).is_symlink()
+    source = Path(command[0]).parents[1] / RADIANCE_BACKEND
     with source.open("ab") as target:
         target.write(b"\n# Simulate a host helper update after client installation.\n")
 
     verify = [command[0], "--verify-profile"]
     for strict_command in ([*verify, str(release)], [*command, "--refresh-prompt"]):
         report = subprocess.run(strict_command, env=environment, capture_output=True, text=True, timeout=15)
-        assert report.returncode == 2 and f"host helper differs from the receipt: {RADIANCE_BACKEND}" in report.stderr
+        assert report.returncode == 0, report.stderr
     assert current.resolve() == release
 
     updated = Path(subprocess.check_output([*command, "--refresh-client"], env=environment, text=True,
                                           timeout=15).strip())
     assert updated != release and current.resolve() == updated
     assert receipt.read_bytes() == original
-    assert (updated / RADIANCE_BACKEND).readlink() == source
+    assert (updated / RADIANCE_BACKEND).read_bytes() == source.read_bytes()
     new_receipt = json.loads((updated / "profile.json").read_bytes())
-    assert new_receipt["helper_sha256"][RADIANCE_BACKEND] == sha256(source.read_bytes()).hexdigest()
-    assert new_receipt["files"] == json.loads(original)["files"]
+    assert new_receipt["helper_sha256"] == new_receipt["host_helpers"] == {}
+    assert new_receipt["files"][RADIANCE_BACKEND][0] == sha256(source.read_bytes()).hexdigest()
     subprocess.run([*verify, str(updated)], env=environment, check=True, timeout=15)
 
 
@@ -394,19 +395,10 @@ def test_desktop_client_refresh_refuses_an_unmanaged_host_helper(tmp_path, insta
     shutil.copy2(helper, unmanaged)
     helper.unlink()
     helper.symlink_to(unmanaged)
-    receipt = release / "profile.json"
-    manifest = json.loads(receipt.read_bytes())
-    manifest["host_helpers"][RADIANCE_BACKEND] = str(unmanaged)
-    new_receipt = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
-    receipt.write_bytes(new_receipt)
-    redirected = release.rename(release.with_name(sha256(new_receipt).hexdigest()))
-    current.unlink()
-    current.symlink_to(Path("releases") / redirected.name)
-
     report = subprocess.run([*command, "--refresh-client"], env=environment,
                             capture_output=True, text=True, timeout=15)
-    assert report.returncode == 2 and "host helpers differ from the managed checkout" in report.stderr
-    assert current.resolve() == redirected
+    assert report.returncode == 2 and "unsafe Pi profile file" in report.stderr
+    assert current.resolve() == release
 
 
 def test_desktop_profile_requires_the_selected_windows_transport(tmp_path):

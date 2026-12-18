@@ -87,7 +87,7 @@ export async function fetchBackendError({ since, until, latest = false, host = p
   const container = process.env.QWEN_RADIANCE_CONTAINER || "qwen38-27b-uncensored-mxfp4-public-snapshot-candidate";
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)) throw new Error("invalid backend container");
   const helper = process.env.QWEN_RADIANCE_ERROR_REPORT_HELPER ||
-    new URL("../../src/qwen_r9700_lab/radiance_error_report.py", import.meta.url);
+    new URL("../../client/error_report.py", import.meta.url);
   const source = await readFile(helper, "utf8");
   const probeArgs = ["-", String(Math.floor(since)), String(Math.floor(until)),
     "--container", container, ...(latest ? ["--latest"] : [])];

@@ -17,7 +17,7 @@ export const BACKEND_SCHEMA = "urn:coherence:backend-control:v1";
 const ACTIONS = new Set(["status", "start", "stop"]);
 const STATES = new Set(["stopped", "starting", "stopping", "idle", "generating", "running", "unavailable"]);
 const helper = process.env.QWEN_RADIANCE_BACKEND_HELPER ||
-  fileURLToPath(new URL("../../src/qwen_r9700_lab/radiance_backend.py", import.meta.url));
+  fileURLToPath(new URL("../../client/backend.py", import.meta.url));
 export const BACKEND_PROGRESS_KEY = "qwen-radiance-backend-progress";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
