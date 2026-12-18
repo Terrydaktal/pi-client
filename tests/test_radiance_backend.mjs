@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import install, { BACKEND_PROGRESS_KEY, BACKEND_SCHEMA, backendCommand, backendStatusText, validateBackendReport } from "../integrations/pi/qwen-radiance-backend.mjs";
+import install, { BACKEND_PROGRESS_KEY, BACKEND_SCHEMA, backendCommand, backendStatusText, readTunnelRoute, validateBackendReport } from "../integrations/pi/qwen-radiance-backend.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackendKey } from "../integrations/pi/qwen-radiance-connection.mjs";
+import { readBackendLocalStatus } from "../integrations/pi/qwen-backend-status.mjs";
+import { checkpointModel } from "../integrations/pi/pi-backends.mjs";
 
 const status = (changes = {}) => ({ schema: BACKEND_SCHEMA, state: "stopped", ready: false,
   running: false, pinned: true, busy: false, operation: null, ...changes });
@@ -16,7 +19,7 @@ function fixture(run, options = {}) {
   }, ...options.ctx };
   install({ registerCommand: (key, value) => commands.set(key, value), on: (key, handler) => events.set(key, handler),
     events: { emit: (event, payload) => emitted.push({ event, payload }) } }, {
-    run, fetchImpl: options.fetchImpl, sleep: async (ms) => { sleeps.push(ms); await options.onSleep?.(ms); },
+    run, fetchImpl: options.fetchImpl, readRoute: options.readRoute ?? (async () => undefined), sleep: async (ms) => { sleeps.push(ms); await options.onSleep?.(ms); },
     now: options.now || (() => 0),
     setIntervalFn: (callback, ms) => { const id = ++timerId; timers.set(id, { callback, ms }); return id; },
     clearIntervalFn: (id) => timers.delete(id),
@@ -40,9 +43,11 @@ test("bare /backend is status, works when stopped, and never emits a model reque
   assert.deepEqual(f.commands.get("backend").getArgumentCompletions("st").map((v) => v.value), ["status", "start", "stop"]);
 });
 
+const nativeModel = { provider: "qwen4-r9700", id: "qwen4-35b-a3b-uncensored", api: "openai-completions",
+  baseUrl: "http://127.0.0.1:18084/v1" };
+
 test("/backend start uses the selected fleet controller and reports GPU deferral", async (t) => {
-  const model = { provider: "qwen4-r9700", id: "qwen4-35b-a3b-uncensored", api: "openai-completions",
-    baseUrl: "http://127.0.0.1:18084/v1" };
+  const model = nativeModel;
   const signal = new AbortController().signal;
   const startNative = t.mock.fn();
   const previous = globalThis[managedBackendKey];
@@ -62,26 +67,266 @@ test("/backend start uses the selected fleet controller and reports GPU deferral
   assert.deepEqual(f.notices.at(-1), { kind: "warning", text: "Qwen4 · GPU in use · backend offline" });
 });
 
+test("bare /backend reads only the selected worker and the shared aimgr snapshot", async () => {
+  const calls = [], model = nativeModel;
+  const ctx = { model };
+  const release = JSON.parse(readFileSync(new URL("../integrations/pi/backend-lifecycle.json", import.meta.url))).backends.qwen4.release;
+  const f = fixture(async () => assert.fail("legacy controller"), { ctx, fetchImpl: async (input, options) => {
+    const url = new URL(input);
+    calls.push([url.origin, url.pathname + (url.pathname === "/v1/manager/telemetry" ? url.search : ""), url.searchParams.get("model"), options.method ?? "GET", options.redirect]);
+    if (url.pathname === "/health") return Response.json({ model: model.id, status: "ok" });
+    if (url.pathname === "/stats") return Response.json({ model: model.id, version: "2.6.0", cards: [{ name: "AMD Radeon AI PRO R9700" }],
+      uptime_s: 3712, startup_s: 21, in_flight: 3, running: 1, waiting: 2, preempted: 0, prefill_tps: 2020, decode_tps: 201.5,
+      kv_tokens_used: 4096, kv_tokens_max: 1048576, kv_bytes_used: 0, kv_bytes_total: 2 ** 30,
+      requests: [{ session_id: "other-chat" }] });
+    return Response.json({ schema: "urn:aimgr:telemetry:v1", workers: { qwen4: { active: 99 } },
+      worker_status: { qwen4: { kind: "chat", state: "ready", device: "gpu" } },
+      hardware: { observed_at_ms: 999990, junction_millicelsius: 73000, edge_millicelsius: 47000,
+        fan_percent: 60, vram_used_bytes: 2 ** 30, vram_total_bytes: 32 * 2 ** 30 } });
+  } });
+  await f.command();
+  assert.deepEqual(calls, ["/health", "/stats", "/v1/manager/telemetry?detail=workers"].map(path =>
+    [new URL(model.baseUrl).origin, path, path.startsWith("/v1/manager/telemetry") ? null : model.id, "GET", "error"]));
+  const { text, kind } = f.notices[0];
+  assert.equal(kind, "info");
+  assert.deepEqual(text.split("\n"), [
+    "Backend: aimgr · Online",
+    "Engine: Radiance 2.6.0",
+    `Build: ${release}`,
+    `Model: ${model.id} · Generating`,
+    "GPU: AMD Radeon AI PRO R9700",
+    "Connection: http://127.0.0.1:18084 · API ready",
+    "Uptime: 1h 1m 52s · startup 21.0s",
+    "Requests: 1 running · 2 queued · 0 paused",
+    "Throughput: prefill 2020.0 tok/s · generation 201.5 tok/s",
+    "Worker KV cache: 4,096 / 1,048,576 tokens · 0.0 GiB / 1.0 GiB",
+  ]);
+});
+
+test("idle status drops stale throughput and only shows nonzero rates during inference", async () => {
+  const model = nativeModel;
+  const stats = { model: model.id, version: "2.6.0", cards: [{ name: "AMD Radeon AI PRO R9700" }],
+    uptime_s: 3390, startup_s: 21, in_flight: 0, running: 0, waiting: 0, preempted: 0, prefill_tps: 0, decode_tps: 215,
+    kv_tokens_used: 189144, kv_tokens_max: 1048576, kv_bytes_used: 2040109466, kv_bytes_total: 11634188580 };
+  const f = fixture(async () => assert.fail(), { ctx: { model }, fetchImpl: async input => {
+    const path = new URL(input).pathname;
+    if (path === "/health") return Response.json({ model: model.id, status: "ok" });
+    if (path === "/stats") return Response.json(stats);
+    return managerResponse({ qwen4: { kind: "chat", device: "gpu", state: "ready" } });
+  } });
+  await f.command();
+  const rows = f.notices[0].text.split("\n");
+  assert.deepEqual(rows.map(line => line.split(":")[0]), [
+    "Backend", "Engine", "Build", "Model", "GPU", "Connection", "Uptime", "Requests", "Worker KV cache",
+  ]);
+  assert.equal(rows[3], `Model: ${model.id} · Loaded · Idle`);
+  assert.equal(rows[6], "Uptime: 0h 56m 30s · startup 21.0s");
+  assert.equal(rows[8], "Worker KV cache: 189,144 / 1,048,576 tokens · 1.9 GiB / 10.8 GiB");
+  assert.doesNotMatch(f.notices[0].text, /Throughput:|GPU owner:|Selected model:/);
+  stats.in_flight = 1;
+  stats.decode_tps = 0;
+  await f.command();
+  assert.doesNotMatch(f.notices[1].text, /Throughput:/);
+  stats.prefill_tps = 1200;
+  await f.command();
+  assert.match(f.notices[2].text, /Throughput: prefill 1200\.0 tok\/s · generation 0\.0 tok\/s/);
+});
+
+test("native status rejects unrelated stats and stale GPU readings without losing health", async () => {
+  const model = nativeModel;
+  const f = fixture(async () => assert.fail("legacy controller"), { ctx: { model }, fetchImpl: async input => {
+    const path = new URL(input).pathname;
+    if (path === "/health") return Response.json({ model: model.id, status: "ok" });
+    if (path === "/stats") return Response.json({ model: "different", version: "unrelated" });
+    return Response.json({ schema: "urn:aimgr:telemetry:v1", hardware: { observed_at_ms: 500000, fan_percent: 48 } });
+  } });
+  await f.command("status");
+  assert.match(f.notices[0].text, /API ready.*model mismatch.*stale GPU sample/s);
+  assert.doesNotMatch(f.notices[0].text, /unrelated|48%|Engine:|Build:|GPU:/);
+});
+
 test("native /backend status distinguishes a stopped model from an unreachable API", async () => {
-  const model = { provider: "qwen4-r9700", id: "qwen4-35b-a3b-uncensored", api: "openai-completions",
-    baseUrl: "http://127.0.0.1:18084/v1" };
+  const model = nativeModel;
   let fetchHealth = () => Response.json({ model: model.id, status: "cold" }, { status: 503 });
   const f = fixture(async () => assert.fail("must not use the legacy controller"), { ctx: { model },
     fetchImpl: async (url) => {
+      if (new URL(url).pathname !== "/health") return new Response(null, { status: 404 });
       assert.equal(url.pathname, "/health");
       assert.equal(url.searchParams.get("model"), model.id);
       return fetchHealth();
     } });
   await f.command("status");
-  assert.equal(f.notices.at(-1).text, "Qwen4 · Model unloaded");
+  assert.match(f.notices.at(-1).text, /Model: qwen4-35b-a3b-uncensored · Unloaded/);
 
   fetchHealth = () => Response.json({ error: "unavailable" }, { status: 503 });
   await f.command("status");
-  assert.equal(f.notices.at(-1).text, "Qwen4 · Backend API unavailable (HTTP 503)");
+  assert.match(f.notices.at(-1).text, /Model: qwen4-35b-a3b-uncensored · Unknown.*API unavailable .*503/s);
 
   fetchHealth = () => { throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }); };
   await f.command("status");
-  assert.equal(f.notices.at(-1).text, "Qwen4 · Backend API connection refused");
+  assert.match(f.notices.at(-1).text, /aimgr · Unreachable.*API connection refused/s);
+});
+
+test("aimgr can be reachable with a draining worker and no model API", async () => {
+  const f = fixture(async () => assert.fail("legacy controller"), { ctx: { model: nativeModel },
+    fetchImpl: async input => new URL(input).pathname === "/v1/manager/telemetry"
+      ? Response.json({ schema: "urn:aimgr:telemetry:v1", draining: ["qwen4"] })
+      : new Response(null, { status: 503 }) });
+  await f.command("status");
+  assert.equal(f.notices[0].kind, "warning");
+  assert.match(f.notices[0].text, /aimgr · Online.*HTTP 503.*draining/s);
+  assert.doesNotMatch(f.notices[0].text, /unloaded|running|API ready/);
+});
+
+const legacyModel = { provider: "qwen-r9700", api: "openai-completions", id: checkpointModel,
+  baseUrl: "http://127.0.0.1:18000/v1" };
+const managerResponse = worker_status => Response.json({ schema: "urn:aimgr:telemetry:v1", worker_status });
+
+const route = "ssh (localhost:18000) → ai:sshd (192.168.50.30:22) → aimgr (localhost:18000)";
+const sharedOrigin = "http://127.0.0.1:18000";
+const sharedEnv = { QWEN_RADIANCE_LOCAL_PORT: "18000", QWEN_RADIANCE_CACHE_HOST: "lewis@ai", XDG_RUNTIME_DIR: "/run/user/123" };
+
+test("the SSH server and forwarding destination are read independently from the shared master", async () => {
+  const run = async (file, args) => {
+    assert.equal(file, "/usr/bin/ssh");
+    assert.deepEqual(args, ["-F", "/dev/null", "-S", "/run/user/123/aimgr-tunnel/ssh", "-O", "conninfo", "ai"]);
+    return { stdout: "Connection information for desktop pid 456\r\n  tcp 192.168.50.51:43530 -> 192.168.50.30:22\r\n" };
+  };
+  const read = async file => {
+    assert.equal(file, "/proc/456/cmdline");
+    return ["ssh", "-NT", "-L", "127.0.0.1:18000:127.0.0.1:18000", "ai"].join("\0");
+  };
+  const options = { env: sharedEnv, run, read };
+  assert.equal(await readTunnelRoute(sharedOrigin, options), route);
+  assert.equal(await readTunnelRoute(sharedOrigin, { ...options,
+    run: async () => ({ stdout: "Connection information for desktop pid 456\n  tcp [::1]:12345 -> [::1]:2222\n" }),
+    read: async file => (await read(file)).replace(":18000:127.0.0.1:18000", ":18000:127.0.0.1:9000") }),
+    "ssh (localhost:18000) → ai:sshd ([::1]:2222) → aimgr (localhost:9000)");
+  assert.equal(await readTunnelRoute(sharedOrigin, { ...options, read: async () => "ssh" }), undefined);
+  assert.equal(await readTunnelRoute(sharedOrigin, { ...options, run: async () => { throw new Error("offline"); } }), undefined);
+});
+
+test("unmanaged endpoints and VM bridges never probe the desktop SSH master", async () => {
+  const calls = [];
+  const run = async () => { calls.push(1); };
+  for (const [origin, env] of [[sharedOrigin, {}], ["http://127.0.0.1:18084", sharedEnv],
+    [sharedOrigin, { ...sharedEnv, QWEN_RADIANCE_BRIDGE_URL: "bridge" }]]) {
+    assert.equal(await readTunnelRoute(origin, { env, run }), undefined);
+  }
+  assert.deepEqual(calls, []);
+});
+
+for (const model of [legacyModel, nativeModel]) {
+  test(`/backend shows both SSH and API endpoints for ${model.provider}`, async () => {
+    const f = fixture(async () => status({ state: "idle", running: true, ready: true }), {
+      ctx: { model }, readRoute: async () => route,
+      readLocal: async () => ({ connection: { state: "ready" }, api: { status: "verified" }, endpoint: model.baseUrl }),
+      fetchImpl: async input => new URL(input).pathname === "/health"
+        ? Response.json({ model: model.id, status: "ok" }) : managerResponse({}),
+    });
+    await f.command();
+    assert.equal(f.notices[0].text.split("\n").find(line => line.startsWith("Connection:")), `Connection: ${route} · API ready`);
+    assert.doesNotMatch(f.notices[0].text, /Local endpoint:/);
+  });
+}
+
+for (const model of [legacyModel, nativeModel]) {
+  test(`/backend and /backend status leave one blank row on each side in the TUI (${model.provider})`, async () => {
+    const f = fixture(async () => status(), {
+      ctx: { mode: "tui", model },
+      fetchImpl: async input => new URL(input).pathname === "/health"
+        ? Response.json({ model: model.id, status: "ok" }) : managerResponse({}),
+    });
+    await f.command();
+    await f.command("status");
+    assert.equal(f.notices.length, 2);
+    assert.deepEqual(f.notices[0], f.notices[1]);
+    assert.match(f.notices[0].text, /^\nBackend: aimgr · Online\n[\s\S]*\S\n$/);
+  });
+}
+
+test("backend warnings and errors keep their labels inside the blank rows", async () => {
+  const f = fixture(async () => { throw new Error("unreachable"); }, {
+    ctx: { mode: "tui", model: legacyModel }, fetchImpl: async () => managerResponse({}),
+  });
+  const g = fixture(async () => assert.fail(), {
+    ctx: { mode: "tui", model: nativeModel }, fetchImpl: async () => new Response(null, { status: 503 }),
+  });
+  await f.command();
+  await g.command();
+  for (const [notice, label] of [[f.notices[0], "Error"], [g.notices[0], "Warning"]]) {
+    assert.equal(notice.kind, "info");
+    assert.ok(notice.text.startsWith(`\n${label}: Backend:`));
+    assert.match(notice.text, /\S\n$/);
+  }
+});
+
+for (const [model, name] of [[legacyModel, "Qwen3.8"], [nativeModel, "Qwen4"]]) {
+  test(`${name} reports Whisper independently of the selected chat worker`, async () => {
+    const f = fixture(async () => status(), { ctx: { model }, fetchImpl: async input => {
+      if (new URL(input).pathname !== "/v1/manager/telemetry") return new Response(null, { status: 503 });
+      return managerResponse({
+        qwen38: { device: "gpu", state: "offline" }, qwen4: { device: "gpu", state: "offline" },
+        whisper: { kind: "transcription", device: "gpu", state: "generating" },
+        clip: { device: "cpu", state: "generating" },
+      });
+    } });
+    await f.command("status");
+    assert.deepEqual(f.notices.at(-1).text.split("\n").slice(0, 3), [
+      "Backend: aimgr · Online", `Model: ${model.id} · Unloaded`, "GPU owner: Whisper · Transcribing",
+    ]);
+  });
+}
+
+test("Qwen3.8 probes its own model on the shared gateway", async () => {
+  const urls = [];
+  const local = await readBackendLocalStatus({ model: legacyModel }, {
+    env: {}, readConnection: async () => undefined, telemetry: () => ({}),
+    fetcher: async url => { urls.push(url); return Response.json({ data: [{ id: checkpointModel }] }); },
+  });
+  assert.equal(local.api.status, "verified");
+  assert.deepEqual(urls, ["/v1/chat/health", "/v1/chat/models"].map(path => `http://127.0.0.1:18000${path}?model=${checkpointModel}`));
+});
+
+test("Qwen3.8 shows one model ID while retaining mismatched worker diagnostics", async () => {
+  const release = { observed: { model: checkpointModel }, expected: { model: checkpointModel } };
+  const f = fixture(async () => status({ state: "generating", running: true, ready: true, release }), {
+    ctx: { model: legacyModel }, fetchImpl: async () => managerResponse({
+      qwen38: { kind: "chat", device: "gpu", state: "generating" },
+    }),
+  });
+  await f.command();
+  assert.ok(f.notices[0].text.includes(`Model: ${checkpointModel} · Generating\nConnection:`));
+  assert.equal(f.notices[0].text.split(checkpointModel).length, 2);
+  assert.doesNotMatch(f.notices[0].text, /GPU owner:|Selected model:/);
+  release.observed.model = "different-model";
+  await f.command();
+  assert.match(f.notices[1].text, /Model mismatch: worker reports different-model/);
+});
+
+test("Qwen3.8 retains the loaded idle worker, shared GPU users and legacy diagnostics", async () => {
+  const f = fixture(async () => status({ state: "idle", running: true, ready: true }), {
+    ctx: { model: legacyModel }, fetchImpl: async () => managerResponse({
+      qwen38: { kind: "chat", device: "gpu", state: "ready" },
+      clip: { kind: "vision", device: "gpu", state: "generating" },
+      whisper: { kind: "transcription", device: "gpu", state: "unloaded" },
+    }),
+  });
+  await f.command();
+  assert.ok(f.notices[0].text.includes(`Model: ${legacyModel.id} · Loaded · Idle\nGPU owner: CLIP · Processing\nConnection:`));
+  assert.match(f.notices[0].text, /Release: matches pinned/);
+});
+
+test("a failed chat probe preserves the live diary worker, and an inactive worker owns nothing", async () => {
+  const rows = { qwen38: { state: "offline" },
+    "diarise-archive": { kind: "transcription", device: "gpu", state: "generating" } };
+  const f = fixture(async () => { throw new Error("control unavailable"); },
+    { ctx: { model: legacyModel }, fetchImpl: async () => managerResponse(rows) });
+  await f.command();
+  assert.match(f.notices.at(-1).text, /GPU owner: Whisper \(diary archive\) · Transcribing/);
+  delete rows["diarise-archive"];
+  await f.command();
+  assert.doesNotMatch(f.notices.at(-1).text, /GPU owner:|Selected model:/);
 });
 
 test("start waits for actual readiness, reporting changed host stages", async () => {

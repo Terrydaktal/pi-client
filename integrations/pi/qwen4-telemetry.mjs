@@ -1,8 +1,9 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { randomBytes } from "node:crypto";
 import { piBackendFor } from "./pi-backends.mjs";
 import { createQwen4CachePreview, formatQwen4CachePreview, formatQwen4RequestCache,
   measureQwen4RequestCache } from "./qwen4-cache-preview.mjs";
-import { readCacheReusePreviewResult, readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
+import { readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
 import { OUTPUT_IDLE_MS, createGenerationMeter, formatFinishedProgress, formatGenerationProgress, formatRequestProgress,
   formatRunningTools, reportedOutputTokens, withContinuousUsage } from "./qwen-progress.mjs";
 import { formatGenerationStats, formatGpuBusy, formatPrefillRate, REQUEST_PHASE_LABELS,
@@ -11,7 +12,7 @@ import { managedBackend, recentGpuInUse, WAITING_FOR_API } from "./qwen-radiance
 import { formatCompactionCacheBreakdown } from "./qwen-cache-residency.mjs";
 import { getStockCompactionProgress } from "./qwen-stock-compaction.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
-import { nativeCacheLoadStatus, nativeSessionLabel as sessionLabel, nativeTelemetryOrigin, nativeTelemetrySessions } from "./qwen-native-telemetry.mjs";
+import { nativeCacheLoadStatus, nativeSessionLabel as sessionLabel, nativeTelemetryOrigin, nativeTelemetrySessions, readNativeSample } from "./qwen-native-telemetry.mjs";
 import { readNativeHealth } from "./qwen-native-health.mjs";
 import { nativeAnswerOwner } from "./qwen-radiance-priority.mjs";
 import { PROMPT_PROGRESS } from "./qwen-transport-diagnostics.mjs";
@@ -164,14 +165,6 @@ function progress(state, request, now) {
     elapsedSeconds, label });
 }
 
-async function read(url, fetchImpl) {
-  try {
-    const response = await fetchImpl(url, { signal: AbortSignal.timeout(1800), redirect: "error" });
-    if (!response.ok) { await response.body?.cancel(); return; }
-    return await readCacheReusePreviewResult(response, { includeErrors: true, maxBytes: 1024 * 1024 });
-  } catch { return; }
-}
-
 function pollWorker(fetchImpl, key, freshnessMs, getValue, epoch) {
   let worker = pollingClients.get(fetchImpl);
   if (!worker) pollingClients.set(fetchImpl, worker = new Map());
@@ -228,7 +221,7 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
       const headers = new Headers(auth.headers);
       if (auth.apiKey) headers.set("Authorization", `Bearer ${auth.apiKey}`);
       headers.set("Content-Type", "application/json");
-      const response = await fetchImpl(`${state.origin}/v1/chat/completions/warm-tool-grammar`, {
+      const response = await fetchImpl(chatUrl(state.origin, "warmGrammar"), {
         method: "POST", headers, body, redirect: "error", signal,
       });
       await response.body?.cancel();
@@ -372,11 +365,11 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     if (state.inventoryLoading || performance.now() < state.inventoryAt) return;
     state.inventoryLoading = true;
     state.inventoryAt = performance.now() + inventoryIntervalMs;
-    const url = state.origin + "/sessions" + query;
+    const url = chatUrl(state.origin, "sessions") + query;
     try {
       const freshness = urgent && !state.requestOpen ? 0 : inventoryIntervalMs;
       const boot = workerBoot(stats);
-      const sessions = await pollWorker(fetchImpl, url, freshness, () => read(url, fetchImpl), boot);
+      const sessions = await pollWorker(fetchImpl, url, freshness, () => readNativeSample(url, fetchImpl), boot);
       if (state !== active || state.serverAvailable !== true || boot !== state.serverStart) return;
       state.sample.sessions = sessions;
       state.cacheRevision = cacheRevision(state.serverStats, sessions, state.label);
@@ -395,12 +388,12 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     state.loading = true;
     const generation = state.requestGeneration;
     const query = `?${new URLSearchParams({ model: state.modelId })}`;
-    const statsUrl = state.origin + "/stats" + query;
+    const statsUrl = chatUrl(state.origin, "stats") + query;
     try {
       const live = state.requestOpen || getStockCompactionProgress(state.ctx)?.running;
       const freshness = urgent ? 0 : live ? pollMs / 2 : inventoryIntervalMs;
       const { stats, health } = await pollWorker(fetchImpl, statsUrl, freshness, async () => {
-        const received = await read(statsUrl, fetchImpl);
+        const received = await readNativeSample(statsUrl, fetchImpl);
         if (received?.model === state.modelId) return { stats: received };
         // The frontend serves health while the model is unloaded.
         return { health: await readNativeHealth(state.origin, state.modelId, { fetchImpl }) };

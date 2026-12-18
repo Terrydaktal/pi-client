@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { constants, closeSync, openSync, fstatSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { readRadianceConnection } from "./qwen-radiance-connection.mjs";
@@ -73,10 +74,12 @@ async function probeApi(model, fetcher, signal) {
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !['http:', 'https:'].includes(url.protocol) ||
       url.username || url.password || url.search || url.hash || !/^\/v1\/?$/.test(url.pathname)) return { status: "not_probed" };
     const options = { method: "GET", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(1500)]) : AbortSignal.timeout(1500), redirect: "error" };
-    const health = await fetcher(`${url.origin}/health`, options);
+    // The shared gateway otherwise defaults to the currently resident worker.
+    const query = model.id ? "?" + new URLSearchParams({ model: model.id }) : "";
+    const health = await fetcher(chatUrl(url, "health") + query, options);
     await health.body?.cancel();
     if (!health.ok) return { status: "unhealthy", http_status: health.status };
-    const response = await fetcher(`${url.origin}/v1/models`, options);
+    const response = await fetcher(chatUrl(url, "models") + query, options);
     if (!response.ok || !response.body) return { status: "models_unavailable" };
     const reader = response.body.getReader(), chunks = [];
     let size = 0;
@@ -137,7 +140,7 @@ function resourcesText(resources) {
   return `Resources: ${parts.join(" · ") || "unavailable"}`;
 }
 
-function reportLines(report) {
+function reportLines(report, selectedModel) {
   const lines = [];
   if (finite(report.uptime_seconds)) lines.push(`Uptime: ${seconds(report.uptime_seconds)}`);
   if (report.operation) lines.push(`Lifecycle: ${statusLabel(report.operation.action)} ${statusLabel(report.operation.status)} · ${statusLabel(report.operation.stage, 240)}` +
@@ -145,8 +148,14 @@ function reportLines(report) {
     (finite(report.operation_age_seconds) ? ` · updated ${seconds(report.operation_age_seconds)} ago` : ""));
   if (Array.isArray(report.issues) && report.issues.length) lines.push(`Host issues: ${report.issues.slice(0, 6).map((issue) => statusLabel(issue, 80).replaceAll("_", " ")).join(" · ")}`);
   const release = report.release, expected = release?.expected, observed = release?.observed;
-  lines.push(`Model: ${observed?.model ? statusLabel(observed.model) : report.ready ? "API ready; model identity unavailable" : "not observed"}` +
-    (expected?.model ? ` · expected ${statusLabel(expected.model)}` : ""));
+  if (!selectedModel) {
+    lines.push(`Model: ${observed?.model ? statusLabel(observed.model) : report.ready ? "API ready; model identity unavailable" : "not observed"}` +
+      (expected?.model ? ` · expected ${statusLabel(expected.model)}` : ""));
+  } else if (observed?.model && observed.model !== selectedModel) {
+    lines.push(`Model mismatch: worker reports ${statusLabel(observed.model)}`);
+  } else if (report.ready && !observed?.model) {
+    lines.push("Worker identity: unavailable");
+  }
   const identity = (value) => [value?.image && `image ${statusLabel(value.image, 100)}`,
     (value?.runtime_abi || value?.runtime_abi_prefix) && `runtime ${statusLabel(value.runtime_abi || value.runtime_abi_prefix, 12)}`,
     value?.data_abi && `cache ${statusLabel(value.data_abi, 12)}`].filter(Boolean).join(" · ");
@@ -171,8 +180,8 @@ function colourStatusLines(lines, theme) {
     if (/^Last (?:known|observed)\b/.test(label) || /^Request incidents$/.test(label)) return "dim";
     if (/^(?:Expected (?:model|release)|Local endpoint)$/.test(label) || /^(?:host|image|runtime|cache|expected) /.test(value)) return "accent";
     if (/^(?:Latest .*failure|Latest recorded request incident|Control issue|Host issues)$/.test(label) || /\b(?:failed|failure|mismatch|error)\b/i.test(value)) return "error";
-    if (/\b(?:offline|stopped|unknown|unavailable|unreachable|stale|pending|queued|paused|starting|stopping|waiting)\b|\bnot (?:ready|current|observed|managed)\b/i.test(value)) return "warning";
-    if (/\b(?:idle|generating|running|ready|reachable|authenticated|verified|complete|matches)\b/i.test(value)) return "success";
+    if (/\b(?:offline|unloaded|stopped|unknown|unavailable|unreachable|stale|pending|queued|paused|starting|stopping|waiting)\b|\bnot (?:ready|current|observed|managed)\b/i.test(value)) return "warning";
+    if (/\b(?:online|loaded|idle|generating|transcribing|processing|running|ready|reachable|authenticated|verified|complete|matches)\b/i.test(value)) return "success";
     if (/\b(?:old|ago|elapsed|attempt|sample|no successful connection recorded)\b/i.test(value)) return "dim";
     return "accent";
   };
@@ -186,12 +195,108 @@ function colourStatusLines(lines, theme) {
   }).join("\n");
 }
 
-export function backendStatusDetails({ report, local = {}, lastKnown, error, now = Date.now(), theme } = {}) {
+const workerNames = new Map([
+  ["qwen4", "Qwen4"], ["qwen38", "Qwen3.8"], ["whisper", "Whisper"],
+  ["diarise-archive", "Whisper (diary archive)"], ["clip", "CLIP"], ["ocr", "OCR"],
+  ["face", "Face"], ["paddle", "PaddleOCR"], ["minilm", "MiniLM"],
+]);
+const modelStates = new Map([
+  ["ready", "Loaded"], ["generating", "Generating"], ["idle", "Loaded · Idle"], ["running", "Loaded"],
+  ["offline", "Unloaded"], ["stopped", "Unloaded"], ["cold", "Unloaded"], ["unloaded", "Unloaded"],
+  ["parked", "Parked"], ["warming", "Warming up"], ["starting", "Starting"], ["loading", "Loading"],
+  ["closing", "Unloading"], ["unloading", "Unloading"], ["stopping", "Stopping"], ["failed", "Failed"],
+]);
+
+function managerLines(profile, modelId, gateway, observed, stats) {
+  const selected = profile.managedBackend;
+  const workers = gateway?.worker_status;
+  const current = workers?.[selected];
+  const workerState = current?.worker_state ?? current?.state;
+  let lifecycle = gateway?.transition?.[selected] ?? observed ?? workerState;
+  if (lifecycle === "ready" && ["ready", "generating"].includes(workerState)) {
+    lifecycle = integer(current.in_flight) ? (current.in_flight ? "generating" : "idle")
+      : workerState === "generating" ? "generating" : "idle";
+  }
+  const owners = [];
+  for (const [name, row] of Object.entries(workers ?? {})) {
+    if (name === selected || row?.device !== "gpu") continue;
+    const state = row?.worker_state ?? row?.state;
+    if (!modelStates.has(state) || ["offline", "unloaded", "failed", "parked", "cold", "stopped"].includes(state)) continue;
+    const busy = row.kind === "chat" && integer(row.in_flight) ? row.in_flight > 0 : state === "generating";
+    const work = row.kind === "transcription" ? "Transcribing" : row.kind === "chat" ? "Generating" : "Processing";
+    const loaded = state === "ready" || state === "generating";
+    const phase = loaded ? (busy ? work : "Idle") : modelStates.get(state);
+    owners.push(`${workerNames.get(name) ?? statusLabel(name)} · ${phase}`);
+  }
+  const cards = Array.isArray(stats?.cards) ? stats.cards.map(card => card?.name)
+    .filter(name => typeof name === "string" && name.trim()).map(name => statusLabel(name)) : [];
+  return [
+    `Backend: aimgr · ${gateway ? "Online" : "Unreachable"}`,
+    ...(stats ? [`Engine: Radiance${stats.version ? " " + statusLabel(stats.version) : ""}`] : []),
+    ...(stats && profile.managedRelease ? [`Build: ${statusLabel(profile.managedRelease)}`] : []),
+    `Model: ${statusLabel(modelId || profile.managedLabel)} · ${modelStates.get(lifecycle) ?? "Unknown"}`,
+    ...(cards.length ? [`GPU: ${cards.join(", ")}`] : []),
+    ...(owners.length ? [`GPU owner: ${owners.join(" / ")}`] : []),
+  ];
+}
+
+export function nativeBackendDetails(ctx, { profile, origin, route, health, stats, telemetry: gateway, controller, now }) {
+  const { model } = ctx;
+  const worker = profile.managedBackend;
+  const draining = Array.isArray(gateway?.draining) && gateway.draining.includes(worker);
+  const stage = draining ? "draining" : gateway?.transition?.[worker];
+  const ready = health?.apiAvailable && !health.modelState;
+  const matched = ready && stats?.model === model.id;
+  const active = matched ? stats.in_flight ?? stats.running ?? gateway?.worker_status?.[worker]?.in_flight : undefined;
+  const activity = integer(active) ? (active ? "generating" : "idle") : "ready";
+  const lines = managerLines(profile, model.id, gateway, ready ? activity : health?.modelState, matched ? stats : undefined);
+  const api = health?.text?.replace(/^Backend API/, "API") ?? "API not configured";
+  const endpoint = route || origin;
+  lines.push(`Connection: ${endpoint ? endpoint + " · " : ""}${api}${stage ? " · " + statusLabel(stage) : ""}`);
+  if (!ready && controller) lines.push(`Lifecycle: ${controller}`);
+
+  // Gateway request counts include control operations. Only model-scoped worker
+  // stats describe the inference queue, and only while that worker is ready.
+  if (matched) {
+    const timing = [];
+    if (integer(stats.uptime_s)) {
+      const uptime = stats.uptime_s;
+      timing.push(`${Math.floor(uptime / 3600)}h ${Math.floor(uptime / 60) % 60}m ${uptime % 60}s`);
+    }
+    if (finite(stats.startup_s)) timing.push(`startup ${seconds(stats.startup_s)}`);
+    if (timing.length) lines.push(`Uptime: ${timing.join(" · ")}`);
+    lines.push(`Requests: ${count(stats.running)} running · ${count(stats.waiting)} queued · ${count(stats.preempted)} paused`);
+    // Rates can linger after a request ends or round to zero during startup.
+    if (activity === "generating" && [stats.prefill_tps, stats.decode_tps].some(value => finite(value) && value.toFixed(1) !== "0.0")) {
+      const rate = value => finite(value) ? `${value.toFixed(1)} tok/s` : "unknown";
+      lines.push(`Throughput: prefill ${rate(stats.prefill_tps)} · generation ${rate(stats.decode_tps)}`);
+    }
+    lines.push(`Worker KV cache: ${count(stats.kv_tokens_used)} / ${count(stats.kv_tokens_max)} tokens · ${bytes(stats.kv_bytes_used)} / ${bytes(stats.kv_bytes_total)}`);
+  } else if (ready) {
+    lines.push(stats?.model && stats.model !== model.id ? "Worker stats: model mismatch" : "Worker stats: unavailable");
+  }
+  const gpu = gateway?.hardware;
+  if (integer(gpu?.observed_at_ms)) {
+    const fresh = now - gpu.observed_at_ms <= 5000 && gpu.observed_at_ms <= now + 1000;
+    if (!fresh) lines.push(`Resources: stale GPU sample (${age(gpu.observed_at_ms, now)})`);
+  }
+  const incident = localIncident(ctx);
+  if (incident) lines.push(`Latest recorded request incident: ${incident.summary} · ${timestamp(incident.timestamp)} · /backend-error for details`);
+  if (["cold", "parked", "failed"].includes(health?.modelState)) lines.push("Use /backend start to load the selected model.");
+  return colourStatusLines(lines.map(line => statusLabel(line, 700)), ctx.ui.theme);
+}
+
+export function backendStatusDetails({ profile, modelId, gateway, route, report, local = {}, lastKnown, error, now = Date.now(), theme } = {}) {
   const lines = [], host = statusLabel(local.host || "ai"), connection = local.connection;
   const current = report && report.host_control?.reachable !== false;
   const stopped = current && report.state === "stopped" && report.running === false;
   const backendUnknown = current && report.running === null;
-  lines.push(backendUnknown ? "Backend: unknown (host reachable; container inspection unavailable)" :
+  const selectedModel = profile?.managedBackend && (modelId || local.expected_model || report?.release?.expected?.model);
+  if (profile?.managedBackend) {
+    lines.push(...managerLines(profile, selectedModel, gateway, current && !backendUnknown ? report.state : undefined));
+    if (backendUnknown) lines.push("Model service: host reachable, container inspection unavailable");
+    else if (!current) lines.push("Model service: host status unavailable");
+  } else lines.push(backendUnknown ? "Backend: unknown (host reachable; container inspection unavailable)" :
     current ? `Backend: ${statusLabel(report.state)}${stopped ? " (confirmed stopped)" : ""}` :
       "Backend: unknown (host status unavailable; a connection failure does not confirm a stopped backend)");
   const localStale = integer(local.observed_at_ms) && now - local.observed_at_ms > 3000;
@@ -200,16 +305,21 @@ export function backendStatusDetails({ report, local = {}, lastKnown, error, now
     statusLabel(connection.state) : local.connectionInvalid ? "receipt missing or stale" : "not managed by this launcher";
   const api = { verified: "ready; expected model verified", offline: "offline", unreachable: "unreachable", unhealthy: "not ready",
     model_mismatch: "model mismatch", models_unavailable: "model identity unavailable", not_probed: "not probed" }[local.api?.status] || "unknown";
-  lines.push(`Connection: host ${host} · control ${current ? "reachable" : "unavailable"} · tunnel ${tunnel} · ` +
-    `API ${localStale || stopped ? `last probe ${api} (${age(local.observed_at_ms, now)}; not current)` : api}`);
-  if (local.endpoint) {
-    try { const endpoint = new URL(local.endpoint); lines.push(`Local endpoint: ${statusLabel(endpoint.origin)}`); } catch { /* Ignore invalid endpoint metadata. */ }
+  if (route && current && !stopped && !localStale && !connectionStale && connection?.state === "ready" && local.api?.status === "verified") {
+    lines.push("Connection: " + route + " · API ready");
+  } else {
+    lines.push(`Connection: host ${host} · control ${current ? "reachable" : "unavailable"} · tunnel ${tunnel} · ` +
+      `API ${localStale || stopped ? `last probe ${api} (${age(local.observed_at_ms, now)}; not current)` : api}`);
+    if (route) lines.push("Route: " + route);
+    else if (local.endpoint) {
+      try { const endpoint = new URL(local.endpoint); lines.push(`Local endpoint: ${statusLabel(endpoint.origin)}`); } catch { /* Ignore invalid endpoint metadata. */ }
+    }
   }
-  if (current) lines.push(...reportLines(report));
+  if (current) lines.push(...reportLines(report, selectedModel));
   else {
-    if (local.expected_model) lines.push(`Expected model: ${statusLabel(local.expected_model)}`);
+    if (!selectedModel && local.expected_model) lines.push(`Expected model: ${statusLabel(local.expected_model)}`);
     if (lastKnown?.report) lines.push(`Last known host snapshot: ${age(lastKnown.observed_at_ms, now)}; not current`,
-      `Last known backend: ${statusLabel(lastKnown.report.state)}`, ...reportLines(lastKnown.report).map((line) => `Last known ${line[0].toLowerCase()}${line.slice(1)}`));
+      `Last known backend: ${statusLabel(lastKnown.report.state)}`, ...reportLines(lastKnown.report, selectedModel).map((line) => `Last known ${line[0].toLowerCase()}${line.slice(1)}`));
     else lines.push("Host snapshot: none recorded in this Pi process");
     if (report?.resources) lines.push(resourcesText(report.resources));
   }

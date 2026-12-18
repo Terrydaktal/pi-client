@@ -1,11 +1,15 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
-import { backendStatusDetails, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
+import { backendStatusDetails, nativeBackendDetails, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackend } from "./qwen-radiance-connection.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
-import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
+import { localTelemetryOrigin, nativeTelemetryOrigin, readNativeSample } from "./qwen-native-telemetry.mjs";
 import { readNativeHealth } from "./qwen-native-health.mjs";
 
 const exec = promisify(execFile);
@@ -99,12 +103,63 @@ export function backendStatusText(report) {
   return statusLabel(`Backend: ${report.state}${details.length ? ` · ${details.join(" · ")}` : ""}`, 700);
 }
 
-async function nativeStatus(ctx, fetchImpl) {
+async function readManager(origin, fetchImpl) {
+  if (!origin) return;
+  const sample = await readNativeSample(`${origin}/v1/manager/telemetry?detail=workers`, fetchImpl, 4500);
+  return sample?.schema === "urn:aimgr:telemetry:v1" ? sample : undefined;
+}
+
+function notifyReport(ctx, message, kind) {
+  if (ctx.mode !== "tui") return ctx.ui.notify(message, kind);
+  // Pi prefixes warnings and errors before the message. Keep that label inside
+  // the padding so it doesn't occupy the blank row above the report.
+  const label = kind === "warning" ? "Warning: " : kind === "error" ? "Error: " : "";
+  const prefix = label && (ctx.ui.theme?.fg?.(kind, label) ?? label);
+  return ctx.ui.notify(`\n${prefix}${message}\n`, "info");
+}
+
+// Query the existing master only on /backend. Its TCP peer and -L destination
+// describe different hops. Never infer either from the worker's HTTP port.
+export async function readTunnelRoute(origin, { env = process.env, run = exec, read = readFile } = {}) {
+  if (origin !== "http://127.0.0.1:18000" || env.QWEN_RADIANCE_LOCAL_PORT !== "18000" ||
+      !["ai", "lewis@ai"].includes(env.QWEN_RADIANCE_CACHE_HOST) || env.QWEN_RADIANCE_BRIDGE_URL) return;
+  try {
+    const socket = join(env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`, "aimgr-tunnel/ssh");
+    const { stdout } = await run("/usr/bin/ssh", ["-F", "/dev/null", "-S", socket, "-O", "conninfo", "ai"],
+      { timeout: 500, maxBuffer: 8192 });
+    const pid = stdout.match(/^Connection information for .* pid (\d+)\r?$/m)?.[1];
+    const peer = stdout.match(/^[ \t]*tcp \S+ -> (\S+):(\d+)\r?$/m);
+    if (!pid || !peer || !(+peer[2] > 0 && +peer[2] <= 65535)) return;
+    const ip = peer[1].replace(/^\[(.*)\]$/, "$1");
+    const family = isIP(ip);
+    if (!family) return;
+    const args = (await read(`/proc/${pid}/cmdline`, "utf8")).split("\0");
+    const forward = args.find((arg, i) => args[i - 1] === "-L" && arg.startsWith("127.0.0.1:18000:"));
+    const port = forward?.match(/^127\.0\.0\.1:18000:127\.0\.0\.1:(\d+)$/)?.[1];
+    if (!(+port > 0 && +port <= 65535)) return;
+    const address = family === 6 ? `[${ip}]` : ip;
+    return `ssh (localhost:18000) → ai:sshd (${address}:${peer[2]}) → aimgr (localhost:${port})`;
+  } catch { /* Missing tunnel metadata must never hide API health. */ }
+}
+
+async function nativeStatus(ctx, profile, action, fetchImpl, wall, readRoute) {
   const { model } = ctx;
   const origin = nativeTelemetryOrigin(model);
-  const health = origin && await readNativeHealth(origin, model.id, { fetchImpl, timeoutMs: 2000 });
-  if (health?.apiAvailable) return health.text;
-  return managedBackend()?.nativeStatus?.(model) ?? health?.text ?? "Backend API not configured";
+  const detailed = origin && action === "status";
+  const [health, stats, telemetry, route] = await Promise.all([
+    origin && readNativeHealth(origin, model.id, { fetchImpl, timeoutMs: 2000 }),
+    detailed && readNativeSample(`${chatUrl(origin, "stats")}?${new URLSearchParams({ model: model.id })}`, fetchImpl),
+    detailed && readManager(origin, fetchImpl),
+    detailed && readRoute(origin),
+  ]);
+  if (ctx.signal?.aborted || ctx.model?.id !== model.id || ctx.model?.baseUrl !== model.baseUrl) return;
+  const controller = !health?.apiAvailable && managedBackend()?.nativeStatus?.(model);
+  if (action === "start") {
+    const text = health?.apiAvailable ? health.text : controller ?? health?.text ?? "Backend API not configured";
+    return ctx.ui.notify(`${profile.managedLabel} · ${text}`, "info");
+  }
+  notifyReport(ctx, nativeBackendDetails(ctx, { profile, origin, route, health, stats, telemetry, controller, now: wall() }),
+    health?.apiAvailable && !health.modelState ? "info" : "warning");
 }
 
 export default function installBackend(pi, {
@@ -116,6 +171,7 @@ export default function installBackend(pi, {
   clearIntervalFn = clearInterval,
   wall = Date.now,
   readLocal = readBackendLocalStatus,
+  readRoute = readTunnelRoute,
 } = {}) {
   let pending;
   let visible;
@@ -144,6 +200,7 @@ export default function installBackend(pi, {
       const action = args.trim() || "status";
       if (!ACTIONS.has(action)) return ctx.ui.notify("usage: /backend [status|start|stop]", "error");
       const profile = piBackendFor(ctx.model);
+      const modelId = ctx.model?.id;
       if (profile?.managedConnection === "systemd-fleet") {
         const label = profile.managedLabel;
         if (action === "stop") return ctx.ui.notify(`/backend stop is unavailable for ${label}.`, "warning");
@@ -159,7 +216,7 @@ export default function installBackend(pi, {
           }
           if (ctx.signal?.aborted) return;
         }
-        return ctx.ui.notify(`${label} · ${await nativeStatus(ctx, fetchImpl)}`, "info");
+        return nativeStatus(ctx, profile, action, fetchImpl, wall, readRoute);
       }
       if (pending && action !== "status") return ctx.ui.notify("A backend operation is already pending. Use /backend status.", "warning");
       const mutation = action !== "status";
@@ -196,14 +253,21 @@ export default function installBackend(pi, {
         monitor.timer = setIntervalFn(redraw, 100);
         monitor.timer?.unref?.();
       }
-      let local;
+      let local, gateway, route;
       try {
         if (monitor.disposed) return;
         if (mutation) pi.events?.emit(BACKEND_OPERATION_EVENT, startingStage);
         let report;
         if (mutation) report = validateBackendReport(await run(action));
         else {
-          const [hostResult, localResult] = await Promise.allSettled([run(action), readLocal(ctx, { now: wall() })]);
+          const origin = localTelemetryOrigin(ctx.model);
+          const [hostResult, localResult, managerResult, routeResult] = await Promise.allSettled([
+            run(action), readLocal(ctx, { now: wall() }),
+            profile?.managedBackend && readManager(origin, fetchImpl),
+            profile?.managedBackend && readRoute(origin),
+          ]);
+          if (routeResult.status === "fulfilled") route = routeResult.value;
+          if (managerResult.status === "fulfilled") gateway = managerResult.value;
           if (localResult.status === "fulfilled") local = localResult.value;
           if (hostResult.status === "rejected") throw hostResult.reason;
           report = validateBackendReport(hostResult.value);
@@ -212,8 +276,9 @@ export default function installBackend(pi, {
         if (monitor.disposed) return;
         update(report);
         if (!mutation || !report.busy) {
-          ctx.ui.notify(mutation ? backendStatusText(report) : backendStatusDetails({ report, local, lastKnown, now: wall(), theme: ctx.ui.theme }),
-            report.host_control?.reachable === false ? "error" : report.pinned ? "info" : "warning");
+          const kind = report.host_control?.reachable === false ? "error" : report.pinned ? "info" : "warning";
+          if (mutation) ctx.ui.notify(backendStatusText(report), kind);
+          else notifyReport(ctx, backendStatusDetails({ profile, modelId, gateway, route, report, local, lastKnown, now: wall(), theme: ctx.ui.theme }), kind);
           return;
         }
         const operation = report.operation?.id;
@@ -236,9 +301,9 @@ export default function installBackend(pi, {
         }
         throw new Error("operation is still pending on the host; use /backend status");
       } catch (error) {
-        if (!monitor.disposed) ctx.ui.notify(mutation ?
-          statusLabel(`Backend ${action} failed: ${error.message}. Check /backend status before retrying.`, 700) :
-          backendStatusDetails({ local, lastKnown, error, now: wall(), theme: ctx.ui.theme }), "error");
+        if (monitor.disposed) return;
+        if (mutation) ctx.ui.notify(statusLabel(`Backend ${action} failed: ${error.message}. Check /backend status before retrying.`, 700), "error");
+        else notifyReport(ctx, backendStatusDetails({ profile, modelId, gateway, route, local, lastKnown, error, now: wall(), theme: ctx.ui.theme }), "error");
       } finally {
         dispose(monitor);
         monitors.delete(monitor);

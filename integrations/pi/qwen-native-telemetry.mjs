@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
 import { formatCacheLoadStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
 
@@ -22,11 +23,23 @@ export function nativeSessionLabel(ctx) {
 
 export function nativeTelemetryOrigin(model) {
   if (typeof model?.id !== "string" || !model.id || piBackendFor(model)?.telemetry !== "native-stats") return;
+  return localTelemetryOrigin(model);
+}
+
+export function localTelemetryOrigin(model) {
   try {
     const url = new URL(model.baseUrl);
     if (url.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
         !url.username && !url.password && !url.search && !url.hash && /^\/v1\/?$/.test(url.pathname)) return url.origin;
   } catch { /* The selected model has no local telemetry endpoint. */ }
+}
+
+export async function readNativeSample(url, fetchImpl, timeoutMs = 1800) {
+  try {
+    const response = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
+    if (!response.ok) { await response.body?.cancel(); return; }
+    return await readCacheReusePreviewResult(response, { includeErrors: true, maxBytes: 1024 * 1024 });
+  } catch { return; }
 }
 
 export function nativeCacheLoadStatus(load) {
