@@ -1,23 +1,11 @@
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ShellOutput } from "./qwen-shell-output.mjs";
 import { canonicalToolName, toolNamesMatch } from "./qwen-tool-names.mjs";
 import { TOOL_COPY_WINDOWS_FILE, TOOL_RUN_WINDOWS_COMMAND } from "./qwen-windows-ssh-policy.mjs";
+import { windowsTransportPath } from "./qwen-windows-ssh-source.mjs";
 
-const clientRoot = new URL("../../", import.meta.url);
-let transportPath = new URL("windows-ssh-transport.mjs", import.meta.url);
-// Source-level verification uses the development checkout. Installed profiles always
-// use the transport recorded in their release inventory.
-if (existsSync(new URL("scripts/pi-client-inventory", clientRoot))) {
-  const override = process.env.PI_WINDOWS_SSH_TOOLS_ROOT;
-  if (override !== undefined && !isAbsolute(override)) {
-    throw new Error("PI_WINDOWS_SSH_TOOLS_ROOT must be an absolute Windows SSH tools checkout path");
-  }
-  transportPath = pathToFileURL(join(override ?? join(homedir(), "Dev", "pi-windows-tools"), "index.mjs"));
-}
-export const windowsSshTransport = await import(transportPath);
+const transportPath = windowsTransportPath();
+export const windowsSshTransport = transportPath && await import(pathToFileURL(transportPath));
 const {
   DEFAULT_WINDOWS_TIMEOUT_SECONDS,
   DEFAULT_WINDOWS_IDLE_TIMEOUT_SECONDS,
@@ -31,7 +19,7 @@ const {
   closeWindowsSessions,
   normalizeWindowsScpPath,
   resolveTargetConnection,
-} = windowsSshTransport;
+} = windowsSshTransport ?? {};
 
 function toolResult(result) {
   if (!result) return { content: [], details: undefined };
@@ -144,6 +132,7 @@ export function formatWindowsCopyCall(args, theme) {
 }
 
 export function installWindowsSsh(pi, { Type, Text, ...deps } = {}) {
+  if (!windowsSshTransport) return;
   if (!Type) throw new Error("installWindowsSsh requires a TypeBox Type builder");
 
   const hostDefaults = deps.hostDefaults ?? new Map();

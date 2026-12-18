@@ -17,7 +17,10 @@ fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/home" "$fixture/agent" "$fixture/state" "$fixture/cache" "$fixture/config"
 export QWEN_TEST_PI_ROOT="$sdk" QWEN_TEST_PI_NAMING="$PWD/integrations/pi/qwen-tool-names.ts"
-export PI_WINDOWS_SSH_TOOLS_ROOT="${PI_WINDOWS_SSH_TOOLS_ROOT-$HOME/Dev/pi-windows-tools}"
+windows_checkout="${PI_TOOLS_ROOT:-$HOME/Dev}/pi-windows-tools"
+if [[ ! -v PI_WINDOWS_SSH_TOOLS_ROOT && -d $windows_checkout ]]; then
+	export PI_WINDOWS_SSH_TOOLS_ROOT="$windows_checkout"
+fi
 export PI_OFFLINE=1 PI_CODING_AGENT_DIR="$fixture/agent" UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 if [[ -z ${QWEN_TEST_PWSH:-} ]] && command -v pwsh >/dev/null; then
 	QWEN_TEST_PWSH=$(command -v pwsh)

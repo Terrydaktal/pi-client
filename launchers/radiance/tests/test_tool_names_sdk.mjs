@@ -13,9 +13,10 @@ const { CONTEXT_POLICY_ENTRY } = await import(piExtensionUrl("qwen-context-polic
 
 const root = piClientPath();
 const sdkRoot = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
-const searchRoot = process.env.QWEN_TEST_SEARCHTOOL_ROOT ?? "/home/lewis/Dev/pi-web-search";
+const toolsRoot = process.env.PI_TOOLS_ROOT || join(homedir(), "Dev");
+const searchRoot = process.env.QWEN_TEST_SEARCHTOOL_ROOT ?? join(toolsRoot, "pi-web-tools");
 const sessionSearch = process.env.QWEN_PI_SESSION_SEARCH_EXTENSION ??
-  join(process.env.QWEN_PI_SEARCH_TOOLS_ROOT ?? "/home/lewis/Dev/pi-session-search", "session-search/index.mjs");
+  join(process.env.QWEN_PI_SEARCH_TOOLS_ROOT ?? join(toolsRoot, "pi-session-search"), "session-search/index.mjs");
 const textOf = (result) => result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 
 test("installed Pi exposes canonical tools and preserves native execution and historical context", {

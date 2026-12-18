@@ -26,14 +26,9 @@ def test_search_dependencies_are_owned_files_and_the_tool_is_loaded(
     tmp_path, tool, bundle, dependencies
 ):
     source = LAUNCH_HELPER.read_text()
-    definitions = "\n".join(
-        line for line in source.splitlines()
-        if line.startswith(("readonly search_tools_root=", "readonly session_search_", "readonly archive_search_", "session_search_directory="))
-    )
-    assert definitions
-    start = source.index("declare -a archive_search_options=()")
-    end = source.index("\njq -e ", start)
-    validation = source[start:end]
+    definitions = source[source.index("readonly tools_root="):source.index("readonly history_program=")]
+    start = source.index("tool_available() {")
+    validation = source[start:source.index("\njq -e ", start)]
     search_tools = tmp_path / "pi-search-tools"
     bundle_dir = search_tools / bundle
     bundle_dir.mkdir(parents=True)
@@ -44,7 +39,8 @@ def test_search_dependencies_are_owned_files_and_the_tool_is_loaded(
     setup = (
         f"set -eu\nproject_root={shlex.quote(str(tmp_path))}\n"
         f"QWEN_PI_SEARCH_TOOLS_ROOT={shlex.quote(str(search_tools))}\n"
-        f"pinned_profile=''\nsearchtool_extension={shlex.quote(str(safe))}\n{definitions}\n"
+        f"HOME={shlex.quote(str(tmp_path))}\nPI_TOOLS_ROOT=$HOME/Dev\npinned_profile=''\n"
+        f"unset PI_WINDOWS_SSH_TOOLS_ROOT QWEN_PI_SESSION_SEARCH_EXTENSION QWEN_PI_SEARCHTOOL_EXTENSION\n{definitions}\n"
     )
     setup += 'die() { printf "%s\\n" "$*" >&2; exit 2; }\n'
     accepted = subprocess.run(["bash", "-s"], input=setup + validation,
@@ -62,7 +58,6 @@ def test_search_dependencies_are_owned_files_and_the_tool_is_loaded(
     start = option_declaration.start(1)
     options = source[start:source.index("\n\tjq -cn ", start)]
     client_manifest = json.loads((pi_client_root() / "integrations/pi/client-manifest.json").read_text())
-    setup += 'declare -a session_search_options=() archive_search_options=()\n'
     variables = "\n".join(
         f"{name}={shlex.quote(name)}" for name in sorted(set(re.findall(r'\$([a-z_]+)', options)))
         if name not in {"pinned_profile", "extension_order", "extension"}
@@ -82,28 +77,6 @@ def test_search_dependencies_are_owned_files_and_the_tool_is_loaded(
     absent = subprocess.run(["bash", "-s"], input=command,
                             capture_output=True, text=True, timeout=5, check=True)
     assert extension not in absent.stdout.splitlines()
-
-
-def test_desktop_launcher_loads_the_installed_youtube_transcript_extension(tmp_path):
-    source = LAUNCH_HELPER.read_text()
-    definition = next(line for line in source.splitlines() if line.startswith("readonly youtube_transcript_extension="))
-    start = source.index("\tif [[ -f $youtube_transcript_extension ]]; then")
-    argument_block = source[start:source.index("\n\t\tfi", start) + len("\n\t\tfi")]
-    command = (
-        f"set -eu\nHOME={shlex.quote(str(tmp_path))}\n{definition}\n"
-        f"declare -a pi_options=(--no-extensions)\n{argument_block}\n"
-        'printf "%s\\n" "${pi_options[@]}"\n'
-    )
-
-    def launch_options():
-        return subprocess.run(["bash", "-s"], input=command, capture_output=True, text=True,
-                              timeout=5, check=True).stdout.splitlines()
-
-    assert launch_options() == ["--no-extensions"]
-    extension = tmp_path / "Dev/pi-youtube-transcript/index.mjs"
-    extension.parent.mkdir(parents=True)
-    extension.write_text("export default function register() {}\n")
-    assert launch_options() == ["--no-extensions", "--extension", str(extension)]
 
 
 def digest(path):

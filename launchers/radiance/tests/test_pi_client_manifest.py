@@ -277,12 +277,18 @@ def test_desktop_profile_requires_an_explicit_disjoint_staging_root(tmp_path, ro
     assert not list(home.iterdir())
 
 
-def test_desktop_profile_copies_shared_files_and_switches_a_stable_link(tmp_path, client_root, client_manifest):
+def test_desktop_profile_copies_shared_files_and_switches_a_stable_link(tmp_path, client_root, client_manifest, monkeypatch):
     home = tmp_path / "home"
     dependency = home / "Dev/pi-windows-tools"
     dependency.parent.mkdir(parents=True)
-    dependency.symlink_to(os.environ.get("PI_WINDOWS_SSH_TOOLS_ROOT", Path.home() / "Dev/pi-windows-tools"),
-                          target_is_directory=True)
+    checkout = tmp_path / "windows tools"
+    checkout.mkdir()
+    (checkout / "index.mjs").write_text("export const fixture = true;")
+    (checkout / "LICENSE").write_text("Test fixture")
+    dependency.symlink_to(checkout, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PI_WINDOWS_SSH_TOOLS_ROOT", raising=False)
+    monkeypatch.delenv("PI_TOOLS_ROOT", raising=False)
     stage = tmp_path / "staged profile"
     environment = {**os.environ, "HOME": str(home)}
     environment.pop("PI_WINDOWS_SSH_TOOLS_ROOT", None)
@@ -304,11 +310,14 @@ def test_desktop_profile_copies_shared_files_and_switches_a_stable_link(tmp_path
     reported = inventory(client_root, client_root, "--profile", "desktop", "--sources")
     assert reported.returncode == 0, reported.stderr
     sources = json.loads(reported.stdout)
+    guest = inventory(client_root, client_root, "--profile", "opsec", "--sources")
+    assert guest.returncode == 0, guest.stderr
+    guest_sources = json.loads(guest.stdout)
     for name in ("windows-ssh-transport.mjs", "windows-ssh-tools.LICENSE"):
         relative = MANIFEST.parent / name
-        source = Path(sources[str(relative)])
-        assert not source.is_relative_to(client_root)
-        assert (current / relative).read_bytes() == source.read_bytes()
+        assert str(relative) not in sources
+        assert not (current / relative).exists()
+        assert Path(guest_sources[str(relative)]).parent == checkout
     current_inode = current.lstat().st_ino
     assert subprocess.check_output([*command, "--refresh-client"], env=environment, text=True,
                                    timeout=15).strip() == str(release)

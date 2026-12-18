@@ -68,8 +68,10 @@ PATHS
     entry point. Re-run this command to install edits from the source checkout.
     COHERENCE_PI_CLIENT_ROOT selects an absolute client checkout. Otherwise
     .pi-client-source in the Coherence checkout can name the client directory.
-    The Windows SSH tools checkout defaults to $HOME/Dev/pi-windows-tools.
-    PI_WINDOWS_SSH_TOOLS_ROOT can select a different checkout.
+    PI_TOOLS_ROOT selects the parent of the optional desktop tool checkouts
+    (default $HOME/Dev). PI_WINDOWS_SSH_TOOLS_ROOT overrides the location of
+    pi-windows-tools. With that checkout, Pi loads both Windows tools directly.
+    Otherwise omit both Windows tools.
 
 SECURITY NOTES
     The script never uses root. npm lifecycle scripts are disabled. The patchers

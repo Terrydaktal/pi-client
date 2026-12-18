@@ -1,4 +1,4 @@
-import test from "node:test";
+import nodeTest from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -44,7 +44,9 @@ const {
   parseCleanupReport,
   psSingleQuote,
   resolveIdleTimeoutSeconds,
-} = windowsSshTransport;
+} = windowsSshTransport ?? {};
+
+const test = windowsSshTransport ? nodeTest : nodeTest.skip;
 
 const PI_ROOT = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 
@@ -680,7 +682,7 @@ test("parseCleanupReport handles single-object JSON from Windows PowerShell Conv
   assert.match(formatTimeoutDiagnosis(parsed, { hadOutput: true }), /terminated 1 process/);
 });
 
-test("Windows SSH redirect guard blocks Windows ssh/scp in run_shell_command without affecting Linux ssh", () => {
+nodeTest("Windows SSH redirect guard blocks Windows ssh/scp in run_shell_command without affecting Linux ssh", () => {
   assert.equal(
     isWindowsSshShellCommand("run_shell_command", { command: 'timeout 60 ssh -l "alex example" 192.0.2.10 \'powershell.exe -File "C:\\KMS\\a.ps1"\'' }),
     true,
@@ -714,7 +716,7 @@ test("Windows SSH redirect guard blocks Windows ssh/scp in run_shell_command wit
   assert.equal(toolCallHandler({ toolName: "run_shell_command", input: { command: "ssh 192.0.2.10 'cmd /c whoami'" } }), undefined);
 });
 
-test("installed Pi SDK loads qwen-windows-ssh.ts and activates both tools alongside canonical tools", {
+nodeTest("installed Pi SDK activates Windows tools only when the transport is available", {
   skip: !existsSync(join(PI_ROOT, "pi-coding-agent/dist/core/sdk.js")),
   timeout: 20000,
 }, async () => {
@@ -755,8 +757,11 @@ test("installed Pi SDK loads qwen-windows-ssh.ts and activates both tools alongs
       sessionManager: SessionManager.inMemory(),
     });
     const active = session.getActiveToolNames();
-    assert.ok(active.includes(TOOL_RUN_WINDOWS_COMMAND), `missing ${TOOL_RUN_WINDOWS_COMMAND} in ${active}`);
-    assert.ok(active.includes(TOOL_COPY_WINDOWS_FILE), `missing ${TOOL_COPY_WINDOWS_FILE} in ${active}`);
+    const expected = process.env.PI_WINDOWS_SSH_TOOLS_ROOT !== undefined || existsSync(join(process.env.PI_TOOLS_ROOT || join(homedir(), "Dev"), "pi-windows-tools"));
+    assert.equal(Boolean(windowsSshTransport), expected);
+    assert.equal(active.includes(TOOL_RUN_WINDOWS_COMMAND), expected);
+    assert.equal(active.includes(TOOL_COPY_WINDOWS_FILE), expected);
+    assert.ok(active.includes("run_shell_command"));
     await session.dispose?.();
   } finally {
     await rm(dir, { recursive: true, force: true });

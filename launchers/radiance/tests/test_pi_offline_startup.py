@@ -214,15 +214,13 @@ def test_desktop_profile_install_and_launcher_use_the_same_release(tmp_path: Pat
     files = json.loads(subprocess.check_output(
         [str(client_root / "scripts/pi-client-inventory"), "--profile", "desktop"], env=environment,
     ))
-    sources = json.loads(subprocess.check_output(
-        [str(client_root / "scripts/pi-client-inventory"), "--profile", "desktop", "--sources"], env=environment,
-    ))
     for relative in [*files, "scripts/pi-client-inventory", "scripts/pi-session-history"]:
         destination = external / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(client_root / relative, destination)
     environment["COHERENCE_PI_CLIENT_ROOT"] = str(external)
-    environment["PI_WINDOWS_SSH_TOOLS_ROOT"] = str(Path(sources["integrations/pi/windows-ssh-transport.mjs"]).parent)
+    environment.pop("PI_WINDOWS_SSH_TOOLS_ROOT", None)
+    environment.pop("PI_TOOLS_ROOT", None)
     lifecycle = Path("integrations/pi/backend-lifecycle.json")
     (external / lifecycle).write_text('{"fixture":"Client reference data belongs to the standalone checkout"}\n')
     prompt_name = json.loads((client_root / "integrations/pi/client-manifest.json").read_text())["operatingPrompts"]["desktop"]
@@ -268,6 +266,9 @@ def test_desktop_profile_install_and_launcher_use_the_same_release(tmp_path: Pat
     arguments = launch["argv"]
     extensions = [Path(value) for flag, value in zip(arguments, arguments[1:]) if flag == "--extension"]
     assert release / extension in extensions
+    assert not (release / "integrations/pi/windows-ssh-transport.mjs").exists()
+    settings = Path(launch["environment"]["PI_CODING_AGENT_DIR"]) / "settings.json"
+    assert not {"run_remote_windows_command", "copy_windows_file"}.intersection(json.loads(settings.read_bytes())["defaultTools"])
     assert (release / extension).read_bytes() == shared_bytes
     assert (release / lifecycle).read_bytes() == (root / lifecycle).read_bytes()
     client = release / "integrations/pi"
@@ -1039,7 +1040,7 @@ print(json.dumps({"backend": "qwen4", "existingSession": True,
     external_extension = tmp_path / "captured extension.mjs"
     external_extension.write_text("export default () => {};\n")
     extension = profile / "integrations/pi/qwen-running-build-title.mjs"
-    automatic_extension = home / "Dev/pi-youtube-transcript/index.mjs"
+    automatic_extension = home / "Dev/pi-youtube-tools/index.mjs"
     automatic_extension.parent.mkdir(parents=True)
     automatic_extension.write_text("export default () => {};\n")
 
@@ -1182,14 +1183,9 @@ os.execv(os.environ["REAL_NODE"], sys.argv)
 """)
         current = home / ".local/share/qwen-r9700/pi/desktop/current"
         previous = current.resolve(strict=True)
-        transport = Path("integrations/pi/windows-ssh-transport.mjs")
-        checkout = tmp_path / "windows tools"
-        checkout.mkdir()
-        original = (previous / transport).read_bytes()
+        checkout = Path(environment["PI_WINDOWS_SSH_TOOLS_ROOT"])
+        original = (checkout / "index.mjs").read_bytes()
         updated = original + b"\n// Windows tool edited while Pi was open.\n"
-        (checkout / "index.mjs").write_bytes(original)
-        shutil.copyfile(previous / "integrations/pi/windows-ssh-tools.LICENSE", checkout / "LICENSE")
-        environment["PI_WINDOWS_SSH_TOOLS_ROOT"] = str(checkout)
     _write_executable(
         tmp_path / "bin" / "pi",
         """\
@@ -1224,7 +1220,8 @@ if restore:
     assert sys.argv[sys.argv.index("--session") + 1] == record["session"]
     assert "startup prompt" not in sys.argv and "--name" not in sys.argv
     windows_extension = next(Path(arg) for arg in sys.argv if arg.endswith("/qwen-windows-ssh.ts"))
-    assert windows_extension.with_name("windows-ssh-transport.mjs").read_bytes().endswith(
+    assert not windows_extension.with_name("windows-ssh-transport.mjs").exists()
+    assert (Path(os.environ["PI_WINDOWS_SSH_TOOLS_ROOT"]) / "index.mjs").read_bytes().endswith(
         b"// Windows tool edited while Pi was open.\\n"
     )
     Path(restore).unlink()
@@ -1310,8 +1307,8 @@ sys.exit(7)
         assert status is not None and os.waitstatus_to_exitcode(status) == 7, output.decode(errors="replace")
         assert (b"PTY_PI_RESTARTED" in output) == bool(restart_model)
         if restart_model:
-            assert (previous / transport).read_bytes() == original
-            assert (current / transport).read_bytes() == updated
+            assert current.resolve() == previous
+            assert (checkout / "index.mjs").read_bytes() == updated
             assert node_calls.read_text().splitlines() == ["resolve"] * (1 if restart_model in {"qwen38", "qwen4"} else 2)
         calls = [json.loads(line) for line in Path(environment["FAKE_SSH_CALLS"]).read_text().splitlines()]
         kinds = [call["kind"] for call in calls]
@@ -1330,3 +1327,43 @@ sys.exit(7)
         if status is None:
             os.kill(pid, signal.SIGTERM)
             os.waitpid(pid, 0)
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_optional_tool_checkouts_are_discovered_on_each_launch(tmp_path, override):
+    env, home, project = _offline_environment(tmp_path, "transport-offline")
+    for key in ("PI_WINDOWS_SSH_TOOLS_ROOT", "PI_TOOLS_ROOT", "QWEN_PI_SEARCH_TOOLS_ROOT",
+                "QWEN_PI_SEARCHTOOL_EXTENSION", "QWEN_PI_SESSION_SEARCH_EXTENSION"):
+        env.pop(key, None)
+    tools = home / "Dev"
+    if override:
+        tools = tmp_path / "specific tools"
+        env["PI_TOOLS_ROOT"] = str(tools)
+
+    def extensions():
+        args = [str(RADIANCE_LAUNCHER.with_name("pi-radiance-launch-helper")),
+                "--prepare-local", "--no-install", "--no-backend-start", "--remote", "ai",
+                "--local-port", "8012", "--connection-state", str(tmp_path / "connection.json")]
+        launch = json.loads(subprocess.check_output(args, cwd=project, env=env, timeout=15))
+        return [Path(path) for flag, path in pairwise(launch["argv"]) if flag == "--extension"]
+
+    before = extensions()
+    assert not any(path.name == "qwen-windows-ssh.ts" for path in before)
+    entries = [
+        "pi-session-search/session-search/index.mjs", "pi-archive-search/archive-search/index.mjs",
+        "pi-web-tools/web-search/index.ts", "pi-youtube-tools/index.mjs",
+        "pi-formal-english-audit/src/formal_english_audit/assets/formal-english-audit.ts",
+    ]
+    for rel in [*entries, "pi-session-search/session-search/worker.mjs",
+                "pi-session-search/session-search/transcript-index.mjs", "pi-archive-search/archive-search/query.py",
+                "pi-windows-tools/index.mjs"]:
+        path = tools / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// Synthetic module")
+    after = extensions()
+    for entry in entries:
+        assert after.count(tools / entry) == 1
+    assert sum(path.name == "qwen-windows-ssh.ts" for path in after) == 1
+    assert tools / "pi-windows-tools/index.mjs" not in after  # Imported by the Pi adapter.
+    tools.rename(tmp_path / "removed tools")
+    assert extensions() == before

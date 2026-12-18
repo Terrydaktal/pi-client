@@ -149,11 +149,15 @@ done
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
     (local_bin / "pi").symlink_to(fake_pi)
-    windows_tools = os.environ.get("PI_WINDOWS_SSH_TOOLS_ROOT", str(Path.home() / "Dev/pi-windows-tools"))
+    # Restart tests edit the external transport without rebuilding the profile.
+    windows_tools = tmp_path / "fixture-windows-tools"
+    windows_tools.mkdir()
+    (windows_tools / "index.mjs").write_text("export const fixture = true;")
+    (windows_tools / "LICENSE").write_text("Test fixture")
     subprocess.check_output(
         [str(RADIANCE_LAUNCHER.with_name("install-pi-client-profile")),
          "--install-root", str(home / ".local/share/qwen-r9700/pi")],
-        env={**os.environ, "HOME": str(home), "PI_WINDOWS_SSH_TOOLS_ROOT": windows_tools},
+        env={**os.environ, "HOME": str(home), "PI_WINDOWS_SSH_TOOLS_ROOT": str(windows_tools)},
         timeout=15,
     )
 
@@ -164,7 +168,7 @@ done
     environment.update(
         {
             "HOME": str(home),
-            "PI_WINDOWS_SSH_TOOLS_ROOT": windows_tools,
+            "PI_WINDOWS_SSH_TOOLS_ROOT": str(windows_tools),
             "PATH": f"{fake_bin}:{environment['PATH']}",
             "FAKE_RADIANCE_SERVER": str(server),
             "XDG_RUNTIME_DIR": str(runtime_directory),

@@ -556,7 +556,7 @@ const BUILTIN_READ_TOOLS = new Set(["read", "grep", "find", "ls", "bash"]);
 const extensionDirectory = dirname(fileURLToPath(import.meta.url));
 const legacySearchToolsRoot = () => process.env.QWEN_PI_SEARCH_TOOLS_ROOT;
 const sessionSearchPath = () => process.env.QWEN_PI_SESSION_SEARCH_EXTENSION ||
-  join(legacySearchToolsRoot() || join(homedir(), "Dev/pi-session-search"), "session-search/index.mjs");
+  join(legacySearchToolsRoot() || join(process.env.PI_TOOLS_ROOT || join(homedir(), "Dev"), "pi-session-search"), "session-search/index.mjs");
 const TRUSTED_EXTENSIONS = {
   [SESSION_SEARCH_TOOL_NAME]: () => [
     join(extensionDirectory, "session-search/index.mjs"),

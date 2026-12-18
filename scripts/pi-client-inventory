@@ -56,7 +56,7 @@ def inventory(root, profile, manifest):
     return sorted(path.as_posix() for path in files)
 
 
-def release_sources(root, files, manifest, windows_root):
+def release_sources(root, files, manifest, windows_root, profile):
     sources = {name: str(root / name) for name in files}
     if not manifest.get("windowsSshTools"):
         if windows_root is not None:
@@ -64,12 +64,19 @@ def release_sources(root, files, manifest, windows_root):
         return sources
 
     selected = windows_root if windows_root is not None else os.environ.get("PI_WINDOWS_SSH_TOOLS_ROOT")
-    checkout = Path(selected) if selected is not None else Path.home() / "Dev/pi-windows-tools"
+    tools = Path(os.environ.get("PI_TOOLS_ROOT") or Path.home() / "Dev")
+    checkout = Path(selected) if selected is not None else tools / "pi-windows-tools"
+    if selected is None and not checkout.exists() and not checkout.is_symlink():
+        return sources
     if not checkout.is_absolute():
         raise ValueError("Windows SSH tools checkout must be an absolute path")
     checkout = checkout.resolve()
     if checkout == root or not checkout.is_dir():
         raise ValueError(f"Windows SSH tools checkout required at {checkout}; set PI_WINDOWS_SSH_TOOLS_ROOT to select it")
+    # Only the guest needs a copy. Desktop profiles discover live tools at startup.
+    if profile != "opsec":
+        source_file(checkout, Path("index.mjs"))
+        return sources
     for name, source in (("windows-ssh-transport.mjs", "index.mjs"), ("windows-ssh-tools.LICENSE", "LICENSE")):
         destination = str(CLIENT_DIR / name)
         if destination in sources:
@@ -84,7 +91,7 @@ def main():
     parser.add_argument("--profile", choices=("desktop", "opsec"),
                         help="include the selected profile's operating prompt and extensions")
     parser.add_argument("--sources", action="store_true", help="map release paths to absolute paths, including dependencies")
-    parser.add_argument("--windows-ssh-tools-root", help="absolute path to the Windows SSH tools checkout")
+    parser.add_argument("--windows-ssh-tools-root", help="absolute path to the optional Windows SSH tools checkout")
     args = parser.parse_args()
     if args.windows_ssh_tools_root is not None and not args.sources:
         parser.error("--windows-ssh-tools-root requires --sources")
@@ -92,7 +99,7 @@ def main():
         root = args.root.resolve(strict=True)
         manifest = load_client_manifest(root)
         files = inventory(root, args.profile, manifest)
-        print(json.dumps(release_sources(root, files, manifest, args.windows_ssh_tools_root) if args.sources else files))
+        print(json.dumps(release_sources(root, files, manifest, args.windows_ssh_tools_root, args.profile) if args.sources else files))
     except (OSError, ValueError) as error:
         print(f"pi-client-inventory: {error}", file=sys.stderr)
         return 2

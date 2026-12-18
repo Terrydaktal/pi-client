@@ -46,7 +46,7 @@ curl -sS -m 30 --connect-timeout 10 \
   `AGENTS.md` or in the local profile passed to `--append-system-prompt`.
   Select the intended device with `adb -s DEVICE`.
 - Set Windows connection defaults and identity file paths in `~/.ssh/config`.
-  Use the `Host` alias with `run_remote_windows_command` and `copy_windows_file`.
+  If available, use `run_remote_windows_command` and `copy_windows_file` with the `Host` alias.
 
 ## General operating instructions
 

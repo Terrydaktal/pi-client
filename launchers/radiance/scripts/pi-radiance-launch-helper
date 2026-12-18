@@ -507,17 +507,16 @@ else
 	readonly scheduler_status_helper="$project_root/telemetry/qwen-radiance-scheduler-status"
 	readonly gpu_temperature_helper="$project_root/telemetry/qwen-radiance-gpu-temperature"
 fi
+readonly tools_root=${PI_TOOLS_ROOT:-$HOME/Dev}
 readonly search_tools_root=${QWEN_PI_SEARCH_TOOLS_ROOT:-}
-readonly session_search_extension=${QWEN_PI_SESSION_SEARCH_EXTENSION:-${search_tools_root:-$HOME/Dev/pi-session-search}/session-search/index.mjs}
-session_search_directory=$(dirname -- "$session_search_extension")
-readonly session_search_directory
-readonly session_search_worker="$session_search_directory/worker.mjs"
-readonly session_search_index="$session_search_directory/transcript-index.mjs"
-readonly archive_search_extension="${search_tools_root:-$HOME/Dev/pi-archive-search}/archive-search/index.mjs"
-readonly archive_search_worker="${search_tools_root:-$HOME/Dev/pi-archive-search}/archive-search/query.py"
-readonly searchtool_extension=${QWEN_PI_SEARCHTOOL_EXTENSION:-${search_tools_root:-$HOME/Dev/pi-web-search}/web-search/index.ts}
-readonly formal_english_audit_extension="$HOME/.pi/agent/extensions/formal-english-audit.ts"
-readonly youtube_transcript_extension="$HOME/Dev/pi-youtube-transcript/index.mjs"
+readonly session_search_extension=${QWEN_PI_SESSION_SEARCH_EXTENSION:-${search_tools_root:-$tools_root/pi-session-search}/session-search/index.mjs}
+readonly session_search_directory=${session_search_extension%/*}
+readonly archive_search_directory="${search_tools_root:-$tools_root/pi-archive-search}/archive-search"
+readonly archive_search_extension="$archive_search_directory/index.mjs"
+readonly searchtool_extension=${QWEN_PI_SEARCHTOOL_EXTENSION:-${search_tools_root:-$tools_root/pi-web-tools}/web-search/index.ts}
+readonly formal_english_audit_extension="$tools_root/pi-formal-english-audit/src/formal_english_audit/assets/formal-english-audit.ts"
+readonly youtube_extension="$tools_root/pi-youtube-tools/index.mjs"
+readonly windows_checkout=${PI_WINDOWS_SSH_TOOLS_ROOT-$tools_root/pi-windows-tools}
 readonly history_program="$client_root/scripts/pi-session-history"
 
 for command_name in awk chmod cmp curl date jq mkdir mktemp mv readlink sha256sum sleep ssh stat; do
@@ -545,38 +544,54 @@ for config_file in "$settings_source" "$project_root/client/aimgr-v1.json"; do
 		$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
 		die "Pi configuration dependency is missing or unsafe: $config_file"
 done
-declare -a archive_search_options=()
-declare -a session_search_options=()
+# A checkout may be absent. Once any member is present, verify the entire
+# dependency set before registering the extension.
+tool_available() {
+	local required=$1 path
+	shift
+	for path in "$@"; do
+		if [[ -e $path || -L $path ]]; then required=1; fi
+	done
+	[[ -n $required ]] || return 1
+	for path in "$@"; do
+		[[ $path == /* && -f $path && ! -L $path &&
+			$(stat -c '%u:%h:%a' -- "$path") =~ ^$EUID:1:[0-7][0145][0145]$ ]] ||
+			die "Pi tool dependency is missing or unsafe: $path"
+	done
+}
+
+declare -a archive_search_options=() web_search_options=() session_search_options=() extra_tool_options=()
+windows_enabled=0
 if [[ -n $pinned_profile ]]; then
 	for extension in "${pinned_extensions[@]}"; do
 		case $extension in
 		"$archive_search_extension") archive_search_options=(--extension "$extension") ;;
+		"$searchtool_extension") web_search_options=(--extension "$extension") ;;
 		"$session_search_extension") session_search_options=(--extension "$extension") ;;
+		*/qwen-windows-ssh.ts) windows_enabled=1 ;;
 		esac
 	done
 else
-	if [[ -e $archive_search_extension || -L $archive_search_extension ||
-		-e $archive_search_worker || -L $archive_search_worker ]]; then
-		for config_file in "$archive_search_extension" "$archive_search_worker"; do
-			[[ -f $config_file && ! -L $config_file &&
-				$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
-				die "Pi archive search dependency is missing or unsafe: $config_file"
-		done
+	[[ $tools_root == /* ]] || die 'PI_TOOLS_ROOT must be an absolute path'
+	if tool_available "" "$archive_search_extension" "$archive_search_directory/query.py"; then
 		archive_search_options=(--extension "$archive_search_extension")
 	fi
-	if [[ -e $session_search_extension || -L $session_search_extension ||
-		-e $session_search_worker || -L $session_search_worker ||
-		-e $session_search_index || -L $session_search_index ]]; then
-		for config_file in "$session_search_extension" "$session_search_worker" "$session_search_index"; do
-			[[ -f $config_file && ! -L $config_file &&
-				$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
-				die "Pi session search dependency is missing or unsafe: $config_file"
-		done
+	if tool_available "${QWEN_PI_SESSION_SEARCH_EXTENSION:-}" "$session_search_extension" "$session_search_directory/worker.mjs" "$session_search_directory/transcript-index.mjs"; then
 		session_search_options=(--extension "$session_search_extension")
 	fi
-	[[ -f $searchtool_extension && ! -L $searchtool_extension &&
-		$(stat -c '%u:%h' -- "$searchtool_extension") == "$EUID:1" ]] ||
-		die "searchtool extension is missing or unsafe: $searchtool_extension"
+	if tool_available "${QWEN_PI_SEARCHTOOL_EXTENSION:-}" "$searchtool_extension"; then
+		web_search_options=(--extension "$searchtool_extension")
+	fi
+	for extension in "$formal_english_audit_extension" "$youtube_extension"; do
+		if tool_available "" "$extension"; then
+			extra_tool_options+=(--extension "$extension")
+		fi
+	done
+	if [[ -v PI_WINDOWS_SSH_TOOLS_ROOT || -e $windows_checkout || -L $windows_checkout ]]; then
+		[[ $windows_checkout == /* ]] || die 'PI_WINDOWS_SSH_TOOLS_ROOT must be an absolute path'
+		tool_available required "$windows_checkout/index.mjs"
+		windows_enabled=1
+	fi
 fi
 jq -e '.defaultTools | type == "array" and length > 0 and all(.[]; type == "string")' \
 	"$settings_source" >/dev/null || die 'Pi default tool configuration is invalid'
@@ -697,6 +712,24 @@ jq -e --arg model "$MODEL_ID" '
 	  and $models[0].samplingParams == {temperature: 1, top_p: 0.95, top_k: 40}
 ' "$models_source" >/dev/null || die 'local Pi model contract is invalid'
 
+# Use the same selection for the dry run and the effective agent settings.
+tool_settings_filter() {
+	local filter='.'
+	if ((${#session_search_options[@]} == 0)); then
+		filter+=' | map(select(. != "pi_session_search" and . != "session_search"))'
+	fi
+	if ((${#archive_search_options[@]} == 0)); then
+		filter+=' | map(select(. != "archive_search"))'
+	fi
+	if ((${#web_search_options[@]} == 0)); then
+		filter+=' | map(select(. != "google_ai_search" and . != "fetch_webpage" and . != "extract_webpage_snippets" and . != "render_webpage" and . != "web_search" and . != "scholarly_search" and . != "lookup_web_archive"))'
+	fi
+	if ((! windows_enabled)); then
+		filter+=' | map(select(. != "run_remote_windows_command" and . != "copy_windows_file"))'
+	fi
+	printf 'if (.defaultTools | type) == "array" then .defaultTools |= (%s) else . end' "$filter"
+}
+
 if ((dry_run)); then
 	printf 'model:        %s\n' "$PI_MODEL"
 	printf 'remote:       %s:%s\n' "$remote_host" "$REMOTE_PORT"
@@ -711,7 +744,7 @@ if ((dry_run)); then
 	printf 'context:      %s\n' "$model_context_window"
 	printf 'generation:   all remaining context; no separate output or thinking cap\n'
 	printf 'sampling:     public stochastic 1/0.95/40\n'
-	printf 'default tools: %s\n' "$(jq -r '.defaultTools | join(", ")' "$settings_source")"
+	printf 'default tools: %s\n' "$(jq -r "$(tool_settings_filter)"' | .defaultTools | join(", ")' "$settings_source")"
 	operating_prompt=$(desktop_operating_prompt "$client_source") ||
 		die 'desktop Pi operating prompt is missing or unsafe'
 	printf 'preferences:  %s\n' "$operating_prompt"
@@ -894,13 +927,12 @@ prepare_local() {
 	rm -f -- "$config_stage"
 	config_stage=$(mktemp "$agent_dir/.settings.json.XXXXXX") || die 'cannot create Pi settings stage'
 	readonly settings="$agent_dir/settings.json"
-	local settings_filter='.'
-	if ((${#session_search_options[@]} == 0)); then
-		settings_filter='if (.defaultTools | type) == "array" then .defaultTools |= map(select(. != "pi_session_search" and . != "session_search")) else . end'
+	# Old sealed profiles may still contain the Windows transport.
+	if [[ -z $pinned_profile && -f $client_dir/windows-ssh-transport.mjs ]]; then
+		windows_enabled=1
 	fi
-	if ((${#archive_search_options[@]} == 0)); then
-		settings_filter+=' | if (.defaultTools | type) == "array" then .defaultTools |= map(select(. != "archive_search")) else . end'
-	fi
+	local settings_filter
+	settings_filter=$(tool_settings_filter)
 	if [[ -e $settings || -L $settings ]]; then
 		[[ -f $settings && ! -L $settings && $(stat -c '%u:%h' -- "$settings") == "$EUID:1" ]] ||
 			die 'existing Pi settings are unsafe'
@@ -932,17 +964,13 @@ prepare_local() {
 	else
 		while IFS= read -r extension; do
 			case $extension in
+			qwen-windows-ssh.ts) ((windows_enabled)) || continue ;;
 			qwen-task-plan.ts) pi_options+=("${session_search_options[@]}" "${archive_search_options[@]}") ;;
-			qwen-radiance-compaction.ts) pi_options+=(--extension "$searchtool_extension") ;;
+			qwen-radiance-compaction.ts) pi_options+=("${web_search_options[@]}") ;;
 			esac
 			pi_options+=(--extension "$client_dir/$extension")
 		done <<<"$extension_order"
-		if [[ -f $formal_english_audit_extension ]]; then
-			pi_options+=(--extension "$formal_english_audit_extension")
-		fi
-		if [[ -f $youtube_transcript_extension ]]; then
-			pi_options+=(--extension "$youtube_transcript_extension")
-		fi
+		pi_options+=("${extra_tool_options[@]}")
 	fi
 
 	jq -cn \

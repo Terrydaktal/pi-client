@@ -216,7 +216,7 @@ def launch(args, pi_args):
         history.mkdir(mode=0o700, parents=True, exist_ok=True)
         search_tools_root = Path(
             os.environ.get("QWEN_PI_SEARCH_TOOLS_ROOT")
-            or "~/Dev/pi-session-search"
+            or Path(os.environ.get("PI_TOOLS_ROOT") or "~/Dev") / "pi-session-search"
         ).expanduser()
         session_search_extension = Path(
             os.environ.get("QWEN_PI_SESSION_SEARCH_EXTENSION")

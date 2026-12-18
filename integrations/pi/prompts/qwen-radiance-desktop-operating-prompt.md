@@ -13,6 +13,8 @@ to identify the intended device. Install or update a local APK with
 
 ## Remote Windows over SSH
 
+When the optional Windows tools are available, follow these conventions.
+
 - Use `run_remote_windows_command` for commands and `copy_windows_file` for file
   transfers on a remote Windows host. Put connection defaults and the identity
   file path in `~/.ssh/config` and pass the `Host` alias as `host`.
