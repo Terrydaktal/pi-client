@@ -1,6 +1,6 @@
 import { chatUrl } from "./qwen-api.mjs";
 import { CACHE_PREVIEW_MEDIA_UNAVAILABLE, CacheReusePreview, projectCacheReusePreviewRequest, readCacheReusePreviewResult,
-  readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
+  projectionIdentity, readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
 import { formatCacheBreakdown } from "./qwen-cache-residency.mjs";
 
 const RETRY_DELAYS_MS = [500, 1000, 2000, 5000, 15000];
@@ -134,11 +134,13 @@ export function createQwen4CachePreview(pi, {
     if (projected?.origin !== origin || !sameParts(parts, projected?.parts)) {
       const request = await projectCacheReusePreviewRequest(pi, ctx, { ...provider, auth }, signal, current.state);
       if (!request || signal.aborted || !sameParts(parts, snapshot(ctx).parts)) return;
-      projected = { origin, parts, body: JSON.stringify(withSessionLabel(request, ctx)) };
+      const body = JSON.stringify(withSessionLabel(request, ctx));
+      projected = { origin, parts, body, projection: projectionIdentity(body, current.state, ctx) };
     }
+    const { body, projection } = projected;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
     const response = await fetchImpl(chatUrl(origin, "preview"), {
-      method: "POST", headers, body: projected.body, redirect: "error", signal: deadline,
+      method: "POST", headers, body, redirect: "error", signal: deadline,
     });
     if (!response.ok) {
       const errorBody = await readCacheReusePreviewResult(response, { includeErrors: true }).catch(() => undefined);
@@ -158,7 +160,7 @@ export function createQwen4CachePreview(pi, {
         !count(memory_matched_tokens) || memory_matched_tokens > matched_tokens) return { reason: "invalid" };
     return { totalTokens: input_tokens, matchedTokens: matched_tokens, memoryMatchedTokens: memory_matched_tokens,
       diskRestorePending: disk_restore_pending, vramTokens: vram_tokens, ramTokens: ram_tokens,
-      diskSavedTokens: disk_saved_tokens };
+      diskSavedTokens: disk_saved_tokens, projection, observedRevision: result.cache_revision };
   } });
 
   return {

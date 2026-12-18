@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { piBackendFor } from "./pi-backends.mjs";
 import { CacheReusePreview, projectCacheReusePreviewRequest, readCacheReusePreviewResult,
-  readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
+  projectionIdentity, readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
 import { radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 import { withRadianceChat } from "./qwen-radiance-cache.mjs";
 import { radianceCachePreviewConnectionRevision, requireRadianceConnection } from "./qwen-radiance-connection.mjs";
@@ -123,7 +123,8 @@ async function checkCacheReuse(pi, { ctx, bridge, parts, memo, waiting, fetcher,
     next("final_validation");
     const active = readCacheReusePreviewState(ctx, true);
     if (!active || !sameProjection(parts, projectionParts(pi, ctx, active)) || signal.aborted) return undefined;
-    if (!projectionReused) Object.assign(memo, { body, bodyBytes, url: url.href, parts, chat });
+    if (!projectionReused) Object.assign(memo, { body, bodyBytes, url: url.href, parts, chat,
+      projection: projectionIdentity(body, state, ctx) });
 
     next("wire");
     const headers = new Headers(auth.headers);
@@ -172,6 +173,7 @@ async function checkCacheReuse(pi, { ctx, bridge, parts, memo, waiting, fetcher,
         }
         outcome = "checked";
         return {
+          projection: memo.projection, diskSavedTokens: result.disk_saved_tokens,
           matchedTokens: result.matched_tokens,
           totalTokens: result.total_tokens,
           diskRestorePending: result.disk_restore_pending,

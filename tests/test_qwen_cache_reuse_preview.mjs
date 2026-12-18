@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { createQwen4CachePreview, formatQwen4CachePreview } from "../integrations/pi/qwen4-cache-preview.mjs";
 import { CacheResidencyTelemetry } from "../integrations/pi/qwen-cache-residency.mjs";
-import { CacheReusePreview, projectCacheReusePreviewRequest } from "../integrations/pi/qwen-cache-reuse-preview.mjs";
+import { CacheReusePreview, projectCacheReusePreviewRequest, projectionIdentity } from "../integrations/pi/qwen-cache-reuse-preview.mjs";
 import { createCacheReuseStatus, prepareCacheReusePreviewRequest,
   setCacheReusePreviewProvider } from "../integrations/pi/qwen-cache-preview-status.mjs";
 import { THINKING_PURGE_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
@@ -645,4 +645,86 @@ test("idle cache preview replays the same tool declarations as generation", {
       assert.deepEqual(messages, original, "preview does not change the saved declarations");
     });
   }
+});
+
+test("aimgr reads only the current session's preview counters without another request", async t => {
+  const { createConnection } = await import("node:net");
+  const { createHash } = await import("node:crypto");
+  const runtime = await mkdtemp(join(tmpdir(), "aimgr-preview-"));
+  const saved = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+  t.after(async () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(runtime, { recursive: true, force: true });
+  });
+  process.env.XDG_RUNTIME_DIR = process.env.PI_CODING_AGENT_DIR = runtime;
+  // Each module owns one listener. Earlier tests may have already bound theirs in another runtime directory.
+  const { CacheReusePreview: IsolatedPreview } = await import("../integrations/pi/qwen-cache-reuse-preview.mjs?socket-test");
+  let checks = 0;
+  const preview = new IsolatedPreview({ check: async () => {
+    checks++;
+    return { matchedTokens: 12, totalTokens: 30, memoryMatchedTokens: 10, vramTokens: 6, ramTokens: 4, diskSavedTokens: 11 };
+  } });
+  const ctx = { getContextUsage: () => ({ tokens: 25 }), model: { id: "qwen4-test" }, sessionManager: { getSessionId: () => "private" } };
+  preview.update({ cacheRevision: JSON.stringify(["boot", "revision-1"]), requestRevision: "2", request: { ctx, secret: "hidden" } });
+  await new Promise(resolve => setImmediate(resolve));
+  const read = async () => {
+    const socket = createConnection(join(runtime, `aimgr-preview-${process.pid}.sock`));
+    let reply = "";
+    for await (const chunk of socket) reply += chunk;
+    return JSON.parse(reply);
+  };
+  assert.deepEqual(await read(), { session: createHash("sha256").update("private").digest("hex"),
+    model: "qwen4-test", revision: "revision-1", context: 25, total: 30, matched: 12, gpu: 6, ram: 4, disk: 11 });
+  preview.reset();
+  assert.equal(await read(), null);
+  assert.equal(checks, 1);
+});
+
+test("disk preview receipt stores only fingerprints and counts and rejects stale revisions", async t => {
+  const { createHash } = await import("node:crypto");
+  const { setTimeout: wait } = await import("node:timers/promises");
+  const root = await mkdtemp(join(tmpdir(), "aimgr-proof-"));
+  const keys = ["XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "PI_CODING_AGENT_DIR"];
+  const original = keys.map(k => process.env[k]);
+  t.after(async () => {
+    keys.forEach((k, i) => {
+      if (original[i] === undefined) delete process.env[k]; else process.env[k] = original[i];
+    });
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const k of keys) process.env[k] = root;
+  const proc = await readFile("/proc/self/stat", "utf8");
+  const ticks = proc.slice(proc.lastIndexOf(")") + 2).split(" ")[19];
+  const dir = join(root, "pi/processes");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, `${process.pid}-${ticks}.json`), JSON.stringify({
+    pid: process.pid, running: { sdk_fingerprint: "sdk", extensions_fingerprint: "ext" }, latest: { status: "current" },
+  }));
+  const file = join(root, "synthetic.jsonl");
+  await writeFile(file, "private transcript");
+  const ctx = { model: { id: "qwen4-test" }, getContextUsage: () => ({ tokens: 98 }),
+    sessionManager: { getSessionId: () => "private-id", getSessionFile: () => file, getLeafId: () => "private-branch" } };
+  const state = { tools: [{ name: "private-tool" }], systemPrompt: "private instructions" };
+  const projection = projectionIdentity("private body", state, ctx);
+  assert.notEqual(projection.tools, projectionIdentity("private body", { ...state, tools: [] }, ctx).tools);
+  assert.notEqual(projection.request, projectionIdentity("other", state, ctx).request);
+  const preview = new CacheReusePreview({ check: async () => ({
+    projection, observedRevision: "r", matchedTokens: 98, diskSavedTokens: 64, totalTokens: 100,
+  }) });
+  t.after(() => preview.reset());
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  const path = join(root, "aimgr/kv", "preview-" + sha("qwen4-test:" + sha("private-id")) + ".json");
+  preview.update({ cacheRevision: JSON.stringify(["boot","old"]), requestRevision: "1", request: { ctx } });
+  await tick();
+  assert.equal(existsSync(path), false);
+  preview.update({ cacheRevision: JSON.stringify(["boot","r"]), requestRevision: "2", request: { ctx } });
+  for (let i=0; i<100 && !existsSync(path); i++) await wait(5);
+  const text = await readFile(path, "utf8");
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal(text.includes("private"), false);
+  assert.equal(JSON.parse(text).disk, 64);
+  assert.equal(JSON.parse(text).projection.request, projection.request);
 });
