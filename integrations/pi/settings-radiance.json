@@ -17,5 +17,6 @@
     "run_remote_windows_command",
     "copy_windows_file"
   ],
-  "httpIdleTimeoutMs": 0
+  "httpIdleTimeoutMs": 0,
+  "theme": "dark"
 }
