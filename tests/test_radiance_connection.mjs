@@ -740,7 +740,11 @@ test("real Pi SDK restores a saved chat offline and gates both normal and custom
   await session.prompt("Synthetic offline continuation");
   assert.deepEqual(requests, [], "an offline normal turn sends no chat body");
   assert.ok(session.sessionManager.getEntries().some((entry) => /Backend offline/.test(entry.message?.errorMessage ?? "")));
-  await assert.rejects(session.compact(), /cancel/i);
+  const checkpoint = await session.compact();
+  assert.ok(checkpoint.summary.trim(), "offline compaction keeps a local summary");
+  assert.ok(session.sessionManager.getEntries().some((entry) =>
+    entry.type === "compaction" && entry.summary === checkpoint.summary), "the local checkpoint was saved");
+  assert.ok(notices.some((notice) => /switched to a local checkpoint/i.test(notice)));
   assert.deepEqual(requests, [], "offline custom compaction sends no tokenizer or generation body");
   assert.ok(notices.some((notice) => /Backend offline/.test(notice)));
   await write();
