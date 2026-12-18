@@ -931,12 +931,12 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
   const plain = (row) => stripVTControlCharacters(row).trim();
   const rowsOf = (mode) => mode.chatContainer[renderChunks](80).flat();
   const bareBlank = (row) => plain(row) === "" && !/\x1b\[48[;:]/.test(row);
-  const assertPromptPadding = (mode, notice, footerPadding = 0, gapAfterTotal = false) => {
+  const assertPromptPadding = (mode, notice, footerPadding = 0, gapBeforePrompt = false, gapBeforeNotice = false) => {
     const rows = rowsOf(mode);
     const index = rows.findIndex((row) => plain(row) === notice);
     assert.ok(index >= 0, `the previous answer produced ${notice}`);
     const gap = index + 1;
-    const prompt = gap + footerPadding + Number(gapAfterTotal);
+    const prompt = gap + footerPadding + Number(gapBeforePrompt);
     if (footerPadding) {
       const background = terminalCells(rows[index]).find(cell => cell.text.trim()).background;
       const paddingCells = terminalCells(rows[index + 1]);
@@ -946,8 +946,11 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
     }
     assert.deepEqual(rows.slice(prompt, prompt + 2).map(plain), ["", user.content]);
     assert.ok(rows[prompt].includes(theme.getBgAnsi("userMessageBg")), "the prompt supplies its own colored top row");
-    assert.deepEqual(rows.filter(bareBlank), gapAfterTotal ? [""] : []);
-    if (gapAfterTotal) assert.equal(rows[gap], "", "the gap appears before the colored prompt card");
+    const expectedGaps = [];
+    if (gapBeforeNotice) expectedGaps.push(index - 1);
+    if (gapBeforePrompt) expectedGaps.push(gap);
+    assert.deepEqual(rows.flatMap((row, i) => bareBlank(row) ? [i] : []), expectedGaps);
+    if (gapBeforePrompt) assert.equal(rows[gap], "", "the gap appears before the colored prompt card");
   };
   for (const [message, notice, padding = 0] of [[final, "Total 1.2s (overhead 1.2s) · 2 tok generated"], [aborted, "Operation aborted"],
     [stopped, "Stopped 1.4s (overhead 1.4s)", 1], [failed, `Error: ${failed.errorMessage}`]]) {
@@ -967,7 +970,7 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
   const live = makeMode();
   live.showError("Local connection refused.");
   await live.handleEvent({ type: "message_start", message: user });
-  assertPromptPadding(live, "Error: Local connection refused.");
+  assertPromptPadding(live, "Error: Local connection refused.", 0, true, true);
 
   const diagnosed = makeMode();
   diagnosed.renderSessionItems([failed, diagnostic, user]);

@@ -855,6 +855,8 @@ export class InteractiveMode {
 
 	// Status line tracking (for mutating immediately-sequential status updates)
 	private lastStatusText: Text | undefined = undefined;
+	private lastStatusEndsWithGap = false;
+	private lastErrorText?: Text;
 	// Streaming message tracking
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
@@ -4049,7 +4051,8 @@ export class InteractiveMode {
 						for (const preview of observed[toolArgumentPreviewsKey] ?? []) {
 							const tool = this.pendingTools.get(preview.id);
 							if (!tool || tool.toolName !== preview.name) continue;
-							if ("field" in preview) tool.appendArgumentPreview(preview.field, preview.delta, preview.reset, preview.format);
+							if ("field" in preview)
+								tool.appendArgumentPreview(preview.field, preview.delta, preview.reset, preview.format);
 							else tool.setArgumentPreview(preview.text);
 						}
 						if (observed[generatedBlockTokensKey]) {
@@ -4403,12 +4406,14 @@ export class InteractiveMode {
 	private showStatus(message: string, padded = false): void {
 		if (padded) message = `\n${message}\n`;
 		const last = this.chatContainer.children.at(-1);
+		this.lastStatusEndsWithGap = message.endsWith("\n");
 		if (this.lastStatusText && last === this.lastStatusText) {
 			this.lastStatusText.setText(theme.fg("dim", message));
 			this.ui.requestRender();
 			return;
 		}
 
+		if (last && last === this.lastErrorText && !message.startsWith("\n")) this.chatContainer.addChild(new Spacer(1));
 		const text = new Text(theme.fg("dim", message), 1, 0);
 		this.chatContainer.addChild(text);
 		this.lastStatusText = text;
@@ -4581,9 +4586,13 @@ export class InteractiveMode {
 		this.chatContainer.addChild(component);
 	}
 
-	private addGapAfterTurnTotal(): void {
+	private addGapAfterTotalOrError(): void {
 		const previous = this.chatContainer.children.at(-1);
-		if (previous instanceof AssistantMessageComponent && previous.endsWithTurnTotal) {
+		if (
+			previous &&
+			(previous === this.lastErrorText ||
+				(previous instanceof AssistantMessageComponent && previous.endsWithTurnTotal))
+		) {
 			this.chatContainer.addChild(new Spacer(1));
 		}
 	}
@@ -4644,7 +4653,7 @@ export class InteractiveMode {
 				);
 				component.compactionEntryId = (message as CompactionSummaryMessage).compactionEntryId;
 				component.setExpanded(this.toolOutputExpanded);
-				this.addGapAfterTurnTotal();
+				this.addGapAfterTotalOrError();
 				this.chatContainer.addChild(component);
 				break;
 			}
@@ -4666,7 +4675,7 @@ export class InteractiveMode {
 			case "user": {
 				const textContent = this.getUserMessageText(message);
 				if (textContent) {
-					this.addGapAfterTurnTotal();
+					this.addGapAfterTotalOrError();
 					const skillInvocation = parseSkillBlock(textContent);
 					const addUserMessageComponent = (component: UserMessageComponent | SkillInvocationMessageComponent) => {
 						component.userMessageSource = message;
@@ -5847,11 +5856,21 @@ export class InteractiveMode {
 	}
 
 	showError(errorMessage: string): void {
-		this.chatContainer.addChild(new Text(theme.fg("error", `Error: ${errorMessage}`), this.outputPad, 0));
+		// The editor already has a leading spacer. Add the gap on the transcript side
+		// only when the next item arrives, so repeated errors share one blank row.
+		const last = this.chatContainer.children.at(-1);
+		if (!(last instanceof Spacer) && !(last && last === this.lastStatusText && this.lastStatusEndsWithGap)) {
+			this.chatContainer.addChild(new Spacer(1));
+		}
+		this.lastErrorText = new Text(theme.fg("error", `Error: ${errorMessage.trimEnd()}`), this.outputPad, 0);
+		this.chatContainer.addChild(this.lastErrorText);
 		this.ui.requestRender();
 	}
 
 	showWarning(warningMessage: string): void {
+		if (this.lastErrorText && this.chatContainer.children.at(-1) === this.lastErrorText) {
+			this.chatContainer.addChild(new Spacer(1));
+		}
 		this.chatContainer.addChild(new Text(theme.fg("warning", `Warning: ${warningMessage}`), 1, 0));
 		this.ui.requestRender();
 	}

@@ -78,6 +78,33 @@ describe("InteractiveMode.showStatus", () => {
 		initTheme("dark");
 	});
 
+	test.each([71, 101, 158])("separates consecutive local and extension errors at width %i", (width) => {
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			chatContainer: new Container(),
+			outputPad: 1,
+			ui: { requestRender: vi.fn() },
+		});
+		const widgets = new Container();
+		mode.renderWidgetContainer(widgets, new Map(), true, true);
+		mode.chatContainer.addChild(new TestFocusableComponent("Stopped"));
+		const message = "Unknown slash command. Type / to see available commands.";
+		const usage = "usage: /backend [status|start|stop]";
+		mode.showError(message);
+		mode.showError(message);
+		mode.showExtensionNotify(usage, "error");
+		const rows = () =>
+			[...mode.chatContainer.render(width), ...widgets.render(width)].map((row: string) =>
+				row.replace(/\u001b\[[0-9;]*m/g, "").trim(),
+			);
+		const expected = ["Stopped", "", `Error: ${message}`, "", `Error: ${message}`, "", `Error: ${usage}`, ""];
+		expect(rows()).toEqual(expected);
+		mode.showStatus("\nBackend: aimgr\n");
+		mode.showError(message);
+		mode.addGapAfterTotalOrError();
+		mode.chatContainer.addChild(new TestFocusableComponent("Next message"));
+		expect(rows()).toEqual([...expected, "Backend: aimgr", "", `Error: ${message}`, "", "Next message", ""]);
+	});
+
 	test("coalesces immediately-sequential status messages", () => {
 		const fakeThis: any = {
 			chatContainer: new Container(),
