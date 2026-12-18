@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { execFile, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -113,6 +114,21 @@ function awaitStartup(promise, signal) {
   });
 }
 
+// Only a user prompt may reclaim an automatically parked worker. Passive
+// status, cache and health probes must leave the transcription queue alone.
+export async function resumeManagedChat(model, signal, fetcher = fetch) {
+  if (model.baseUrl !== "http://127.0.0.1:18000/v1") return;
+  const url = new URL("/v1/chat/resume", model.baseUrl);
+  url.searchParams.set("model", model.id);
+  const response = await fetcher(url, { method: "POST", redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(125_000)]) });
+  await response.body?.cancel();
+  // Older aimgr deployments do not expose the prompt preparation endpoint.
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`GPU handover for ${model.id} was deferred (HTTP ${response.status}). Retry when the worker is ready.`);
+  }
+}
+
 async function serviceHealthy(signal, model) {
   try {
     const options = () => {
@@ -120,10 +136,13 @@ async function serviceHealthy(signal, model) {
       return { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "error" };
     };
     const expectedContext = piBackendFor(model)?.contextWindow ?? model.contextWindow;
+    const url = new URL(chatUrl(model.baseUrl, "health", { model: model.id }));
     const [health, models] = await Promise.all([
-      fetch(new URL("/health", model.baseUrl), options()), fetch(`${model.baseUrl}/models`, options()),
+      fetch(url, options()), fetch(chatUrl(model.baseUrl, "models", { model: model.id }), options()),
     ]);
-    await health.body?.cancel();
+    const scopedHealth = health.status === 503 && url.searchParams.has("model");
+    const cold = scopedHealth ? await readCacheReusePreviewResult(health, { includeErrors: true }) : undefined;
+    if (!scopedHealth) await health.body?.cancel();
     if (!models.ok) {
       await models.body?.cancel();
       return false;
@@ -134,14 +153,16 @@ async function serviceHealthy(signal, model) {
         (model.contextWindow !== undefined && model.contextWindow !== expectedContext)) return false;
     if (health.ok) return true;
     if (health.status !== 503) return false;
-    const url = new URL("/health", model.baseUrl);
-    url.searchParams.set("model", model.id);
-    const scoped = await fetch(url, options());
-    if (scoped.status !== 503) {
-      await scoped.body?.cancel();
-      return scoped.ok;
+    let readiness = cold;
+    if (!scopedHealth) {
+      url.searchParams.set("model", model.id);
+      const scoped = await fetch(url, options());
+      if (scoped.status !== 503) {
+        await scoped.body?.cancel();
+        return scoped.ok;
+      }
+      readiness = await readCacheReusePreviewResult(scoped, { includeErrors: true });
     }
-    const readiness = await readCacheReusePreviewResult(scoped, { includeErrors: true });
     if (readiness?.model === model.id && (readiness.status === "cold" || readiness.status === "parked")) return "cold";
     return false;
   } catch { return false; }
@@ -353,6 +374,12 @@ export default function installModelSwitch(pi, {
     const signal = AbortSignal.any([cancelled, pending.signal]);
     pendingPrompt = pending;
     try {
+      if (model.baseUrl === "http://127.0.0.1:18000/v1" && backend(model)) {
+        const timer = setTimeout(() => setStatus(model, "Waiting for GPU handover"), 500);
+        try { await resumeManagedChat(model, signal); }
+        finally { clearTimeout(timer); }
+        signal.throwIfAborted();
+      }
       if (service(model)) {
         await activateService(model, reuseExisting, automaticModel && !reuseExisting, signal);
         setStatus(model, undefined);

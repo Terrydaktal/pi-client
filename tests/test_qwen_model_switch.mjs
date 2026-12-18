@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import installModelSwitch from "../integrations/pi/qwen-model-switch.mjs";
+import installModelSwitch, { resumeManagedChat } from "../integrations/pi/qwen-model-switch.mjs";
 import { registerPiBackend } from "../integrations/pi/pi-backends.mjs";
 import { managedBackend, observeBackendGpuSample } from "../integrations/pi/qwen-radiance-connection.mjs";
 
@@ -576,4 +576,42 @@ test("a stale health result cannot release the transferred lease", async () => {
   assert.deepEqual(previous.calls.filter((call) => typeof call === "string"), ["open Qwen4"]);
   await next.shutdown();
   assert.deepEqual(previous.calls.filter((call) => typeof call === "string"), ["open Qwen4", "close Qwen4"]);
+});
+
+test("only the shared aimgr gateway prepares a chat before readiness checks", async () => {
+  const { signal } = new AbortController();
+  const calls = [];
+  const fetcher = async (url, options) => {
+    calls.push([url.href, options.method, options.redirect]);
+    return new Response(null, { status: 204 });
+  };
+  await resumeManagedChat(qwen4, signal, fetcher);
+  assert.equal(calls.length, 0);
+  const shared = { ...qwen4, baseUrl: "http://127.0.0.1:18000/v1" };
+  await resumeManagedChat(shared, signal, fetcher);
+  assert.deepEqual(calls, [[`http://127.0.0.1:18000/v1/chat/resume?model=${qwen4.id}`, "POST", "error"]]);
+  await resumeManagedChat(shared, signal, async () => new Response(null, { status: 404 }));
+  await assert.rejects(resumeManagedChat(shared, signal, async () => new Response(null, { status: 503 })), /deferred/);
+});
+
+test("aimgr checks a parked Qwen4 with one scoped health request", async (t) => {
+  const prior = process.env.QWEN_AIMGR_PORTS;
+  process.env.QWEN_AIMGR_PORTS = "18084";
+  t.after(() => {
+    if (prior === undefined) delete process.env.QWEN_AIMGR_PORTS;
+    else process.env.QWEN_AIMGR_PORTS = prior;
+  });
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (ref) => {
+    const url = new URL(ref);
+    paths.push(url.pathname);
+    assert.equal(url.searchParams.get("model"), qwen4.id);
+    if (url.pathname === "/v1/chat/models") return Response.json({ data: [{ id: qwen4.id, max_model_len: 1_048_576 }] });
+    return Response.json({ model: qwen4.id, status: "parked" }, { status: 503 });
+  });
+  const pi = fixture({ healthy: undefined, background: true });
+  t.after(pi.shutdown);
+  await pi.select(qwen4, qwen38);
+  await pi.backend.requireNative(qwen4);
+  assert.deepEqual(paths, ["/v1/chat/health", "/v1/chat/models"]);
 });
