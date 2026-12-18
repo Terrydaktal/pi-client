@@ -4,34 +4,40 @@ import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 
-// Only Pi knows whether a draft exists. Only a tagged Ctrl+Shift+C
-// identifies a viewer that can safely be detached.
-export function editorKeys(ui, token, detach) {
+// Only Pi knows when a turn has finished. An empty editor is not proof of idle.
+export function editorKeys(ctx, token, detach) {
+  const { ui } = ctx;
   function clearDraft() {
     ui.setEditorText("");
     // Consumed input bypasses the editor's redraw. Clearing our unused
     // footer slot schedules a render without adding visible status text.
     ui.setStatus("tmux-viewer-keys", undefined);
   }
-  const prefix = "\x1b[200~agent-ctrl:" + token + ":";
+  const prefix = token && "\x1b[200~agent-ctrl:" + token + ":";
   return (data) => {
-    if (data === "\x1b[99;6u") {
-      clearDraft();
+    // VTE can encode Ctrl+Shift+C as ETX outside tmux. Never treat an
+    // arbitrary paste or a different pane's control frame as an interrupt.
+    const match = prefix && data.startsWith(prefix)
+      ? /^([1-9]\d*:[1-9]\d*)\x1b\[201~$/.exec(data.slice(prefix.length))
+      : null;
+    if (!match && data !== "\x1b[99;6u" && data !== "\x03") return;
+    if (!ctx.isIdle()) {
+      ctx.abort();
       return { consume: true };
     }
-    if (!data.startsWith(prefix)) return;
-    const match = /^([1-9]\d*:[1-9]\d*)\x1b\[201~$/.exec(data.slice(prefix.length));
-    if (!match) return;
-    if (ui.getEditorText() === "") detach(match[1]);
+    if (!token || data === "\x03") return;
+    if (match && ui.getEditorText() === "") detach(match[1]);
     else clearDraft();
     return { consume: true };
   };
 }
 
-export function registerViewerKeys(ui) {
+export function registerViewerKeys(ctx) {
+  const { ui } = ctx;
   const pane = process.env.TMUX_PANE;
   const socket = process.env.TMUX?.match(/^(.*),\d+,\d+$/)?.[1];
-  if (!socket || !/^%\d+$/.test(pane ?? "") || !ui.onTerminalInput) return;
+  if (!ui.onTerminalInput) return;
+  if (!socket || !/^%\d+$/.test(pane ?? "")) return ui.onTerminalInput(editorKeys(ctx));
   const token = "pi-" + randomBytes(16).toString("hex");
   const tmux = (...args) => execute("tmux", ["-N", "-S", socket, ...args], { timeout: 2000 });
   const detach = async (viewer) => {
@@ -41,7 +47,7 @@ export function registerViewerKeys(ui) {
     if (!tty?.startsWith("/dev/")) return;
     await tmux("detach-client", "-t", tty);
   };
-  const off = ui.onTerminalInput(editorKeys(ui, token, (viewer) => {
+  const off = ui.onTerminalInput(editorKeys(ctx, token, (viewer) => {
     detach(viewer).catch(() => ui.notify("Could not detach the requesting tmux viewer.", "warning"));
   }));
   const ready = tmux("set-option", "-p", "-t", pane, "@agent-control", token).catch(() => {

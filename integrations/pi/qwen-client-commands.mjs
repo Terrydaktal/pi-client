@@ -113,7 +113,7 @@ export default function clientCommands(pi) {
   });
 
   pi.on("session_start", (event, ctx) => {
-    if (ctx.mode === "tui") removeViewerKeys = registerViewerKeys(ctx.ui);
+    if (ctx.mode === "tui") removeViewerKeys = registerViewerKeys(ctx);
     currentContext = ctx;
     if (event.reason !== "startup" || ctx.mode !== "tui") return;
     startupProvider = ctx.model?.provider;

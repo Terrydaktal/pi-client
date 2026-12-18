@@ -6,7 +6,8 @@ test("Ctrl+Shift+C clears any draft and detaches only the requesting viewer on a
   let text = "draft";
   const detached = [];
   let renders = 0;
-  const key = editorKeys({ getEditorText: () => text, setEditorText: (value) => { text = value; }, setStatus: () => renders++ }, "pi-abc",
+  const ui = { getEditorText: () => text, setEditorText: (value) => { text = value; }, setStatus: () => renders++ };
+  const key = editorKeys({ ui, isIdle: () => true }, "pi-abc",
     (viewer) => detached.push(viewer));
   const interrupt = (viewer) => key("\x1b[200~agent-ctrl:pi-abc:" + viewer + "\x1b[201~");
   assert.equal(key("\x03"), undefined);
@@ -29,4 +30,40 @@ test("Ctrl+Shift+C clears any draft and detaches only the requesting viewer on a
   assert.equal(text, "");
   key("\x1b[99;6u");
   assert.deepEqual(detached, ["2:21"]);
+});
+
+test("a running turn takes priority over drafts and viewer detach until Pi reports idle", () => {
+  let idle = false;
+  let draft = "next question";
+  const actions = [];
+  const ctx = {
+    ui: { getEditorText: () => draft, setEditorText: () => assert.fail("draft cleared") },
+    isIdle: () => idle,
+    abort: () => actions.push("abort"),
+  };
+  const key = editorKeys(ctx, "pi-abc", (viewer) => actions.push(viewer));
+  const frame = "\x1b[200~agent-ctrl:pi-abc:1:20\x1b[201~";
+  assert.equal(key(frame.replace("pi-abc", "pi-other")), undefined);
+  assert.equal(key(frame + "more"), undefined);
+  assert.deepEqual(key(frame), { consume: true });
+  draft = "";
+  assert.deepEqual(key(frame), { consume: true });
+  assert.deepEqual(key("\x1b[99;6u"), { consume: true });
+  assert.deepEqual(actions, ["abort", "abort", "abort"]);
+  idle = true;
+  key(frame);
+  assert.deepEqual(actions.at(-1), "1:20");
+});
+
+test("direct terminals interrupt generation but keep Pi's idle key handling", () => {
+  let idle = false;
+  let aborts = 0;
+  const key = editorKeys({ ui: {}, isIdle: () => idle, abort: () => aborts++ });
+  assert.equal(key("c"), undefined);
+  assert.deepEqual(key("\x03"), { consume: true });
+  assert.deepEqual(key("\x1b[99;6u"), { consume: true });
+  idle = true;
+  assert.equal(key("\x03"), undefined);
+  assert.equal(key("\x1b[99;6u"), undefined);
+  assert.equal(aborts, 2);
 });
