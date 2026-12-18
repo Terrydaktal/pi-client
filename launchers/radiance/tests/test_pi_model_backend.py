@@ -542,3 +542,20 @@ def test_managed_client_matches_manager_release(tmp_path, monkeypatch):
     assert req["schema"] == "urn:aimgr:control:v1"
     assert req["contract"] == digest(radiance_backend.legacy_contract(client.ROOT, profiles=PROFILES))
     assert req["profiles"] == digest(PROFILES)
+
+
+def test_shared_tunnel_worker_transport(monkeypatch):
+    http = client.worker_http
+    monkeypatch.setattr(http, "available", lambda *args: True)
+    for target in ("qwen4", "qwen38", "current"):
+        argv, payload, _ = client.remote_command(target, host="ai", start_service=target == "qwen4")
+        assert argv == [sys.executable, http.__file__]
+        req = json.loads(payload)
+        path, body = http.route(req)
+        if target == "current":
+            assert path == "/v1/manager/workers?view=current" and body is None
+        else:
+            assert path == f"/v1/manager/workers/{target}/load"
+            assert body["mode"] == "pinned"
+            assert body["profiles"] == req["profiles"] and body["contract"] == req["contract"]
+            assert body["start_service"] == (target == "qwen4")

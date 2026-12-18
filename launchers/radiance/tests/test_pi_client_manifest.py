@@ -337,6 +337,7 @@ def installed_desktop_profile(tmp_path, client_root):
         "scripts/pi_model_backend.py",
         "client/cache",
         "client/aimgr_client.py",
+        "client/worker_http.py",
         "client/aimgr-v1.json",
         RADIANCE_BACKEND,
         "client/error_report.py",

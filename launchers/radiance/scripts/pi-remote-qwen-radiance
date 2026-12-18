@@ -656,6 +656,7 @@ def run_session(args, config, connection_args, connect, pi_args):
                         str(SCRIPTS / "pi-aimgr-monitor"),
                         str(SCRIPTS / "pi_aimgr_telemetry.py"),
                         str(SCRIPTS.parent / "client/aimgr_client.py"),
+                        str(SCRIPTS.parent / "client/worker_http.py"),
                         str(SCRIPTS.parent / "client/aimgr-v1.json"),
                         str(SCRIPTS / "pi_radiance_connection.py"),
                         *([str(SCRIPTS / "pi_native_connection.py")] if native_server is not None else []),

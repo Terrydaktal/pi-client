@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 
+import worker_http
 from aimgr_client import pi_backend_profiles, release, request
 
 
@@ -31,8 +32,9 @@ def main():
         profiles = pi_backend_profiles(args.root)["backends"]
         payload = request(profiles, "legacy", "qwen38", operation=args.action)
         reachable = False
-        argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-                 args.host, "~/.local/bin/aimgr", "request"]
+        argv = ([sys.executable, worker_http.__file__] if worker_http.available(args.host) else
+                ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+                 args.host, "~/.local/bin/aimgr", "request"])
         result = subprocess.run(
             argv,
             input=payload, text=True, capture_output=True, timeout=15,

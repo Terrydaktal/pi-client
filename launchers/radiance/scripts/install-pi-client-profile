@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROFILE_ROOT = ROOT.parents[1] if ROOT.parts[-2:] == ("launchers", "radiance") else ROOT
 SCHEMA = "coherence.pi.desktop-profile.v1"
 ORIGINAL_CLIENT_FILES = ("aimgr_client.py", "aimgr-v1.json", "backend.py", "cache", "error_report.py")
-CLIENT_FILES = ORIGINAL_CLIENT_FILES
+CLIENT_FILES = (*ORIGINAL_CLIENT_FILES, "worker_http.py")
 # Only profiles made before the v1 client contained links to a manager checkout.
 HOST_HELPERS = (
     "scripts/qwen-radiance-cache",

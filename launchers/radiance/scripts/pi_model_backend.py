@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "client"))
+import worker_http
 from aimgr_client import FLEET_ADAPTER, pi_backend_profiles, request
 
 CURRENT_SSH_SECONDS = 4
@@ -53,6 +54,8 @@ def remote_command(target, *, host, start_service=False, if_free=False,
         timeout = 90
     else:
         timeout = 2 * START_SECONDS + 2 * STOP_SECONDS + 60
+    if worker_http.available(host, control_socket):
+        return [sys.executable, worker_http.__file__], program, timeout
     argv = [
         "ssh",
         "-T",
