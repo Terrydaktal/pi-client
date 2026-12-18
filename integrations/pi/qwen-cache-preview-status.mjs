@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { piBackendFor } from "./pi-backends.mjs";
@@ -148,7 +149,7 @@ async function checkCacheReuse(pi, { ctx, bridge, parts, memo, waiting, fetcher,
       attempts.push(attempt);
       let result;
       try {
-        const response = await fetcher(`${url.origin}/qwen/check-cache-reuse`, {
+        const response = await fetcher(chatUrl(url, "checkReuse"), {
           method: "POST", headers, redirect: "error", signal: deadline, body,
         });
         attempt.http_status = response.status;

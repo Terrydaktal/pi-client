@@ -759,3 +759,12 @@ test("real Pi SDK restores a saved chat offline and gates both normal and custom
   await session.prompt("Synthetic backend stopped again");
   assert.deepEqual(requests, [], "the next turn cannot reuse stale readiness from a prior response");
 });
+
+test("dedicated aimgr tunnel verifies the requested chat model even if another is resident", async (t) => {
+  const { path } = await fixture(t);
+  environment(t, { QWEN_AIMGR_PORTS: "8012,18084" });
+  const requests = [];
+  await requireRadianceConnection(model, { path, fetcher: metadataProbe(requests) });
+  assert.deepEqual(requests, ["models", "health"].map(op =>
+    `http://127.0.0.1:8012/v1/chat/${op}?model=${MODEL}`));
+});

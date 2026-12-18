@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -723,7 +724,7 @@ async function validateResumePrefix(payload, contract) {
 	if (typeof baseUrl !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) {
 		throw new Error(`${BOOTSTRAP_BASE_URL_ENV} is missing or invalid`);
 	}
-	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
+	const tokenized = await postJson(chatUrl(baseUrl, "tokenize"), tokenizePayload(payload));
 	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.resumePrefixTokens) {
 		throw new Error(
 			`snapshot resume prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
@@ -761,7 +762,7 @@ async function bootstrapSnapshot(payload, contract) {
 	) {
 		throw new Error(`${BOOTSTRAP_TOKEN_FILE_ENV} is missing or invalid`);
 	}
-	const tokenized = await postJson(`${baseUrl}/tokenize`, tokenizePayload(payload));
+	const tokenized = await postJson(chatUrl(baseUrl, "tokenize"), tokenizePayload(payload));
 	if (!Array.isArray(tokenized.tokens) || tokenized.tokens.length < contract.snapshotTokens) {
 		throw new Error(
 			`snapshot bootstrap prompt has ${tokenized.tokens?.length ?? "unknown"} tokens; ` +
@@ -818,7 +819,7 @@ async function bootstrapSnapshot(payload, contract) {
 		snapshot_tokens: prefix.length,
 	});
 	const captured = await postJson(
-		`${baseUrl}/v1/completions`,
+		chatUrl(baseUrl, "completeText"),
 		{
 			kv_transfer_params: { qwen_250k_cache: requestContract },
 			max_tokens: 1,

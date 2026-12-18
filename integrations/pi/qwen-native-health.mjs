@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
 
 const modelStatus = new Map([["cold", "Model unloaded"], ["parked", "Model parked"],
@@ -11,7 +12,7 @@ const connectionFailure = new Map([
 
 /** Only the selected model's frontend can confirm its lifecycle state. */
 export async function readNativeHealth(origin, modelId, { fetchImpl = fetch, timeoutMs = 1800 } = {}) {
-  const url = new URL("/health", origin);
+  const url = new URL(chatUrl(origin, "health"));
   url.searchParams.set("model", modelId);
   let response;
   try {

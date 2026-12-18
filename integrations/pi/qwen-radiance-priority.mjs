@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { randomBytes } from "node:crypto";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
@@ -89,7 +90,7 @@ export async function sendPriority(ctx, chat, update, fetcher = fetch) {
     const base = new URL(ctx.model.baseUrl);
     if (base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !/^\/v1\/?$/.test(base.pathname))
       throw new Error("Priority needs the Radiance local API connection");
-    const response = await fetcher(new URL("/qwen-radiance/priority", base), {
+    const response = await fetcher(new URL(chatUrl(base, "priority")), {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...update, chat_id: chat.id, abi: process.env.QWEN_RADIANCE_CACHE_ABI }),
       redirect: "error", signal: AbortSignal.timeout(6500),

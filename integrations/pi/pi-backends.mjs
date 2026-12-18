@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { readFileSync } from "node:fs";
 
 const profiles = globalThis[Symbol.for("coherence.pi.backend-profiles")] ??= new Map();
@@ -26,13 +27,13 @@ export function piBackendFor(model) {
 const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const legacyTokenizer = {
   request: (base, prompt) => ({
-    url: `${base.slice(0, -3)}/tokenize`,
+    url: chatUrl(base, "tokenize"),
     payload: { ...prompt, add_generation_prompt: true, add_special_tokens: false },
   }),
   readCount: (body) => Array.isArray(body?.tokens) && body.tokens.every(tokenCount) ? body.tokens.length : undefined,
 };
 const nativeTokenizer = {
-  request: (base, prompt) => ({ url: `${base}/chat/completions/cache-preview`, payload: prompt }),
+  request: (base, prompt) => ({ url: chatUrl(base, "preview"), payload: prompt }),
   readCount: (body) => tokenCount(body?.input_tokens) ? body.input_tokens : undefined,
 };
 
@@ -61,7 +62,7 @@ for (const [name, profile] of Object.entries(managedProfiles)) {
   if (profile.adapter !== "systemd-fleet") continue;
   const capabilities = Object.freeze({
     managedBackend: name, managedConnection: profile.adapter, managedLabel: profile.label,
-    contextWindow: profile.contextWindow,
+    contextWindow: profile.contextWindow, managedRelease: profile.release,
     telemetry: "native-stats", compaction: "stock", progressLabel: profile.progressLabel ?? profile.label,
     tokenizer: nativeTokenizer, cachePreview: "native-prefix",
     answerPriority: "native-lease", toolOutputGuidance: true, toolAnnouncementRecovery: true,

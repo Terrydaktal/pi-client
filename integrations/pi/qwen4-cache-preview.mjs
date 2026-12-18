@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { CACHE_PREVIEW_MEDIA_UNAVAILABLE, CacheReusePreview, projectCacheReusePreviewRequest, readCacheReusePreviewResult,
   readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
 import { formatCacheBreakdown } from "./qwen-cache-residency.mjs";
@@ -113,7 +114,7 @@ export function createQwen4CachePreview(pi, {
       // A restored worker can use the opaque label without receiving any chat content.
       void (async () => {
         try {
-          const response = await fetchImpl(`${origin}/v1/chat/completions/prefetch-snapshot`, {
+          const response = await fetchImpl(chatUrl(origin, "prefetch"), {
             method: "POST", headers, body: JSON.stringify(hint), redirect: "error",
             signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
           });
@@ -129,7 +130,7 @@ export function createQwen4CachePreview(pi, {
       projected = { origin, parts, body: JSON.stringify(withSessionLabel(request, ctx)) };
     }
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-    const response = await fetchImpl(`${origin}/v1/chat/completions/cache-preview`, {
+    const response = await fetchImpl(chatUrl(origin, "preview"), {
       method: "POST", headers, body: projected.body, redirect: "error", signal: deadline,
     });
     if (!response.ok) {

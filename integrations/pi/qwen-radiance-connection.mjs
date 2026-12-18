@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -243,7 +244,7 @@ export async function requireRadianceConnection(model, { signal, fetcher = fetch
       const options = { method: "GET", signal: requestSignal, redirect: "error" };
       stage = "models";
       const verificationHeader = "x-qwen-verify-readiness";
-      const modelsResponse = await fetcher(`${url.origin}/v1/models`, {
+      const modelsResponse = await fetcher(chatUrl(url, "models", { model: model.id }), {
         ...options, headers: { [verificationHeader]: "1" },
       });
       const readinessVerified = modelsResponse.headers.get(verificationHeader) === "1";
@@ -257,7 +258,7 @@ export async function requireRadianceConnection(model, { signal, fetcher = fetch
       }
       if (!readinessVerified) {
         stage = "health";
-        const response = await fetcher(`${url.origin}/health`, options);
+        const response = await fetcher(chatUrl(url, "health", { model: model.id }), options);
         await response.body?.cancel();
         if (!response.ok) throw unavailable("api_unhealthy", `health probe returned HTTP ${response.status}`, response.status >= 500 || response.status === 429);
       }

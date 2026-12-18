@@ -1,3 +1,4 @@
+import { chatUrl } from "./qwen-api.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, readFileSync } from "node:fs";
 import { lstat, mkdir, open, rename } from "node:fs/promises";
@@ -249,7 +250,7 @@ export async function prepareSummaryPrompt({ payload, model, instruction, header
     if (typeof payload.cache_salt !== "string" || !payload.cache_salt || !payload.kv_transfer_params?.qwen_chat) {
       throw new Error("compaction cache identity is incomplete; original transcript retained");
     }
-    const prepared = await (await postJson(`${baseUrl.slice(0, -3)}/qwen/prepare-compaction`, {
+    const prepared = await (await postJson(chatUrl(baseUrl, "prepareCompaction"), {
       model: payload.model, messages: payload.messages, tools: payload.tools,
       chat_template_kwargs: payload.chat_template_kwargs, cache_salt: payload.cache_salt,
       kv_transfer_params: payload.kv_transfer_params, instruction, context_window: model.contextWindow,
@@ -270,7 +271,7 @@ export async function prepareSummaryPrompt({ payload, model, instruction, header
   // authenticate. Keep the canonical, prefix-checked path for that mode only.
   const chat = { model: payload.model, messages: payload.messages, tools: payload.tools,
     chat_template_kwargs: payload.chat_template_kwargs, add_special_tokens: false };
-  const tokenize = async (body) => assertTokens((await (await postJson(`${baseUrl.slice(0, -3)}/tokenize`, body, headers, signal, fetcher)).json()).tokens);
+  const tokenize = async (body) => assertTokens((await (await postJson(chatUrl(baseUrl, "tokenize"), body, headers, signal, fetcher)).json()).tokens);
   const [history, continuation, openHeader, closedHeader] = await Promise.all([
     tokenize({ ...chat, add_generation_prompt: false }),
     tokenize({ ...chat, messages: [...chat.messages, { role: "user", content: instruction }], add_generation_prompt: true }),
@@ -580,7 +581,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
     try {
       requestSignal?.throwIfAborted();
       await requireRadianceConnection(model, { signal: requestSignal, fetcher });
-      const responsePending = postJson(`${baseUrl}/completions`, {
+      const responsePending = postJson(chatUrl(baseUrl, "completeText"), {
         model: payload.model, prompt, max_tokens: maxTokens, temperature: 0.3, top_p: 0.95, top_k: 20,
         add_special_tokens: false, stream: true, stream_options: { include_usage: true, continuous_usage_stats: true },
       // Continuous usage avoids returning all input token IDs in the first frame.
