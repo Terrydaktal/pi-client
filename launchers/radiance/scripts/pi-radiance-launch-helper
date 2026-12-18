@@ -1,0 +1,1306 @@
+#!/usr/bin/env bash
+
+launcher_original_script=${QWEN_PI_RADIANCE_ORIGINAL_SCRIPT:-}
+if [[ ${QWEN_PI_RADIANCE_SOURCE_SEALED:-0} != 1 ]]; then
+	launcher_source=$(readlink -e -- "${BASH_SOURCE[0]}") || {
+		printf 'pi-remote-qwen-radiance: cannot resolve its launcher source\n' >&2
+		exit 2
+	}
+	exec /usr/bin/python3 -c '
+import fcntl
+import os
+import sys
+
+source_path = sys.argv[1]
+source_fd = os.open(source_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+before = os.fstat(source_fd)
+source = bytearray()
+while chunk := os.read(source_fd, 1024 * 1024):
+    source.extend(chunk)
+after = os.fstat(source_fd)
+os.close(source_fd)
+identity = lambda value: (
+    value.st_dev,
+    value.st_ino,
+    value.st_size,
+    value.st_mtime_ns,
+    value.st_ctime_ns,
+)
+if identity(before) != identity(after) or len(source) != before.st_size:
+    raise SystemExit("pi-remote-qwen-radiance: source changed while sealing")
+sealed_fd = os.memfd_create("pi-remote-qwen-radiance", os.MFD_ALLOW_SEALING)
+offset = 0
+while offset < len(source):
+    offset += os.write(sealed_fd, source[offset:])
+os.lseek(sealed_fd, 0, os.SEEK_SET)
+fcntl.fcntl(
+    sealed_fd,
+    fcntl.F_ADD_SEALS,
+    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE,
+)
+os.set_inheritable(sealed_fd, True)
+environment = os.environ.copy()
+environment["QWEN_PI_RADIANCE_SOURCE_SEALED"] = "1"
+environment["QWEN_PI_RADIANCE_ORIGINAL_SCRIPT"] = source_path
+os.execve(
+    "/usr/bin/bash",
+    ["/usr/bin/bash", f"/proc/self/fd/{sealed_fd}", *sys.argv[2:]],
+    environment,
+)
+' "$launcher_source" "$@"
+fi
+unset QWEN_PI_RADIANCE_SOURCE_SEALED QWEN_PI_RADIANCE_ORIGINAL_SCRIPT
+
+set -euo pipefail
+umask 077
+
+readonly PROGRAM=pi-remote-qwen-radiance
+readonly MODEL_ID=qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate
+readonly PI_MODEL="qwen-r9700/$MODEL_ID"
+readonly SNAPSHOT_ABI=ba6bfca23e1f1b1dd8489f4c9f238d32738439f40b814045bbee513455f0e84d
+readonly SNAPSHOT_DATA_ABI=c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d
+readonly SNAPSHOT_PATCH_SHA256=d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd
+readonly REMOTE_LAUNCHER_SHA256=a55fad583cd5ca814711ea6adbedaa2a20b8b8a6536301bf9987013f9090a6a2
+readonly IMAGE_ID=4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf
+readonly DEFAULT_REMOTE=lewis@ai
+readonly AUTO_LOCAL_PORT_FIRST=8012
+readonly AUTO_LOCAL_PORT_LAST=8099
+readonly DEFAULT_THINKING=xhigh
+readonly REMOTE_PORT=8080
+readonly REMOTE_ROOT=/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/disk-preview-ba6bfca23e1f1b1d
+readonly REMOTE_CACHE=/mnt/ai-nvme/llm/qwen/state/qwen3.8
+readonly CONTAINER=qwen38-27b-uncensored-mxfp4-public-snapshot-candidate
+
+usage() {
+	cat <<'EOF'
+NAME
+    pi-remote-qwen-radiance - run Pi on the snapshot-qualified public Radiance lane
+
+SYNOPSIS
+    pi-remote-qwen-radiance [OPTIONS] [-- PI_OPTIONS...]
+    pi-remote-qwen-radiance --help
+
+DESCRIPTION
+    Launches Pi with the selected backend on lewis@ai and opens a
+    loopback-only SSH tunnel. Qwen3.8's durable hybrid snapshots use the exact
+    model/runtime ABI to restore attention KV and GDN/convolution state across
+    restarts.
+    Eleven tools are enabled by default, including bounded repository searches,
+    web research, and archived-output retrieval. Pi operating preferences are
+    appended directly; AGENTS.md and CLAUDE.md discovery is disabled.
+    The Formal English Audit extension is also loaded when installed globally.
+
+OPTIONS
+    --remote HOST
+        SSH destination. Default: lewis@ai.
+
+    --local-port PORT
+        Use a dedicated loopback forward for Qwen3.8. By default desktop Pi
+        shares the Coherence tunnel on port 18000 and reserves a private agent
+        directory using the first available slot in 8012..8099.
+
+    --thinking LEVEL
+        Pi reasoning effort: off, low, medium, or xhigh. Default: xhigh.
+
+    --session PATH|ID|last
+        Resume a project-local Pi session. A UUID or unambiguous prefix is
+        resolved from <cwd>/.pi/sessions. `last` selects its newest session.
+        With no saved session in the project, `last` opens a new one.
+        An absolute path remains supported for explicit cross-project use.
+        For a local Qwen chat, prefer the model resident on the R9700. If the
+        short status check finds no resident model, use the saved branch model.
+        An explicit Pi --model takes precedence.
+
+    --continue, -c
+        Resume the latest session with the same model selection as --session,
+        or open a new chat.
+
+    --no-install
+        Require the existing verified Pi SDK. Local desktop prompt
+        changes still take effect when starting a new Pi process.
+
+    --pinned-client-profile PATH --pinned-pi-entry PATH
+    --pinned-sdk-fingerprint SHA256 --pinned-extension PATH ...
+        Restore an installed desktop release and SDK build with the supplied
+        extension paths in order. Skip installation and client refresh.
+
+    --check-pinned-client
+        Verify the supplied profile, SDK and extension paths without starting Pi.
+
+    --no-backend-start
+        Open Pi and restore history even while offline. Leave backend startup
+        to the user. --reuse-existing is an alias for this option.
+        Authenticate deployed files, the running lane and readiness in the
+        background; model requests require that connection to be ready.
+        Unused local backend source edits do not prevent reuse.
+
+    --preflight-only
+        Authenticate local and remote release inputs without starting the GPU.
+
+    --dry-run
+        Validate local arguments and print the selected immutable contract.
+
+    -h, --help
+        Show this help text and exit.
+
+OPERATION
+    A new chat on the managed R9700 uses the resident GPU model. If none
+    can be confirmed, it selects qwen4-35b-a3b-uncensored. An explicit Pi
+    --model overrides this choice.
+    Interactive Pi opens before backend authentication finishes. It connects
+    to the selected model or starts it when the GPU is free. If another model
+    takes the GPU, use /model to switch. Noninteractive runs wait
+    for the selected backend before sending requests. The launcher rejects
+    unknown listeners and containers. Pi closes only forwards it owns.
+    The shared Coherence tunnel remains available to other clients.
+    Automatic local-port locks are held for the lifetime of Pi and released by
+    the kernel on exit, so concurrent launchers cannot choose the same port.
+	GPU edge/junction temperatures come from one host-keyed monitor shared by
+	every Pi window. Its sample and client heartbeats live only in user tmpfs;
+	the monitor exits after the final client disappears.
+	Scheduler state uses one additional host-keyed stream shared by every Pi
+	window. It carries only chat/generation hashes, request state, and token
+	counts so Pi can name GPU queueing, pauses, and prompt/KV preparation.
+
+EXAMPLES
+    scripts/pi-remote-qwen-radiance --no-install --thinking xhigh
+
+    scripts/pi-remote-qwen-radiance --no-install --local-port 8012 \
+        --thinking xhigh --session /path/to/session.jsonl
+
+    scripts/pi-remote-qwen-radiance --no-backend-start --no-install \
+        --thinking xhigh --session last
+
+    scripts/pi-remote-qwen-radiance --no-backend-start --no-install -- \
+        -p "Call the bash tool once, then report its output."
+
+FILES
+    integrations/pi/models-radiance-public-clean-snapshot.json
+        Single-model Pi provider contract using the public stochastic sampling.
+
+    llm/qwen3.8/snapshot-abi-chat-cache-v1.json
+        Authenticated model, runtime, serving, and durable-snapshot ABI.
+
+    llm/qwen3.8/launch_public_clean_snapshot_server.sh
+        Exact remote backend launcher.
+
+	integrations/pi/qwen-gpu-temperature.mjs
+		Publishes the shared edge/junction sample into Pi's inline footer.
+
+	integrations/pi/qwen-radiance-scheduler-telemetry.mjs
+		Maps content-free scheduler state to the active Pi chat.
+
+	scripts/qwen-radiance-gpu-temperature
+		Singleton monitor using one persistent remote hwmon stream.
+
+	scripts/qwen-radiance-scheduler-status
+		Singleton monitor using one persistent remote scheduler-status stream.
+
+    ~/.pi/agent/extensions/formal-english-audit.ts
+        Optional installed Formal English Audit extension, loaded explicitly.
+
+PATHS
+    ~/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate/
+        Generated Pi configuration and tunnel/backend logs.
+
+    ~/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate/port-locks/
+        Persistent zero-byte lock files. Advisory locks, rather than file
+        presence, record which local ports are currently reserved.
+
+    <working-directory>/.pi/sessions/
+        Model-independent project history used for new sessions and lookup.
+
+	$XDG_RUNTIME_DIR/qwen-radiance-gpu-temperature/<host-hash>/
+		Shared tmpfs temperature and scheduler samples, singleton locks, and
+		live Pi client heartbeats.
+
+    /mnt/ai-nvme/llm/qwen/snapshots/qwen3.8/
+        Remote content-addressed durable hybrid snapshots.
+
+SECURITY NOTES
+    All local API listeners are loopback-only. Remote files, image identity,
+    snapshot ABI, container arguments, and served model are checked before
+    generation is permitted. Offline restore does not send conversation data.
+    An occupied but unauthenticated endpoint is never stopped.
+
+EXIT STATUS
+    0 when Pi exits successfully; 2 for validation, startup, or health failure;
+    otherwise Pi's exit status.
+
+AUTHORS
+    Qwen R9700 inference lab maintainers.
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$PROGRAM" "$*" >&2
+	exit 2
+}
+
+is_port() {
+	[[ $1 =~ ^[0-9]+$ ]] && ((1 <= 10#$1 && 10#$1 <= 65535))
+}
+
+owned_process() {
+	local pid=$1 start=$2 observed
+	[[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[1-9][0-9]*$ && -r /proc/$pid/stat ]] || return 1
+	observed=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null) || return 1
+	[[ $observed == "$start" ]]
+}
+
+prepare_private_directory() {
+	local path=$1 details
+	if [[ ! -e $path && ! -L $path ]]; then
+		mkdir -p -- "$path" || die "cannot create local Pi state directory: $path"
+	fi
+	[[ -d $path && ! -L $path ]] || die "local Pi state directory is unsafe: $path"
+	details=$(stat -c '%u:%a' -- "$path") || die "cannot inspect local Pi state directory: $path"
+	[[ ${details%:*} == "$EUID" ]] || die "local Pi state directory is unsafe: $path"
+	[[ ${details#*:} == 700 ]] || chmod 0700 -- "$path" || die "cannot secure local Pi state directory: $path"
+}
+
+prepare_gpu_temperature_state() {
+	local runtime_base temperature_root host_key path details
+	runtime_base=${XDG_RUNTIME_DIR:-/run/user/$EUID}
+	[[ $runtime_base == /* && -d $runtime_base && ! -L $runtime_base ]] ||
+		die "GPU temperature runtime directory is unsafe: $runtime_base"
+	details=$(stat -c '%u:%a' -- "$runtime_base") ||
+		die "cannot inspect GPU temperature runtime directory: $runtime_base"
+	[[ $details == "$EUID:700" ]] ||
+		die "GPU temperature runtime directory must be owned by this user with mode 0700: $runtime_base"
+	temperature_root="$runtime_base/qwen-radiance-gpu-temperature"
+	host_key=$(printf '%s' "$remote_host" | sha256sum)
+	host_key=${host_key%% *}
+	gpu_temperature_state="$temperature_root/$host_key"
+	for path in "$temperature_root" "$gpu_temperature_state" "$gpu_temperature_state/clients"; do
+		if [[ ! -e $path && ! -L $path ]] && ! mkdir -- "$path" 2>/dev/null; then
+			# Another launcher may have created the shared path after our check.
+			[[ -d $path && ! -L $path ]] || die "cannot create GPU temperature state path: $path"
+		fi
+		[[ -d $path && ! -L $path ]] || die "GPU temperature state path is unsafe: $path"
+		details=$(stat -c '%u:%a' -- "$path") || die "cannot inspect GPU temperature state path: $path"
+		[[ ${details%:*} == "$EUID" ]] || die "unsafe GPU temperature state ownership or mode: $path"
+		if [[ ${details#*:} != 700 ]]; then
+			chmod 0700 -- "$path" || die "cannot secure GPU temperature state path: $path"
+			[[ ! -L $path && $(stat -c '%u:%a' -- "$path") == "$EUID:700" ]] ||
+				die "unsafe GPU temperature state ownership or mode: $path"
+		fi
+	done
+}
+
+resolve_project_session_args() {
+	local index selector replacement
+	local -a resolved=() resolve_flags=()
+	for ((index = 0; index < ${#pi_args[@]}; index++)); do
+		case ${pi_args[index]} in
+		--session)
+			((index + 1 < ${#pi_args[@]})) || die '--session requires a value'
+			index=$((index + 1))
+			selector=${pi_args[index]}
+			;;
+		--session=*)
+			selector=${pi_args[index]#--session=}
+			;;
+		*)
+			resolved+=("${pi_args[index]}")
+			continue
+			;;
+		esac
+		replacement=$selector
+		if [[ $selector != /* ]]; then
+			resolve_flags=()
+			if [[ $selector == last ]]; then resolve_flags=(--allow-empty-last); fi
+			replacement=$("$history_program" resolve --cwd "$project_cwd" "${resolve_flags[@]}" -- "$selector") ||
+				die "cannot resolve project session: $selector"
+		fi
+		if [[ -n $replacement ]]; then resolved+=(--session "$replacement"); fi
+	done
+	pi_args=("${resolved[@]}")
+}
+
+project_root=$(cd "$(dirname "${launcher_original_script:-${BASH_SOURCE[0]}}")/.." && pwd)
+project_cwd=$(pwd -P)
+readonly project_cwd
+readonly state_root="$HOME/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
+remote_host=$DEFAULT_REMOTE
+local_port=''
+local_port_explicit=0
+connection_state=''
+restart_session=''
+pinned_profile=''
+pinned_entry=''
+pinned_fingerprint=''
+pinned_check=0
+thinking=$DEFAULT_THINKING
+no_install=0
+reuse_existing=0
+start_if_idle=0
+preflight_only=0
+dry_run=0
+connection_worker=0
+local_preparation=0
+declare -a pi_args=() pinned_extensions=()
+
+while (($# > 0)); do
+	case $1 in
+	--remote)
+		(($# >= 2)) || die '--remote requires a value'
+		remote_host=$2
+		shift 2
+		;;
+	--local-port)
+		(($# >= 2)) || die '--local-port requires a value'
+		local_port=$2
+		local_port_explicit=1
+		shift 2
+		;;
+	--thinking)
+		(($# >= 2)) || die '--thinking requires a value'
+		thinking=$2
+		shift 2
+		;;
+	--no-install)
+		no_install=1
+		shift
+		;;
+	--no-backend-start | --reuse-existing)
+		reuse_existing=1
+		shift
+		;;
+	--start-if-idle)
+		start_if_idle=1
+		shift
+		;;
+	--prepare-local)
+		local_preparation=1
+		shift
+		;;
+	--connection-state)
+		(($# >= 2)) || die '--connection-state requires a value'
+		connection_state=$2
+		shift 2
+		;;
+	--restart-session)
+		(($# >= 2)) && [[ $2 == /* ]] || die '--restart-session requires an absolute pathname'
+		restart_session=$2
+		shift 2
+		;;
+	--pinned-client-profile)
+		(($# >= 2)) && [[ $2 == /* ]] || die '--pinned-client-profile requires an absolute path'
+		pinned_profile=$2
+		shift 2
+		;;
+	--pinned-pi-entry)
+		(($# >= 2)) && [[ $2 == /* ]] || die '--pinned-pi-entry requires an absolute path'
+		pinned_entry=$2
+		shift 2
+		;;
+	--pinned-sdk-fingerprint)
+		(($# >= 2)) && [[ $2 =~ ^[a-f0-9]{64}$ ]] || die '--pinned-sdk-fingerprint requires a SHA-256 digest'
+		pinned_fingerprint=$2
+		shift 2
+		;;
+	--pinned-extension)
+		(($# >= 2)) && [[ $2 == /* ]] || die '--pinned-extension requires an absolute path'
+		pinned_extensions+=("$2")
+		shift 2
+		;;
+	--check-pinned-client)
+		pinned_check=1
+		local_preparation=1
+		shift
+		;;
+	--backend-connection)
+		connection_worker=1
+		shift
+		;;
+	--supervised-backend-connection)
+		connection_worker=2
+		shift
+		;;
+	--preflight-only)
+		preflight_only=1
+		shift
+		;;
+	--dry-run)
+		dry_run=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		pi_args=("$@")
+		break
+		;;
+	--session | --session=* | --continue | -c)
+		pi_args=("$@")
+		break
+		;;
+	*) die "unknown launcher option: $1 (pass Pi options after --)" ;;
+	esac
+done
+
+forward_port=$REMOTE_PORT
+if [[ $remote_host == ai || $remote_host == lewis@ai ]]; then
+	forward_port=18000
+fi
+
+if ((local_port_explicit)); then
+	is_port "$local_port" || die "invalid local port: $local_port"
+fi
+case $thinking in off | low | medium | xhigh) ;; *) die "unsupported thinking level: $thinking" ;; esac
+((dry_run == 0 || preflight_only == 0)) || die '--dry-run and --preflight-only are mutually exclusive'
+((! start_if_idle || (connection_worker == 2 && ! reuse_existing))) || die 'invalid background backend startup invocation'
+if ((local_preparation)); then
+	((local_port_explicit && ! connection_worker && ! dry_run && ! preflight_only)) ||
+		die 'invalid internal local Pi preparation invocation'
+	if ((pinned_check)); then
+		[[ -n $pinned_profile && -z $connection_state && -z $restart_session && ${#pi_args[@]} -eq 0 ]] ||
+			die 'invalid pinned Pi preflight invocation'
+	else
+		[[ $connection_state == /* ]] || die 'local Pi preparation requires an absolute connection state path'
+	fi
+	if [[ -n $restart_session ]]; then
+		arg_count=${#pi_args[@]}
+		((arg_count >= 2)) && [[ ${pi_args[arg_count - 2]} == --session && ${pi_args[arg_count - 1]} == "$restart_session" ]] ||
+			die '--restart-session requires a matching final Pi --session argument'
+	fi
+else
+	[[ -z $connection_state ]] || die '--connection-state requires --prepare-local'
+	[[ -z $restart_session ]] || die '--restart-session requires --prepare-local'
+fi
+if ((connection_worker)); then
+	((no_install && local_port_explicit && ! dry_run && ! preflight_only && (connection_worker == 2 || reuse_existing))) ||
+		die 'invalid internal backend connection invocation'
+	if ((reuse_existing || start_if_idle)); then
+		# Never prompt through a restored conversation's terminal.
+		ssh() { command ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$@"; }
+	fi
+fi
+((local_preparation || connection_worker || dry_run || preflight_only)) ||
+	die 'this internal helper requires an operation'
+if [[ -n $pinned_profile || -n $pinned_entry || -n $pinned_fingerprint || ${#pinned_extensions[@]} -ne 0 ]]; then
+	((local_preparation && ${#pinned_extensions[@]})) &&
+		[[ -n $pinned_profile && -n $pinned_entry && -n $pinned_fingerprint ]] ||
+		die 'a pinned Pi launch requires the profile, SDK entry, fingerprint and extension list'
+fi
+
+client_root=$("$project_root/scripts/pi-client-source-root") || die 'cannot resolve the Pi client source'
+export COHERENCE_PI_CLIENT_ROOT="$client_root"
+readonly client_source="$client_root/integrations/pi"
+readonly models_source="$project_root/integrations/pi/models-radiance-public-clean-snapshot.json"
+readonly settings_source="$client_source/settings-radiance.json"
+readonly abi_source="$project_root/llm/qwen3.8/snapshot-abi-chat-cache-v1.json"
+readonly launcher_source="$project_root/llm/qwen3.8/launch_public_clean_snapshot_server.sh"
+readonly patch_source="$project_root/llm/qwen3.8/patch_streaming_snapshot.py"
+readonly install_script="$project_root/scripts/install-pi-coding-agent"
+readonly deploy_script="$project_root/scripts/deploy-pi-models-config"
+readonly cache_residency_probe="$project_root/src/qwen_r9700_lab/radiance_cache_residency.py"
+telemetry_root=$project_root/scripts
+if [[ -d $project_root/telemetry ]]; then
+	telemetry_root=$project_root/telemetry
+fi
+readonly scheduler_status_helper="$telemetry_root/qwen-radiance-scheduler-status"
+readonly gpu_temperature_helper="$telemetry_root/qwen-radiance-gpu-temperature"
+readonly search_tools_root=${QWEN_PI_SEARCH_TOOLS_ROOT:-}
+readonly session_search_extension=${QWEN_PI_SESSION_SEARCH_EXTENSION:-${search_tools_root:-$HOME/Dev/pi-session-search}/session-search/index.mjs}
+session_search_directory=$(dirname -- "$session_search_extension")
+readonly session_search_directory
+readonly session_search_worker="$session_search_directory/worker.mjs"
+readonly session_search_index="$session_search_directory/transcript-index.mjs"
+readonly archive_search_extension="${search_tools_root:-$HOME/Dev/pi-archive-search}/archive-search/index.mjs"
+readonly archive_search_worker="${search_tools_root:-$HOME/Dev/pi-archive-search}/archive-search/query.py"
+readonly searchtool_extension=${QWEN_PI_SEARCHTOOL_EXTENSION:-${search_tools_root:-$HOME/Dev/pi-web-search}/web-search/index.ts}
+readonly formal_english_audit_extension="$HOME/.pi/agent/extensions/formal-english-audit.ts"
+readonly youtube_transcript_extension="$HOME/Dev/pi-youtube-transcript/index.mjs"
+readonly history_program="$client_root/scripts/pi-session-history"
+
+for command_name in awk chmod cmp curl date jq mkdir mktemp mv readlink sha256sum sleep ssh stat; do
+	command -v "$command_name" >/dev/null 2>&1 || die "required command is missing: $command_name"
+done
+
+desktop_operating_prompt() {
+	local client_dir=$1 name
+	name=$(jq -er '.operatingPrompts.desktop | select(type == "string" and test("^prompts/[a-z0-9-]+[.]md$"))' \
+		"$client_dir/client-manifest.json") || return 1
+	[[ -f $client_dir/$name && ! -L $client_dir/$name &&
+		$(stat -c '%u:%h' -- "$client_dir/$name") == "$EUID:1" ]] || return 1
+	printf '%s\n' "$client_dir/$name"
+}
+
+[[ -f $gpu_temperature_helper && ! -L $gpu_temperature_helper && -x $gpu_temperature_helper &&
+	$(stat -c '%u:%h' -- "$gpu_temperature_helper") == "$EUID:1" ]] ||
+	die "GPU temperature helper is missing or unsafe: $gpu_temperature_helper"
+[[ -f $scheduler_status_helper && ! -L $scheduler_status_helper && -x $scheduler_status_helper &&
+	$(stat -c '%u:%h' -- "$scheduler_status_helper") == "$EUID:1" ]] ||
+	die "scheduler status helper is missing or unsafe: $scheduler_status_helper"
+[[ -f $models_source && ! -L $models_source ]] || die 'Pi model configuration is missing or unsafe'
+for config_file in "$settings_source" "$cache_residency_probe"; do
+	[[ -f $config_file && ! -L $config_file &&
+		$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
+		die "Pi configuration dependency is missing or unsafe: $config_file"
+done
+declare -a archive_search_options=()
+declare -a session_search_options=()
+if [[ -n $pinned_profile ]]; then
+	for extension in "${pinned_extensions[@]}"; do
+		case $extension in
+		"$archive_search_extension") archive_search_options=(--extension "$extension") ;;
+		"$session_search_extension") session_search_options=(--extension "$extension") ;;
+		esac
+	done
+else
+	if [[ -e $archive_search_extension || -L $archive_search_extension ||
+		-e $archive_search_worker || -L $archive_search_worker ]]; then
+		for config_file in "$archive_search_extension" "$archive_search_worker"; do
+			[[ -f $config_file && ! -L $config_file &&
+				$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
+				die "Pi archive search dependency is missing or unsafe: $config_file"
+		done
+		archive_search_options=(--extension "$archive_search_extension")
+	fi
+	if [[ -e $session_search_extension || -L $session_search_extension ||
+		-e $session_search_worker || -L $session_search_worker ||
+		-e $session_search_index || -L $session_search_index ]]; then
+		for config_file in "$session_search_extension" "$session_search_worker" "$session_search_index"; do
+			[[ -f $config_file && ! -L $config_file &&
+				$(stat -c '%u:%h' -- "$config_file") == "$EUID:1" ]] ||
+				die "Pi session search dependency is missing or unsafe: $config_file"
+		done
+		session_search_options=(--extension "$session_search_extension")
+	fi
+	[[ -f $searchtool_extension && ! -L $searchtool_extension &&
+		$(stat -c '%u:%h' -- "$searchtool_extension") == "$EUID:1" ]] ||
+		die "searchtool extension is missing or unsafe: $searchtool_extension"
+fi
+jq -e '.defaultTools | type == "array" and length > 0 and all(.[]; type == "string")' \
+	"$settings_source" >/dev/null || die 'Pi default tool configuration is invalid'
+[[ -f $abi_source && ! -L $abi_source ]] || die 'snapshot ABI is missing or unsafe'
+[[ -f $history_program && ! -L $history_program && -x $history_program &&
+	$(stat -c '%u:%h' -- "$history_program") == "$EUID:1" ]] ||
+	die "project session history helper is missing or unsafe: $history_program"
+abi_digest=$(sha256sum -- "$abi_source") || die 'cannot hash local snapshot ABI'
+[[ ${abi_digest%% *} == "$SNAPSHOT_ABI" ]] || die 'local snapshot ABI hash mismatch'
+[[ $(jq -r '.storage.data_abi' "$abi_source") == "$SNAPSHOT_DATA_ABI" ]] || die 'local snapshot data ABI mismatch'
+model_context_window=$(jq -er '.serving.max_model_len | select(type == "number" and floor == . and . > 0)' "$abi_source") ||
+	die 'invalid context window in pinned snapshot manifest'
+readonly model_context_window
+if ((! local_preparation)); then
+	[[ -f $launcher_source && ! -L $launcher_source ]] || die 'server launcher is missing or unsafe'
+	[[ -f $patch_source && ! -L $patch_source ]] || die 'snapshot patch is missing or unsafe'
+	# A development candidate may update local source while the authenticated
+	# deployed release remains active. Candidate hashes never replace remote pins.
+	verify_runtime_sources=$((reuse_existing == 0))
+	candidate_modules='{}'
+	if ((verify_runtime_sources)); then
+		declare -a candidate_sources=()
+		for candidate_source in "${abi_source%/*}"/{cache-preview,tool-cycle-timing,tool-batch-timing,chat-scheduling,disk-preview-candidate}-release.json; do
+			if [[ -f $candidate_source && ! -L $candidate_source ]]; then
+				candidate_sources+=("$candidate_source")
+			fi
+		done
+		if ((${#candidate_sources[@]})); then
+			candidate_modules=$(jq -sce --arg parent "$SNAPSHOT_ABI" '
+		  [.[] | select(.parent_runtime_abi == $parent) | .files
+		  | if type == "object" and all(to_entries[];
+		    (.key | test("^[a-zA-Z0-9_]+[.]py$"))
+		    and (.value | type == "string" and test("^[a-f0-9]{64}$")))
+		    then . else error("invalid candidate module inventory") end]
+		  | add // {}' "${candidate_sources[@]}") || die 'invalid runtime release candidate'
+		fi
+	fi
+	matches_runtime_source() {
+		local module=$1 path=$2 expected=$3 observed
+		observed=$(sha256sum -- "$path" | awk '{print $1}') || return 1
+		[[ $observed == "$expected" ]] ||
+			jq -e --arg module "$module" --arg digest "$observed" '.[$module] == $digest' <<<"$candidate_modules" >/dev/null
+	}
+	# Reuse runs only the already-deployed backend, not these development sources.
+	# Its complete remote file manifest and live container are still authenticated
+	# below. Starting a backend also requires matching local release sources.
+	if ((verify_runtime_sources)); then
+		[[ $(sha256sum -- "$launcher_source" | awk '{print $1}') == "$REMOTE_LAUNCHER_SHA256" ]] || die 'local server launcher hash mismatch'
+		[[ $(sha256sum -- "$patch_source" | awk '{print $1}') == "$SNAPSHOT_PATCH_SHA256" ]] || die 'local snapshot patch hash mismatch'
+	fi
+	# A split workspace uses the sibling's source package. A standalone
+	# release keeps its modules in the existing project tree.
+	engine_root=$project_root
+	if [[ -L $project_root/llm/qwen3.8 ]]; then
+		engine_root=$(cd -P -- "$project_root/llm/qwen3.8/../.." && pwd -P) || die 'cannot resolve Qwen3.8 source root'
+		[[ $engine_root -ef $project_root/../qwen3.8-r9700 ||
+			$engine_root -ef ${QWEN38_ROOT:-$project_root/src/../../qwen3.8-r9700} ]] || die 'unexpected Qwen3.8 source root'
+	fi
+	declare -a chat_storage_preflight=()
+	module_inventory=$(jq -er '
+  .runtime.chat_storage.modules
+  | if type == "object" and length > 0
+      and all(to_entries[];
+        (.key | test("^[A-Za-z0-9_]+\\.py$"))
+        and (.value | type == "string" and test("^[a-f0-9]{64}$")))
+    then to_entries[] | [.key, .value] | @tsv
+    else error("invalid or empty chat storage module inventory") end
+' "$abi_source") || die 'invalid chat storage module inventory'
+	while IFS=$'\t' read -r module expected; do
+		if ((verify_runtime_sources)); then
+			path="$engine_root/src/qwen_r9700_lab/$module"
+			if [[ ! -e $path && ! -L $path ]]; then path="${launcher_source%/*}/$module"; fi
+			[[ -f $path && ! -L $path ]] || die "missing chat storage module: $module"
+			matches_runtime_source "$module" "$path" "$expected" || die "chat storage module hash mismatch: $module"
+		fi
+		chat_storage_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
+	done <<<"$module_inventory"
+	declare -a release_preflight=()
+	while IFS=$'\t' read -r module expected; do
+		path="${launcher_source%/*}/$module"
+		if ((verify_runtime_sources)); then
+			if [[ ! -f $path || -L $path ]] || ! matches_runtime_source "$module" "$path" "$expected"; then
+				die "release integration hash mismatch: $module"
+			fi
+		fi
+		release_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
+	done < <(jq -r '.runtime.release_files | to_entries[] | [.key, .value] | @tsv' "$abi_source")
+fi
+jq -e --arg model "$MODEL_ID" '
+  [.providers["qwen-r9700"].models[] | select(.id == $model)] as $models
+  | ($models | length) == 1
+  and ($models[0].contextWindow | type == "number" and floor == . and . > 0)
+  and $models[0].maxTokens == $models[0].contextWindow
+	  and $models[0].samplingParams == {temperature: 1, top_p: 0.95, top_k: 40}
+' "$models_source" >/dev/null || die 'local Pi model contract is invalid'
+
+if ((dry_run)); then
+	printf 'model:        %s\n' "$PI_MODEL"
+	printf 'remote:       %s:%s\n' "$remote_host" "$REMOTE_PORT"
+	if ((local_port_explicit)); then
+		printf 'local API:    http://127.0.0.1:%s/v1 (explicit)\n' "$local_port"
+	else
+		printf 'local API:    automatic; first free port in %s..%s\n' \
+			"$AUTO_LOCAL_PORT_FIRST" "$AUTO_LOCAL_PORT_LAST"
+	fi
+	printf 'runtime ABI:  %s\n' "$SNAPSHOT_ABI"
+	printf 'snapshot ABI: %s\n' "$SNAPSHOT_DATA_ABI"
+	printf 'context:      %s\n' "$model_context_window"
+	printf 'generation:   all remaining context; no separate output or thinking cap\n'
+	printf 'sampling:     public stochastic 1/0.95/40\n'
+	printf 'default tools: %s\n' "$(jq -r '.defaultTools | join(", ")' "$settings_source")"
+	operating_prompt=$(desktop_operating_prompt "$client_source") ||
+		die 'desktop Pi operating prompt is missing or unsafe'
+	printf 'preferences:  %s\n' "$operating_prompt"
+	printf 'context files: disabled\n'
+	printf 'recovery:     all Radiance chats; hidden continuation after omitted tool announcements; max 2 per user message\n'
+	exit 0
+fi
+
+prepare_local() {
+	local pi_link="$HOME/.local/bin/pi" extension extension_order client_dir profile version cli_entry
+	local staged_root='' profile_root cli profile_receipt pinned_stage=''
+	local native_gateway_port='' managed_available=false managed_profiles='{}' desktop_providers='{}'
+	local profile_installer="$project_root/scripts/install-pi-client-profile"
+	local install_root="$HOME/.local/share/qwen-r9700/pi"
+	local -a install_options=() profile_options=()
+	if [[ -n $pinned_profile ]]; then
+		local -a pin_options=(--pinned-pi-entry "$pinned_entry" --pinned-sdk-fingerprint "$pinned_fingerprint")
+		for extension in "${pinned_extensions[@]}"; do
+			pin_options+=(--pinned-extension "$extension")
+		done
+		"$profile_installer" --verify-profile "$pinned_profile" "${pin_options[@]}" ||
+			die 'cannot verify the pinned desktop Pi client'
+		profile=$pinned_profile
+		profile_root=${profile%/releases/*}
+		profile_receipt="$profile/profile.json"
+		cli=$pinned_entry
+		if [[ $profile_root != "$install_root/desktop" ]]; then
+			pinned_stage=${profile_root%/install/desktop}
+			pi_link="$pinned_stage/bin/pi"
+		fi
+		if [[ ${QWEN_PI_STAGED_ROOT:-} == /* && -x $QWEN_PI_STAGED_ROOT/bin/pi ]]; then
+			pi_link="$QWEN_PI_STAGED_ROOT/bin/pi"
+		fi
+	elif [[ -n ${QWEN_PI_STAGED_ROOT:-} ]]; then
+		[[ $QWEN_PI_STAGED_ROOT == /* ]] || die 'QWEN_PI_STAGED_ROOT must be an absolute directory'
+		staged_root=$(readlink -e -- "$QWEN_PI_STAGED_ROOT") || die 'cannot resolve QWEN_PI_STAGED_ROOT'
+		[[ -d $staged_root ]] || die 'QWEN_PI_STAGED_ROOT must be a directory'
+		pi_link="$staged_root/bin/pi"
+		install_root="$staged_root/install"
+		install_options=(--install-root "$install_root" --bin-dir "$staged_root/bin")
+		profile_options=(--staging --install-root "$install_root")
+	fi
+	if [[ -z $pinned_profile ]]; then
+		profile_root="$install_root/desktop"
+		if ((! no_install)) && [[ ! -L $pi_link || ! -x $pi_link || ! -L $profile_root/current ]]; then
+			"$install_script" "${install_options[@]}" >/dev/null
+		fi
+		profile=$(readlink -e -- "$profile_root/current") || die "desktop Pi profile is missing; run $install_script"
+		[[ ${profile%/*} == "$profile_root/releases" ]] || die 'invalid installed desktop Pi profile'
+		version=$(jq -er '.sdk.version | select(type == "string")' "$profile/integrations/pi/client-manifest.json") ||
+			die 'installed desktop Pi profile is missing its SDK version'
+		cli_entry=$(jq -er '(.sdk.entryPoint // "dist/cli.js") | select(. == "dist/cli.js" or . == "dist/bundle/cli.js")' "$profile/integrations/pi/client-manifest.json") ||
+			die 'installed desktop Pi profile has an invalid SDK entry point'
+		[[ -L $pi_link && -f $pi_link && -x $pi_link ]] || die "Pi $version is unavailable; run $install_script"
+		local pi_target sdk_package="$install_root/$version/node_modules/@earendil-works/pi-coding-agent"
+		pi_target=$(readlink -e -- "$pi_link") || die "Pi $version is unavailable; run $install_script"
+		if [[ $pi_target == "$sdk_package/$cli_entry" ]]; then
+			# The managed CLI reports this package version. Avoid a separate Node startup.
+			jq -e --arg version "$version" '.name == "@earendil-works/pi-coding-agent" and .version == $version' \
+				"$sdk_package/package.json" >/dev/null || die "Pi $version is unavailable; run $install_script"
+		else
+			[[ $("$pi_link" --version) == "$version" ]] || die "Pi $version is unavailable; run $install_script"
+		fi
+		profile=$("$profile_installer" "${profile_options[@]}" --refresh-client) || die 'cannot refresh the desktop Pi client profile'
+		profile_receipt="$profile_root/current/profile.json"
+		cli=$pi_link
+	fi
+	client_dir="$profile/integrations/pi"
+	local installed_prompt
+	installed_prompt=$(desktop_operating_prompt "$client_dir") ||
+		die 'desktop Pi operating prompt is missing or unsafe'
+	local installed_models="$client_dir/models-radiance-public-clean-snapshot.json"
+	local installed_settings="$client_dir/settings-radiance.json"
+	local backend_controller="$project_root/scripts/pi_model_backend.py"
+	local lifecycle="$project_root/integrations/pi/backend-lifecycle.json"
+	local profiles inventory backend_providers native_provider_names
+	profiles=$(/usr/bin/python3 "$backend_controller" profiles) || die 'cannot load Pi backend profiles'
+	inventory=$(jq -er --arg port "$local_port" '
+		.backends as $backends
+		| ($backends | [.[].provider]) as $providers
+		| ($backends | to_entries | map(select(.value.adapter == "systemd-fleet"))) as $native
+		| [($providers | @json), ($native | [.[].value.provider] | @json)] | @tsv,
+			($native[] | select((.value.localPort | tostring) != $port)
+				| [.key, .value.provider, .value.model, .value.localPort,
+					(.value.contextWindow // "-"), (.value.modelFile // "-")] | @tsv)
+	' <<<"$profiles") || die 'cannot select managed service profiles'
+	IFS=$'\t' read -r backend_providers native_provider_names <<<"${inventory%%$'\n'*}"
+	if [[ $remote_host == ai || $remote_host == lewis@ai ]]; then
+		# The controller supplies native release attestation. The installed model
+		# registry is checked separately against its effective context below.
+		jq -en --slurpfile installed "$client_dir/backend-lifecycle.json" --argjson current "$profiles" '
+			def routes: .backends |= with_entries(if .value.adapter == "systemd-fleet"
+				then .value |= del(.release, .contextWindow) else . end);
+			($installed | length) == 1 and ($installed[0] | routes) == ($current | routes)
+		' >/dev/null ||
+			die "installed Pi backend profiles differ from the launcher; run $install_script"
+		local key provider model service_port model_file definition context_window api native_rows=''
+		if [[ $inventory == *$'\n'* ]]; then native_rows=${inventory#*$'\n'}; fi
+		while IFS=$'\t' read -r key provider model service_port context_window model_file; do
+			[[ -n $key ]] || continue
+			[[ $model_file != - ]] || die 'managed native backend is missing its Pi model file'
+			[[ $context_window != - ]] || die "managed native backend is missing its context window: $key"
+			api="http://127.0.0.1:$service_port/v1"
+			definition=$(jq -ce --arg p "$provider" --arg m "$model" --arg u "$api" --argjson c "$context_window" '
+				.providers[$p] | select(.baseUrl == $u and .api == "openai-completions"
+				and (.models | length == 1) and .models[0].id == $m
+				and .models[0].contextWindow == $c and (.models[0].maxTokens |
+					type == "number" and floor == . and . > 0 and . <= $c))
+			' "$client_dir/$model_file") || die "invalid installed Pi model configuration for $provider/$model"
+			desktop_providers=$(jq -c --arg p "$provider" --argjson d "$definition" '.[$p] = $d' <<<"$desktop_providers")
+			managed_profiles=$(jq -c --arg id "$key" --arg p "$provider" --arg m "$model" '
+				.[$id] = {provider: $p, modelId: $m}
+			' <<<"$managed_profiles")
+			if [[ $key == qwen4 ]]; then native_gateway_port=$service_port; fi
+			managed_available=true
+		done <<<"$native_rows"
+	fi
+	if ((pinned_check)); then
+		return
+	fi
+	if [[ -z $pinned_profile ]]; then
+		extension_order=$(jq -er --argjson managed "$managed_available" '
+			(.extensions + (if $managed then .desktopExtensions else [] end))
+			| select(type == "array" and length > 0 and all(.[];
+				type == "string" and test("^[A-Za-z0-9_-]+[.](mjs|ts)$"))) | .[]
+		' "$client_dir/client-manifest.json") || die 'installed desktop Pi profile has an invalid extension list'
+	fi
+	prepare_private_directory "$state_root"
+	local node_compile_cache="" cache_dir="$state_root/node-compile-cache"
+	if [[ ! -v NODE_COMPILE_CACHE && ! -v NODE_DISABLE_COMPILE_CACHE ]]; then
+		if [[ ! -e $cache_dir && ! -L $cache_dir ]]; then
+			mkdir -m 0700 -- "$cache_dir" 2>/dev/null || true
+		fi
+		if [[ -d $cache_dir && ! -L $cache_dir && $(stat -c '%u:%a' -- "$cache_dir") == "$EUID:700" ]]; then
+			node_compile_cache=$cache_dir
+		fi
+	fi
+	prepare_gpu_temperature_state
+	readonly agent_dir="$state_root/agent-$local_port"
+	prepare_private_directory "$agent_dir"
+	local shared_gateway=false api_port=$local_port
+	if [[ ${COHERENCE_PI_SHARED_TUNNEL:-0} == 1 && $local_port != 18000 && -z ${QWEN_PI_BACKEND_LIFECYCLE:-} ]] &&
+		jq -e 'has("qwen4")' <<<"$managed_profiles" >/dev/null; then
+		# Keep the installed profile immutable. Both Pi and its supervisor must
+		# validate the same loopback URL when they share the desktop tunnel.
+		lifecycle="$agent_dir/backend-lifecycle.json"
+		local stage
+		stage=$(mktemp "$agent_dir/.lifecycle.XXXXXX")
+		jq '.backends.qwen4.localPort = 18000' <<<"$profiles" >"$stage"
+		mv -fT -- "$stage" "$lifecycle"
+		desktop_providers=$(jq -c --arg p "$(jq -r '.qwen4.provider' <<<"$managed_profiles")" '.[$p].baseUrl = "http://127.0.0.1:18000/v1"' <<<"$desktop_providers")
+		shared_gateway=true
+		api_port=18000
+	fi
+
+	local -a history_options=()
+	if [[ -n $restart_session ]]; then
+		history_options=(--exact-session "$restart_session")
+	fi
+	project_history_dir=$("$history_program" prepare --cwd "$project_cwd" "${history_options[@]}") ||
+		die "cannot prepare project session history: $project_cwd"
+	resolve_project_session_args
+
+	readonly config_destination="$agent_dir/models.json"
+	config_stage=$(mktemp "$state_root/.models.json.XXXXXX") || die 'cannot create Pi model configuration stage'
+	# Invoked by a trap.
+	# shellcheck disable=SC2329
+	cleanup_stage() {
+		[[ -z ${config_stage:-} || ! -f $config_stage || -L $config_stage ]] || rm -f -- "$config_stage"
+	}
+	trap cleanup_stage EXIT
+	jq -S --argjson services "$desktop_providers" --arg base "http://127.0.0.1:$api_port/v1" --arg model "$MODEL_ID" --argjson window "$model_context_window" '
+	  .providers["qwen-r9700"].baseUrl = $base
+	  | (.providers["qwen-r9700"].models[] | select(.id == $model)) |= (.contextWindow = $window | .maxTokens = $window)
+	  | .providers += $services
+	' "$installed_models" >"$config_stage" ||
+		die 'cannot render Pi model configuration'
+	"$deploy_script" --replace-provider --sync-desktop-registry --desktop-provider-names "$native_provider_names" \
+		--source "$config_stage" --destination "$config_destination" >/dev/null
+	rm -f -- "$config_stage"
+	config_stage=$(mktemp "$agent_dir/.settings.json.XXXXXX") || die 'cannot create Pi settings stage'
+	readonly settings="$agent_dir/settings.json"
+	local settings_filter='.'
+	if ((${#session_search_options[@]} == 0)); then
+		settings_filter='if (.defaultTools | type) == "array" then .defaultTools |= map(select(. != "pi_session_search" and . != "session_search")) else . end'
+	fi
+	if ((${#archive_search_options[@]} == 0)); then
+		settings_filter+=' | if (.defaultTools | type) == "array" then .defaultTools |= map(select(. != "archive_search")) else . end'
+	fi
+	if [[ -e $settings || -L $settings ]]; then
+		[[ -f $settings && ! -L $settings && $(stat -c '%u:%h' -- "$settings") == "$EUID:1" ]] ||
+			die 'existing Pi settings are unsafe'
+		jq -S --slurpfile defaults "$installed_settings" '$defaults[0] * . | '"$settings_filter" "$settings" >"$config_stage" ||
+			die 'cannot merge Pi default settings'
+	else
+		jq -S "$settings_filter" "$installed_settings" >"$config_stage" || die 'cannot render Pi default settings'
+	fi
+	chmod 0600 "$config_stage"
+	if cmp -s -- "$config_stage" "$settings"; then
+		rm -f -- "$config_stage"
+	else
+		mv -f -- "$config_stage" "$settings"
+	fi
+	config_stage=''
+	trap - EXIT
+
+	declare -a pi_options=(
+		--session-dir "$project_history_dir"
+		--no-context-files
+		--append-system-prompt "$installed_prompt"
+		--no-extensions
+		--exclude-tools 'read,bash,edit,write,grep,find,ls,powershell'
+	)
+	if [[ -n $pinned_profile ]]; then
+		for extension in "${pinned_extensions[@]}"; do
+			pi_options+=(--extension "$extension")
+		done
+	else
+		while IFS= read -r extension; do
+			case $extension in
+			qwen-task-plan.ts) pi_options+=("${session_search_options[@]}" "${archive_search_options[@]}") ;;
+			qwen-radiance-compaction.ts) pi_options+=(--extension "$searchtool_extension") ;;
+			esac
+			pi_options+=(--extension "$client_dir/$extension")
+		done <<<"$extension_order"
+		if [[ -f $formal_english_audit_extension ]]; then
+			pi_options+=(--extension "$formal_english_audit_extension")
+		fi
+		if [[ -f $youtube_transcript_extension ]]; then
+			pi_options+=(--extension "$youtube_transcript_extension")
+		fi
+	fi
+
+	jq -cn \
+		--arg agent_dir "$agent_dir" \
+		--arg node_compile_cache "$node_compile_cache" \
+		--arg pi_link "$pi_link" \
+		--arg profile "$project_root/scripts/pi-remote-qwen-radiance" \
+		--arg client_profile "$profile" \
+		--arg pinned_profile "$pinned_profile" \
+		--arg pinned_stage "$pinned_stage" \
+		--argjson backend_providers "$backend_providers" \
+		--arg profile_receipt "$profile_receipt" \
+		--argjson managed "$managed_available" \
+		--argjson managed_profiles "$managed_profiles" \
+		--arg service_launcher "$project_root/scripts/pi-qwen4-radiance" \
+		--arg model_backend "$backend_controller" \
+		--arg lifecycle "$lifecycle" \
+		--arg native_gateway_port "$native_gateway_port" \
+		--argjson shared_gateway "$shared_gateway" \
+		--arg connection_state "$connection_state" \
+		--arg port "$api_port" \
+		--arg container "$CONTAINER" \
+		--arg temperature_state "$gpu_temperature_state" \
+		--arg temperature_helper "$gpu_temperature_helper" \
+		--arg scheduler_helper "$scheduler_status_helper" \
+		--arg cache_host "$remote_host" \
+		--arg cache_root "$REMOTE_CACHE" \
+		--arg cache_abi "$SNAPSHOT_DATA_ABI" \
+		--argjson remote_port "$forward_port" \
+		--argjson window "$model_context_window" '
+		{
+			argv: $ARGS.positional,
+			client_profile: $client_profile,
+			backend_providers: $backend_providers,
+			environment: ({
+				PI_CODING_AGENT_DIR: $agent_dir,
+				PI_OFFLINE: "1",
+				QWEN_PI_LATEST_LAUNCHER: $pi_link,
+				QWEN_PI_RUNNING_RELEASE: "",
+				QWEN_PI_BUILD_PROFILE: $profile,
+				QWEN_PI_BUILD_PROFILE_FILES: ([$profile, $profile_receipt]
+					+ (if $managed then [$service_launcher, $model_backend, $lifecycle] else [] end) | tojson),
+				UV_CACHE_DIR: "/data/.cache/uv",
+				QWEN_RADIANCE_CONNECTION_STATE: $connection_state,
+				QWEN_RADIANCE_LOCAL_PORT: $port,
+				QWEN_AIMGR_PORTS: ([
+					if $remote_port == 18000 then $port else empty end,
+					if $native_gateway_port != "" and ($shared_gateway | not) then $native_gateway_port else empty end
+				] | unique | join(",")),
+				QWEN_RADIANCE_CONTAINER: $container,
+				QWEN_RADIANCE_GPU_TEMPERATURE_STATE: $temperature_state,
+				QWEN_RADIANCE_GPU_TEMPERATURE_HELPER: $temperature_helper,
+				QWEN_RADIANCE_SCHEDULER_HELPER: $scheduler_helper,
+				QWEN_RADIANCE_CACHE_HOST: $cache_host,
+				QWEN_RADIANCE_CACHE_ROOT: $cache_root,
+				QWEN_RADIANCE_CACHE_ABI: $cache_abi
+			} + (if $node_compile_cache != "" then {NODE_COMPILE_CACHE: $node_compile_cache} else {} end)
+			+ (if $shared_gateway then {QWEN_PI_BACKEND_LIFECYCLE: $lifecycle} else {} end)
+			+ (if $pinned_profile != "" then {QWEN_PI_STAGED_ROOT: $pinned_stage} else {} end)
+			+ (if ($cache_host == "ai" or $cache_host == "lewis@ai") then {
+				QWEN_PI_MODEL_BACKEND: $model_backend
+			} else {} end) + if $managed then {
+				QWEN_PI_QWEN4_LAUNCHER: $service_launcher,
+				QWEN_PI_SERVICE_LAUNCHER: $service_launcher,
+				QWEN_PI_SERVICE_PROFILES: ($managed_profiles | tojson)
+			} else {} end),
+			context_window: $window,
+			shared_gateway: $shared_gateway,
+			remote_port: $remote_port
+		}
+	' --args -- "$cli" --model "$PI_MODEL" --thinking "$thinking" "${pi_options[@]}" "${pi_args[@]}"
+}
+
+if ((local_preparation)); then
+	prepare_local
+	exit 0
+fi
+
+readonly backend_controller="$project_root/src/qwen_r9700_lab/radiance_backend.py"
+remote_launcher="$REMOTE_ROOT/launch_public_clean_snapshot_server.sh"
+remote_patch="$REMOTE_ROOT/radiance-vllm-mxfp4/patch_streaming_snapshot.py"
+remote_abi="/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8/$SNAPSHOT_ABI/abi.json"
+
+authenticate_remote_release() {
+	((connection_worker == 0)) || printf 'COHERENCE_PI_CONNECTION_STAGE authenticate\n'
+	ssh -T "$remote_host" /usr/bin/bash -s -- \
+		"$remote_launcher" "$REMOTE_LAUNCHER_SHA256" \
+		"$remote_patch" "$SNAPSHOT_PATCH_SHA256" \
+		"${chat_storage_preflight[@]}" \
+		"$remote_abi" "$SNAPSHOT_ABI" "${release_preflight[@]}" <<'REMOTE_PREFLIGHT'
+set -euo pipefail
+while (($#)); do
+    path=$1
+    expected=$2
+    shift 2
+    [[ -f $path && ! -L $path && $(stat -c '%U:%h' -- "$path") == 'lewis:1' ]] || {
+        printf 'Radiance preflight file is missing or unsafe: %s\n' "$path" >&2
+        exit 2
+    }
+    [[ $(sha256sum -- "$path" | awk '{print $1}') == "$expected" ]] || {
+        printf 'Radiance preflight file hash mismatch: %s (expected %s; found %s)\n' \
+            "$path" "$expected" "$(sha256sum -- "$path" | awk '{print $1}')" >&2
+        exit 2
+    }
+done
+REMOTE_PREFLIGHT
+}
+
+authenticate_remote_release
+
+((preflight_only == 0)) || exit 0
+
+wait_for_backend() {
+	local compatible_abis
+	compatible_abis=$(jq -r '.runtime.memory_report.compatible_runtime_abis | join(",")' "$abi_source")
+	ssh -T "$remote_host" /usr/bin/bash -s -- \
+		"$CONTAINER" "$MODEL_ID" "$IMAGE_ID" "$REMOTE_PORT" \
+		"$SNAPSHOT_DATA_ABI" "$reuse_existing" "$SNAPSHOT_ABI" "$model_context_window" "$1" "$REMOTE_CACHE" \
+		"${compatible_abis:--}" "$connection_worker" "${2:--}" <<'REMOTE_BACKEND'
+set -euo pipefail
+container=$1
+model=$2
+image_id=$3
+port=$4
+abi=$5
+reuse=$6
+runtime_abi=$7
+context_window=$8
+started=$9
+cache=${10}
+# SSH joins arguments into a command string. The caller supplies a placeholder
+# when the compatibility list is empty to keep the following argument in place.
+compatible_runtime_abi=${11}
+report_stages=${12}
+observed_operation=${13:--}
+observed_action=start
+operation_record="$cache/backend-control/$container/operation.json"
+operation_lock="$cache/backend-control/$container/operation.lock"
+
+active_controller_stage() {
+    ((report_stages)) || return 0
+    [[ -f $operation_lock && ! -L $operation_lock && -f $operation_record && ! -L $operation_record ]] || return 0
+    # The controller can leave a pending receipt after its process dies.
+    # A read-only lock probe distinguishes an active operation from that receipt.
+    if (exec {operation_fd}<"$operation_lock" && flock -n -E 75 "$operation_fd") 2>/dev/null; then
+        return 0
+    elif (($? != 75)); then
+        return 0
+    fi
+    jq -r '
+      select(.status == "pending" and (.action == "start" or .action == "stop"))
+      | select(.stage | type == "string" and (
+          . == "Starting operation"
+          or . == "Verifying pinned release" or . == "Loading model and preparing GPU"
+          or . == "Waiting for backend readiness" or . == "Warming backend"
+          or . == "Waiting for active requests to finish before flushing caches"
+          or . == "Graceful shutdown; draining cache writes"
+          or test("^Flushing snapshot tails \\([1-9][0-9]{0,8}/[1-9][0-9]{0,8}\\)$")
+      ))
+      | [
+          .action,
+          (if .stage == "Starting operation" then
+              if .action == "start" then "Starting backend" else "Stopping backend" end
+            else .stage end),
+          (.id | if type == "string" and test("^[a-f0-9]{32}$") then . else "-" end)
+        ]
+      | @tsv
+    ' "$operation_record" 2>/dev/null
+}
+
+report_controller_failure() {
+    ((report_stages)) || return 0
+    [[ $observed_operation =~ ^[a-f0-9]{32}$ && -f $operation_record && ! -L $operation_record ]] || return 0
+    if jq -e --arg id "$observed_operation" --arg action "$observed_action" '
+      .id == $id and .action == $action and .status == "failed" and .stage == "Operation failed"
+    ' "$operation_record" >/dev/null 2>&1; then
+        printf 'COHERENCE_PI_CONNECTION_FAILURE backend_%s_failed\n' "$observed_action" >&2
+    fi
+}
+
+validate_container() {
+    local inspect args candidate runtime_matches=0
+    local -a compatible_runtime_abis=()
+    inspect=$(podman inspect "$container") || return 1
+	jq -e --arg image "$image_id" --arg name "$container" '
+      length == 1 and .[0].State.Running == true
+      and .[0].Image == $image and .[0].Name == $name
+    ' <<<"$inspect" >/dev/null || return 1
+    jq -e --arg window "$context_window" '
+      .[0].Args as $args
+      | [$args | range(0; length) | select($args[.] == "--max-model-len") | $args[. + 1]] == [$window]
+        and all($args[]; startswith("--max-model-len=") | not)
+    ' <<<"$inspect" >/dev/null || return 1
+    args=$(jq -r '.[0].Args | join(" ")' <<<"$inspect") || return 1
+    # Diagnostic additions preserve the exact qualified predecessors while live.
+    # SSH joins argv into a remote shell command. A space-separated list loses
+    # all but the first value; commas preserve the complete authenticated list as one word.
+    IFS=, read -r -a compatible_runtime_abis <<<"$compatible_runtime_abi"
+    for candidate in "$runtime_abi" "${compatible_runtime_abis[@]}"; do
+        [[ $candidate =~ ^[0-9a-f]{64}$ ]] || continue
+        if [[ $args == *"qwen-radiance-public-clean-${candidate:0:16}"* ]]; then
+            runtime_matches=1
+            break
+        fi
+    done
+    ((runtime_matches == 1)) || return 1
+    [[ $args == *"--served-model-name $model"* \
+		        && $args == *"/cache/snapshots/$abi/data"* \
+			        && $args == *'qwen_chat_fs'* \
+        && $args == *'--kv-cache-dtype fp8'* \
+        && $args == *'--speculative-config'* ]]
+}
+
+validate_endpoint() {
+    local models
+    models=$(curl -fsS --max-time 5 "http://127.0.0.1:$port/v1/models") || return 1
+    jq -e --arg model "$model" --argjson window "$context_window" '
+      .data | length == 1 and .[0].id == $model
+        and (.[0].max_model_len as $observed | $observed == null or $observed == $window)
+    ' \
+        <<<"$models" >/dev/null || return 2
+}
+
+SECONDS=0
+previous_stage=''
+while ((SECONDS < 700)); do
+    operation=$(active_controller_stage) || operation=''
+    IFS=$'\t' read -r action stage operation_id <<<"$operation"
+    if [[ $operation_id =~ ^[a-f0-9]{32}$ ]]; then
+        observed_operation=$operation_id
+        observed_action=$action
+    fi
+    if [[ $stage != "$previous_stage" ]]; then
+        # The SSH stdout is reserved for the backend identification result.
+        printf 'COHERENCE_PI_CONNECTION_STAGE %s\n' "${stage:-readiness}" >&2
+        previous_stage=$stage
+    fi
+    if podman container exists "$container"; then
+        validate_container || {
+            echo 'existing Radiance container differs from the authenticated lane' >&2
+            exit 2
+        }
+        if validate_endpoint; then
+            printf 'existing\n'
+            exit 0
+        elif (($? == 2)); then
+            echo 'existing Radiance container differs from the authenticated lane' >&2
+            exit 2
+        fi
+    elif ((started == 0)) && [[ $action != start ]]; then
+        if ((reuse)); then
+            report_controller_failure
+            echo 'the authenticated Radiance backend is not running' >&2
+            exit 2
+        fi
+        exit 3
+    fi
+    if ((started)) && jq -e '.action == "start" and .status == "failed"' \
+        "$cache/backend-control/$container/operation.json" >/dev/null 2>&1; then
+        report_controller_failure
+        echo 'Radiance backend startup failed; use /backend status' >&2
+        exit 2
+    fi
+    sleep 0.5
+done
+report_controller_failure
+echo 'Radiance backend startup timed out; use /backend status' >&2
+exit 2
+REMOTE_BACKEND
+}
+
+authenticate_backend() {
+	local status launch_status operation_id
+	((connection_worker == 0)) || printf 'COHERENCE_PI_CONNECTION_STAGE readiness\n'
+	if backend_log=$(wait_for_backend 0); then
+		return
+	else
+		status=$?
+	fi
+	((status == 3 && reuse_existing == 0)) || die 'remote Radiance backend authentication/startup failed'
+	((connection_worker == 0)) || printf 'COHERENCE_PI_CONNECTION_STAGE Starting backend\n'
+	if ((start_if_idle)); then
+		if launch_status=$(/usr/bin/python3 "$project_root/scripts/pi_model_backend.py" qwen38 --host "$remote_host" --if-free); then
+			backend_log=$(wait_for_backend 1) || die 'remote Radiance backend authentication/startup failed'
+			return
+		else
+			status=$?
+		fi
+		if ((status == 75 || status == 76)); then
+			if jq -e '.target == "qwen38" and .state == "busy" and (.reason | strings | endswith("-active"))' <<<"$launch_status" >/dev/null; then
+				printf 'COHERENCE_PI_CONNECTION_FAILURE other_model_active\n' >&2
+			else
+				printf 'COHERENCE_PI_CONNECTION_FAILURE gpu_busy\n' >&2
+			fi
+			exit "$status"
+		fi
+		printf 'COHERENCE_PI_CONNECTION_FAILURE backend_start_failed\n' >&2
+		die 'remote Radiance backend startup failed; use /backend status'
+	fi
+	launch_status=$(/usr/bin/python3 "$backend_controller" start --host "$remote_host" --root "$project_root") ||
+		die 'remote Radiance backend startup failed; use /backend status'
+	if ! jq -e '.state == "starting" or .ready == true' <<<"$launch_status" >/dev/null; then
+		if ((connection_worker)) && jq -e '.operation | .action == "start" and .status == "failed"' <<<"$launch_status" >/dev/null; then
+			printf 'COHERENCE_PI_CONNECTION_FAILURE backend_start_failed\n' >&2
+		fi
+		die 'remote Radiance backend did not start; use /backend status'
+	fi
+	operation_id=$(jq -r '.operation.id | select(type == "string" and test("^[a-f0-9]{32}$"))' <<<"$launch_status")
+	backend_log=$(wait_for_backend 1 "$operation_id") || die 'remote Radiance backend authentication/startup failed'
+}
+authenticate_backend
+
+start_tunnel() {
+	printf 'COHERENCE_PI_CONNECTION_STAGE tunnel\n'
+	tunnel_log="$state_root/tunnel-$local_port-$(date -u +%Y%m%dT%H%M%SZ).log"
+	ssh -N -T -o ExitOnForwardFailure=yes \
+		-L "127.0.0.1:$local_port:127.0.0.1:$forward_port" "$remote_host" \
+		>"$tunnel_log" 2>&1 &
+	tunnel_pid=$!
+	tunnel_start=$(awk '{print $22}' "/proc/$tunnel_pid/stat" 2>/dev/null || true)
+	[[ $tunnel_start =~ ^[1-9][0-9]*$ ]] || die 'cannot authenticate SSH tunnel process'
+	# Invoked by a trap.
+	# shellcheck disable=SC2329
+	cleanup() {
+		local status=$?
+		if owned_process "$tunnel_pid" "$tunnel_start"; then
+			kill -TERM "$tunnel_pid" 2>/dev/null || true
+			wait "$tunnel_pid" 2>/dev/null || true
+		fi
+		exit "$status"
+	}
+	trap cleanup EXIT HUP INT TERM
+}
+
+check_tunnel_and_warmup() {
+	local health_path=/health models_path=/v1/models
+	if [[ $forward_port == 18000 ]]; then
+		health_path="/v1/chat/health?model=$MODEL_ID"
+		models_path="/v1/chat/models?model=$MODEL_ID"
+	fi
+	for _ in {1..100}; do
+		if curl -fsS --max-time 2 "http://127.0.0.1:$local_port$health_path" >/dev/null 2>&1; then
+			break
+		fi
+		if ((connection_worker != 2)); then
+			owned_process "$tunnel_pid" "$tunnel_start" || die 'SSH tunnel exited during startup'
+		fi
+		sleep 0.2
+	done
+	models=$(curl -fsS --max-time 5 "http://127.0.0.1:$local_port$models_path") || die 'local Radiance endpoint is unavailable'
+	jq -e --arg model "$MODEL_ID" --argjson window "$model_context_window" '
+	  .data | length == 1 and .[0].id == $model
+	    and (.[0].max_model_len as $observed | $observed == null or $observed == $window)
+	' <<<"$models" >/dev/null || die 'local endpoint advertises the wrong model or context window'
+
+	if [[ ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then
+		# Attach to the shared host warmup. The same operation also handles an
+		# engine started directly outside the backend controller.
+		if [[ $remote_host == ai || $remote_host == lewis@ai ]]; then
+			ssh -T "$remote_host" /usr/bin/python3 .local/share/aimgr/current/radiance_backend.py --startup-warmup \
+				"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" ||
+				die 'Radiance startup warmup failed'
+		else
+			ssh -T "$remote_host" /usr/bin/python3 - --startup-warmup \
+				"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" \
+				<"$backend_controller" || die 'Radiance startup warmup failed'
+		fi
+	fi
+
+	printf 'Radiance unrestricted backend ready; local API 127.0.0.1:%s; snapshot ABI %s; backend log %s\n' \
+		"$local_port" "$SNAPSHOT_DATA_ABI" "$backend_log" >&2
+}
+
+if ((connection_worker == 2)); then
+	printf 'COHERENCE_PI_CONNECTION_STAGE tunnel\n'
+	IFS= read -r tunnel_ready && [[ $tunnel_ready == ready ]] ||
+		die 'SSH tunnel was not established by the connection supervisor'
+	check_tunnel_and_warmup
+	exit 0
+elif ((connection_worker)); then
+	# Keep reconnects working for supervisors that already loaded the old protocol.
+	start_tunnel
+	check_tunnel_and_warmup
+	printf 'COHERENCE_PI_CONNECTION_READY\n'
+	wait "$tunnel_pid"
+	exit $?
+fi

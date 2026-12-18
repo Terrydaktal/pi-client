@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+readonly config=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json
+start_if_idle=0
+
+connection_state() {
+	if ((start_if_idle)); then
+		printf 'COHERENCE_QWEN4_CONNECTION_STATE {"state":"%s","reason":"%s"}\n' "$1" "$2"
+	fi
+}
+
+die() {
+	connection_state failed startup-failed
+	printf 'pi-qwen4-radiance: %s\n' "$*" >&2
+	exit 1
+}
+
+backend=qwen4
+if [[ ${1:-} == --backend-profile ]]; then
+	(($# >= 2)) || die '--backend-profile requires an ID'
+	backend=$2
+	shift 2
+fi
+[[ $backend =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || die 'invalid backend ID'
+readonly backend
+case ${1:-} in
+--help | -h | --version | -v | --list-models) exec pi "$@" ;;
+--start-if-idle) die '--start-if-idle requires --backend-connection' ;;
+esac
+connection_only=0
+reuse_existing=0
+if [[ ${1:-} == --backend-connection ]]; then
+	connection_only=1
+	(($# <= 2)) || die 'unexpected arguments to --backend-connection'
+	if (($# == 2)); then
+		case $2 in
+		--reuse-existing) reuse_existing=1 ;;
+		--start-if-idle) start_if_idle=1 ;;
+		*) die 'unexpected arguments to --backend-connection' ;;
+		esac
+	fi
+else
+	command -v pi >/dev/null || die 'pi is missing from PATH'
+fi
+launcher=$(realpath -- "${BASH_SOURCE[0]}") || die 'cannot locate the service launcher'
+if ((! connection_only)); then
+	client=$("${launcher%/scripts/*}/scripts/pi-client-source-root") || die 'cannot resolve the Pi client source'
+	readonly extensions=$client/integrations/pi
+	readonly extension=$extensions/qwen4-telemetry.ts
+	[[ -r $extension ]] || die "missing Pi extension $extension"
+	export QWEN_PI_BACKEND_LIFECYCLE="${launcher%/scripts/*}/integrations/pi/backend-lifecycle.json"
+	export QWEN_PI_NATIVE_PRIORITY=1
+fi
+readonly backend_helper=${launcher%/scripts/*}/scripts/pi_model_backend.py
+profiles=$(/usr/bin/python3 "$backend_helper" profiles) || die 'cannot load backend profiles'
+profile=$(jq -er --arg id "$backend" '.backends[$id] | select(.adapter == "systemd-fleet")' <<<"$profiles") ||
+	die "no managed service profile for $backend"
+model=$(jq -er '.model' <<<"$profile")
+provider=$(jq -er '.provider' <<<"$profile")
+label=$(jq -er '.label' <<<"$profile")
+unit=$(jq -er '.unit' <<<"$profile")
+container=$(jq -er '.container' <<<"$profile")
+image=$(jq -er '.image' <<<"$profile")
+release=$(jq -er '.release' <<<"$profile")
+context_window=$(jq -er '.contextWindow' <<<"$profile")
+local_port=$(jq -er '.localPort' <<<"$profile")
+port=$(jq -er '.port' <<<"$profile")
+health_path=/health
+models_path=/v1/models
+if [[ $backend == qwen4 ]]; then
+	port=18000
+	health_path=/v1/chat/health
+	models_path="/v1/chat/models?model=$(jq -rn --arg id "$model" '$id | @uri')"
+fi
+readonly model provider label unit container image release context_window local_port port api=http://127.0.0.1:$local_port
+readonly state=${XDG_RUNTIME_DIR:-/tmp}/pi-$backend-radiance-$UID
+readonly socket=$state/ssh ownership=$state/invocation
+declare -a ssh_opts=(-S "$socket" -T -o BatchMode=yes -o ConnectTimeout=6
+	-o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+if ((start_if_idle)); then ssh_opts+=(-o StrictHostKeyChecking=yes); fi
+readonly -a ssh_opts
+connection_state starting connecting
+jq -e --arg p "$provider" --arg m "$model" --arg u "$api/v1" --argjson ctx "$context_window" '
+	.providers[$p] | .baseUrl == $u and any(.models[]; .id == $m and .contextWindow == $ctx)
+' "$config" >/dev/null || die "configure $provider/$model at $api/v1 in $config"
+
+mkdir -m 700 -- "$state" 2>/dev/null || [[ -d $state ]] || die "cannot create private runtime directory $state"
+[[ ! -L $state && -O $state && $(stat -c '%a' -- "$state") == 700 ]] ||
+	die "invalid private runtime directory $state"
+exec 8<>"$state/clients.lock" 9<>"$state/setup.lock"
+flock -x 9
+flock -s 8
+pi_pid='' hold_pid='' restore_backend='' active_invocation=''
+# The connection's stdin reader returns this status for an explicit detach.
+readonly keep_backend_status=42
+
+# OpenSSH otherwise falls back to a new connection if its control socket goes away.
+remote() { ssh "${ssh_opts[@]}" -o ProxyCommand=false ai "$@" 8>&- 9>&-; }
+control() { ssh "${ssh_opts[@]}" -O "$1" ai 8>&- 9>&-; }
+# Invoked by the EXIT trap.
+# shellcheck disable=SC2329
+cleanup() {
+	local result=$?
+	trap - EXIT
+	trap '' INT TERM HUP
+	if [[ -n $pi_pid ]]; then
+		kill "$pi_pid" 2>/dev/null || :
+		wait "$pi_pid" 2>/dev/null || :
+	fi
+	flock -x 9
+	if ((! reuse_existing)) && [[ -n $active_invocation && -s $ownership && $(<"$ownership") == "$active_invocation" ]]; then
+		rm -f -- "$ownership"
+	fi
+	flock -u 8
+	if flock -xn 8; then
+		control exit >/dev/null 2>&1 || :
+	fi
+	if [[ -n $hold_pid ]]; then
+		kill "$hold_pid" 2>/dev/null || :
+		wait "$hold_pid" 2>/dev/null || :
+	fi
+	if [[ -n $restore_backend ]]; then
+		flock -u 9
+		local -a restore_args=("$restore_backend" --host ai --if-free)
+		if jq -e --arg id "$restore_backend" '.backends[$id].adapter == "systemd-fleet"' <<<"$profiles" >/dev/null; then
+			restore_args+=(--start-service)
+		fi
+		/usr/bin/python3 "$backend_helper" "${restore_args[@]}" >/dev/null ||
+			printf 'pi-qwen4-radiance: could not restore %s after %s failed to start\n' "$restore_backend" "$label" >&2
+	fi
+	exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+if ! control check >/dev/null 2>&1; then
+	ssh "${ssh_opts[@]}" -fNM -o ControlPersist=30 -o ExitOnForwardFailure=yes \
+		-L "127.0.0.1:$local_port:127.0.0.1:$port" ai 8>&- 9>&- ||
+		die "cannot establish SSH forward to ai (local port $local_port)"
+fi
+
+# One channel per Pi keeps ControlPersist alive even while its user is idle.
+# Its stdin pipe also closes when a launcher is killed without running its trap.
+coproc QWEN4_HOLD { exec ssh "${ssh_opts[@]}" -o ProxyCommand=false ai cat 8>&- 9>&-; }
+hold_pid=$QWEN4_HOLD_PID
+printf 'ready\n' >&"${QWEN4_HOLD[1]}"
+IFS= read -r -t 10 reply <&"${QWEN4_HOLD[0]}" && [[ $reply == ready ]] ||
+	die 'SSH session failed during setup'
+
+if ((reuse_existing)); then
+	remote systemctl --user is-active --quiet "$unit" || die "$label is offline on ai"
+	invocation=''
+elif ((start_if_idle)); then
+	connection_state starting checking-gpu
+	if report=$(/usr/bin/python3 "$backend_helper" "$backend" --host ai --start-service --if-free --control-socket "$socket" 8>&- 9>&-); then
+		active_invocation=$(jq -er --arg id "$backend" 'select(.target == $id and .state == "starting") | .active_invocation_id | strings | select(test("^[a-f0-9]{32}$"))' <<<"$report") ||
+			die "invalid $label background startup receipt"
+		invocation=$(jq -er '.invocation_id // "" | strings' <<<"$report") || die "invalid $label startup invocation"
+		[[ -z $invocation || $invocation == "$active_invocation" ]] || die "$label startup invocation changed"
+	else
+		code=$?
+		if ((code == 75 || code == 76)); then
+			reason=$(jq -er --arg id "$backend" 'select(.target == $id and .state == "busy") | .reason | strings | select(test("^[a-z0-9-]+$"))' <<<"$report") ||
+				die "invalid $label busy receipt"
+			connection_state busy "$reason"
+			exit 75
+		fi
+		die "could not safely start $label"
+	fi
+	connection_state starting waiting-for-api
+else
+	report=$(/usr/bin/python3 "$backend_helper" "$backend" --host ai --start-service --control-socket "$socket" 8>&- 9>&-) ||
+		die "could not hand the GPU over to $label"
+	invocation=$(jq -er --arg id "$backend" 'select(.target == $id) | .invocation_id // "" | strings' <<<"$report") ||
+		die "invalid $label startup receipt"
+	active_invocation=$(jq -er '(.active_invocation_id // .invocation_id // "") | strings | select(. == "" or test("^[a-f0-9]{32}$"))' <<<"$report") ||
+		die "invalid $label active invocation"
+	restore_backend=$(jq -er '.previous_backend // "" | strings | select(. == "" or test("^[a-z0-9][a-z0-9-]{0,63}$"))' <<<"$report") ||
+		die "invalid $label previous backend receipt"
+fi
+if [[ -n $invocation ]]; then
+	[[ $invocation =~ ^[[:xdigit:]]{32}$ ]] || die 'invalid systemd invocation ID'
+	printf '%s\n' "$invocation" >"$ownership"
+fi
+flock -u 9
+
+api_ready() {
+	local reply code
+	if [[ $backend != qwen4 ]] && curl --noproxy '*' -fs --max-time 2 "$api$health_path" >/dev/null; then
+		return 0
+	fi
+	# The fleet API can admit a request and load a cold model on demand.
+	reply=$(curl --noproxy '*' -sS --max-time 2 --max-filesize 65536 --get \
+		--data-urlencode "model=$model" -w $'\n%{http_code}' "$api$health_path") || return 1
+	code=${reply##*$'\n'}
+	if [[ $code == 200 ]]; then return 0; fi
+	[[ $code == 503 ]] && jq -e --arg id "$model" '
+		.model == $id and (.status == "cold" or .status == "parked")
+	' <<<"${reply%$'\n'*}" >/dev/null
+}
+
+attested_worker() {
+	local invocation inspection
+	invocation=$(remote systemctl --user show --property=InvocationID --value "$unit") || return 1
+	[[ $invocation =~ ^[a-f0-9]{32}$ && (-z $active_invocation || $invocation == "$active_invocation") ]] || return 1
+	inspection=$(remote podman container inspect "$container") || return 1
+	jq -e --arg image "$image" --arg container "$container" --arg release "$release" '
+		def mounted($area; $file; $target):
+			any(.Mounts[]; .Destination == $target and .RW == false and
+				(if $container == "qwen4-radiance" then
+					.Source == ("/mnt/ai-nvme/llm/qwen/" + $area + "/qwen4/releases/" + $release + "/" + $file)
+				 else
+					(.Source | endswith("/" + $container + "/releases/" + $release + "/" + $file))
+				 end));
+		select(length == 1) | .[0] |
+		(.Image | sub("^sha256:"; "") == $image) and .State.Running == true and
+		mounted("runtime"; "radiance"; "/opt/radiance/bin/radiance") and
+		mounted("services"; "radiance.yaml"; "/etc/radiance.yaml")
+	' <<<"$inspection" >/dev/null || return 1
+	[[ $(remote systemctl --user show --property=InvocationID --value "$unit") == "$invocation" ]]
+}
+
+deadline=$((SECONDS + 240))
+while :; do
+	if api_ready &&
+		models=$(curl --noproxy '*' -fs --max-time 2 --max-filesize 65536 "$api$models_path"); then
+		jq -e --arg id "$model" --argjson ctx "$context_window" '
+			(.data | length == 1) and .data[0].id == $id and .data[0].max_model_len == $ctx
+		' <<<"$models" >/dev/null || die "endpoint does not advertise $model with $context_window context tokens"
+		capability=$(curl --noproxy '*' -fs --max-time 2 --max-filesize 4096 --get --data-urlencode "model=$model" "$api/v1/chat/scheduling") || die "cannot read $label capabilities"
+		jq -e '
+			.schema == "urn:qwen-r9700:chat-scheduling:v1" and
+			(.max_priority == 1 or .max_priority == 2) and .tool_grace_seconds == 2
+		' <<<"$capability" >/dev/null ||
+			die "cannot confirm $label answer scheduling"
+		attested_worker || die "cannot confirm the $label release and service invocation on ai"
+		break
+	fi
+	status=$(remote systemctl --user show --property=ActiveState --value "$unit") ||
+		die 'lost SSH connection during startup'
+	case $status in
+	active | activating | reloading) ;;
+	*) die "$unit entered state $status on ai" ;;
+	esac
+	((SECONDS < deadline)) || die "timed out waiting for $model at $api"
+	if ((connection_only)); then
+		# A new session can detach a starting worker just as it can detach a ready one.
+		read_status=0
+		IFS= read -r -t 1 disposition || read_status=$?
+		if ((read_status == 0)) && [[ $disposition == keep-backend ]]; then
+			restore_backend=''
+			exit 0
+		fi
+		((read_status != 1)) || exit 0
+	else
+		sleep 1
+	fi
+done
+
+# Preserve the terminal or piped stdin when running Pi as a monitored child.
+exec {pi_input}<&0
+restore_backend=''
+if ((connection_only)); then
+	connection_state ready api-ready
+	printf 'COHERENCE_QWEN4_CONNECTION_READY\n'
+	(
+		if IFS= read -r disposition && [[ $disposition == keep-backend ]]; then
+			exit "$keep_backend_status"
+		fi
+		exec cat >/dev/null
+	) <&"$pi_input" 8>&- 9>&- &
+else
+	pi --model "$provider/$model" --extension "$extensions/qwen-response-metrics.mjs" \
+		--extension "$extensions/qwen-stock-compaction.mjs" --extension "$extension" "$@" <&"$pi_input" 8>&- 9>&- &
+fi
+pi_pid=$!
+finished='' result=0
+wait -n -p finished "$pi_pid" "$hold_pid" || result=$?
+if [[ ${finished:-} == "$pi_pid" ]]; then
+	pi_pid=''
+	if ((connection_only && result == keep_backend_status)); then
+		exit 0
+	fi
+	exit "$result"
+fi
+hold_pid=''
+die "SSH connection to $label was lost"
