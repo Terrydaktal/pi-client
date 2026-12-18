@@ -653,6 +653,8 @@ def run_session(args, config, connection_args, connect, pi_args):
                     environment["QWEN_PI_BUILD_PROFILE_FILES"] = json.dumps([
                         *json.loads(config["environment"]["QWEN_PI_BUILD_PROFILE_FILES"]),
                         str(HELPER),
+                        str(SCRIPTS / "pi-aimgr-monitor"),
+                        str(SCRIPTS / "pi_aimgr_telemetry.py"),
                         str(SCRIPTS.parent / "client/aimgr_client.py"),
                         str(SCRIPTS.parent / "client/aimgr-v1.json"),
                         str(SCRIPTS / "pi_radiance_connection.py"),

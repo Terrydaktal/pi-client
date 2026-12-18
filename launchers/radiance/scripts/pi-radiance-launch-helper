@@ -498,12 +498,15 @@ readonly launcher_source="$project_root/llm/qwen3.8/launch_public_clean_snapshot
 readonly patch_source="$project_root/llm/qwen3.8/patch_streaming_snapshot.py"
 readonly install_script="$project_root/scripts/install-pi-coding-agent"
 readonly deploy_script="$project_root/scripts/deploy-pi-models-config"
-telemetry_root=$project_root/scripts
-if [[ -d $project_root/telemetry ]]; then
-	telemetry_root=$project_root/telemetry
+# Both footer channels share a single stream and lock. Direct worker
+# development can still use the legacy probes from a linked workspace.
+if [[ $forward_port == 18000 ]]; then
+	readonly scheduler_status_helper="$project_root/scripts/pi-aimgr-monitor"
+	readonly gpu_temperature_helper="$scheduler_status_helper"
+else
+	readonly scheduler_status_helper="$project_root/telemetry/qwen-radiance-scheduler-status"
+	readonly gpu_temperature_helper="$project_root/telemetry/qwen-radiance-gpu-temperature"
 fi
-readonly scheduler_status_helper="$telemetry_root/qwen-radiance-scheduler-status"
-readonly gpu_temperature_helper="$telemetry_root/qwen-radiance-gpu-temperature"
 readonly search_tools_root=${QWEN_PI_SEARCH_TOOLS_ROOT:-}
 readonly session_search_extension=${QWEN_PI_SESSION_SEARCH_EXTENSION:-${search_tools_root:-$HOME/Dev/pi-session-search}/session-search/index.mjs}
 session_search_directory=$(dirname -- "$session_search_extension")
