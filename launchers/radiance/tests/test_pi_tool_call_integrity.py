@@ -120,8 +120,8 @@ def test_radiance_launcher_requires_the_delegated_warmup_to_succeed() -> None:
     source = RADIANCE_LAUNCH_HELPER.read_text(encoding="utf-8")
     warmup = source[source.index("check_tunnel_and_warmup() {"):].split("\n}\n", 1)[0]
     assert 'if [[ ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then' in warmup
-    assert 'ssh -T "$remote_host" /usr/bin/python3 - --startup-warmup' in warmup
-    failure = '<"$backend_controller" || die \'Radiance startup warmup failed\''
+    assert 'ssh -T "$remote_host" /usr/bin/python3 .local/share/aimgr/current/radiance_backend.py --startup-warmup' in warmup
+    failure = '"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" || die \'Radiance startup warmup failed\''
     assert warmup.index(failure) < warmup.index("Radiance unrestricted backend ready")
 
 

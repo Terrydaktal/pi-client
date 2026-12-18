@@ -1331,8 +1331,7 @@ check_tunnel_and_warmup() {
 		# Attach to the shared host warmup. The same operation also handles an
 		# engine started directly outside the backend controller.
 		ssh -T "$remote_host" /usr/bin/python3 .local/share/aimgr/current/radiance_backend.py --startup-warmup \
-			"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" ||
-			die 'Radiance startup warmup failed'
+			"$REMOTE_CACHE" "$CONTAINER" "$REMOTE_PORT" "$SNAPSHOT_ABI" "$MODEL_ID" || die 'Radiance startup warmup failed'
 	fi
 
 	printf 'Radiance unrestricted backend ready; local API 127.0.0.1:%s; snapshot ABI %s; backend log %s\n' \
