@@ -269,7 +269,10 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     unit = ROOT / RUNTIME / "qwen4/qwen4-radiance.service"
     receipt = NATIVE / "benchmarks/results/qwen4-chat-traffic-20261217.json"
     traffic = json.loads(receipt.read_text())
-    production = json.loads((NATIVE / "benchmarks/results/qwen4-2101-live-20261217.json").read_text())
+    predecessor = json.loads((NATIVE / "benchmarks/results/qwen4-2101-live-20261217.json").read_text())
+    production = json.loads((unit.parent / "qualification.json").read_text())
+    profile = json.loads((ROOT / PI / "backend-lifecycle.json").read_text())
+    assert profile["backends"]["qwen4"]["release"] == production["release"]
     services = json.loads((MANAGER / "benchmarks/results/radiance-services-20261214.json").read_text())
     name = Path(production['release']).name
     release = f"/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/{name}"
@@ -302,8 +305,9 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     assert layout["model_root"] == "/mnt/ai-nvme/llm/qwen/models"
     assert production["tier_path"] == f"/mnt/ai-nvme/llm/qwen/snapshots/qwen4/{tier}"
     assert layout["tier_path"] == traffic["rollback_pool"]
-    assert production["rollback_pool"] == traffic["tier_path"]
-    assert production["tier_path"] != production["rollback_pool"]
+    assert predecessor["rollback_pool"] == traffic["tier_path"]
+    assert production["tier_path"] == predecessor["tier_path"]
+    assert production["tier_path"] != predecessor["rollback_pool"]
     assert f"{release}/libsqlite3.so.0:/usr/lib/x86_64-linux-gnu/libsqlite3.so.0:ro" in volumes
     assert f"{production['tier_path']}:/snapshots" in volumes
     env = dict(arg.split("=", 1) for arg in flag_values(args, {"-e", "--env"}))
@@ -313,14 +317,19 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     assert env["RADIANCE_QWEN4_CACHE_MATH"] == "split8"
     assert env["RADIANCE_QWEN4_SEALED_INPUT"] == "1"
     assert env["RADIANCE_QWEN4_PACE_DECODE_WRITEBACK"] == "1"
-    assert "COHERENCE_RADIANCE_SNAPSHOT_REFERENCE" not in env
-    assert not any("coherence-snapshot-reference" in v for v in volumes)
+    reference = "/run/coherence-snapshot-reference"
+    assert env["COHERENCE_RADIANCE_SNAPSHOT_REFERENCE"] == reference
+    assert f"{release}/snapshot-reference:{reference}:ro" in volumes
+    assert production["snapshot_reference_sha256"] == predecessor["hashes"]["radiance"]
     assert not any(name.startswith("RAD_Q4_") for name in env)
     assert f"{release}/plugin-root:{plugins}:ro" in volumes
     for kernel in ("libgeneric.so", "libref.so"):
         assert f"{release}/{kernel}:{plugins}/kernels/{kernel}:ro" in volumes
-    assert production["previous_release"] == traffic["release"]
-    assert production["previous_unit_sha256"] == traffic["verified_live_unit_sha256"]
+    assert predecessor["previous_release"] == traffic["release"]
+    assert predecessor["previous_unit_sha256"] == traffic["verified_live_unit_sha256"]
+    assert production["previous_release"] == predecessor["release"]
+    assert production["previous_unit_sha256"] == predecessor["verified_live_unit_sha256"]
+    assert production["fingerprint"] == predecessor["fingerprint"]
     assert production["fingerprint"] != traffic["fingerprint"]
     assert production["build"]["source_revision"] == "fb0b4a3cfdf4f810592f1bdb3d02dd1f10fa8949"
     series = unit.parent / "upstream-2.10.1"
@@ -383,7 +392,7 @@ def test_qwen38_launcher_mounts_the_shared_model_directory():
 
 def test_qwen4_release_manifest_pins_the_qualified_artifacts_and_profile():
     native = ROOT / RUNTIME / "qwen4"
-    receipt = NATIVE / "benchmarks/results/qwen4-2101-live-20261217.json"
+    receipt = native / "qualification.json"
     expected = json.loads(receipt.read_text())["hashes"]
     assert expected["radiance.yaml"] == hashlib.sha256((native / "radiance.yaml").read_bytes()).hexdigest()
     assert sorted((native / "native.sha256").read_text().splitlines()) == sorted(
