@@ -221,12 +221,14 @@ function managerLines(profile, modelId, gateway, observed, stats) {
   for (const [name, row] of Object.entries(workers ?? {})) {
     if (name === selected || row?.device !== "gpu") continue;
     const state = row?.worker_state ?? row?.state;
-    if (!modelStates.has(state) || ["offline", "unloaded", "failed", "parked", "cold", "stopped"].includes(state)) continue;
-    const busy = row.kind === "chat" && integer(row.in_flight) ? row.in_flight > 0 : state === "generating";
+    if (!modelStates.has(state) || ["offline", "unloaded", "failed", "parked", "suspended", "cold", "stopped"].includes(state)) continue;
+    const busy = row.kind === "chat" && integer(row.in_flight) ? row.in_flight > 0 : row.executing_gpu === true || state === "generating";
     const work = row.kind === "transcription" ? "Transcribing" : row.kind === "chat" ? "Generating" : "Processing";
     const loaded = state === "ready" || state === "generating";
     const phase = loaded ? (busy ? work : "Idle") : modelStates.get(state);
-    owners.push(`${workerNames.get(name) ?? statusLabel(name)} · ${phase}`);
+    const usage = integer(row.resident_gpu_bytes) && row.resident_gpu_bytes > 0
+      ? ` · ${(row.resident_gpu_bytes / 2 ** 30).toFixed(2)} GiB` : "";
+    owners.push(`${workerNames.get(name) ?? statusLabel(name)} · ${phase}${usage}`);
   }
   const cards = Array.isArray(stats?.cards) ? stats.cards.map(card => card?.name)
     .filter(name => typeof name === "string" && name.trim()).map(name => statusLabel(name)) : [];
@@ -236,7 +238,7 @@ function managerLines(profile, modelId, gateway, observed, stats) {
     ...(stats && profile.managedRelease ? [`Build: ${statusLabel(profile.managedRelease)}`] : []),
     `Model: ${statusLabel(modelId || profile.managedLabel)} · ${modelStates.get(lifecycle) ?? "Unknown"}`,
     ...(cards.length ? [`GPU: ${cards.join(", ")}`] : []),
-    ...(owners.length ? [`GPU owner: ${owners.join(" / ")}`] : []),
+    ...(owners.length ? [`GPU ${owners.length > 1 ? "workers" : "owner"}: ${owners.join(" / ")}`] : []),
   ];
 }
 

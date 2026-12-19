@@ -584,3 +584,16 @@ test("status exposes last failure and respects a foreign container", () => {
   assert.match(backendStatusText(status({ operation: operation({ status: "failed", error: "source mismatch" }) })), /Last start failed: source mismatch/);
   assert.match(backendStatusText(status({ state: "unavailable", pinned: false })), /differs from the pinned release/);
 });
+
+test("backend lists concurrent GPU batches with their own memory usage", async () => {
+  const f = fixture(async () => status(), { ctx: { model: nativeModel }, fetchImpl: async input => {
+    if (new URL(input).pathname !== "/v1/manager/telemetry") return new Response(null, { status: 503 });
+    return managerResponse({
+      qwen4: { device: "gpu", state: "suspended" },
+      whisper: { kind: "transcription", device: "gpu", state: "ready", executing_gpu: true, resident_gpu_bytes: 9 * 2 ** 30 },
+      clip: { device: "gpu", state: "ready", executing_gpu: true, resident_gpu_bytes: 2 ** 30 },
+    });
+  } });
+  await f.command("status");
+  assert.match(f.notices.at(-1).text, /GPU workers: Whisper · Transcribing · 9.00 GiB \/ CLIP · Processing · 1.00 GiB/);
+});
