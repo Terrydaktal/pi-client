@@ -47,10 +47,7 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   remains browsable. The projection keeps assistant calls and their results together.
   [Context picker](integrations/pi/qwen-context.mjs) ·
   [Context policy](integrations/pi/qwen-context-policy.mjs)
-- **Surgical deletion and thinking purge (extension, Pi source).** `/delete last [count]` marks
-  individual user, reasoning, tool-call, and answer blocks as excluded and shows the markings in the
-  transcript. Marking a call also excludes its result. `/undelete last [count]` and `/undelete all`
-  reverse these markings on the current branch while retaining independent context selections.
+- **Thinking purge (extension, Pi source).**
   `/purge-thinking` sets a saved cutoff for old reasoning on supported models, with
   `/purge-thinking status` to inspect it. Future thinking remains available. A previously written
   free-form checkpoint can still contain material from an excluded block.

@@ -307,7 +307,7 @@ for (const provider of transcriptProviders) {
     { skip: !installed }, () => checkStoppedResponse(provider));
 }
 
-test("delete and undelete styling restores original prompt, reasoning, answer and tool colours on replay", { skip: !installed }, async (t) => {
+test("legacy block markers restore original prompt, reasoning, answer and tool colours on replay", { skip: !installed }, async (t) => {
   const { Container, markdownTheme, theme, setCapabilities, resetCapabilitiesCache } = await modules();
   setCapabilities({ images: null, trueColor: theme.getColorMode() === "truecolor", hyperlinks: true });
   t.after(resetCapabilitiesCache);
@@ -429,7 +429,7 @@ test("delete and undelete styling restores original prompt, reasoning, answer an
   assert.equal(JSON.stringify(entries), original, "restoring never mutates the original messages");
 });
 
-test("/context styles selected messages and thinking on display and replay independently of /delete", { skip: !installed }, async () => {
+test("/context styles selected messages and thinking on display and replay independently of legacy block markers", { skip: !installed }, async () => {
   const { Container, markdownTheme, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const provider = "qwen-r9700";

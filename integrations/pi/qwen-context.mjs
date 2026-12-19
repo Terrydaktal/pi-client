@@ -3,9 +3,8 @@ import { getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
 import { requireRadianceConnection } from "./qwen-radiance-connection.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
-import { CONTEXT_POLICY_ENTRY, DELETED_BLOCK_ENTRY, RESTORED_BLOCK_ENTRY, contextPolicy, clonePolicy, contextRows, changeSelection,
-  effectiveExclusions, selectionChanges, filterContext, blockCharacters, estimateTokensFromChars, estimateMessageTokens, clearContextFailure,
-  prepareContextBlockDeletion, prepareContextBlockRestoration } from "./qwen-context-policy.mjs";
+import { CONTEXT_POLICY_ENTRY, contextPolicy, clonePolicy, contextRows, changeSelection,
+  effectiveExclusions, selectionChanges, filterContext, blockCharacters, estimateTokensFromChars, estimateMessageTokens, clearContextFailure } from "./qwen-context-policy.mjs";
 
 const CAPTURE = "QWEN_CONTEXT_PREVIEW_BEFORE_NETWORK";
 const number = (n) => n.toLocaleString("en-GB");
@@ -382,64 +381,16 @@ export class ContextPicker {
   }
 }
 
-function canEditContext(ctx, command) {
+function canEditContext(ctx) {
   if (!ctx.isIdle() || getCompactionProgress(ctx)?.snapshot().state === "running") {
-    ctx.ui.notify(`Stop generation or compaction with Escape before ${command}.`, "warning");
+    ctx.ui.notify(`Stop generation or compaction with Escape before /context.`, "warning");
     return false;
   }
   if (ctx.contextFilterErrorsPropagate !== true) {
-    ctx.ui.notify(`Restart Pi to activate the installed context-safety runtime patch before using ${command}.`, "warning");
+    ctx.ui.notify(`Restart Pi to activate the installed context-safety runtime patch before using /context.`, "warning");
     return false;
   }
   return true;
-}
-
-function changeBlocks(pi, args, ctx, restore) {
-  const command = restore ? "/undelete" : "/delete";
-  const input = args.trim();
-  const all = restore && input === "all";
-  const match = /^last(?:\s+([0-9]+))?$/.exec(input);
-  const count = Number(match?.[1] ?? 1);
-  if (!all && (!match || !Number.isSafeInteger(count) || count < 1)) {
-    const usage = `${command} last [count]${restore ? " or /undelete all" : ""}`;
-    ctx.ui.notify(`Usage: ${usage}. Count must be a positive whole number.`, "warning");
-    return;
-  }
-  if (!canEditContext(ctx, `${command} ${all ? "all" : "last"}`)) return;
-
-  const prepare = restore ? prepareContextBlockRestoration : prepareContextBlockDeletion;
-  const entryType = restore ? RESTORED_BLOCK_ENTRY : DELETED_BLOCK_ENTRY;
-  const completed = restore ? "Restored" : "Marked";
-  let changed = 0;
-  let planned = count;
-  try {
-    const { targets, policy, includesCompactedHistory } = prepare(ctx, all ? Infinity : count);
-    if (all) planned = targets.length;
-    if (!targets.length) {
-      const notice = restore ? "There are no deleted blocks to restore." : "There is no message or block to delete.";
-      ctx.ui.notify(notice, "info");
-      return;
-    }
-    filterContext(ctx.sessionManager.buildSessionContext().messages, ctx, policy);
-    for (const target of targets) {
-      pi.appendEntry(entryType, { version: 1, ...target });
-      changed++;
-    }
-    if (all || changed < count) {
-      ctx.ui.notify(`${completed} all ${changed} available ${changed === 1 ? "block" : "blocks"}.`, "info");
-    }
-    if (includesCompactedHistory) {
-      const notice = restore ? "Blocks from before the checkpoint stay in saved history. The existing compaction summary still represents that part of the context."
-        : "The existing compaction summary may still include marked blocks from before the checkpoint.";
-      ctx.ui.notify(notice, "info");
-    }
-  } catch (error) {
-    const action = restore ? "restore" : "delete";
-    const outcome = changed ? `${completed} ${changed} of ${planned} blocks before an error` : `Could not ${action} chat blocks`;
-    ctx.ui.notify(`${outcome}: ${error.message}`, "error");
-  } finally {
-    if (changed) clearContextFailure(ctx);
-  }
 }
 
 export function installContextPicker(pi, dependencies) {
@@ -450,21 +401,11 @@ export function installContextPicker(pi, dependencies) {
     return new Text(theme.fg("dim", `Context updated: ${count("message", true)} messages excluded, ${count("message", false)} restored; ` +
       `${count("thinking", true)} thinking blocks excluded, ${count("thinking", false)} restored.`), 0, 0);
   });
-  pi.registerCommand("delete", {
-    description: "Use /delete last [count] to exclude recent user messages, reasoning, tool calls, or answers from context and mark them in the chat.",
-    handler: (args, ctx) => changeBlocks(pi, args, ctx, false),
-  });
-  pi.registerCommand("undelete", {
-    description: "Use /undelete last [count] to restore recent deletions or /undelete all to restore every deleted block on this chat branch.",
-    getArgumentCompletions: (prefix) => ["last", "all"].filter((value) => value.startsWith(prefix))
-      .map((value) => ({ value, label: value })),
-    handler: (args, ctx) => changeBlocks(pi, args, ctx, true),
-  });
   pi.registerCommand("context", {
     description: "Choose messages or thinking to exclude from model context without deleting the transcript. /context undo restores the last change.",
     handler: async (args, ctx) => {
       if (!["", "undo", "status"].includes(args.trim())) { ctx.ui.notify("Usage: /context [undo|status]", "warning"); return; }
-      if (!canEditContext(ctx, "/context")) return;
+      if (!canEditContext(ctx)) return;
       const before = contextPolicy(ctx), rows = contextRows(ctx);
       if (args.trim() === "status") {
         const activeIds = new Set(rows.map((row) => row.id));

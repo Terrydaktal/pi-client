@@ -460,7 +460,7 @@ Run `/context` while the chat is idle to choose individual user or assistant
 messages, whole turns, or a range of older messages. Excluded content stays in
 the transcript with its original text colours, strikethrough, and a red
 background. The picker can restore excluded content and clear the styling.
-Any separate `/delete` marks still apply.
+Existing block exclusions from older versions still apply independently.
 The picker shows reasoning, answers, tool calls and tool outputs separately.
 Rows with the same message number share a selection.
 
@@ -499,22 +499,6 @@ both ordinary requests and checkpoint generation. Navigating to an earlier
 branch uses that branch's decisions. Earlier history already represented by a
 compaction checkpoint is not available as individual messages in this picker;
 restoring an old decision cannot unpack an existing checkpoint.
-
-`/delete last` excludes the latest user message, reasoning, tool call, or
-answer from model context. The original stays in the saved chat with its
-text colours, strikethrough, and a red background. Deleting a tool call
-also excludes its result from context.
-Run `/delete last 5` to mark the five most recent blocks, skipping any
-already marked. If fewer remain, Pi marks all available blocks. A compaction
-summary created before the deletion may still contain information from a
-marked block.
-
-`/undelete last` undoes the most recent active block deletion. Run
-`/undelete last 5` to undo up to five in reverse deletion order. Run
-`/undelete all` to restore every currently deleted block on this chat branch. Restored
-blocks return to normal styling and rejoin the active model context when
-they fall within the retained history. A restored tool call brings back its
-result. Separate `/context` selections still apply.
 
 The first request after a change may need to rebuild the changed cache prefix.
 The input draft is not cleared. Invalid saved decisions or unsafe tool pairing

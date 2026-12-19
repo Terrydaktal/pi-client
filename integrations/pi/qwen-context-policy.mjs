@@ -92,6 +92,7 @@ function removeDeletedBlock(blocks, entryId, blockIndex) {
   return true;
 }
 
+// Replay legacy block markers so reopening a chat preserves its saved exclusions.
 function readDeletedBlocks(branch) {
   const entries = new Map(), blocks = new Map();
   let indexed = 0;
@@ -120,46 +121,6 @@ function readDeletedBlocks(branch) {
     }
   }
   return blocks;
-}
-
-export function prepareContextBlockDeletion(ctx, count) {
-  const branch = ctx.sessionManager.getBranch();
-  const policy = contextPolicy(ctx, branch), targets = [];
-  for (let i = branch.length - 1; i >= 0 && targets.length < count; i--) {
-    const entry = branch[i];
-    if (entry.type !== "message" || !validId(entry.id)) continue;
-    const { role, content } = entry.message ?? {};
-    let blockCount = 0;
-    if (role === "user") blockCount = 1;
-    else if (role === "assistant" && Array.isArray(content)) blockCount = content.length;
-    for (let blockIndex = blockCount - 1; blockIndex >= 0 && targets.length < count; blockIndex--) {
-      if (!policy.blocks.get(entry.id)?.has(blockIndex) && isDeletableBlock(entry.message, blockIndex)) {
-        targets.push({ entryId: entry.id, blockIndex });
-        addDeletedBlock(policy.blocks, entry.id, blockIndex);
-      }
-    }
-  }
-  return blockEditResult(ctx, targets, policy);
-}
-
-export function prepareContextBlockRestoration(ctx, count) {
-  const branch = ctx.sessionManager.getBranch();
-  const policy = contextPolicy(ctx, branch), targets = [];
-  for (let i = branch.length - 1; i >= 0 && policy.blocks.size && targets.length < count; i--) {
-    const entry = branch[i];
-    if (entry.type !== "custom" || entry.customType !== DELETED_BLOCK_ENTRY) continue;
-    const { entryId, blockIndex } = entry.data;
-    if (removeDeletedBlock(policy.blocks, entryId, blockIndex)) targets.push({ entryId, blockIndex });
-  }
-  return blockEditResult(ctx, targets, policy);
-}
-
-function blockEditResult(ctx, targets, policy) {
-  if (!targets.length) return { targets, policy, includesCompactedHistory: false };
-  // Validate the complete projected request even when all deletions were undone.
-  policy.active = true;
-  const activeIds = new Set(contextEntries(ctx).map(({ id }) => id));
-  return { targets, policy, includesCompactedHistory: targets.some(({ entryId }) => !activeIds.has(entryId)) };
 }
 
 export function contextPolicy(ctx, branch = ctx.sessionManager.getBranch()) {

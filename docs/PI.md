@@ -29,16 +29,9 @@ share a selection. `Space` selects a message, `e` excludes it and `s` restores i
 Tool calls and their outputs stay together. Use `h` or `H` to exclude or restore
 only the reasoning in selected messages. Press `?` for all shortcuts.
 
-`/delete last` excludes the latest user message, reasoning block, tool call, or
-answer from model context and marks it in the transcript. A deleted tool call
-also excludes its result. Use `/delete last 5` to mark up to five recent blocks,
-skipping blocks already marked.
-
-`/undelete last` undoes the latest active block deletion. Use `/undelete last 5`
-to undo up to five in reverse deletion order, or `/undelete all` to restore all
-current block deletions on the active branch. Restoring a tool call also restores
-its result. Separate `/context` selections still apply. An existing compaction
-summary can still contain information from earlier deleted blocks.
+Existing block exclusions from older versions remain in effect independently
+of picker selections. A checkpoint written before an exclusion may still
+contain information from that block.
 
 ### Compaction and recovery
 

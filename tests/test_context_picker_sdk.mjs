@@ -7,12 +7,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { DELETED_BLOCK_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
+import { DELETED_BLOCK_ENTRY, RESTORED_BLOCK_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
 import { selectedContinuityEntries } from "../integrations/pi/qwen-radiance-compaction.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 const selectionType = "qwen-context-selection-v1";
-const restoredBlockType = "qwen-context-restored-block-v1";
 test("installed picker persists context exclusions through resume/compaction, supports undo and protects tool pairs", {
   skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
 }, async (t) => {
@@ -110,6 +109,8 @@ test("installed picker persists context exclusions through resume/compaction, su
   let session = await create(original), manager = original;
   const close = async () => { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); };
   try {
+    assert.ok(session.extensionRunner.getCommand("context"));
+    for (const name of ["delete", "undelete"]) assert.equal(session.extensionRunner.getCommand(name), undefined);
     await session.prompt("/context");
     assert.equal(requests.length, 0, "opening/saving the picker cannot generate a model request");
     const selection = original.getEntries().find((entry) => entry.customType === selectionType);
@@ -184,17 +185,14 @@ test("installed picker persists context exclusions through resume/compaction, su
       .find((line) => line && JSON.parse(line).id === userId);
     await close(); manager = SessionManager.open(path); session = await create(manager);
     const beforeDelete = requests.length;
-    await session.prompt("/delete last");
-    assert.equal(requests.length, beforeDelete, "deleting a block makes no inference request");
-    const userDeletion = manager.getBranch().findLast((entry) => entry.customType === DELETED_BLOCK_ENTRY);
-    assert.deepEqual(userDeletion?.data, { version: 1, entryId: userId, blockIndex: 0 }, notices.join("\n"));
+    // Replay markers written by earlier versions without invoking retired commands.
+    const legacy = (type, entryId, blockIndex) => manager.appendCustomEntry(type, { version: 1, entryId, blockIndex });
+    legacy(DELETED_BLOCK_ENTRY, userId, 0);
     const beforeAnswerDelete = selectedContinuityEntries({ sessionManager: manager, model });
     assert.equal(beforeAnswerDelete.some((entry) => entry.id === userId), false);
     assert.ok(beforeAnswerDelete.find((entry) => entry.id === latestAnswer.id)
       .message.content.some((block) => block.text === answerText));
-    await session.prompt("/delete last");
-    const deletion = manager.getBranch().findLast((entry) => entry.customType === DELETED_BLOCK_ENTRY);
-    assert.deepEqual(deletion?.data, { version: 1, entryId: latestAnswer.id, blockIndex: answerIndex }, notices.join("\n"));
+    legacy(DELETED_BLOCK_ENTRY, latestAnswer.id, answerIndex);
     assert.equal((await readFile(path, "utf8")).split("\n")
       .find((line) => line && JSON.parse(line).id === userId), originalUserLine);
     assert.equal((await readFile(path, "utf8")).split("\n")
@@ -210,8 +208,7 @@ test("installed picker persists context exclusions through resume/compaction, su
     assert.equal(request.includes(answerText), false);
     assert.equal(request.includes(unsentUserText), false);
 
-    // Count visible blocks, including several blocks in one assistant message.
-    // A tool's result follows its call and does not occupy a separate slot.
+    // A saved tool-call exclusion must still suppress the paired result.
     manager.appendMessage({ role: "user", timestamp: 100, content: "BATCH_KEEP_BOUNDARY" });
     const batchAssistant = manager.appendMessage({ role: "assistant", api: model.api, provider: model.provider,
       model: model.id, timestamp: 101, stopReason: "toolUse", usage, content: [
@@ -225,21 +222,9 @@ test("installed picker persists context exclusions through resume/compaction, su
       model: model.id, timestamp: 103, stopReason: "stop", usage, content: [{ type: "text", text: "BATCH_FINAL_ANSWER" }] });
     const batchUser = manager.appendMessage({ role: "user", timestamp: 104, content: "BATCH_LATEST_USER" });
     const predeleted = manager.appendMessage({ role: "user", timestamp: 105, content: "BATCH_ALREADY_DELETED" });
-    const beforeBatch = await readFile(path, "utf8");
-    await close(); manager = SessionManager.open(path); session = await create(manager);
-    const deletionMarkers = () => manager.getBranch().filter((entry) => entry.customType === DELETED_BLOCK_ENTRY);
     const priorRequests = requests.length;
-    await session.prompt("/delete last");
-    assert.equal(deletionMarkers().at(-1).data.entryId, predeleted);
-    const priorMarkers = deletionMarkers().length;
-    await session.prompt("/delete last 5");
-    assert.equal(requests.length, priorRequests, "deleting five blocks makes no inference request");
-    const targets = deletionMarkers().slice(priorMarkers).map(({ data }) => [data.entryId, data.blockIndex]);
-    assert.equal(targets.length, 5, notices.join("\n"));
-    assert.deepEqual(new Set(targets.map(([id, index]) => `${id}:${index}`)), new Set([
-      `${batchUser}:0`, `${batchAnswer}:0`, `${batchAssistant}:2`, `${batchAssistant}:1`, `${batchAssistant}:0`,
-    ]));
-    assert.ok((await readFile(path, "utf8")).startsWith(beforeBatch), "deletion appends to the existing transcript");
+    for (const [id, index] of [[predeleted, 0], [batchUser, 0], [batchAnswer, 0],
+      [batchAssistant, 2], [batchAssistant, 1], [batchAssistant, 0]]) legacy(DELETED_BLOCK_ENTRY, id, index);
     await close(); manager = SessionManager.open(path); session = await create(manager);
     await session.prompt("Continue after the five deletions.");
     assert.equal(requests.length, priorRequests + 1, notices.join("\n"));
@@ -247,20 +232,12 @@ test("installed picker persists context exclusions through resume/compaction, su
     assert.match(batchRequest, /BATCH_KEEP_BOUNDARY/);
     assert.doesNotMatch(batchRequest, /BATCH_(?:THINK|COMMENTARY|TOOL_ARGS|TOOL_RESULT|FINAL_ANSWER|LATEST_USER|ALREADY_DELETED)/);
 
-    const beforeRestore = await readFile(path, "utf8");
-    const restorationMarkers = () => manager.getBranch().filter((entry) => entry.customType === restoredBlockType);
-    const restore = (entryId, blockIndex) => ({ version: 1, entryId, blockIndex });
-    await session.prompt("/undelete last");
-    assert.equal(requests.length, priorRequests + 1, "restoring a block makes no inference request");
-    assert.deepEqual(restorationMarkers().map(({ data }) => data), [restore(batchAssistant, 0)], notices.join("\n"));
+    legacy(RESTORED_BLOCK_ENTRY, batchAssistant, 0);
     const partiallyRestored = selectedContinuityEntries({ sessionManager: manager, model });
     assert.deepEqual(partiallyRestored.find((entry) => entry.id === batchAssistant)?.message.content.map((block) => block.type), ["thinking"]);
     assert.equal(partiallyRestored.some((entry) => entry.id === batchResult), false);
-    await session.prompt("/undelete last 5");
-    assert.equal(requests.length, priorRequests + 1, "restoring five blocks makes no inference request");
-    assert.deepEqual(restorationMarkers().map(({ data }) => data), [restore(batchAssistant, 0), restore(batchAssistant, 1),
-      restore(batchAssistant, 2), restore(batchAnswer, 0), restore(batchUser, 0), restore(predeleted, 0)], notices.join("\n"));
-    assert.ok((await readFile(path, "utf8")).startsWith(beforeRestore), "restoration appends to the existing transcript");
+    for (const [id, index] of [[batchAssistant, 1], [batchAssistant, 2], [batchAnswer, 0],
+      [batchUser, 0], [predeleted, 0]]) legacy(RESTORED_BLOCK_ENTRY, id, index);
     await close(); manager = SessionManager.open(path); session = await create(manager);
     await session.prompt("Continue after restoring the deleted blocks.");
     assert.equal(requests.length, priorRequests + 2, notices.join("\n"));
@@ -275,13 +252,8 @@ test("installed picker persists context exclusions through resume/compaction, su
     assert.equal(restoredTool?.function.name, "lookup");
     assert.ok(restoredMessages.some((message) => message.role === "tool" && message.tool_call_id === restoredTool.id));
 
-    const beforeAll = restorationMarkers().length;
-    await session.prompt("/undelete all");
-    assert.deepEqual(restorationMarkers().slice(beforeAll).map(({ data }) => data),
-      [restore(latestAnswer.id, answerIndex), restore(userId, 0)], notices.join("\n"));
-    await session.prompt("/undelete all");
-    assert.equal(restorationMarkers().length, beforeAll + 2);
-    assert.equal(requests.length, priorRequests + 2, "bulk restoration makes no inference request");
+    legacy(RESTORED_BLOCK_ENTRY, latestAnswer.id, answerIndex);
+    legacy(RESTORED_BLOCK_ENTRY, userId, 0);
     await close(); manager = SessionManager.open(path); session = await create(manager);
     const afterAll = selectedContinuityEntries({ sessionManager: manager, model });
     assert.ok(afterAll.find((entry) => entry.id === latestAnswer.id)?.message.content.some((block) => block.text === answerText));
