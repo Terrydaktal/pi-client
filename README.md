@@ -39,14 +39,22 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   guarded writes make it harder for a crash, interruption, or second process to lose a turn.
   Read-only operations can inspect the session without altering its JSONL.
   [Session journal](packages/coding-agent/src/core/session-manager.ts)
-- **Reversible context selection (extension, Pi source).** `/context` excludes or restores messages,
-  whole turns, ranges, or reasoning on the selected branch. The picker supports pending changes, a
-  saved undo and a status report. It estimates before/after context. Use `p` to request exact
-  rendered counts from a supported managed tokenizer without generating a reply. Exclusions apply to
-  ordinary requests, the compactor, and the next request after compaction. The saved transcript
-  remains browsable. The projection keeps assistant calls and their results together.
-  Press `a`, then `h` and Enter to exclude all current reasoning while retaining future reasoning.
-  Existing checkpoints can still contain information from an excluded block.
+- **Reversible context selection (extension, Pi source).** `/context` opens a full-screen picker
+  that adapts to the terminal size. Separate rows show reasoning, answers, tool calls and tool
+  outputs with token estimates. Use the arrow keys to preview a block and `?` for shortcuts.
+  - **Select** messages, whole turns or ranges. Press `a` for every message in the active context
+    or `b` for every block of the highlighted type, including rows off screen. Press `c` to clear.
+  - **Exclude or restore** with `e` or `s`. Selecting **Reasoning** with `b` limits edits to
+    reasoning. Other types act on whole messages and keep tool calls paired with their results.
+    From any row, press `a`, `h`, then Enter to exclude all current reasoning and keep future
+    reasoning, answers and tool exchanges.
+  - **Review** the estimated token change before saving. Press `p` for exact prompt counts on
+    supported backends without generating a reply. Enter saves and Escape cancels.
+    Use `/context status` to inspect exclusions and `/context undo` to reverse the last saved edit.
+
+  Exclusions follow the active branch through requests and compaction. Pi keeps the original
+  transcript and honours exclusions saved by older versions. Existing checkpoints can still
+  contain information from an excluded block.
   [Context picker](integrations/pi/qwen-context.mjs) ·
   [Context policy](integrations/pi/qwen-context-policy.mjs) ·
   [Context controls](docs/PI.md#choose-what-stays-in-context)
