@@ -9,10 +9,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { piClientPath, piExtensionUrl } from "./pi-client-paths.mjs";
 
-const { THINKING_PURGE_ENTRY } = await import(piExtensionUrl("qwen-radiance-thinking.mjs"));
+const { CONTEXT_POLICY_ENTRY } = await import(piExtensionUrl("qwen-context-policy.mjs"));
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
-test("installed Pi purges only old thinking across tools, resume and compaction without rewriting the transcript", {
+test("select all and exclude reasoning in /context filters only earlier thinking across tools, resume and compaction without rewriting the transcript", {
   skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
 }, async (t) => {
   const mod = (path) => import(pathToFileURL(join(root, path)));
@@ -43,6 +43,7 @@ test("installed Pi purges only old thinking across tools, resume and compaction 
     "Rejected / Failed Approaches", "Unresolved Questions & Hypotheses", "Next Steps", "Critical Context"];
   const checkpoint = headings.map((heading) => `### ${heading}\nSynthetic checkpoint.`).join("\n\n");
   const requests = [], tokenizeRequests = [], notices = [];
+  let checkpointInputCount;
   const sse = (frames) => new Response(frames.concat("[DONE]").map((frame) =>
     `data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`).join(""), { headers: { "Content-Type": "text/event-stream" } });
   const fetcher = async (url, options) => {
@@ -54,6 +55,7 @@ test("installed Pi purges only old thinking across tools, resume and compaction 
         body.add_generation_prompt ? [1, 2, 3, 4, 5] : [1, 2] });
     }
     if (String(url).endsWith("/v1/completions")) {
+      checkpointInputCount = tokenizeRequests.length;
       return sse([{ choices: [{ index: 0, text: checkpoint + "\nCOMPACTION_SUMMARY_COMPLETE", finish_reason: "stop" }] },
         { usage: { prompt_tokens: 6, completion_tokens: 300 } }]);
     }
@@ -87,28 +89,37 @@ test("installed Pi purges only old thinking across tools, resume and compaction 
   const create = async (manager) => {
     const resourceLoader = new DefaultResourceLoader({ cwd: agentDir, agentDir, settingsManager,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-      additionalExtensionPaths: [piClientPath("integrations/pi/qwen-radiance-compaction.ts")], systemPrompt: "Synthetic thinking purge fixture." });
+      additionalExtensionPaths: [piClientPath("integrations/pi/qwen-radiance-compaction.ts")], systemPrompt: "Synthetic reasoning selection fixture." });
     await resourceLoader.reload();
     assert.deepEqual(resourceLoader.getExtensions().errors, []);
     const { session } = await createAgentSession({ cwd: agentDir, agentDir, model, modelRuntime, resourceLoader,
       sessionManager: manager, settingsManager, tools: ["lookup"], customTools: [{ name: "lookup", label: "Lookup",
         description: "Synthetic lookup", parameters: { type: "object", properties: {} },
         execute: async () => ({ content: [{ type: "text", text: "New tool result." }], details: {} }) }] });
-    await session.bindExtensions({ uiContext: { notify: (value) => notices.push(value), setWidget: () => {},
-      setStatus: () => {}, setWorkingMessage: () => {} } });
+    await session.bindExtensions({ mode: "tui", uiContext: { notify: (value) => notices.push(value), setWidget: () => {},
+      setStatus: () => {}, setWorkingMessage: () => {},
+      custom: async (factory) => {
+        let outcome;
+        const picker = await factory({ terminal: { rows: 30 }, requestRender() {} }, {}, {}, (value) => { outcome = value; });
+        try {
+          for (const key of ["a", "h", "\r"]) picker.handleInput(key);
+          return outcome;
+        } finally { picker.dispose(); }
+      } } });
     return session;
   };
   let session = await create(sessionManager);
   try {
-    await session.prompt("/purge-thinking");
+    await session.prompt("/context");
     assert.equal(requests.length, 0, "the command must not send an invisible user prompt");
-    const purge = sessionManager.getEntries().find((entry) => entry.customType === THINKING_PURGE_ENTRY);
-    assert.deepEqual(purge.data.entryIds, [oldId]);
+    const selection = sessionManager.getEntries().find((entry) => entry.customType === CONTEXT_POLICY_ENTRY);
+    assert.deepEqual(selection.data.changes, [{ entryId: oldId, part: "thinking", excluded: true }]);
+    assert.equal(selection.data.preserveFutureThinking, true);
     await session.prompt("Continue the synthetic task.");
     assert.equal(requests.length, 2, JSON.stringify(notices));
     for (const body of requests) {
       assert.equal(body.chat_template_kwargs.preserve_thinking, true);
-      assert.doesNotMatch(JSON.stringify(body.messages), /OLD_THINKING_SECRET|qwen-radiance-thinking-purge|\/purge-thinking/);
+      assert.doesNotMatch(JSON.stringify(body.messages), /OLD_THINKING_SECRET|qwen-context-selection|\/context/);
       assert.match(JSON.stringify(body.messages), /Retained prose\./);
       assert.match(JSON.stringify(body.messages), /retained-argument/);
       assert.match(JSON.stringify(body.messages), /Retained tool result\./);
@@ -129,7 +140,8 @@ test("installed Pi purges only old thinking across tools, resume and compaction 
     assert.match(JSON.stringify(requests[2].messages), /NEW_THINKING_TOOL/);
     assert.match(JSON.stringify(requests[2].messages), /NEW_THINKING_2/);
     await session.compact();
-    const contextRequests = tokenizeRequests.filter((body) => body.messages);
+    assert.ok(checkpointInputCount > 0);
+    const contextRequests = tokenizeRequests.slice(0, checkpointInputCount).filter((body) => body.messages);
     assert.ok(contextRequests.length > 0, JSON.stringify(notices));
     for (const body of contextRequests) {
       assert.equal(body.chat_template_kwargs.preserve_thinking, true);
@@ -137,11 +149,20 @@ test("installed Pi purges only old thinking across tools, resume and compaction 
       assert.match(JSON.stringify(body.messages), /NEW_THINKING_TOOL/);
       assert.match(JSON.stringify(body.messages), /NEW_THINKING_3/);
     }
+    // Counting the compacted prompt sees the summary and retained tail only.
+    const compacted = tokenizeRequests.slice(checkpointInputCount).filter((body) => body.messages);
+    assert.ok(compacted.length > 0);
+    for (const body of compacted) {
+      assert.equal(body.chat_template_kwargs.preserve_thinking, true);
+      assert.doesNotMatch(JSON.stringify(body.messages), /OLD_THINKING_SECRET/);
+      assert.match(JSON.stringify(body.messages), /Synthetic checkpoint/);
+      assert.match(JSON.stringify(body.messages), /NEW_THINKING_3/);
+    }
     assert.ok(resumed.getEntries().some((entry) => entry.type === "compaction"));
-    assert.ok(resumed.getBranch().some((entry) => entry.customType === THINKING_PURGE_ENTRY));
+    assert.ok(resumed.getBranch().some((entry) => entry.customType === CONTEXT_POLICY_ENTRY));
     assert.equal((await readFile(path, "utf8")).split("\n").find((line) => line && JSON.parse(line).id === oldId), oldLine);
-    await session.prompt("/purge-thinking status");
-    assert.match(notices.at(-1), /future thinking retained/);
+    await session.prompt("/context status");
+    assert.match(notices.at(-1), /with thinking excluded/);
     assert.equal(requests.length, 3, "status must not generate a model request");
   } finally {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });

@@ -430,30 +430,6 @@ In six warm R9700 archive-search trials per format, native XML had a median
 request time of 858 ms and compact JSON took 1,184.5 ms. Both produced the
 requested call in all six trials. [Benchmark results](../benchmarks/results/20261203-compact-tool-json.json)
 
-## Purge earlier thinking, retain future thinking
-
-This is useful when runaway thinking has poisoned a chat with repetitive
-reasoning that later turns keep echoing. Purging those earlier thinking blocks
-removes that loop-reinforcing history from future model inputs while retaining
-new thinking.
-
-Run `/purge-thinking` while the chat is idle to exclude its current thinking
-blocks from subsequent prompts. New thinking is retained from that point on,
-including across later user messages. The command overrides
-`preserve_thinking=false` for this chat branch without changing the global model
-configuration or whether the model generates fresh thinking. Use
-`/purge-thinking status` to inspect the saved policy; running the purge again
-excludes thinking accumulated since the previous purge.
-
-The cutoff is saved as session entry IDs, so it survives restart, resume and
-compaction. Normal requests and checkpoint generation apply the same filter.
-Prose, tool calls, tool results and user messages remain in context. Original
-thinking remains in the saved transcript; existing compaction summaries are not
-rewritten. Navigating to a branch before the purge restores that branch's policy.
-The next request may need to prefill the suffix after the first removed thinking
-block. Later requests can reuse the new prefix normally. No backend restart is
-required.
-
 ## Choose what stays in context
 
 Run `/context` while the chat is idle to choose individual user or assistant
@@ -484,9 +460,13 @@ message also contains an answer or a tool call. Other types use whole messages.
 Actions use the highlighted message when none are selected. Selecting a tool call
 or result for exclusion includes its entire assistant message and all of that
 message's tool results. Restoring any member restores the group. Thinking-only
-changes leave the calls, results and prose intact. An explicit thinking restore
-can undo an earlier `/purge-thinking` decision for that message; purging again
-excludes it again. Future thinking remains retained on the Radiance provider.
+changes leave the calls, results and prose intact.
+
+To exclude all current reasoning from any row, press `a`, then `h` and Enter.
+Radiance retains future reasoning on this branch without changing global model
+settings. Use `H` on a selection to restore reasoning, including exclusions
+saved by older versions of Pi.
+
 An interrupted call with missing recorded results must stay excluded until those
 results exist; the picker does not synthesize tool results to make it fit.
 

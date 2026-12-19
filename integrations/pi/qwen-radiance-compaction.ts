@@ -7,7 +7,7 @@ import { Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } fro
 import { installRadianceCompaction, usesCheckpointCompaction } from "./qwen-radiance-compaction.mjs";
 import { installStockCompaction } from "./qwen-stock-compaction.mjs";
 import { installRadianceErrors } from "./qwen-radiance-errors.mjs";
-import { installThinkingPurge } from "./qwen-radiance-thinking.mjs";
+import { installContextFilters } from "./qwen-radiance-thinking.mjs";
 import { createManagedPromptCounter, installContextPicker } from "./qwen-context.mjs";
 import { installToolListing } from "./qwen-tools.mjs";
 import { installRadianceConnection } from "./qwen-radiance-connection.mjs";
@@ -29,7 +29,7 @@ export default function radianceCompaction(pi) {
   installRadianceConnection(pi, { streamSimpleOpenAICompletions });
   installToolListing(pi);
   installRadianceErrors(pi, { Text });
-  installThinkingPurge(pi, { Text });
+  installContextFilters(pi, { Text });
   installContextPicker(pi, { Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, convertToLlm, streamSimpleOpenAICompletions });
   installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions, variant });
   installStockCompaction(pi, { customCompaction: usesCheckpointCompaction, variant });

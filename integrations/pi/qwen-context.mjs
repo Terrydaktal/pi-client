@@ -458,7 +458,7 @@ export function installContextPicker(pi, dependencies) {
         const last = changes.findLast((entry) => !entry.data.undoOf && !undone.has(entry.id));
         if (!last) { ctx.ui.notify("No context selection to undo on this branch.", "info"); return; }
         // Re-evaluate the branch before that entry, then revert only the parts it
-        // changed. Later /purge-thinking decisions for other entries stay intact.
+        // changed. Later exclusions for other entries stay intact.
         const branch = ctx.sessionManager.getBranch();
         const earlier = contextPolicy({ ...ctx, sessionManager: { getBranch: () => branch.slice(0, branch.findIndex((entry) => entry.id === last.id)),
           buildContextEntries: () => ctx.sessionManager.buildContextEntries() } });

@@ -45,12 +45,10 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   rendered counts from a supported managed tokenizer without generating a reply. Exclusions apply to
   ordinary requests, the compactor, and the next request after compaction. The saved transcript
   remains browsable. The projection keeps assistant calls and their results together.
+  Press `a`, then `h` and Enter to exclude all current reasoning while retaining future reasoning.
+  Existing checkpoints can still contain information from an excluded block.
   [Context picker](integrations/pi/qwen-context.mjs) ·
-  [Context policy](integrations/pi/qwen-context-policy.mjs)
-- **Thinking purge (extension, Pi source).**
-  `/purge-thinking` sets a saved cutoff for old reasoning on supported models, with
-  `/purge-thinking status` to inspect it. Future thinking remains available. A previously written
-  free-form checkpoint can still contain material from an excluded block.
+  [Context policy](integrations/pi/qwen-context-policy.mjs) ·
   [Context controls](docs/PI.md#choose-what-stays-in-context)
 - **Plans that survive a long chat (extension).** `/plan [on|off|execute|show|clear]` and
   `manage_task_plan` keep a goal, ordered steps, status, files, constraints, notes, and evidence IDs

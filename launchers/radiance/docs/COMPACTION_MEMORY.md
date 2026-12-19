@@ -169,8 +169,8 @@ headroom, not a guarantee that a model will obey the checkpoint length target.
 
 ## Scope and transaction safety
 
-Only Pi's selected, active context is used. `/context` exclusions and
-`/purge-thinking` apply before evidence extraction. Summarized ancestors,
+Only Pi's selected, active context is used. Message and reasoning
+exclusions apply before evidence extraction. Summarized ancestors,
 sibling branches and excluded messages are not reopened to populate source or
 execution evidence. Source-linked plan fields are filtered against exclusions,
 including compacted ancestors; permitted explicit plan paths can remain useful

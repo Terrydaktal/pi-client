@@ -110,7 +110,7 @@ test("installed picker persists context exclusions through resume/compaction, su
   const close = async () => { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); };
   try {
     assert.ok(session.extensionRunner.getCommand("context"));
-    for (const name of ["delete", "undelete"]) assert.equal(session.extensionRunner.getCommand(name), undefined);
+    for (const name of ["delete", "undelete", "purge-thinking"]) assert.equal(session.extensionRunner.getCommand(name), undefined);
     await session.prompt("/context");
     assert.equal(requests.length, 0, "opening/saving the picker cannot generate a model request");
     const selection = original.getEntries().find((entry) => entry.customType === selectionType);

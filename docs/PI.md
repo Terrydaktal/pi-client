@@ -30,7 +30,9 @@ Tool calls and their outputs stay together. Use `h` or `H` to exclude or restore
 only the reasoning in selected messages. Press `?` for all shortcuts.
 
 Press `a` to select every message in the active context, including those off
-screen. Press `a` again or `c` to clear the selection.
+screen. Press `a` again or `c` to clear the selection. To exclude all current
+reasoning from any row, press `a`, then `h` and Enter. Future reasoning stays in
+context. Use `/context status` to check exclusions.
 
 Press `b` to replace the selection with every block of the highlighted type
 in the active context, including rows off screen. For example, highlight
