@@ -263,6 +263,24 @@ test("picker handles thinking-only changes, terminal controls and narrow/short t
   p.dispose();
 });
 
+test("context help scrolls without changing the selection, cursor or pending edits", () => {
+  const { picker, done } = pickerFixture([user("u"), assistant("a")]);
+  picker.tui.terminal.rows = 12;
+  picker.handleInput("space");
+  picker.handleInput("?");
+  assert.match(picker.render(60).join("\n"), /Keyboard shortcuts/);
+  picker.handleInput("pageDown");
+  assert.match(picker.render(60).join("\n"), /Exclude reasoning/);
+  picker.handleInput("e"); picker.handleInput("enter"); picker.handleInput("escape");
+  assert.equal(picker.cursor, 1);
+  assert.deepEqual([...picker.selected], ["a"]);
+  assert.equal(picker.policy.excluded.size, 0);
+  assert.deepEqual(done, []);
+  assert.match(picker.render(60).join("\n"), /1 selected/);
+  picker.handleInput("escape");
+  assert.deepEqual(done, [undefined]);
+});
+
 test("an inherited orphan result can be inspected and excluded without crashing the picker", () => {
   const f = pickerFixture([result("orphan"), marker("policy", [edit("old", "message", true)])]);
   f.picker.handleInput("home"); f.picker.handleInput("e");

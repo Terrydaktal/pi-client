@@ -87,7 +87,9 @@ test("installed picker persists context exclusions through resume/compaction, su
     const { session } = await createAgentSession({ cwd: temporary, agentDir: temporary, model, modelRuntime, resourceLoader,
       sessionManager: manager, settingsManager, tools: [], customTools: [] });
     await session.bindExtensions({ mode: "tui", uiContext: { notify: (value) => notices.push(value), setWidget: () => {}, setStatus: () => {}, setWorkingMessage: () => {},
-      custom: async (factory) => {
+      custom: async (factory, options) => {
+        assert.equal(options.overlayOptions.width, "100%");
+        assert.equal(options.overlayOptions.maxHeight, "100%");
         let outcome;
         const component = await factory({ terminal: { rows: 40 }, requestRender: () => {} }, { fg: (_name, value) => value }, {}, (value) => { outcome = value; });
         assert.ok(component.render(120).join("\n").includes("/context"));
@@ -303,7 +305,7 @@ test("real Pi overlay restores keyboard focus and leaves a multiline input draft
   const { CustomEditor } = await mod("pi-coding-agent/dist/modes/interactive/components/custom-editor.js");
   const { KeybindingsManager } = await mod("pi-coding-agent/dist/core/keybindings.js");
   const { initTheme, getEditorTheme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
-  const { Container, TuiMainScreen, matchesKey, truncateToWidth } = await mod("pi-tui/dist/index.js");
+  const { Container, TuiMainScreen, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } = await mod("pi-tui/dist/index.js");
   const { ContextPicker } = await import("../integrations/pi/qwen-context.mjs");
   initTheme("dark", false);
   const writes = [], terminal = { columns: 90, rows: 28, write: (value) => writes.push(value), hideCursor() {}, showCursor() {}, stop() {} };
@@ -322,10 +324,13 @@ test("real Pi overlay restores keyboard focus and leaves a multiline input draft
       editor.setText("Unsent multiline draft\nSecond line");
       const before = { state: structuredClone(editor.state), undo: structuredClone(editor.undoStack), text: editor.getText() };
       const outcome = mode.showExtensionCustom((tui, theme, _keybindings, done) => new ContextPicker({ rows: [entry], policy,
-        messages: [entry.message], ctx, tui, theme, done, matchesKey, truncateToWidth, preview: async () => { throw new Error("not requested"); } }),
-      { overlay: true, overlayOptions: { width: "95%", maxHeight: "95%", anchor: "center" } });
+        messages: [entry.message], ctx, tui, theme, done, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, preview: async () => { throw new Error("not requested"); } }),
+      { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", anchor: "center" } });
       await new Promise(setImmediate);
-      ui.renderNow(); ui.handleTerminalInput("h"); ui.renderNow();
+      ui.renderNow();
+      ui.handleTerminalInput("?"); ui.renderNow();
+      ui.handleTerminalInput("\x1b"); ui.renderNow();
+      ui.handleTerminalInput("h"); ui.renderNow();
       ui.handleTerminalInput(save ? "\r" : "\x1b");
       const result = await outcome;
       assert.equal(Boolean(result?.thinking.has("assistant")), save);
@@ -336,4 +341,38 @@ test("real Pi overlay restores keyboard focus and leaves a multiline input draft
       assert.match(editor.getText(), / more/, "the overlay must restore keyboard focus to the original editor");
     }
   } finally { ui.stop({ preserveScreen: true }); }
+});
+
+
+test("context fills the terminal after resize and keeps wide text inside the focused row and preview", {
+  skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")),
+}, async () => {
+  const mod = (name) => import(pathToFileURL(join(root, name)));
+  const { initTheme, theme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } = await mod("pi-tui/dist/index.js");
+  const { ContextPicker } = await import("../integrations/pi/qwen-context.mjs");
+  initTheme("dark", false);
+  const rows = Array.from({ length: 162 }, (_, index) => ({ id: String(index), index, turn: 8,
+    message: { role: "user", content: "界面 ✅\t" + "Long synthetic message ".repeat(6) } }));
+  const tui = { terminal: { rows: 31 }, requestRender() {} };
+  const picker = new ContextPicker({ rows, messages: rows.map(row => row.message), tui, theme, matchesKey,
+    truncateToWidth, visibleWidth, wrapTextWithAnsi, policy: { excluded: new Set(), thinking: new Set() } });
+  const initial = picker.render(88);
+  assert.equal(picker.pageSize, 17);
+  assert.equal(initial.filter(line => line.includes("›")).length, 1);
+  assert.match(initial.join("\n"), /Preview · Turn 8/);
+  picker.handleInput(" ");
+  picker.handleInput("e");
+  for (const [width, height] of [[88, 31], [70, 16], [32, 10], [25, 12], [120, 40]]) {
+    tui.terminal.rows = height;
+    for (const help of [false, true]) {
+      if (help) picker.handleInput("?");
+      const lines = picker.render(width);
+      assert.equal(lines.length, height);
+      assert.ok(lines.every(line => visibleWidth(line) === width), `${width}x${height}`);
+      if (help) picker.handleInput("\x1b");
+      else if (width >= 70) assert.match(lines.join("\n"), /1 pending/);
+    }
+  }
+  picker.dispose();
 });

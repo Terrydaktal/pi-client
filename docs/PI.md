@@ -22,6 +22,8 @@ the active branch and keeps the original messages in the transcript. Use
 `/context status` to inspect active exclusions and `/context undo` to revert the
 latest context selection change.
 
+Use the arrow keys to preview messages in the full-screen picker. Press `?` for all shortcuts.
+
 `/delete last` excludes the latest user message, reasoning block, tool call, or
 answer from model context and marks it in the transcript. A deleted tool call
 also excludes its result. Use `/delete last 5` to mark up to five recent blocks,
