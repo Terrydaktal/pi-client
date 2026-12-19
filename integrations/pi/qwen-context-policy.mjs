@@ -668,16 +668,18 @@ export function contextRows(ctx) {
   });
 }
 
+export function blockCharacters(block) {
+  if (block?.type === "text") return (block.text ?? "").length;
+  if (block?.type === "thinking") return (block.thinking ?? "").length;
+  if (block?.type === "toolCall") return (block.name ?? "").length + JSON.stringify(block.arguments ?? {}).length;
+  return block?.type === "image" ? 4800 : 0;
+}
+
+export const estimateTokensFromChars = (chars) => Math.ceil(chars / 4) + 8;
+
 export function estimateMessageTokens(message) {
-  if (message.role === "bashExecution") return Math.ceil(((message.command ?? "").length + (message.output ?? "").length) / 4) + 8;
-  if (typeof message.summary === "string") return Math.ceil(message.summary.length / 4) + 8;
-  if (typeof message.content === "string") return Math.ceil(message.content.length / 4) + 8;
-  let chars = 0;
-  for (const block of message.content ?? []) {
-    if (block?.type === "text") chars += (block.text ?? "").length;
-    else if (block?.type === "thinking") chars += (block.thinking ?? "").length;
-    else if (block?.type === "toolCall") chars += (block.name ?? "").length + JSON.stringify(block.arguments ?? {}).length;
-    else if (block?.type === "image") chars += 4800;
-  }
-  return Math.ceil(chars / 4) + 8;
+  if (message.role === "bashExecution") return estimateTokensFromChars((message.command ?? "").length + (message.output ?? "").length);
+  if (typeof message.summary === "string") return estimateTokensFromChars(message.summary.length);
+  if (typeof message.content === "string") return estimateTokensFromChars(message.content.length);
+  return estimateTokensFromChars((message.content ?? []).reduce((sum, block) => sum + blockCharacters(block), 0));
 }

@@ -4,7 +4,7 @@ import { requireRadianceConnection } from "./qwen-radiance-connection.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
 import { CONTEXT_POLICY_ENTRY, DELETED_BLOCK_ENTRY, RESTORED_BLOCK_ENTRY, contextPolicy, clonePolicy, contextRows, changeSelection,
-  effectiveExclusions, selectionChanges, filterContext, hasThinking, estimateMessageTokens, clearContextFailure,
+  effectiveExclusions, selectionChanges, filterContext, blockCharacters, estimateTokensFromChars, estimateMessageTokens, clearContextFailure,
   prepareContextBlockDeletion, prepareContextBlockRestoration } from "./qwen-context-policy.mjs";
 
 const CAPTURE = "QWEN_CONTEXT_PREVIEW_BEFORE_NETWORK";
@@ -17,23 +17,35 @@ const excerpt = (text) => {
   const value = String(text);
   return plain(value.slice(0, 4096)) + (value.length > 4096 ? "…" : "");
 };
-function snippet(message) {
-  if (message.role === "bashExecution") return `!${excerpt(message.command ?? "")}\n${excerpt(message.output ?? "")}`;
-  if (typeof message.content === "string") return excerpt(message.content);
-  return (message.content ?? []).slice(0, 3).map((block) => {
-    if (block?.type === "text") return excerpt(block.text ?? "");
-    if (block?.type === "thinking") return `[thinking] ${excerpt(block.thinking ?? "")}`;
-    if (block?.type === "toolCall") return `[${excerpt(block.name)}] ${excerpt(inspect(block.arguments ?? {}, {
-      depth: 1, maxArrayLength: 8, maxStringLength: 512, customInspect: false, breakLength: Infinity,
-    }))}`;
-    return block?.type === "image" ? "[image]" : "";
-  }).filter(Boolean).join("\n");
+function blockSnippet(block) {
+  if (block?.type === "text") return excerpt(block.text ?? "");
+  if (block?.type === "thinking") return excerpt(block.thinking ?? "");
+  if (block?.type === "toolCall") return `${excerpt(block.name)} · ${excerpt(inspect(block.arguments ?? {}, {
+    depth: 1, maxArrayLength: 8, maxStringLength: 512, customInspect: false, breakLength: Infinity,
+  }))}`;
+  return block?.type === "image" ? "[image]" : "";
 }
-function rowSnippet(message) {
-  if (!Array.isArray(message.content)) return snippet(message);
-  const preferred = message.content.find((block) => block?.type === "text" && block.text?.slice(0, 4096).trim()) ??
-    message.content.find((block) => block?.type === "toolCall") ?? message.content.find((block) => block?.type === "thinking");
-  return preferred ? snippet({ ...message, content: [preferred] }) : snippet(message);
+
+// Display blocks separately, but keep a single policy entry and tool dependency group per message.
+function displayBlock(row, block, tokens) {
+  const { role } = row.message;
+  if (role === "toolResult") return { row, tokens, type: "Tool output", color: "success" };
+  if (role === "assistant") {
+    if (block?.type === "toolCall") return { row, block, tokens, type: "Tool call", color: "warning" };
+    if (block?.type === "thinking") return { row, block, tokens, type: "Reasoning", color: "thinkingText" };
+    if (block?.type === "text" || typeof row.message.content === "string") return { row, block, tokens, type: "Answer", color: "text" };
+  }
+  const type = role === "bashExecution" ? "Shell" : plain(role).replace(/^./, ch => ch.toUpperCase());
+  return { row, block, tokens, type, color: role === "user" ? "accent" : "muted" };
+}
+
+function snippet({ row: { message }, block }) {
+  if (block) return blockSnippet(block);
+  if (message.role === "bashExecution") return `!${excerpt(message.command ?? "")}\n${excerpt(message.output ?? "")}`;
+  const name = message.role === "toolResult" && message.toolName ? excerpt(message.toolName) + " · " : "";
+  const content = typeof message.content === "string" ? excerpt(message.content)
+    : (message.content ?? []).slice(0, 3).map(blockSnippet).filter(Boolean).join("\n");
+  return name + content;
 }
 
 export async function previewContextTokens(pi, ctx, policy, dependencies, signal) {
@@ -89,7 +101,7 @@ export async function createManagedPromptCounter(ctx, { streamSimpleOpenAIComple
 }
 
 const shortcuts = [
-  ["↑ ↓", "Move between messages"], ["PgUp PgDn", "Move one page"], ["Home End", "First or last message"],
+  ["↑ ↓", "Move between blocks"], ["PgUp PgDn", "Move one page"], ["Home End", "First or last message"],
   ["Space", "Toggle whole message"], ["t", "Toggle the current turn"], ["r", "Mark start and end of range"],
   ["o", "Select through this message"], ["a", "Toggle all"], ["c", "Clear selection"],
   ["e", "Exclude selection"], ["s", "Restore selection"], ["h", "Exclude reasoning"], ["H", "Restore reasoning"],
@@ -101,7 +113,7 @@ export class ContextPicker {
     Object.assign(this, { rows, messages, ctx, tui, theme, done, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, preview });
     this.original = clonePolicy(policy);
     this.policy = clonePolicy(policy);
-    this.cursor = Math.max(0, rows.length - 1);
+    this.blocks = [];
     this.selected = new Set();
     this.undo = [];
     this.anchor = undefined;
@@ -110,17 +122,47 @@ export class ContextPicker {
     this.previewResult = undefined;
     this.revision = 0;
     this.disposed = false;
-    this.counts = new Map(rows.map((row) => [row.id, { all: estimateMessageTokens(row.message),
-      noThinking: hasThinking(row.message) ? estimateMessageTokens({ ...row.message,
-        content: row.message.content.filter((block) => block?.type !== "thinking") }) : estimateMessageTokens(row.message) }]));
-    this.readonlyTokens = Math.max(0, messages.reduce((sum, message) => sum + estimateMessageTokens(message), 0) -
-      rows.reduce((sum, row) => sum + this.counts.get(row.id).all, 0));
+    this.counts = new Map();
+    let originalTokens = 0;
+    for (const row of rows) {
+      const { message, id } = row;
+      if (message.role !== "assistant" || !Array.isArray(message.content) || !message.content.length) {
+        const all = estimateMessageTokens(message);
+        this.blocks.push(displayBlock(row, undefined, all));
+        this.counts.set(id, { all, noThinking: all });
+        originalTokens += all;
+        continue;
+      }
+
+      // Charge the message overhead once. Assign it to retained content before
+      // reasoning so hiding reasoning leaves the remaining token estimates intact.
+      const deleted = policy.blocks?.get(id);
+      const parts = message.content.map((block, index) => ({
+        ...displayBlock(row, block, 0), deleted: deleted?.has(index) ?? false,
+      }));
+      let chars = 0, total = 0;
+      const count = (item) => {
+        chars += blockCharacters(item.block);
+        const next = estimateTokensFromChars(chars);
+        item.tokens = next - total;
+        total = next;
+      };
+      for (const item of parts) if (!item.deleted && item.block?.type !== "thinking") count(item);
+      const noThinking = total || (deleted ? 0 : estimateTokensFromChars(0));
+      for (const item of parts) if (!item.deleted && item.block?.type === "thinking") count(item);
+      this.counts.set(id, { all: total, noThinking });
+      for (const item of parts) if (item.deleted) count(item);
+      originalTokens += total;
+      this.blocks.push(...parts);
+    }
+    this.cursor = Math.max(0, this.blocks.length - 1);
+    this.readonlyTokens = Math.max(0, messages.reduce((sum, message) => sum + estimateMessageTokens(message), 0) - originalTokens);
     this.before = this.estimate(this.original, effectiveExclusions(this.rows, this.original));
   }
   invalidate() {}
   dispose() { this.disposed = true; this.previewAbort?.abort(); }
   redraw() { if (!this.disposed) this.tui.requestRender(); }
-  ids() { return this.selected.size ? [...this.selected] : [this.rows[this.cursor]?.id].filter(Boolean); }
+  ids() { return this.selected.size ? [...this.selected] : [this.blocks[this.cursor]?.row.id].filter(Boolean); }
   apply(part, excluded) {
     const next = changeSelection(this.rows, this.policy, this.ids(), part, excluded);
     if (selectionChanges(this.policy, next).length) {
@@ -150,28 +192,28 @@ export class ContextPicker {
     if (key("escape") || key("ctrl+c")) { this.done(undefined); return; }
     this.notice = "";
     if (key("up")) this.cursor = Math.max(0, this.cursor - 1);
-    else if (key("down")) this.cursor = Math.min(this.rows.length - 1, this.cursor + 1);
+    else if (key("down")) this.cursor = Math.min(this.blocks.length - 1, this.cursor + 1);
     else if (key("pageUp")) this.cursor = Math.max(0, this.cursor - this.pageSize);
-    else if (key("pageDown")) this.cursor = Math.min(this.rows.length - 1, this.cursor + this.pageSize);
+    else if (key("pageDown")) this.cursor = Math.min(this.blocks.length - 1, this.cursor + this.pageSize);
     else if (key("home")) this.cursor = 0;
-    else if (key("end")) this.cursor = Math.max(0, this.rows.length - 1);
+    else if (key("end")) this.cursor = Math.max(0, this.blocks.length - 1);
     else if (key("space")) {
-      const id = this.rows[this.cursor]?.id;
-      if (id) { if (this.selected.has(id)) this.selected.delete(id); else this.selected.add(id); }
+      const id = this.blocks[this.cursor]?.row.id;
+      if (id && !this.selected.delete(id)) this.selected.add(id);
     } else if (key("t")) {
-      const turn = this.rows[this.cursor]?.turn;
+      const turn = this.blocks[this.cursor]?.row.turn;
       const ids = this.rows.filter((row) => row.turn === turn).map((row) => row.id);
       const selected = ids.every((id) => this.selected.has(id));
       for (const id of ids) { if (selected) this.selected.delete(id); else this.selected.add(id); }
     } else if (key("r")) {
-      if (this.anchor === undefined) { this.anchor = this.cursor; this.notice = "Range start set; move to the end and press r again."; }
+      if (this.anchor === undefined) { this.anchor = this.cursor; this.notice = "Move to the end of the range and press r again."; }
       else {
-        for (let i = Math.min(this.anchor, this.cursor); i <= Math.max(this.anchor, this.cursor); i++) this.selected.add(this.rows[i].id);
+        for (let i = Math.min(this.anchor, this.cursor); i <= Math.max(this.anchor, this.cursor); i++) this.selected.add(this.blocks[i].row.id);
         this.anchor = undefined;
         this.notice = "Range selected.";
       }
     } else if (key("o")) {
-      for (const row of this.rows.slice(0, this.cursor + 1)) this.selected.add(row.id);
+      for (const { row } of this.blocks.slice(0, this.cursor + 1)) this.selected.add(row.id);
       this.notice = "Selected all messages through the cursor (oldest first).";
     } else if (key("a")) {
       if (this.selected.size === this.rows.length) this.selected.clear();
@@ -269,7 +311,7 @@ export class ContextPicker {
       excluded.size && muted(`${excluded.size} excluded`),
       pending && fg("warning", `${pending} pending`),
     ].filter(Boolean).join(muted(" · "));
-    const position = `${this.rows.length ? this.cursor + 1 : 0} / ${this.rows.length} messages`;
+    const position = `${this.blocks.length ? this.cursor + 1 : 0} / ${this.blocks.length} blocks`;
     if (framed) rule("/context", "╭", "╮");
     if (height >= 4) {
       const compact = `${result ? "Base " : "≈"}${number(total)} tok`;
@@ -287,36 +329,34 @@ export class ContextPicker {
       type + "  " + (size >= 38 ? tokens + "  " : "") + body;
     if (height >= 10) {
       if (framed) rule();
-      line("    " + columns("Msg", muted("Role       "), muted("≈ Tokens"), muted("Message")));
+      line("    " + columns("Msg", muted("Block      "), muted("≈ Tokens"), muted("Message")));
     }
     const footerRows = height >= 3 ? (height >= 12 ? 2 : 1) : 0;
     const available = height - lines.length - footerRows - (framed ? 2 : 0);
-    const previewRows = height >= 15 && framed && this.rows.length
-      ? Math.max(Math.min(6, Math.floor(height / 6)), available - this.rows.length - 1) : 0;
+    const previewRows = height >= 15 && framed && this.blocks.length
+      ? Math.max(Math.min(6, Math.floor(height / 6)), available - this.blocks.length - 1) : 0;
     this.pageSize = Math.max(1, available - (previewRows ? previewRows + 1 : 0));
-    const start = Math.max(0, Math.min(this.cursor - Math.floor(this.pageSize / 2), this.rows.length - this.pageSize));
+    const start = Math.max(0, Math.min(this.cursor - Math.floor(this.pageSize / 2), this.blocks.length - this.pageSize));
     for (let i = start; i < start + this.pageSize; i++) {
-      const item = this.rows[i];
+      const item = this.blocks[i];
       if (!item) { line(i === 0 ? muted("No messages after the latest checkpoint.") : ""); continue; }
-      const row = item;
-      const type = plain(row.message.role);
-      const color = type === "assistant" ? "text" : type === "user" ? "accent" : "muted";
-      const tokens = this.counts.get(row.id)[this.policy.thinking.has(row.id) ? "noThinking" : "all"];
+      const { row, block, tokens, type, color } = item;
       const { id } = row;
       const focused = i === this.cursor;
-      const hidden = excluded.has(id);
+      const hidden = item.deleted || excluded.has(id) || (block?.type === "thinking" && this.policy.thinking.has(id));
       const selected = this.selected.has(id);
       const marker = (focused ? accent("› ") : "  ") +
         (selected ? fg("success", "✓ ") : this.anchor === i ? accent("◆ ") : "  ");
-      const body = rowSnippet(row.message).replace(/\s+/g, " ").trim();
+      const body = snippet(item).replace(/\s+/g, " ").trim();
       line(marker + columns(String(row.index + 1), fg(hidden ? "muted" : color, fit(type, 11)),
-        muted(number(tokens).padStart(8)), hidden ? fg("error", "Excluded  ") + muted(body) : this.policy.thinking.has(id) ? muted("Reasoning excluded  ") + body : body), focused);
+        muted(number(tokens).padStart(8)), hidden ? fg("error", "Excluded  ") + muted(body) : body), focused);
     }
 
-    const focused = this.rows[this.cursor];
+    const focused = this.blocks[this.cursor];
     if (previewRows) {
-      rule(`Preview · Turn ${focused.turn} · ${plain(focused.message.role)}`);
-      const content = snippet(focused.message).replace(/\t/g, "    ").trim();
+      const source = focused.row.message.role === "assistant" ? "Assistant · " : "";
+      rule(`Preview · Turn ${focused.row.turn} · ${source}${focused.type}`);
+      const content = snippet(focused).replace(/\t/g, "    ").trim();
       const wrapped = this.wrapTextWithAnsi?.(content, size) ?? content.split("\n");
       for (let i = 0; i < previewRows; i++) {
         const more = i === previewRows - 1 && wrapped.length > previewRows;

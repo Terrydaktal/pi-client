@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CONTEXT_POLICY_ENTRY, THINKING_PURGE_ENTRY, contextPolicy, clonePolicy, contextRows,
   changeSelection, effectiveExclusions, selectionChanges, filterContext, filteredRequestContext,
-  assertContextReady, clearContextFailure } from "../integrations/pi/qwen-context-policy.mjs";
+  assertContextReady, clearContextFailure, estimateMessageTokens, DELETED_BLOCK_ENTRY } from "../integrations/pi/qwen-context-policy.mjs";
 import { ContextPicker, installContextPicker, previewContextTokens } from "../integrations/pi/qwen-context.mjs";
 import { preserveFutureThinking } from "../integrations/pi/qwen-radiance-thinking.mjs";
 
@@ -261,6 +261,66 @@ test("picker handles thinking-only changes, terminal controls and narrow/short t
   p.handleInput("p"); await new Promise(setImmediate);
   assert.match(p.render(120).join("\n"), /Base prompt: 100 → 20/);
   p.dispose();
+});
+
+test("mixed assistant messages expose separate reasoning, answer, call and output previews", () => {
+  const mixed = call("a");
+  mixed.message.content.push({ type: "toolCall", id: "second", name: "search", arguments: { query: "word" } });
+  const second = result("other", "second");
+  second.message.toolName = "search";
+  const entries = [user("u"), mixed, result("r"), second, assistant("answer")];
+  const { picker } = pickerFixture(entries);
+  const list = picker.render(100).join("\n");
+  assert.match(list, /2 +Reasoning +\d+ +Synthetic thinking/);
+  assert.match(list, /2 +Answer +\d+ +Call a tool/);
+  assert.match(list, /2 +Tool call +\d+ +lookup ·/);
+  assert.match(list, /2 +Tool call +\d+ +search · .*word/);
+  assert.match(list, /3 +Tool output +\d+ +lookup · Synthetic result/);
+  assert.match(list, /4 +Tool output +\d+ +search · Synthetic result/);
+  assert.equal(picker.before, entries.reduce((sum, entry) => sum + estimateMessageTokens(entry.message), 0));
+  assert.equal(picker.blocks.reduce((sum, block) => sum + block.tokens, 0), picker.before);
+  picker.handleInput("home");
+  for (const [label, snippet] of [["Assistant · Reasoning", "Synthetic thinking"], ["Assistant · Answer", "Call a tool"],
+    ["Assistant · Tool call", "lookup ·"], ["Assistant · Tool call", "search ·"], ["Tool output", "lookup · Synthetic result"]]) {
+    picker.handleInput("down");
+    const preview = picker.render(100).join("\n").split("Preview · Turn 1 · ")[1];
+    assert.ok(preview.startsWith(label));
+    assert.ok(preview.includes(snippet));
+    if (label !== "Assistant · Reasoning") assert.doesNotMatch(preview, /Synthetic thinking/);
+  }
+  picker.handleInput("e");
+  assert.deepEqual([...picker.policy.excluded].sort(), ["a", "other", "r"]);
+  picker.handleInput("s");
+  assert.equal(picker.policy.excluded.size, 0);
+});
+
+test("selecting blocks keeps message identities and reasoning-only exclusions distinct", () => {
+  const { picker } = pickerFixture([user("u"), call("a"), result("r"), assistant("b")]);
+  picker.handleInput("home"); picker.handleInput("down"); picker.handleInput("r");
+  picker.handleInput("down"); picker.handleInput("down"); picker.handleInput("r");
+  assert.deepEqual([...picker.selected], ["a"]);
+  picker.handleInput("h");
+  const lines = picker.render(100);
+  assert.equal(lines.filter(line => line.includes("Excluded")).length, 1);
+  assert.ok(lines.some(line => line.includes("Reasoning") && line.includes("Excluded")));
+  assert.equal(picker.statistics.after, picker.before - picker.blocks[1].tokens);
+  picker.handleInput("H");
+  picker.handleInput("c"); picker.handleInput("o");
+  assert.deepEqual([...picker.selected], ["u", "a"]);
+  picker.handleInput("a");
+  assert.equal(picker.selected.size, 4);
+  picker.handleInput("a");
+  assert.equal(picker.selected.size, 0);
+});
+
+test("previous block deletions mark only the corresponding assistant content", () => {
+  const mixed = call("a");
+  const deleted = { id: "del", type: "custom", customType: DELETED_BLOCK_ENTRY,
+    data: { version: 1, entryId: "a", blockIndex: 1 } };
+  const { picker } = pickerFixture([mixed, result("r"), deleted]);
+  const hidden = picker.render(100).filter(line => line.includes("Excluded"));
+  assert.equal(hidden.length, 1);
+  assert.match(hidden[0], /Answer .*Excluded +Call a tool/);
 });
 
 test("context help scrolls without changing the selection, cursor or pending edits", () => {

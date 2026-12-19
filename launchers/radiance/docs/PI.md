@@ -461,10 +461,12 @@ messages, whole turns, or a range of older messages. Excluded content stays in
 the transcript with its original text colours, strikethrough, and a red
 background. The picker can restore excluded content and clear the styling.
 Any separate `/delete` marks still apply.
+The picker shows reasoning, answers, tool calls and tool outputs separately.
+Rows with the same message number share a selection.
 
 | Key | Action |
 | --- | --- |
-| Up/Down, Home/End, Page Up/Down | Move through messages, oldest first |
+| Up/Down, Home/End, Page Up/Down | Move through blocks, oldest first |
 | Space | Select or deselect the highlighted message |
 | `t` | Select or deselect the highlighted message's whole turn |
 | `r`, move, `r` | Select a range |

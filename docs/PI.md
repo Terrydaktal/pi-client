@@ -22,7 +22,12 @@ the active branch and keeps the original messages in the transcript. Use
 `/context status` to inspect active exclusions and `/context undo` to revert the
 latest context selection change.
 
-Use the arrow keys to preview messages in the full-screen picker. Press `?` for all shortcuts.
+The **Block** column distinguishes **Reasoning**, **Answer**, **Tool call** and
+**Tool output**. Both sides of a tool exchange show the tool name. Move with
+`↑` and `↓` to preview one block at a time. Rows with the same message number
+share a selection. `Space` selects a message, `e` excludes it and `s` restores it.
+Tool calls and their outputs stay together. Use `h` or `H` to exclude or restore
+only the reasoning in selected messages. Press `?` for all shortcuts.
 
 `/delete last` excludes the latest user message, reasoning block, tool call, or
 answer from model context and marks it in the transcript. A deleted tool call
