@@ -333,6 +333,20 @@ test("context fills the terminal after resize and keeps wide text inside the foc
   assert.equal(picker.pageSize, 17);
   assert.equal(initial.filter(line => line.includes("›")).length, 1);
   assert.match(initial.join("\n"), /Preview · Turn 8/);
+  assert.match(initial.join("\n"), /Select all/);
+  assert.match(initial.join("\n"), /Same type/);
+  picker.handleInput("b");
+  assert.equal(picker.selected.size, 162);
+  assert.equal(picker.render(88).filter(line => line.includes("✓")).length, 17);
+  picker.handleInput("a");
+  assert.equal(picker.selectedType, undefined);
+  assert.equal(picker.selected.size, 162);
+  assert.match(picker.render(88).join("\n"), /Clear all/);
+  picker.handleInput("a");
+  assert.equal(picker.selected.size, 0);
+  picker.handleInput("b");
+  picker.handleInput("b");
+  assert.equal(picker.selected.size, 0);
   picker.handleInput(" ");
   picker.handleInput("e");
   for (const [width, height] of [[88, 31], [70, 16], [32, 10], [25, 12], [120, 40]]) {

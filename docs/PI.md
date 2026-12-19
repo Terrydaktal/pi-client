@@ -29,6 +29,16 @@ share a selection. `Space` selects a message, `e` excludes it and `s` restores i
 Tool calls and their outputs stay together. Use `h` or `H` to exclude or restore
 only the reasoning in selected messages. Press `?` for all shortcuts.
 
+Press `a` to select every message in the active context, including those off
+screen. Press `a` again or `c` to clear the selection.
+
+Press `b` to replace the selection with every block of the highlighted type
+in the active context, including rows off screen. For example, highlight
+**Reasoning**, press `b`, then `e` and Enter to exclude all current reasoning
+while keeping answers and tool calls. Use `s` to restore reasoning. Other
+types follow the whole-message and tool-pair rules above. Repeat `b` on the
+same type or press `c` to clear the selection.
+
 Existing block exclusions from older versions remain in effect independently
 of picker selections. A checkpoint written before an exclusion may still
 contain information from that block.

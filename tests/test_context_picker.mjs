@@ -313,6 +313,23 @@ test("selecting blocks keeps message identities and reasoning-only exclusions di
   assert.equal(picker.selected.size, 0);
 });
 
+test("select all covers every block and cancels any unfinished range", () => {
+  const { picker } = pickerFixture([user("u"), call("a"), result("r"), assistant("last")]);
+  picker.handleInput("home");
+  picker.handleInput("down");
+  picker.handleInput("b");
+  assert.equal(picker.selectedType, "Reasoning");
+  picker.handleInput("a");
+  assert.deepEqual([...picker.selected], ["u", "a", "r", "last"]);
+  assert.equal(picker.render(100).filter(line => line.includes("✓")).length, picker.blocks.length);
+  picker.handleInput("r");
+  picker.handleInput("a");
+  assert.equal(picker.anchor, undefined);
+  assert.equal(picker.selected.size, 0);
+  assert.equal(picker.policy.excluded.size, 0);
+  assert.equal(picker.policy.thinking.size, 0);
+});
+
 test("previous block deletions mark only the corresponding assistant content", () => {
   const mixed = call("a");
   const deleted = { id: "del", type: "custom", customType: DELETED_BLOCK_ENTRY,
@@ -321,6 +338,75 @@ test("previous block deletions mark only the corresponding assistant content", (
   const hidden = picker.render(100).filter(line => line.includes("Excluded"));
   assert.equal(hidden.length, 1);
   assert.match(hidden[0], /Answer .*Excluded +Call a tool/);
+});
+
+test("same-type reasoning spans pages and only edits reasoning in mixed messages", async () => {
+  const mixed = call("a");
+  mixed.message.content.unshift({ type: "thinking", thinking: "First thought" });
+  const entries = [user("u"), mixed, result("r"), ...Array.from({ length: 28 }, (_, i) => user(`u${i}`)),
+    assistant("last", [{ type: "thinking", thinking: "Late thought" }, text("Keep answer")])];
+  const f = pickerFixture(entries), p = f.picker;
+  p.handleInput("up");
+  p.handleInput("b");
+  assert.deepEqual([...p.selected], ["a", "last"]);
+  assert.match(p.render(100).join("\n"), /Reasoning · 3 selected/);
+  p.handleInput("space");
+  assert.match(p.render(100).join("\n"), /Reasoning · 2 selected/);
+  p.handleInput("space");
+  p.handleInput("home");
+  const marked = p.render(100).filter(line => line.includes("✓"));
+  assert.equal(marked.length, 2);
+  assert.ok(marked.every(line => line.includes("Reasoning")));
+  p.handleInput("e");
+  assert.deepEqual([...p.policy.thinking], ["a", "last"]);
+  assert.equal(p.policy.excluded.size, 0);
+  const projected = filterContext(f.messages(), f.ctx, p.policy);
+  assert.deepEqual(projected[1].content.map(block => block.type), ["text", "toolCall"]);
+  assert.equal(projected[2].role, "toolResult");
+  assert.deepEqual(projected.at(-1).content, [text("Keep answer")]);
+  p.handleInput("s");
+  assert.equal(p.policy.thinking.size, 0);
+  p.handleInput("u");
+  f.ctx.ui.custom = async () => p.policy;
+  await f.command();
+  assert.deepEqual([...contextPolicy(f.ctx).thinking], ["a", "last"]);
+  await f.command("undo");
+  assert.equal(contextPolicy(f.ctx).thinking.size, 0);
+});
+
+test("b replaces the selection, matches each displayed type and keeps tool groups paired", () => {
+  const p = pickerFixture([user("u"), call("a"), result("r"), user("v"), assistant("last")]).picker;
+  p.handleInput("home");
+  for (const [type, ids] of [["User", ["u", "v"]], ["Reasoning", ["a"]], ["Answer", ["a", "last"]],
+    ["Tool call", ["a"]], ["Tool output", ["r"]]]) {
+    p.handleInput("b");
+    assert.deepEqual([...p.selected], ids);
+    const marked = p.render(100).filter(line => line.includes("✓"));
+    assert.equal(marked.length, ids.length);
+    assert.ok(marked.every(line => line.includes(type)));
+    if (type !== "Tool output") p.handleInput("down");
+  }
+  p.handleInput("e");
+  assert.deepEqual([...p.policy.excluded].sort(), ["a", "r"]);
+  p.handleInput("b");
+  assert.equal(p.selected.size, 0);
+  assert.equal(p.selectedType, undefined);
+});
+
+test("same-type selection clears safely and never widens when starting a message selection", () => {
+  const p = pickerFixture([user("u"), call("a"), result("r"), assistant("last")]).picker;
+  p.handleInput("home"); p.handleInput("down"); p.handleInput("b");
+  p.handleInput("end"); p.handleInput("space");
+  assert.deepEqual([...p.selected], ["last"]);
+  assert.equal(p.selectedType, undefined);
+  p.handleInput("b"); p.handleInput("space");
+  assert.deepEqual([...p.selected], ["a"]);
+  p.handleInput("c");
+  assert.equal(p.selected.size, 0);
+  assert.equal(p.selectedType, undefined);
+  const empty = pickerFixture([]).picker;
+  empty.handleInput("b");
+  assert.equal(empty.selected.size, 0);
 });
 
 test("context help scrolls without changing the selection, cursor or pending edits", () => {

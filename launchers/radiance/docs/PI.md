@@ -468,6 +468,7 @@ Rows with the same message number share a selection.
 | --- | --- |
 | Up/Down, Home/End, Page Up/Down | Move through blocks, oldest first |
 | Space | Select or deselect the highlighted message |
+| `b` | Select all blocks of the highlighted type across the active context. Repeat to clear. |
 | `t` | Select or deselect the highlighted message's whole turn |
 | `r`, move, `r` | Select a range |
 | `o` | Select everything from the oldest message through the cursor |
@@ -478,6 +479,8 @@ Rows with the same message number share a selection.
 | `p` | Count the exact rendered prompt through the CPU tokenizer |
 | Enter, Escape | Save / cancel all pending changes |
 
+With `b` on Reasoning, `e` and `s` affect only reasoning, including when a
+message also contains an answer or a tool call. Other types use whole messages.
 Actions use the highlighted message when none are selected. Selecting a tool call
 or result for exclusion includes its entire assistant message and all of that
 message's tool results. Restoring any member restores the group. Thinking-only

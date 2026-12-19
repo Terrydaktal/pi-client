@@ -101,8 +101,8 @@ export async function createManagedPromptCounter(ctx, { streamSimpleOpenAIComple
 
 const shortcuts = [
   ["↑ ↓", "Move between blocks"], ["PgUp PgDn", "Move one page"], ["Home End", "First or last message"],
-  ["Space", "Toggle whole message"], ["t", "Toggle the current turn"], ["r", "Mark start and end of range"],
-  ["o", "Select through this message"], ["a", "Toggle all"], ["c", "Clear selection"],
+  ["Space", "Toggle whole message"], ["b", "Select all of this block type"], ["t", "Toggle the current turn"], ["r", "Mark start and end of range"],
+  ["o", "Select through this message"], ["a", "Select all / clear all"], ["c", "Clear selection"],
   ["e", "Exclude selection"], ["s", "Restore selection"], ["h", "Exclude reasoning"], ["H", "Restore reasoning"],
   ["p", "Count the full base prompt"], ["u", "Undo last edit"], ["Enter", "Save"], ["Esc", "Cancel"],
 ];
@@ -114,6 +114,7 @@ export class ContextPicker {
     this.policy = clonePolicy(policy);
     this.blocks = [];
     this.selected = new Set();
+    this.selectedType = undefined;
     this.undo = [];
     this.anchor = undefined;
     this.helpOffset = undefined;
@@ -162,7 +163,30 @@ export class ContextPicker {
   dispose() { this.disposed = true; this.previewAbort?.abort(); }
   redraw() { if (!this.disposed) this.tui.requestRender(); }
   ids() { return this.selected.size ? [...this.selected] : [this.blocks[this.cursor]?.row.id].filter(Boolean); }
+  get allSelected() { return !this.selectedType && this.selected.size > 0 && this.selected.size === this.rows.length; }
+  clearSelection() {
+    this.selected.clear();
+    this.selectedType = undefined;
+    this.selectedTypeCount = 0;
+    this.anchor = undefined;
+  }
+  selectType() {
+    const type = this.blocks[this.cursor]?.type;
+    const toggleOff = this.selectedType === type;
+    this.clearSelection();
+    if (!type || toggleOff) return;
+    this.selectedType = type;
+    for (const item of this.blocks) {
+      if (item.type !== type) continue;
+      this.selected.add(item.row.id);
+      this.selectedTypeCount++;
+    }
+    this.notice = type === "Reasoning" ? "e Exclude reasoning   s Restore reasoning   c Clear"
+      : "e/s affect whole messages and paired tool results.   c Clear";
+  }
   apply(part, excluded) {
+    // A reasoning row can share its message with an answer and several calls.
+    if (this.selectedType === "Reasoning") part = "thinking";
     const next = changeSelection(this.rows, this.policy, this.ids(), part, excluded);
     if (selectionChanges(this.policy, next).length) {
       this.undo.push(clonePolicy(this.policy));
@@ -190,15 +214,24 @@ export class ContextPicker {
     }
     if (key("escape") || key("ctrl+c")) { this.done(undefined); return; }
     this.notice = "";
+    // Starting a message selection must never widen a reasoning selection.
+    if (this.selectedType && (key("t") || key("r") || key("o") ||
+        (key("space") && this.blocks[this.cursor]?.type !== this.selectedType))) this.clearSelection();
     if (key("up")) this.cursor = Math.max(0, this.cursor - 1);
     else if (key("down")) this.cursor = Math.min(this.blocks.length - 1, this.cursor + 1);
     else if (key("pageUp")) this.cursor = Math.max(0, this.cursor - this.pageSize);
     else if (key("pageDown")) this.cursor = Math.min(this.blocks.length - 1, this.cursor + this.pageSize);
     else if (key("home")) this.cursor = 0;
     else if (key("end")) this.cursor = Math.max(0, this.blocks.length - 1);
+    else if (key("b")) this.selectType();
     else if (key("space")) {
       const id = this.blocks[this.cursor]?.row.id;
       if (id && !this.selected.delete(id)) this.selected.add(id);
+      if (!this.selected.size) this.clearSelection();
+      else if (this.selectedType) {
+        this.selectedTypeCount = this.blocks.reduce((count, item) =>
+          count + Number(item.type === this.selectedType && this.selected.has(item.row.id)), 0);
+      }
     } else if (key("t")) {
       const turn = this.blocks[this.cursor]?.row.turn;
       const ids = this.rows.filter((row) => row.turn === turn).map((row) => row.id);
@@ -215,9 +248,10 @@ export class ContextPicker {
       for (const { row } of this.blocks.slice(0, this.cursor + 1)) this.selected.add(row.id);
       this.notice = "Selected all messages through the cursor (oldest first).";
     } else if (key("a")) {
-      if (this.selected.size === this.rows.length) this.selected.clear();
-      else for (const row of this.rows) this.selected.add(row.id);
-    } else if (key("c")) { this.selected.clear(); this.anchor = undefined; }
+      const selectAll = !this.allSelected;
+      this.clearSelection();
+      if (selectAll) for (const row of this.rows) this.selected.add(row.id);
+    } else if (key("c")) this.clearSelection();
     else if (key("e")) this.apply("message", true);
     else if (key("s")) this.apply("message", false);
     else if (key("h")) this.apply("thinking", true);
@@ -287,7 +321,10 @@ export class ContextPicker {
     if (this.helpOffset !== undefined) {
       if (framed) rule("Keyboard shortcuts", "╭", "╮");
       const help = shortcuts.map(([keys, action]) => accent(keys.padEnd(11)) + action);
-      help.push("", muted("Paired tool calls and results stay together."),
+      help.push("", muted("b replaces the selection. Repeat to clear."),
+        muted("b on Reasoning makes e/s reasoning-only."),
+        muted("Other types use whole messages."),
+        muted("Paired tool calls and results stay together."),
         muted("Earlier compacted history stays in its checkpoint."));
       this.pageSize = Math.max(1, height - lines.length - Number(framed) - 1);
       this.helpOffset = Math.max(0, Math.min(this.helpOffset, help.length - this.pageSize));
@@ -304,9 +341,9 @@ export class ContextPicker {
     const summary = result
       ? `Base prompt: ${number(before)} → ${number(total)} / ${number(result.capacity)} tok`
       : `≈${change}${number(total)} ${size >= 58 && !change ? "message tokens" : "tok"}`;
-    const selectedCount = this.selected.size;
+    const selectedCount = this.selectedType ? this.selectedTypeCount : this.selected.size;
     const stats = [
-      selectedCount && accent(`${selectedCount} selected`),
+      selectedCount && accent(`${this.selectedType ? this.selectedType + " · " : ""}${selectedCount} selected`),
       excluded.size && muted(`${excluded.size} excluded`),
       pending && fg("warning", `${pending} pending`),
     ].filter(Boolean).join(muted(" · "));
@@ -343,7 +380,7 @@ export class ContextPicker {
       const { id } = row;
       const focused = i === this.cursor;
       const hidden = item.deleted || excluded.has(id) || (block?.type === "thinking" && this.policy.thinking.has(id));
-      const selected = this.selected.has(id);
+      const selected = this.selected.has(id) && (!this.selectedType || type === this.selectedType);
       const marker = (focused ? accent("› ") : "  ") +
         (selected ? fg("success", "✓ ") : this.anchor === i ? accent("◆ ") : "  ");
       const body = snippet(item).replace(/\s+/g, " ").trim();
@@ -366,8 +403,8 @@ export class ContextPicker {
     const hint = (key, label) => accent(key) + " " + label;
     if (footerRows === 2) {
       const notice = this.previewAbort ? "Counting the base prompt…" : this.notice;
-      const hints = [hint("Space", "Select"),
-        hint("e", "Exclude msg"),
+      const hints = [hint("a", this.allSelected ? "Clear all" : "Select all"), hint("b", "Same type"), hint("Space", "Select"),
+        hint("e", this.selectedType === "Reasoning" ? "Exclude reasoning" : "Exclude msg"),
         hint("s", "Restore"), hint("u", "Undo"), hint("p", "Exact count"), hint("↑↓", "Move")];
       while (hints.length && measure(hints.join("  ")) > size) hints.pop();
       line(notice ? muted(notice) : hints.join("  "));
