@@ -241,6 +241,28 @@ function prefillTiming(prefillMs, prefillScope) {
   return { prefillMs, ...(prefillScope ? { prefillScope } : {}) };
 }
 
+function measuredUsage(frame) {
+  const event = frame.usage?.aimgr;
+  if (event?.schema === "urn:aimgr:chat-usage:v1" && event.request === frame.id &&
+      event.completion_tokens === frame.usage?.completion_tokens) return event;
+}
+
+function streamRounds(frame) {
+  const sample = measuredUsage(frame) ?? frame.usage?.qwen_generation_stats;
+  if (sample && validDuration(sample.last_round_ms) && sample.last_round_ms > 0 &&
+      Number.isFinite(sample.acceptance_rate_3s) && sample.acceptance_rate_3s >= 0 && sample.acceptance_rate_3s <= 1) {
+    return { last_round_ms: sample.last_round_ms, acceptance_rate_3s: sample.acceptance_rate_3s };
+  }
+}
+
+export function streamKvCache(message) {
+  return message?.[PROVIDER_TIMING]?.kvCache;
+}
+
+export function streamGenerationStats(message) {
+  return message?.[PROVIDER_TIMING]?.generationStats;
+}
+
 function observeNativeTimings(phases, native, usage) {
   if (!native) return;
   const { prompt_n, cache_n, prompt_ms, predicted_n, predicted_ms, preempted_ms = 0 } = native;
@@ -448,7 +470,7 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
       }
     },
     observeQueryPrefill(output, chunk) {
-      const detail = chunk.usage?.qwen_query_prefill;
+      const detail = measuredUsage(chunk)?.query_prefill ?? chunk.usage?.qwen_query_prefill;
       const rows = detail?.messages;
       if (!queryMessages?.size || !Array.isArray(rows) || !rows.length || rows.length > MAX_QUERY_BATCH ||
           typeof output.responseId !== "string" || !output.responseId || chunk.id !== output.responseId ||
@@ -489,14 +511,15 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
       if (typeof id !== "string" || id.length === 0 || id.length > 256 ||
           chunk.id !== id || !Array.isArray(chunk.choices)) return;
       const finalUsage = chunk.choices.length === 0;
-      if (finalUsage && chunk.usage?.qwen_tool_batch_start !== undefined) {
-        completedToolBatchStart = observedToolBatchStart(chunk.usage.qwen_tool_batch_start);
+      const batch = measuredUsage(chunk)?.tool_batch_start ?? chunk.usage?.qwen_tool_batch_start;
+      if (finalUsage && batch !== undefined) {
+        completedToolBatchStart = observedToolBatchStart(batch);
       }
       if (!toolCallIds || Object.hasOwn(output, TOOL_PREFILL)) return;
       const choice = chunk.choices[0];
       if (!finalUsage && (chunk.choices.length !== 1 || choice?.index !== 0 ||
           choice.delta?.role !== "assistant" || choice.finish_reason != null)) return;
-      const detail = chunk.usage?.qwen_tool_prefill;
+      const detail = measuredUsage(chunk)?.tool_prefill ?? chunk.usage?.qwen_tool_prefill;
       if (detail !== undefined) sawToolPrefillBreakdown = true;
       const input = chunk.usage?.prompt_tokens;
       const cached = chunk.usage?.prompt_tokens_details?.cached_tokens;
@@ -521,7 +544,7 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
       });
     },
     generatedBlockUsageUpdate(output, chunk, toolBlocksByIndex) {
-      const blocks = chunk.usage?.qwen_generated_blocks;
+      const blocks = measuredUsage(chunk)?.generated_blocks ?? chunk.usage?.qwen_generated_blocks;
       if (blocks === undefined || typeof output.responseId !== "string" || !output.responseId ||
           chunk.id !== output.responseId || !Array.isArray(chunk.choices) || chunk.choices.length > 1 ||
           (chunk.choices.length === 1 && chunk.choices[0]?.index !== 0)) return;

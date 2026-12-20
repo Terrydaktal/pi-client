@@ -350,8 +350,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			transport?.mark("conversionEnd");
 			prefixLineage?.converted(params);
 			transport?.mark("payloadHooksStart");
+			// The local inference transport supplies timing for any model. This
+			// symbol follows payload hooks but never appears in the wire JSON.
 			transport?.bindPayload(params, {
-				exposeTiming: model.provider === "qwen-r9700" || model.provider === "qwen4-r9700",
+				exposeTiming: /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/v1\/?$/.test(model.baseUrl),
 			});
 			const nextParams = await options?.onPayload?.(params, model);
 			transport?.mark("payloadHooksEnd");

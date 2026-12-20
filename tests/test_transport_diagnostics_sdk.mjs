@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
+import { managedChats } from "../integrations/pi/pi-backends.mjs";
 import { TRANSPORT_ERROR } from "../integrations/pi/qwen-transport-diagnostics.mjs";
 import { createQueryPrefillRecorder, readResponsePhaseDurations, trackQuerySource } from "../integrations/pi/qwen-response-receipts.mjs";
 import { TRANSPORT_ERROR_ENTRY } from "../integrations/pi/qwen-radiance-errors.mjs";
@@ -558,10 +559,11 @@ test("the installed SDK exposes actual query prefill before the first answer tex
     return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
       { headers: { "Content-Type": "text/event-stream" } });
   };
-  for (const target of [model, qwen4, { ...model, id: "synthetic", provider: "synthetic" }]) {
+  const remote = { ...model, id: "synthetic", provider: "synthetic" };
+  for (const target of [...timingModels.map(m => ({ ...m, baseUrl: "http://127.0.0.1:18080/v1" })), remote]) {
     const response = stream(target, context, { apiKey: "synthetic", fetch, maxRetries: 0,
       onPayload: (payload) => {
-        assert.equal(Object.hasOwn({ ...payload }, timingKey), target === model || target === qwen4, target.provider);
+        assert.equal(Object.hasOwn({ ...payload }, timingKey), target !== remote, target.provider);
       } });
     let early = false;
     for await (const event of response) {
@@ -622,7 +624,9 @@ test("the installed SDK emits opted-in Qwen4 prompt progress before output", ins
   }
 });
 
-for (const target of [model, qwen4]) {
+const timingModels = [...managedChats].map(([provider, { id }]) => ({ ...model, provider, id }));
+timingModels.push({ ...model, provider: "future-managed", id: "next-engine" });
+for (const target of timingModels) {
   test(`Pi updates message and tool receipts while streaming and persists final timings (${target.provider})`,
     installed, (t) => exerciseTimingReceipts(t, target));
 }
@@ -708,7 +712,7 @@ async function exerciseTimingReceipts(t, target) {
         usage: { prompt_tokens: 100800, completion_tokens: 61, total_tokens: 100861,
           qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }, { kind: "text", tokens: 24 }] } },
     ];
-    if (target === qwen4) {
+    if (target.provider !== model.provider) {
       // Qwen4 includes cache counts in each usage frame. Keep the legacy
       // fixture sparse so it still checks carry-forward of omitted counts.
       for (const { usage } of frames) {
@@ -891,6 +895,19 @@ async function exerciseTimingReceipts(t, target) {
     ] },
   ]);
   assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages), /qwenToolPrefill|toolResultEntryId|overheadMs|clockId|clock_id|startedMs/);
+  // Assert actual TUI labels as well as the session metadata. In particular
+  // a block with tokens but no exact flag silently loses its count.
+  const { ToolExecutionComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/tool-execution.js");
+  const rendered = card => card.render(180).map(row => stripVTControlCharacters(row).trim()).join("\n");
+  const cards = assistant.map(({ message }) => {
+    const card = new AssistantMessageComponent(undefined, false, getMarkdownTheme());
+    card.updateContent(message, false);
+    return rendered(card);
+  });
+  assert.match(cards[0], /Reasoning [^\n]+ · 12 tok/);
+  assert.match(cards[1], /Reasoning [^\n]+ · 15 tok/);
+  assert.match(cards[1], /Answer [^\n]+ · 24 tok/);
+  assert.match(cards[1], /104 generated · 642 prefilled/);
   const reopenedCard = new UserMessageComponent(prompt);
   const replay = Object.assign(Object.create(InteractiveMode.prototype), {
     runtimeHost: { session: { sessionManager: reopened } },
@@ -904,6 +921,18 @@ async function exerciseTimingReceipts(t, target) {
       assert.equal(last?.tokens, 475);
       assert.equal(last?.sharedTokens, 25);
       assert.deepEqual(last?.batchPrefill, summary);
+      for (const [i, row] of [first, last].entries()) {
+        const card = new ToolExecutionComponent("fixture_tool", ids[i], {}, {}, undefined,
+          { mode: "regular", requestRender() {} }, directory);
+        card.setCallTiming(toolCalls[i]);
+        card.updateResult({ ...toolResults[i].message, qwenToolElapsedMs: 100 });
+        card.setPrefilledTokens(row.tokens, row.batchSize, row.sharedTokens, row.prefillMs, row.prefillScope, row.batchMember);
+        if (row.batchPrefill) card.setBatchPrefill(row.batchPrefill);
+        const lines = rendered(card);
+        assert.match(lines, i ? /Tool Call .* · 15 tok/ : /Tool Call .* · 11 tok/);
+        assert.match(lines, i ? /Tool Result .* · 500 tok/ : /Tool Result .* · 100 tok/);
+        if (i) assert.match(lines, /600 tok prefilled in/);
+      }
     },
   });
   replay.renderSessionEntries(reopened.buildContextEntries());
