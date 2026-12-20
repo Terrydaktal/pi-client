@@ -340,3 +340,13 @@ test("/cache flush explicitly publishes this chat's RAM tail", async (t) => {
   assert.equal(command, "cache");
   assert.match(notices[0], /flushed at 12,345 tokens/);
 });
+
+test("an unsupported /cache reports the limitation without calling Radiance", async () => {
+  const notices = [];
+  let handler;
+  install({ on: () => {}, registerCommand: (name, command) => { if (name === "cache") handler = command.handler; } },
+    { run: () => assert.fail("could not use the legacy cache controller") });
+  await handler("", { model: { provider: "glimmer-r9700" }, ui: { notify: (text, kind) => notices.push({ text, kind }) } });
+  assert.equal(notices[0].kind, "info");
+  assert.match(notices[0].text, /unavailable for the selected model/);
+});

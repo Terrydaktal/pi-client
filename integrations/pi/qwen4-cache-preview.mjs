@@ -1,7 +1,8 @@
 import { chatUrl } from "./qwen-api.mjs";
 import { CACHE_PREVIEW_MEDIA_UNAVAILABLE, CacheReusePreview, projectCacheReusePreviewRequest, readCacheReusePreviewResult,
   projectionIdentity, readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
-import { formatCacheBreakdown } from "./qwen-cache-residency.mjs";
+import { formatCacheBreakdown } from "./chat-cache-footer.mjs";
+export { formatRequestCache as formatQwen4RequestCache } from "./chat-cache-footer.mjs";
 
 const RETRY_DELAYS_MS = [500, 1000, 2000, 5000, 15000];
 const count = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -31,11 +32,6 @@ export function measureQwen4RequestCache(request) {
     disk: computed === 0 ? diskSaved : undefined,
     diskSaved, cold,
   };
-}
-
-export function formatQwen4RequestCache(theme, current, lastMeasured) {
-  const breakdown = formatCacheBreakdown(current ?? lastMeasured, undefined, undefined, theme, true);
-  return !current && lastMeasured ? `${breakdown} · last measured` : breakdown;
 }
 
 function formatPreviewAge(observedAt, now) {

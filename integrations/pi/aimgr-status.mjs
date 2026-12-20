@@ -1,7 +1,11 @@
+import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
 import { connection, relayOrigin } from "./backend-connection.mjs";
 export { relayOrigin };
+import { formatRequestCache, measureDecodedPrompt, measureStreamCache } from "./chat-cache-footer.mjs";
+import { PROMPT_PROGRESS, streamKvCache } from "./qwen-transport-diagnostics.mjs";
 import { managedChatFor, managedChats } from "./pi-backends.mjs";
 import { chatUrl, isAimgr } from "./qwen-api.mjs";
+import { localTelemetryOrigin, nativeSessionLabel, readNativeSample } from "./qwen-native-telemetry.mjs";
 import { chatProfile, chatWorker } from "./aimgr-models.mjs";
 
 export const workerNames = new Map([
@@ -132,4 +136,125 @@ export function workerFooter(gateway, selected) {
   const owners = gpuWorkers(gateway, selected).map(([worker]) => workerNames.get(worker)).filter(Boolean);
   const status = state === "parked" ? "parked" : owners.length || state === "inactive" ? "inactive" : "unloaded";
   return name + " " + status + (owners.length ? " · GPU: " + owners.join(", ") : "");
+}
+
+// Standard chat profiles have no Radiance cache or scheduler poller. Retire
+// the previous poll on model changes, even if its HTTP request is unfinished.
+export function installChatFooter(pi, fetchImpl = fetch) {
+  let stop, meter;
+  const resetCache = () => meter?.clear();
+  pi.on("before_provider_request", ({ payload }) => meter?.begin(payload));
+  pi.on("message_update", ({ assistantMessageEvent: update }) => {
+    if (!meter?.open) return;
+    const sample = update?.[PROMPT_PROGRESS];
+    if (sample) meter.progress(sample);
+    // A prefill frame can also emit usage for only the processed portion.
+    // Retain the full prompt measurement until generation begins.
+    else if (update?.partial?.usage?.output > 0) meter.usage(update.partial.usage, false, streamKvCache(update.partial));
+  });
+  pi.on("message_end", ({ message }) => {
+    if (!meter?.open || message?.role !== "assistant") return;
+    meter.usage(message.usage, true, streamKvCache(message));
+    meter.open = false;
+  });
+  pi.on("session_before_compact", resetCache);
+  pi.on("session_compact", resetCache);
+  const key = "aimgr-chat";
+  function bind(event, ctx) {
+    stop?.();
+    stop = undefined;
+    const model = event?.model ?? ctx.model;
+    const profile = chatProfile(model);
+    if (ctx.mode !== "tui" || !profile || profile.managedConnection !== "aimgr-chat") return;
+    const origin = localTelemetryOrigin(model);
+    if (!relayOrigin(origin) && !isAimgr(origin)) return;
+    let disposed = false, loading = false, last, lastCache;
+    const cacheKey = model.provider + "-cache-residency";
+    const ui = ctx.ui;
+    const setCache = text => {
+      if (text !== lastCache) ui.setStatus(cacheKey, text);
+      lastCache = text;
+    };
+    const unknown = formatRequestCache(ui.theme, undefined, undefined, false);
+    meter = {
+      open: false,
+      clear() { this.sequence = (this.sequence ?? 0) + 1; this.open = false; setCache(unknown); },
+      begin(payload) {
+        this.progressSeen = false;
+        this.sequence = (this.sequence ?? 0) + 1;
+        this.decoded = undefined;
+        this.open = payload?.model === model.id && payload.stream === true;
+        setCache(this.open ? formatRequestCache(ui.theme) : unknown);
+        if (!this.open || !profile.diskSnapshots) return;
+        const session_id = nativeSessionLabel(ctx);
+        if (!session_id) return;
+        const { messages, tools, chat_template_kwargs } = payload;
+        const sequence = this.sequence;
+        const preview = { model: model.id, messages, tools, chat_template_kwargs, session_id };
+        void fetchImpl(chatUrl(origin, "preview"), {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(preview), signal: AbortSignal.timeout(1800), redirect: "error",
+        }).then(response => readCacheReusePreviewResult(response)).then(value => {
+          if (disposed || !this.open || this.sequence !== sequence || this.progressSeen || this.decoded || !value) return;
+          const { input_tokens: total, matched_tokens: matched, disk_saved_tokens: diskSaved,
+            vram_tokens: gpu, ram_tokens: ram } = value;
+          if (![total, matched, diskSaved, gpu, ram].every(n => Number.isSafeInteger(n) && n >= 0) ||
+              total > profile.contextWindow || matched > total || gpu + ram > matched || diskSaved > total) return;
+          setCache(formatRequestCache(ui.theme, { gpu, ram, diskSaved, disk: matched - gpu - ram, cold: total - matched }));
+        }).catch(() => {});
+        return { ...payload, session_id };
+      },
+      progress({ cache, processed, total }) {
+        if (this.decoded || !Number.isSafeInteger(cache) || cache < 0 || cache > processed) return;
+        const reading = measureStreamCache(profile, total, processed);
+        if (reading) { this.progressSeen = true; setCache(formatRequestCache(ui.theme, reading)); }
+      },
+      usage(usage, done, kv) {
+        const reading = measureDecodedPrompt(profile, usage, kv);
+        if (done) setCache(formatRequestCache(ui.theme, undefined, reading, false));
+        // Most decode events repeat exactly the same input count.
+        else if (reading && (!this.decoded || this.decoded.gpu !== reading.gpu || this.decoded.ram !== reading.ram || this.decoded.disk !== reading.disk)) {
+          this.decoded = reading;
+          setCache(formatRequestCache(ui.theme, reading));
+        }
+      },
+    };
+    // Restore only a measured result from this branch, never an assumed cache hit.
+    const branch = ctx.sessionManager?.getBranch?.();
+    const recent = branch?.findLast(row => row.type === "compaction" ||
+      (row.type === "message" && row.message?.role === "assistant"))?.message;
+    const recentUsage = recent?.provider === model.provider && recent.model === model.id ? recent.usage : undefined;
+    let first = true;
+    async function refresh() {
+      if (disposed || loading) return;
+      loading = true;
+      try {
+        const snapshot = await readChatStatus(origin, profile.managedBackend, fetchImpl);
+        if (disposed) return;
+        const text = snapshot ? workerFooter(snapshot, profile.managedBackend) : "Model status unavailable";
+        if (!meter.open) {
+          if (text) setCache(undefined);
+          else if (first && lastCache === undefined) meter.usage(recentUsage, true);
+          else if (lastCache === undefined) setCache(unknown);
+        }
+        first = false;
+        if (text !== last) ui.setStatus(key, text);
+        last = text;
+      } finally {
+        loading = false;
+      }
+    }
+    const timer = setInterval(refresh, 5000);
+    timer.unref?.();
+    stop = () => {
+      disposed = true;
+      setCache(undefined);
+      meter = undefined;
+      clearInterval(timer);
+      if (last) ui.setStatus(key, undefined);
+    };
+    void refresh();
+  }
+  for (const event of ["session_start", "session_switch", "model_select"]) pi.on(event, bind);
+  pi.on("session_shutdown", () => { stop?.(); stop = undefined; });
 }

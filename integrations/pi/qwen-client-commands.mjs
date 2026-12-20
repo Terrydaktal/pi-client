@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { getCompactionProgress } from "./qwen-radiance-compaction-progress.mjs";
+import { installChatFooter } from "./aimgr-status.mjs";
 import { registerViewerKeys } from "./qwen-viewer-keys.mjs";
 
 function writePrivateFile(path, content) {
@@ -39,6 +40,7 @@ function readRestartDraft(path) {
 }
 
 export default function clientCommands(pi) {
+  installChatFooter(pi);
   let removeViewerKeys;
   pi.on("session_shutdown", () => removeViewerKeys?.());
   let startupProvider;

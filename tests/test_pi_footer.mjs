@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { managedChats } from "../integrations/pi/pi-backends.mjs";
 import { startCompactionProgress, clearCompactionProgress } from "../integrations/pi/qwen-radiance-compaction-progress.mjs";
 import installRequestProgress from "../integrations/pi/qwen-progress.mjs";
 import { formatCacheBreakdown } from "../integrations/pi/qwen-cache-residency.mjs";
@@ -41,6 +42,8 @@ test("installed footer uses the same layout and provider-scoped cache readings f
     ["future-cache-residency", futureCache],
     ["other", "another extension status"],
   ]);
+  const additional = [...managedChats].filter(([key]) => !["qwen-r9700", "qwen4-r9700"].includes(key));
+  for (const [key] of additional) statuses.set(key + "-cache-residency", futureCache);
   const session = {
     state: { model: { id: "radiance-model-with-a-long-name", provider: "qwen-r9700", reasoning: true, contextWindow: 253_792 }, thinkingLevel: "xhigh" },
     sessionManager: { getEntryCount: () => 2, getSessionId: () => "synthetic-status", getLeafId: () => null, getEntries: () => [
@@ -60,6 +63,7 @@ test("installed footer uses the same layout and provider-scoped cache readings f
   for (const [provider, modelName, cache] of [
     ["qwen-r9700", qwen38Name, qwen38Cache],
     ["qwen4-r9700", "qwen4-35b-a3b-uncensored", qwen4Cache],
+    ...additional.map(([key, entry]) => [key, entry.id, futureCache]),
     ["future", "new-provider-model-with-a-long-name", futureCache],
   ]) {
     await t.test(provider, () => {
@@ -95,6 +99,7 @@ test("installed footer uses the same layout and provider-scoped cache readings f
         assert.equal(joined, expected, `text and spacing survive wrapping at width ${width}`);
       }
       const modelStart = expected.indexOf(modelName);
+      if (modelName.length < 8) return;
       const splitAt = modelStart + 7;
       const splitWidth = visibleWidth(expected.slice(0, splitAt));
       assert.ok(visibleWidth(modelName) < splitWidth, "the entire model name could fit on the next row");

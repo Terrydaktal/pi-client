@@ -68,11 +68,11 @@ export async function removeActivity() {
 export async function cacheCommand(args, currentChat) {
   if (radianceBridgeUrl()) {
     if (args[0] === "list") {
-      if (!currentChat?.id) throw new Error("current VM chat identity unavailable");
+      if (!currentChat?.id) throw new Error("current chat identity unavailable");
       return radianceBridgeRequest({ operation: "list", chat_ids: [currentChat.id] });
     }
     if (!["flush", "compact"].includes(args[0]) || args[1] !== "--identity-json" || args.length !== 3) {
-      throw new Error("unsupported VM cache operation");
+      throw new Error("unsupported relay cache operation");
     }
     return radianceBridgeRequest({ operation: args[0], chat: JSON.parse(args[2]) });
   }
@@ -190,21 +190,24 @@ export default function radianceCache(pi, {
   pi.registerCommand("cache", {
     description: "Show Radiance cache usage or force-flush this chat's RAM tail",
     handler: async (args, ctx) => {
-      if (!applies(ctx)) return;
+      if (!applies(ctx)) return ctx.ui.notify("Snapshot controls are unavailable for the selected model in this session.", "info");
       try {
         if (args.trim() === "flush") {
           const result = await flushRadianceSnapshotTail(radianceChatIdentity(ctx), run);
           ctx.ui.notify(`Snapshot tail ${result.status.replaceAll("_", " ")} at ${result.tokens.toLocaleString("en-GB")} tokens.`, "info");
           return;
         }
-        if (args.trim()) throw new Error("usage: /cache [flush]");
+        if (args.trim()) return ctx.ui.notify("Usage: /cache [flush]", "warning");
         const reports = await run(["list", "--json"], radianceBridgeUrl() ? radianceChatIdentity(ctx) : undefined);
         const lines = reports.flatMap((report) => report.chats.map((chat) =>
           `${chat.id.slice(0, 12)}  ${(chat.file_bytes / 1024 ** 3).toFixed(2)} GiB  ${chat.tokens} tok  ${chat.status}  ${chat.title || chat.cwd}`));
         const legacyBytes = reports.reduce((sum, report) => sum + report.legacy_unassigned_bytes, 0);
         lines.push(`Unassigned legacy cache: ${(legacyBytes / 1024 ** 3).toFixed(2)} GiB (preserved)`);
         ctx.ui.notify(lines.join("\n"), "info");
-      } catch (error) { ctx.ui.notify(`Cannot read snapshot usage: ${error.message}`, "error"); }
+      } catch (error) {
+        const action = args.trim() === "flush" ? "flush this chat's snapshot" : "read snapshot usage";
+        ctx.ui.notify(`Cannot ${action}: ${error.message}`, "error");
+      }
     },
   });
 }
