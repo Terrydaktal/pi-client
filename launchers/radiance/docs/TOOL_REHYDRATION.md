@@ -1,4 +1,3 @@
 # Pi tool-result rehydration
 
-The contract lives in `docs/TOOL_REHYDRATION.md` in the selected
-[Pi client checkout](DEVELOPMENT.md#installed-pi-clients).
+See the shared [Pi tool-result rehydration guide](../../../docs/TOOL_REHYDRATION.md) for the desktop and portable profiles.

@@ -1,55 +1,60 @@
 # Pi and persistent sessions
 
-Coherence supplies a patched Pi runtime, extensions and matching backend support.
-The [Pi feature overview](../README.md#what-changes-in-pi) describes the user-facing
-changes; this guide explains setup, counters and session behavior.
+The [Pi client](../../../README.md#what-this-fork-adds) supplies the patched SDK,
+extensions and launcher. [aimgr](https://github.com/Terrydaktal/aimgr) manages
+GPU allocation, engine deployments and inference on the AI host. The
+[command guide](../../../docs/PI.md) covers both desktop and portable sessions.
 
 ## Start or resume a workspace
 
-Use an SSH host configured with the authenticated 327,952-token backend.
-Run the launcher from the workspace whose history you want to use.
+Run the launcher from the workspace whose history you want to use. These
+examples assume the repository is at `~/repos/pi-client` and the SSH alias
+`ai` reaches the model host.
 
 ```sh
-/path/to/vllm-coherence/scripts/pi-remote-qwen-radiance --remote user@gpu-host
-/path/to/vllm-coherence/scripts/pi-remote-qwen-radiance --remote user@gpu-host --no-backend-start --session last
+launcher="$HOME/repos/pi-client/launchers/radiance/scripts/pi-remote-qwen-radiance"
+"$launcher" --dry-run
+"$launcher" --remote ai
+"$launcher" --remote ai --no-backend-start --session last
 ```
 
-For the shared R9700, a new chat uses the model already loaded on the GPU.
-When the GPU is empty, the default is `qwen4-35b-a3b-uncensored`. This applies
-both to a fresh launch and to `/new`. An explicit model choice takes precedence.
-The first command starts a new chat and starts the backend if needed. The
-second resumes the latest session in that workspace, or opens a new chat
-if the workspace has no saved sessions. `--continue` (or `-c`) also resumes
-the latest session or opens a new one. Transcripts are
-model-neutral files in `WORKSPACE/.pi/sessions`. A model change can reuse the
-transcript, with cache state recomputed when needed. Add `.pi/` to the
-workspace's `.gitignore` to keep transcripts private.
+The first command previews the launch. The second opens a fresh chat.
+With automatic model selection, a fresh desktop chat can use a confirmed
+resident model, otherwise it uses the configured default (normally Qwen4).
+A fresh launch can start a worker on an idle GPU. Explicit options take
+precedence. Use `--no-backend-start` to prevent automatic startup.
 
-The launcher installs Pi 0.84.2 in private state and verifies its patched
-runtime on reuse. SSH authentication must work noninteractively. The launcher
-reserves an available local port for the API forward.
-Progress, temperatures, tool condensation/rehydration, compaction, cache identity
-and priority support load with the operating prompt. `--no-context-files` keeps
-AGENTS files out of Pi's context. Internal loop interruption is not enabled by
-the release launcher.
+The last command resumes the most recent workspace session, or creates a
+chat if none exists. `--continue` or `-c` also resumes the most recent chat.
+Pi restores the selected branch's saved model. A different worker can remain
+resident. Opening history, choosing a model and sending a message never
+request a GPU handover. Only use `/load` when you want the selected model
+loaded. If a send was blocked, submit the draft again after loading.
 
-Edit [the desktop operating prompt](../integrations/pi/prompts/qwen-radiance-desktop-operating-prompt.md)
-for normal Radiance Pi and [the Opsec operating prompt](../integrations/pi/prompts/qwen-radiance-opsec-operating-prompt.md)
-for Pi-opsec. Desktop Radiance Pi refreshes its extensions, prompts, and bundled
-tool dependencies on startup and `/restart`, including with `--no-install`.
-It uses the installed SDK and backend configuration and reuses the same desktop
-profile when its inputs match. `/reload` uses the profile of the open window.
-Update the Pi-opsec bundle after editing the guest prompt.
+The launcher keeps model-neutral transcripts in `WORKSPACE/.pi/sessions`.
+Exclude `.pi/` from version control. Reusing the transcript with another
+model can require a fresh prefill. The [manifest](../../../integrations/pi/client-manifest.json)
+pins the SDK. The startup banner and `pi --fork-version` identify the fork
+build while `pi --version` reports its upstream package version.
 
-`--no-backend-start` opens the exact saved session even if the GPU host or backend
-is offline. `--reuse-existing` remains an alias. Remote authentication, the SSH
-tunnel and kernel readiness run in the background. The interface shows
-**Checking backend connection** while they run.
-**Backend offline** is reserved for an observed stopped backend; stale status
-or unsuccessful connection checks are labelled as unavailable. Reading
-history, inspecting context and local commands remain available. Generation,
-compaction and exact context token previews require the authenticated connection
-and a ready model before sending conversation data.
+The launcher disables automatic context-file discovery. Configure the
+absolute `operatingPrompt` path in `~/.config/qwen-r9700/pi-radiance/client.json`
+to replace the [bundled desktop prompt](../../../integrations/pi/prompts/qwen-radiance-desktop-operating-prompt.md)
+for all models. Use `--dry-run` to inspect the selection. A configured file
+must be readable and nonempty. Normal launches and `/restart` refresh the
+desktop extension profile and prompt even with `--no-install`. The installed
+SDK remains a separate build. Pinned launches use their recorded inputs.
+
+Pi Opsec uses the portable inventory. Its external launcher selects the guest
+prompt, extra tools and restricted connection. In a managed guest terminal,
+`/restart` checks for a verified guest release. See [local configuration](../../../docs/PI.md#local-configuration).
+
+`--reuse-existing` is an alias for `--no-backend-start`. Pi can open a saved
+chat while SSH authentication, forwarding and worker checks run in the
+background. History, context inspection and local commands remain available
+offline. An unreachable manager leaves the worker state unknown. A confirmed
+unloaded worker can coexist with a healthy tunnel and manager. Generation
+and live token counts require a reachable model.
 RPC starts before backend readiness, so local control and history remain accessible.
 A single headless `/tools`, `/context status`, `/plan show` or `/qwen-timing`
 command opens directly without a backend probe. Print mode emits its text and JSON
@@ -67,24 +72,21 @@ rejecting hardlinks, unsafe permissions and mismatched process identities.
 Heartbeat freshness is checked after asynchronous reads complete, so slow local
 file I/O cannot turn a newly published receipt into a false future timestamp.
 
-With `--no-backend-start`, use `/backend status` to check readiness and
-`/backend start` to bring up a stopped backend. Retry the request once the
-connection is ready. On a desktop launch, the Python supervisor owns Pi and
-the backend connection. For legacy Radiance it leases a dedicated port and
-runs a short-lived Bash helper for authentication and warmup. Native models
-such as Qwen4 connect through a private socket to the same supervisor.
-Each native session holds an SSH channel for the shared forward. The last
-session to disconnect releases the forward. `--preflight-only` fails when
-remote authentication cannot complete.
+Desktop Pi normally connects to aimgr through an SSH local forward.
+The local SSH client listens on `127.0.0.1:18000`, connects to the host's
+SSH server and forwards requests to `127.0.0.1:18000` on the AI host.
+The two loopback addresses belong to different machines. The Python
+supervisor manages Pi and its connection. The direct Qwen3.8 path can
+also use a dedicated forward. `/backend` reports the route it can confirm.
+The guest uses its local relay and needs no SSH login to the GPU host.
 
 ## Recognize an older running Pi
 
-The terminal title strikes only Pi's application label (`π̶`) when the running
-client differs from the currently installed local client. Session and project
-names remain readable. Replacing the SDK at the same version, retargeting its
-launcher symlink, changing an explicitly loaded extension, or activating a new
-Pi-opsec release can trigger the marker. This compares local installed code;
-it does not query upstream releases or the model backend.
+The title marks Pi's application label when loaded code differs from the
+selected installation. A low line marks extension or launch-profile changes.
+A strike marks an SDK change. The patched Breeze theme shows these as yellow
+and red respectively. The check uses local installation data, independently
+of the GPU worker or the latest upstream release.
 
 Titles show the session's full working directory with the home directory
 shortened to `~`, for example `π - ~/tasks/emma`, rather than only `emma`.
@@ -100,36 +102,23 @@ includes compiled Pi SDK JavaScript and explicitly loaded extension files and
 their literal local imports; it does not claim to track every third-party or
 dynamically computed import.
 
-New launches load this monitor. Existing processes without it need one `/quit`
-and relaunch first; detaching and reconnecting to a running Pi-opsec process keeps
-that process. Subsequently a struck label means quit/relaunch to load the current
-client. The model backend does not need restarting, and this display-only
-extension adds no model prompt text, tools or conversation entries.
+Use `/restart` while idle to load the selected release. Reattaching to an
+existing tmux pane keeps the running client. `/reload` cannot replace the SDK.
 
 ### Application build identity
 
-The shared client manifest lives at `integrations/pi/client-manifest.json` in
-the selected [Pi client checkout](DEVELOPMENT.md#installed-pi-clients).
-Run `scripts/install-pi-coding-agent` to install the SDK and desktop profile.
-Radiance sessions load the content-addressed profile selected by
-`~/.local/share/qwen-r9700/pi/desktop/current`. Its `profile.json` lists the
-installed files and hashes. Pi-opsec uses its guest's
-`~/.local/share/qwen-r9700/current` selector and bundle manifest.
+Run `launchers/radiance/scripts/install-pi-coding-agent` from the repository
+root to install the SDK and desktop profile. The default install directory is
+`~/.local/share/qwen-r9700/pi`. For a staged installation, look under
+`<runtimeRoot>/install`. The launcher uses the versioned SDK directory and
+the content-addressed desktop release selected by `desktop/current`.
+The release's `profile.json` records its files and hashes.
 
-The installer writes `coherence-build.json` beside the installed
-`@earendil-works/pi-coding-agent/package.json`. It records the SHA-256 inventory
-of compiled Pi SDK JavaScript and the verified patches listed in the shared
-client manifest. Apply or verify this metadata without reinstalling npm packages:
-
-```sh
-pi_client=$(scripts/pi-client-source-root)
-"$pi_client/scripts/pi-build-manifest" --apply --runtime "$HOME/.local/share/qwen-r9700/pi/0.84.2" --patch-root "$pi_client"
-"$pi_client/scripts/pi-build-manifest" --check --runtime "$HOME/.local/share/qwen-r9700/pi/0.84.2" --patch-root "$pi_client"
-```
-
-`--apply` requires the runtime patch checks to pass; it records the existing
-installation and does not apply missing patches. Run `scripts/install-pi-coding-agent`
-when the runtime itself needs patching.
+The SDK's `coherence-build.json` sits beside the installed
+`@earendil-works/pi-coding-agent/package.json`. It records the compiled
+JavaScript inventory and verified source inputs. See [build and verification](../../../README.md#develop-and-package)
+for a disposable build and [manifest checks](../../../docs/PI.md#maintain-the-client)
+for a runtime that already exists.
 
 Interactive Pi clients with the build monitor write a private, atomic startup
 record at `$XDG_RUNTIME_DIR/pi/processes/<PID>-<startticks>.json`. It preserves
@@ -152,14 +141,15 @@ build identity cannot be reconstructed from today's installed files.
 
 The runtime record is removed on normal shutdown. Lack of a private, owned
 `XDG_RUNTIME_DIR` disables publication while preserving normal Pi behavior.
-Pi-opsec packages and verifies the same installed manifest inside its guest;
+Pi Opsec packages and verifies the same installed manifest inside its guest;
 the guest process record belongs to that guest's runtime directory.
 
 ## Quit or restart Pi
 
-`/exit` is an alias for `/quit`: it cancels active work and closes Pi through
-its normal graceful shutdown, including session cleanup. It does not stop the
-shared model backend.
+A compatible tmux server identifies the viewer submitting `/quit` or `/exit`.
+Only that viewer detaches. The Pi process, other viewers and any active work
+continue. Outside that integration the commands cancel active work and close
+Pi normally. Neither operation stops the shared backend.
 
 `/restart` starts the latest installed Pi client in the same terminal and
 reopens the current chat. Use it when Pi is idle. The shared backend keeps
@@ -171,8 +161,8 @@ running. To carry text into the reopened editor, use `/restart <draft>`.
 descriptions and enabled or disabled status. It reads the live registry each time,
 including tools from loaded extensions, so the list reflects the current session
 rather than a configured default. This command runs locally, sends no model
-request and does not change which tools are enabled. Normal Pi and Pi-opsec use
-the same command through the shared Coherence extension.
+request and does not change which tools are enabled. Normal Pi and Pi Opsec use
+the same command through the shared Pi extension.
 
 Radiance loads `pi-session-search`, `pi-web-tools` and `pi-archive-search` when
 present under `~/Dev` or `PI_TOOLS_ROOT`. The archive tool searches existing
@@ -194,22 +184,15 @@ reports its execution time and any prefill attributed to that result when the
 model continues. `Tool Batch` reports shared and per-result prefill once across
 the batch. Tool time in the turn summary counts overlapping calls once.
 
-`Total` and `Stopped` report elapsed wall time, generation, prefill, tool time
-and overhead where measured. The turn prefill count sums uncached prompt tokens
-across its model requests, including context replay and newly written cache
-tokens. Cached reads are excluded. When that whole-request count is unavailable,
-Pi uses the message and tool contributions it can account for. Estimated values
-are marked `~`. Request startup and delivery phases remain available in the timing
-diagnostics. The final timestamp is local completion time for `Total` and the
-time Pi accepted the stop for `Stopped`.
-
-An interrupted or failed turn retains its saved receipt. Context cache residency
-in the footer describes the next request for the selected branch. GPU memory
-usage is measured independently.
+`Total`, `Stopped` and `Failed` retain timing receipts in the transcript.
+Attributed prefill tokens cover the new user message and tool results.
+Prefill time includes work to recompute older history. Cached reads are
+excluded from new prefill. Estimated values carry `~`. The timestamp is UTC.
+Use `/qwen-timing` for request and tool phases.
 
 ## Browse large reopened transcripts
 
-In regular terminal mode, a large session opens at the recent transcript. When
+In regular terminal mode, `PI_TRANSCRIPT_HISTORY_LIMITED=1` limits initial rendering. When
 Pi shows **Earlier transcript**, use `/history` to browse the active branch in
 pages. Use the arrow keys or Page Up and Page Down to scroll, Home and End to
 jump, Ctrl+O to expand tool output, and Escape to return to the editor. The
@@ -219,55 +202,37 @@ model's context still use their normal session projections.
 
 ## Control the backend from Pi
 
-`/backend` and `/backend status` report the selected backend's status.
-`/backend start` verifies the deployed release and waits for its API. For a
-managed fleet model, startup defers if another model owns the GPU or the GPU
-is occupied. An explicit `/model` switch can hand over from another managed
-model. `/backend stop` for Qwen3.8 waits
-for active requests to finish, flushes the buffered snapshot tails and sends a
-graceful shutdown signal. It never force-kills the model or deletes caches.
-These commands affect the shared backend used by all chats.
+Use `/backend` or `/backend status` to inspect the connection without
+submitting a model request. The first lines distinguish aimgr reachability,
+engine software, deployment revision and the selected model's state.
+A GPU owner can differ from the selected model. Manager telemetry can
+also supply hardware, uptime, startup duration, requests and worker KV usage.
+These are worker totals. The footer reports the active chat's cache.
 
-`/backend` displays a status snapshot with the host and local connection checks,
-backend state and uptime, expected and observed model/release identities, GPU
-temperatures/utilisation/VRAM, system RAM, active and queued requests, and this
-chat's cache coverage. Cache coverage separates resident tokens from the durable
-disk checkpoint. The scheduler's observed request state is shown; an exact
-queue position is unavailable because the scheduler does not publish one.
+The [identity resolver](../../../integrations/pi/aimgr-status.mjs) prefers
+live metadata. It can use the installed catalogue when a relay supplies
+only a serving model. A conflicting build suppresses the catalogue revision.
+A stale or missing sample cannot establish a GPU owner.
 
-Connection information includes the authentication/reconnection stage, last
-successful readiness check, retry time and latest recorded failure when present.
-Status checks use existing telemetry and bounded host reads; they do not send a
-model request or add work to decode rounds. Start/stop still show one progress
-line while the operation is pending.
+| Command | Desktop Radiance | Generic chat or restricted relay |
+| --- | --- | --- |
+| `/model` | Save the chat selection | Same |
+| `/load` | Request the selected worker and check readiness | Use the manager load route or restricted relay selector |
+| `/backend start` | Start the selected worker where supported, subject to admission | Use `/load` |
+| `/backend stop` | Graceful stop where supported, including snapshot flush on direct Qwen3.8 | Unavailable |
 
-A reachable host can report a stopped backend and current hardware information
-even when Pi's model connection is down. A failed host-control or tunnel check
-does not establish that the model stopped: its state is shown as unknown unless
-confirmed. Last-known values are explicitly labelled with their age, and missing
-or stale measurements are not presented as fresh zeroes. Host sample ages are
-computed on the host so Pi-opsec's independent clock cannot make them appear fresh.
-
-Start and stop run on the host under one lock, even when multiple Pi windows
-request them. Pi reports progress; disconnecting the terminal does not cancel
-the host operation. `/backend status` can check its outcome after reconnecting.
-Pi-opsec uses the same commands through its fixed host bridge; it needs no GPU
-host SSH access. Lifecycle control currently targets the legacy pinned Radiance
-deployment used by `pi-remote-qwen-radiance` and Pi-opsec.
-
-The backend retains up to three chat cache banks: one in VRAM and two in pinned
-system RAM. Idle time does not evict them. A fourth chat replaces the least
-recently used idle bank, and compaction replaces that chat's old generation.
-Restarting the backend clears memory residency; restarting Pi alone does not.
-RAM buffers are allocated at the first handover, with an 8 GiB system-memory
-headroom check; empty slots are filled as additional chats use the backend.
+A handover or stop can affect other chats. If Pi reports a pending
+operation or loses its connection, check `/backend status` before retrying.
+A model restart clears warm GPU and host state. Restarting Pi alone leaves
+the worker running.
 
 ## Read the footer
 
-The footer is one continuous line that wraps to the available width. Its order is
-workspace/branch → context → cache → GPU temperatures/fan → VRAM → Pi usage totals →
-model/thinking level. Context usage and capacity use full comma-separated numbers,
-followed by the percentage; there is no zero-padding or abbreviated context limit.
+The wrapping footer shows workspace and branch, context usage and limit,
+auto-compaction count, cumulative input and output usage, cache coverage,
+GPU readings, model, thinking level and active status messages. The usage
+abbreviations are `c` for cached input, `u` for uncached input including cache
+writes and `o` for output.
 
 After compaction, the previous prompt's usage is invalidated. The context counter
 shows `?` only until fresh provider prompt usage arrives, then includes the current
@@ -279,8 +244,8 @@ uses the existing stream updates without a tokenizer request or backend work.
 | Cache counter | Meaning |
 | --- | --- |
 | `VRAM` | Estimated tokens currently reusable from this chat's GPU cache. |
-| `RAM` | Additional cached tokens available from system RAM. |
-| `Disk` | Tokens covered by the current verified disk snapshot. This backup coverage can overlap GPU/RAM. A full cache miss shows zero reusable disk tokens. |
+| `RAM` | Tokens covered by the host cache where the engine reports it. |
+| `Disk` | Reusable snapshot coverage, which can overlap memory. This is independent of physical bytes occupied. |
 | `Cold` | Tokens needing prefill according to the idle reuse check or estimated from live request telemetry. |
 
 Consequently, **do not add all four counters together**. A memory-only tail can
@@ -288,7 +253,7 @@ make GPU coverage exceed Disk coverage. Compaction changes the generation being
 reported; saved coverage for the previous generation is not credited to the new
 checkpoint. Unknown or stale measurements appear as unavailable, not zero.
 
-While idle, Pi checks the existing context once per cache and context revision.
+On profiles with an idle preview, Pi checks the context when the cache or context changes.
 The check uses a short fixed suffix. A complete miss shows `Disk 0 · Cold` with
 a red token count. A partial cold count over 10,000 uses yellow. While the
 result is pending, Pi shows `Cold …` and highlights the saved disk count in
@@ -305,28 +270,21 @@ uses spare host cache space while idle and matches the actual prompt when you
 send a message. Pi also warms the selected tools' grammar on a freshly loaded
 worker so the first request can reuse the compiled grammar.
 
-The two temperatures are **junction, then edge**, followed by GPU load when available, fan percentage, and
-`used / total GiB`. Temperatures turn yellow at 100°C, orange at 105°C,
-and red at 110°C. Cold and junction temperature reserve space for extra digits
-while this Pi session is working and use their natural width while idle. The
-GiB pair reports the GPU's overall memory
-allocation, including model weights and caches. The `VRAM` token counter above
-describes this chat's cache.
-When the backend is unavailable, Pi can still show fresh hardware readings.
-These readings describe the backend host's GPU. They cannot identify a workload
-or tell whether a different GPU is busy.
-One file-locked probe per host/state reads temperatures, GPU load, fan and VRAM once per
-second for all windows, including the Pi-opsec bridge. Scheduler/cache metadata
-refreshes every 0.5 seconds without copying GPU buffers. The footer omits the
-`Cache ≈` prefix and trailing `tok`. The middle dots `·` before the cache
-counts and GPU temperatures and between the model and thinking level use the
-same foreground as the workspace separator. Dots within cache counts and
-sensor readings stay dim. A thicker `•` separates GPU memory usage from Pi's
-usage totals.
+For stream-based profiles, Pi measures reuse during the request. A **last
+measured** value describes the previous input at decode time. The next
+prompt can differ. Muse Glimmer reports active GPU KV and has no durable
+snapshots. Its cold count can fall to zero as prefill finishes. Switching
+models clears the old readings and discards late replies.
+
+Hardware samples show junction and edge temperatures, fan percentage and
+used/total GiB for the whole GPU. The shared feed updates four times per
+second and Pi skips unchanged publications. GPU load percentage is omitted
+from the footer. Temperatures can remain visible while the selected model
+is unloaded. A temperature reading cannot identify the current GPU owner.
 
 ## Read the working spinner
 
-The spinner follows the request's actual backend phase when telemetry is present:
+The spinner follows the backend phases reported for each request.
 preparing/submitting → admission or GPU queue → handover/cache lookup/restore →
 uncached prompt prefill → reasoning, answer or tool-argument generation → tool
 execution. Phases that are unnecessary can be skipped.
@@ -337,12 +295,11 @@ uncached tokens have separate labels and timers. Waiting for admission does not
 mean a cached prompt is empty; reuse is reported once observed. If telemetry is
 missing, the display says the wait is unknown rather than guessing.
 
-Prefill progress is published after each completed GPU chunk, using the same
-phase feed for ordinary turns and compaction. A chunk that has only been
-scheduled is not counted as processed. Pi reads the feed every 100 ms; the count
-stays still while a chunk runs, then advances by the completed amount. Bulk cache
-and scheduler snapshots retain their half-second cadence. None of these updates
-adds GPU synchronization or interpolates an estimated processed-token count.
+Stream-based workers report prefill progress in the response. Native
+Radiance workers can also report scheduler and cache phases separately.
+Pi uses observed progress, so the count can stay still during a large chunk.
+A worker that reports speculative decoding statistics can show the last
+verification round in milliseconds and draft acceptance over three seconds.
 
 A tool continuation ignores the previous response's phase and coarse scheduler
 status. Until the backend reports the new request, the spinner says
@@ -405,30 +362,18 @@ The timing recorder keeps these details
 in its bounded local JSONL trace. A tilde marks an estimate. If only some requests
 supplied timings, Pi shows the measured subtotal with `≥` or labels an estimated
 subtotal `(partial)`. Saved turns retain their recorded phases when reopened.
-The prefilled token count on these lines covers tool results. The `Message`
-footer has the count for the user prompt and uses the same grouping for
-`overhead`. Pi adds the startup subtotal at first output when the worker
-sends its startup receipt. Older workers report that timing at the end of
-the response. Reopening the chat restores the saved value.
+The `Message` receipt separates user prefill from tool-result prefill.
+A provider may report the time for an entire prompt even when the token
+count is specific to one block. The `(prompt)` suffix identifies this case.
 
-The completed `Total` line has one full-width bottom row in the answer
-background, including immediately before a new user message. The same rows,
-indentation and recorded measurements appear when the chat is reopened.
+The [transcript layout](../../../packages/coding-agent/src/modes/interactive/transcript-layout.ts)
+keeps one plain row around standalone notices and after turn totals.
+Adjacent coloured cards retain their own padding. Hidden blocks take no
+space. The same policy applies to streaming and replay.
 
-All model tool calls display their full arguments in the same format as Pi
-receives them. A structured argument can have a provisional preview while the
-backend is still parsing it. Ctrl+O expands tool results.
-
-Qwen generates native XML tool calls for new and resumed chats. The server
-parses the XML and streams the tool name and JSON arguments to Pi. Saved chat
-history keeps its structured calls and renders them as XML for the model on
-the next request.
-
-The portable backend retains tagged JSON (`serve --experimental-tool-json`)
-and compact constrained JSON (`serve --compact-tool-json`) for experiments.
-In six warm R9700 archive-search trials per format, native XML had a median
-request time of 858 ms and compact JSON took 1,184.5 ms. Both produced the
-requested call in all six trials. [Benchmark results](../benchmarks/results/20261203-compact-tool-json.json)
+Tool calls can show provisional arguments while the engine is parsing
+them. Pi saves structured calls and results. The engine's chat template
+controls their representation on subsequent requests. Ctrl+O expands results.
 
 ## Choose what stays in context
 
@@ -486,28 +431,32 @@ restoring an old decision cannot unpack an existing checkpoint.
 The first request after a change may need to rebuild the changed cache prefix.
 The input draft is not cleared. Invalid saved decisions or unsafe tool pairing
 block the provider request rather than silently restore excluded history.
-Restart Pi once after installing this feature to load its context-safety runtime
-patch; `/reload` alone cannot replace a running runtime. No backend restart is
-needed. On `pi-opsec`, exit Pi with `/quit` and reconnect; detaching its terminal
-leaves the old Pi process running.
 
 ## Compaction transaction
 
-Manual `/compact` and automatic compaction use the same checked transaction:
+Manual and automatic compaction share the structured checkpoint policy.
+Pi preserves the system prompt and tool definitions when counting and
+continuing the selected history. For native Qwen4 it previews the match.
+For Glimmer it checks the first prefill sample. Less than half the prompt
+cached or fewer than 2,048 output tokens available can trigger a separate
+summary of older turns. Both paths use the same checkpoint instructions.
+See [compaction memory and recovery](COMPACTION_MEMORY.md).
+
+The direct Qwen3.8 snapshot backend follows these steps.
 
 1. Prepare the checkpoint prompt and verify that the historical token prefix is
    unchanged, allowing cached context to be reused.
 2. Calculate the available context capacity for checkpoint output. There is no
-   separate fixed summary-token cap; the model's remaining context is the limit.
+   separate fixed summary-token cap. The model's remaining context is the limit.
 3. Submit the request and time admission, GPU queue ownership, handover, cache
    lookup/restore, prefill and checkpoint generation separately when observed.
-4. Validate required sections, the completion marker and finish status, then
+4. Check the summary text and finish status, then
    save the checkpoint and flush the pending KV tail.
 5. Commit the conversation's new generation before retiring old snapshots.
 
-A failed validation retains the original transcript. Cleanup failures are shown
-and retirement is retried on a subsequent request. Compaction is a model-generated
-summary; transactional safety does not make that summary semantically lossless.
+Pi can save a bounded local recovery checkpoint if model output is unusable.
+Alt+C deliberately saves available summary text as incomplete. Esc cancels.
+Use `/history` to inspect the original transcript after any compaction.
 
 The progress widget updates in place, with checkpoint-token counts, a three-second
 generation rate and per-phase timers. It disappears when finished; the durable
@@ -516,10 +465,12 @@ editor is preserved across completion of compaction.
 
 ## Snapshot reuse and disk writes
 
-Snapshots bind chat identity, compaction generation, token prefix and compatible
+On snapshot-capable workers, snapshots bind chat identity, compaction generation, token prefix and compatible
 runtime identity. The backend reuses compatible GPU state, restores parked RAM
 state or loads compressed disk state before computing the missing suffix. An
 incompatible snapshot cannot substitute for fresh computation.
+
+### Direct Qwen3.8 snapshot path
 
 Tool continuations preserve the generated assistant prefix rather than rebuilding
 it with different tool-call spacing. Reuse verifies the old messages, model,
@@ -530,7 +481,6 @@ current full render must still extend that same canonical prefix, so a new
 instruction that changes historical thinking or template controls cannot silently
 reuse the previous prefix. Repeated tool turns retain the entire authenticated
 generated prefix. Unsupported or ambiguous cases keep the normal rendering path.
-The shared template and snapshot data layout are unchanged.
 
 When an answer replaces a reused GPU endpoint, the backend may retain that one
 earlier complete endpoint until the next admission. If the latest tail no longer
@@ -553,98 +503,38 @@ Compaction supersedes the old generation rather than accumulating generations
 indefinitely. Stale requests cannot reactivate retired generations, and the old
 GPU bank is discarded without a redundant save to handover RAM.
 
-Open [`aimgr llm cache`](radiance-cache-cli.md) on the desktop for both workers.
-Use `aimgr llm cache --model qwen4 list` for the native store alone. Qwen4 manifests
-retain saved token counts while unloaded. Confirmed prompt reuse still depends
-on the current chat, model and tool definitions.
+### Inspect durable coverage
 
-For detailed Qwen3.8 inspection and maintenance use the vLLM subcommand.
+Use `aimgr llm cache` on the desktop for Qwen snapshot inventory and
+`aimgr llm cache --help` for the controls supported by the installed manager.
+Use `aimgr llm cache list` for a single report and `aimgr llm cache verify CHAT`
+to inspect a specific match. The model and chat identify the store. Disk status describes the evidence for
+reuse. Activity describes what the worker is doing. A stored snapshot can
+occupy bytes even when it matches zero tokens of the next prompt.
 
-```sh
-aimgr llm cache vllm
-aimgr llm cache vllm --once
-aimgr llm cache vllm show CHAT
-aimgr llm cache vllm purge-tests --dry-run
-aimgr llm cache vllm audit
-```
-
-The inventory separates current disk usage from cumulative **disk traffic**, and
-shows saved token/block coverage, handover/buffered-tail RAM, active Pi processes
-and ports. Audit exposes incomplete/duplicate snapshots and failed cleanup. Its
-`--help` documents explicit flush and generation-cleanup operations.
-
-`purge-tests` removes snapshots labelled **Synthetic release smoke** or
-**Synthetic relay probe** in a qualification directory. It skips tests with
-active requests, a GPU/RAM bank or a pending snapshot tail, as well as busy chat
-locks; real chat snapshots and transcripts are preserved. A tiny deletion marker,
-lock and write counter prevent late writes from recreating purged generations.
-An interrupted purge can be retried safely.
-
-The header reports **lifetime disk traffic** across every data ABI, including
-deleted chats. It combines each chat's durable `io.json` counter with numeric
-history in `snapshot-retirements.json`, counting overlapping copies only once.
-Deleting a test cache, retiring an ABI or compacting a chat does not reset this
-total. Counts start when write tracking began, exclude metadata/unfinished writes,
-and cannot recover unrecorded history from a cache deleted manually. Reading the
-history adds no new recording or synchronization to backend generation rounds.
-
-In a terminal, `qwen-radiance-cache` opens a full-screen dashboard. It reads the
-same shared `telemetry-v1.json` snapshot as Pi every **100 ms**, displaying each
-chat's GPU/RAM/disk/cold and context token counts, scheduler phase, disk sizes and
-traffic, plus the shared GPU temperatures and fan percentage.
-Chat names form the first column, state the second, followed by the chat ID/ABI
-and token counters. The same name/state ordering is used in single reports.
-It registers as another consumer of Pi's existing locked monitors, so opening
-several dashboards and Pi windows does not multiply scheduler or hardware probes.
-Cache and temperature source timestamps retain their original cadence; a faster
-screen refresh does not make those probes run more frequently.
-
-The state column shows **CACHED** when there are no cold tokens, **PARTLY CACHED**
-when some context is cached and some is cold, and **COLD** when all context needs
-processing. One cold token is enough to show PARTLY CACHED; a response can leave
-its final sampled token unprocessed. Missing or stale counters show **CACHE
-UNKNOWN**. Active request phases and audit warnings/errors remain visible.
-
-**CHECKPOINT PENDING** is a separate flag for processed state buffered in the snapshot
-tail but not yet published as a complete disk checkpoint. A chat can therefore
-show `CACHED · CHECKPOINT PENDING`, even while idle or outside the GPU. Saving normally
-waits for 8,192 additional processed tokens or a forced flush. Live restore and
-durable-head counters clear this flag when publication completes, without waiting
-for the next disk inventory. The single-report audit's SAVED label describes the
-published checkpoint's health rather than full current-context coverage.
-
-Disk sizes, disk-traffic totals, Pi process metadata and audit results refresh
-in one background scan every **30 seconds**, with their age shown. This scan
-does not block the live display, read model tensors or change any snapshots.
-Press **q/Escape** to exit, **arrow/Page keys** to scroll rows and columns,
-**r** to request an inventory refresh, or **i** to expand audit issues.
-`--once`, `--json` without `watch`, and redirected output retain a single report.
-For a live JSON stream use `watch --json`; `--telemetry-state PATH` selects an
-explicit Pi telemetry directory, and `--interval` can slow the default 100 ms read.
+**Disk bytes** measure stored data, **Exclusive** identifies storage unique
+to a chat and **Traffic** counts cumulative writes. None is a token count.
+Disk tokens describe compatible prefix coverage. Cold tokens depend on the
+prompt and the available cache tiers. A missing count means the available
+evidence cannot establish it. Compaction, context edits, tool changes and
+model changes can all change compatibility.
 
 ## Concurrent chats and priority
 
-Normal scheduling lets the active chat finish a model response. When it invokes
-a tool, a two-second grace period allows a fast result to continue on the same
-GPU bank; a longer tool gives a waiting chat a chance to run. This reduces
-handover delays during short tool calls. A handover preserves compatible cache
-state in RAM when available, and each waiting window reports the owner/phase.
+Pi saves `/priority` per chat. Supported levels come from the scheduler
+advertised for the selected model. A native worker may expose an answer
+lease across requests and intervening tools. A queued worker can prioritise
+future admissions without interrupting a running response.
 
-`/priority` shows the chat's setting. It defaults to 0 and is saved per chat:
+| Level | Behaviour |
+| --- | --- |
+| `/priority 0` | Normal scheduling |
+| `/priority 1` | Precedence over lower priorities at the next supported admission boundary |
+| `/priority 2` | Preemption at a safe step when the engine explicitly supports it |
 
-- `/priority 0`: normal scheduling.
-- `/priority 1`: acquire at a normal response/tool boundary, then hold the GPU
-  through tools until the answer finishes, ahead of lower-priority chats.
-- `/priority 2`: request preemption of a lower-priority owner at the next safe
-  GPU step, then hold through tools until the answer finishes.
-
-Pi reads the maximum priority advertised by the Qwen4 service. Qwen4 releases
-with mid-response handover support all three levels. Older Qwen4 releases
-support levels 0 and 1.
-
-Equal priorities retain normal scheduling. An answer includes all its provider
-requests and intervening tools. Ownership is released after the whole answer
-settles, and does not end at each individual tool call or compaction.
+The aimgr request queue supports levels 0 and 1. Pi attaches the priority
+and confirmed answer identity to eligible requests. Equal priorities retain
+normal scheduling. Priority cannot load a different model.
 
 ## Tool-output archives and backend errors
 
@@ -653,8 +543,8 @@ to an authenticated archive. `rehydrate_tool_result` retrieves exact line ranges
 or literal matches, preserving access to evidence without resending every large
 tool output on every request.
 
-Every failed Qwen provider request automatically collects bounded backend and
-host evidence, including HTTP, incomplete-stream and connection failures.
+Where the profile supports diagnostics, Pi collects bounded evidence after
+provider failures such as an incomplete stream or a connection error.
 The collapsed error gives an explanation and recovery step when the evidence
 supports one. `Ctrl+O` shows the matching Python traceback, safe SDK code frames,
 container health/exit/OOM status, host boot identity and available disk space.
@@ -677,15 +567,17 @@ bounded in time and output. Reports are display-only session entries and never
 enter the model's context. The lookup cannot recover a traceback that a hard
 reset erased or prove a root cause from a socket error alone.
 
-Completed backend requests also append one content-free termination record to
+### Direct Qwen3.8 diagnostics
+
+The Qwen3.8 termination recorder can append one content-free record per completed request to
 `/dev/shm/qwen-radiance-fair-public-stops.jsonl` on the GPU host. It captures the
-core status before cleanup: EOS, configured stop token/string, output/context
+core status before cleanup, including EOS, a configured stop token, output/context
 limit, abort, error, repetition, or an explicit unknown cause. Records contain
 hashed request/chat/generation identities, the completion timestamp, token
 counts, limits, sampling settings and final round/acceptance counts. They never
 contain token IDs, stop strings, prompts, answers or tool arguments.
 
-To inspect recent terminations without opening a transcript:
+Run this on the GPU host to inspect recent terminations.
 
 ```sh
 jq -s '.[-10:] | map({finished_at_ms, request_id, chat_id, cause,
@@ -709,10 +601,7 @@ log rotates at 1 MiB, retains one previous file and creates files with mode 0600
 it is not durable across reboot. Pending records are bounded to 64. If a capture
 or write fails, inference continues and the stop-status file reports
 `stop_capture_failures` or `stop_log_dropped`; failed writes do not trigger retry
-work on subsequent generation rounds. The existing phase feed remains unchanged,
-so currently running Pi and VM readers keep their round/acceptance counters.
-A running backend needs the normal
-runtime-package update and restart to load this recorder; Pi needs no reload.
+work on subsequent generation rounds.
 
 An incompatible retained GPU endpoint can no longer prevent a replacement prompt
 from being admitted indefinitely at “Checking reusable context”. If allocation
@@ -733,12 +622,9 @@ consumed request bodies are not replayed; cancellation also stops the retry.
 If both connections fail, the report retains both attempts. Restart Pi
 after installing the provider patch; `/reload` alone does not reload that module.
 
-Use `/backend status` to inspect the authenticated backend. If it is stopped,
-use `/backend start` and retry once it is ready.
-
-A new Coherence installation uses its own snapshot namespace. It does not
-automatically import another backend's KV files. State/arithmetic compatibility
-must be established before such a migration can reuse model state.
+Use `/backend status` to inspect the connection. For an unloaded managed
+model, use `/load` and retry when ready. Snapshot reuse across deployments
+depends on engine compatibility and a matching token prefix.
 
 ## Tool names
 
@@ -853,8 +739,8 @@ native GNU execution. If Rust was not built, grep can use its retained C
 adapter or GNU and find uses GNU. These are finite qualified classes, not a claim
 that every command is faster on every filesystem.
 
-The functions are not exported: child scripts, other model providers, user `!`
-commands, explicit `/usr/bin/grep/find` and `command grep/find` retain system
+The functions stay local to the command shell. Child scripts, other providers,
+user `!` commands, absolute paths and `command grep` or `command find` retain system
 tools. Pipelines, loops and Bash subshells receive the adapters; other shell
 languages receive no hook. No global executable, alias or PATH is replaced.
 
@@ -863,10 +749,8 @@ The standalone [grep2rg](https://github.com/Terrydaktal/grep2rg) and
 full qualification suites. `pi-client` pins their runtime source and attribution
 under `integrations/pi/search-wrappers`, composes their actual hooks in
 `qwen-shell-search-wrappers.mjs`, and adds combined Pi/SDK checks. There is no
-second Coherence-specific grep engine to maintain.
+second Pi-specific grep engine to maintain.
 
-See [Pi filesystem search](SEARCH_WRAPPERS.md) for source pinning, Rust builds,
-provider scope, compatibility fallbacks, explicit historical C/JS experiments,
-verification commands and measurement boundaries. Existing Pi processes need a
-quit/relaunch to load updated extensions; the inference backend does not need
-restarting for these changes.
+See [Pi filesystem search](../../../docs/SEARCH_WRAPPERS.md) for source pinning,
+Rust builds, provider scope and compatibility fallbacks. Run `/restart` to load
+updated extensions. The model worker can keep running.

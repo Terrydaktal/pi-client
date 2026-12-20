@@ -1,4 +1,3 @@
 # Pi planning mode
 
-The contract lives in `docs/PLAN_MODE.md` in the selected
-[Pi client checkout](DEVELOPMENT.md#installed-pi-clients).
+See the shared [Pi planning mode guide](../../../docs/PLAN_MODE.md) for the desktop and portable profiles.

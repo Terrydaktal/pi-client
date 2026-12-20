@@ -1,18 +1,22 @@
 # Pi client
 
-This is a source fork of Pi v1.8.0 for long coding sessions, managed Qwen inference, and a terminal
-that stays readable through large tool calls. It includes changes to Pi itself, a shared extension
-profile, and release tooling for the desktop and Opsec VM deployments.
+This fork of Pi v1.8.0 adds persistent coding sessions, control over model context,
+managed inference through [aimgr](https://github.com/Terrydaktal/aimgr) and a terminal
+interface for long tool calls. Desktop Pi and Pi Opsec share the SDK and extensions.
+The launcher supplies the connection, operating instructions and optional tools.
+
+[Client guide](docs/PI.md) · [Desktop setup](launchers/radiance/README.md) ·
+[Build and verify](#develop-and-package) · [Compare with upstream](#compare-with-upstream)
 
 ## What this fork adds
 
 The baseline is the upstream Pi v1.8.0 release, `867444aa6`, recorded in [FORK-BASE](FORK-BASE) and
 the [client manifest](integrations/pi/client-manifest.json). This inventory covers the functional,
-configuration, build, test, and repository changes through `c054d3732`, grouped by impact.
+configuration, build, test and repository changes grouped by impact.
 
 **Pi source** means a change compiled into the Pi CLI, SDK, provider, or TUI. **Extension** means a
 module loaded by a client profile. **Profile** means a choice of tools, prompts, or settings.
-**Integration** means a launcher, service, terminal, or extension supplied by a companion project.
+**Integration** means the launcher or an interface to a companion service, terminal or extension.
 **Build and tests** covers packaging, provenance, developer fixtures, and compatibility code.
 
 [Sessions and compaction](#sessions-context-and-compaction) ·
@@ -85,7 +89,7 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   checkpoint marker make that fallback visible. A repeated `/compact` with no older history finishes
   quietly. Cancellation and an intervening branch change still protect a pending save.
   [Local compactor](packages/coding-agent/src/core/compaction/compaction.ts) ·
-  [Stock adapter](integrations/pi/qwen-stock-compaction.mjs)
+  [SDK checkpoint adapter](integrations/pi/qwen-stock-compaction.mjs)
 - **Fit the successor using its actual context (Pi source, extension).** The fit check includes the
   projected system prompt, current tools, recent history, and queued user text. It uses exact
   managed token counts where available and estimates when the built-in check cannot reach the
@@ -95,15 +99,22 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   stays recorded even when the next request has to wait.
   [Successor projection](packages/coding-agent/src/core/compaction/successor.ts) ·
   [Session admission](packages/coding-agent/src/core/agent-session.ts)
-- **Use each managed backend’s checkpoint protocol (extension, Pi source, integration).** Qwen4 runs
-  the stock SDK compaction lifecycle with source-linked continuity and native count and progress
-  reports. The registered Qwen3.8 snapshot model can use the authenticated cached prefix or tokenize
-  it cold, run a raw continuation for the summary, and verify the branch, prefix and receipt before
-  saving. The exact rendered space sets the summary ceiling. Alt+C can save the text observed so far
-  as a partial legacy checkpoint. Native commit syncs the transcript and snapshot tail before
-  retiring older snapshots, and local recovery keeps native receipts and snapshots available.
+- **Reuse the conversation cache during compaction (extension, Pi source, integration).** Pi appends
+  one checkpoint instruction to the current conversation when the engine can count the prompt
+  and report cached tokens before submission (Qwen4) or at the start of prefill (Muse Glimmer).
+  Pi keeps the system prompt, active tool schemas and context selections. If reuse cannot be measured,
+  less than half the prompt is cached or fewer than 2,048 tokens remain, Pi uses the same structured
+  checkpoint instructions with just the older history. Desktop and Opsec release checks replay
+  warm and cold requests for each capable registration and check the standalone path for the rest.
+  Alt+C saves the visible draft as an incomplete checkpoint. Esc cancels the compaction.
+  The direct Qwen3.8 backend retains its authenticated token continuation, snapshot and receipt checks.
+  [Conversation reuse](integrations/pi/qwen-stock-compaction.mjs) ·
   [Managed compaction adapter](integrations/pi/qwen-radiance-compaction.mjs) ·
   [Backend profiles](integrations/pi/pi-backends.mjs)
+- **Catch mistyped slash commands locally (Pi source).** Pi resolves built-in commands,
+  extension commands, enabled skills and prompt templates before sending text that begins
+  with `/`. An unknown command shows an error and stays out of the model request and queue.
+  [Command handling](packages/coding-agent/src/core/agent-session.ts)
 - **Keep useful work when a turn stops (Pi source, extension).** Escape can cancel pre-send
   admission, inference, tool continuation or compaction. Pi keeps accepted output and observed tool
   results and records the real stop. The supported same-model legacy path can carry interrupted
@@ -115,40 +126,79 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
 
 ### Managed inference, scheduling, and request recovery
 
-- **Open a chat before its model is ready (extension, Pi source, integration).** Coherence’s managed
-  Qwen4 and Qwen3.8 profiles supply model identity, limits and capability checks for the client. Pi
-  can open the editor, history, and local commands while the service is cold or offline. It waits
-  for the verified worker when a request or exact count needs it. Startup distinguishes unavailable,
+- **Open a chat before its model is ready (extension, Pi source, integration).** The installed
+  catalogue supplies model identities, limits and capability checks for Qwen and Muse Glimmer.
+  The editor, history and local commands work while the service is cold or offline. Requests
+  and exact counts need a verified worker. Startup distinguishes unavailable,
   parking, loading, waiting, and ready states where reported. Authenticated supervisor and service
   receipts tie readiness to the expected model, endpoint and build. The launcher’s
   `--no-backend-start` or `--reuse-existing` mode only attaches to an existing worker.
   [Backend capabilities](integrations/pi/pi-backends.mjs) ·
   [Connection](integrations/pi/qwen-radiance-connection.mjs)
-- **Switch models in the same desktop chat (extension, Pi source, integration).** `/model` can
-  prepare the replacement connection before committing selection, retain the prior route if handover
-  fails, and reopen a saved model on the next start. With automatic selection enabled, a fresh
-  desktop chat prefers a verified resident model, then the configured Qwen4 default. Explicit model
-  choices take precedence. The desktop model list annotates or groups managed choices and shows
-  transition status. Connection reuse tracks the active session and releases it on switch or
-  shutdown. A compatible supervisor handles backend leases through its private socket, removing the
-  extra launcher subprocess for that path. aimgr supplies the serving process, GPU admission and
-  shared SSH forward. [Model switching](integrations/pi/qwen-model-switch.mjs) ·
+- **Select and load models independently (extension, Pi source, integration).** On desktop and
+  Opsec, `/model` saves the chat's selection. Opening a saved chat and choosing a model leave the
+  GPU worker alone. Before sending, Pi verifies that the selected model is loaded. On a mismatch
+  Pi keeps the draft and shows the required and loaded engines and models. Run `/load` to request
+  the selected model on the shared GPU, then send the message again.
+  Loading never sends a draft. With automatic selection enabled, a fresh desktop chat prefers
+  a verified resident model, then the configured Qwen4 default. Explicit model
+  choices take precedence. Desktop and Opsec also offer Muse Glimmer 1.5 30B Abliterated
+  for text and images. The [aimgr client](integrations/pi/aimgr-models.mjs) checks the
+  worker identity in the load response. Opsec routes all three choices through its restricted
+  local relay, including Qwen3.8 in standard chat mode. The desktop model list annotates
+  or groups managed choices. The supervisor handles connection leases and can reuse a shared
+  SSH forward. aimgr handles GPU admission and worker lifecycle.
+  [Model switching](integrations/pi/qwen-model-switch.mjs) ·
   [Model picker](packages/coding-agent/src/modes/interactive/components/model-selector.ts)
+- **Shared chat behaviour (extension, integration).** Desktop and Opsec use the
+  [managed chat registry](integrations/pi/managed-chats.json) and
+  [engine adapters](integrations/pi/pi-backends.mjs) for model selection, structured checkpoints,
+  recovery of announced tool calls, exact text prompt counts, progress and scheduling.
+  Register compatible workers with `aimgr model add`. The desktop installer reads
+  `~/.config/aimgr/managed-chats.json` when present and uses the bundled
+  registry when no local catalogue exists. Several models can share a provider.
+  Opsec accepts only the subset approved by the operator-installed relay.
+  Update the relay allowlist before syncing a newly approved model. The Pi release checks
+  replay synthetic gateway streams through the installed SDK on both transports.
+  The [stream reader](integrations/pi/qwen-transport-diagnostics.mjs) reads
+  request-scoped `usage.aimgr` measurements for generated blocks, message and tool
+  prefill, KV placement and speculative decoding. Aimgr derives verification
+  intervals and three-second acceptance from engine counters. Older Radiance
+  streams can still supply native receipts. The release check removes legacy
+  fields from managed gateway fixtures before replaying both transports.
+  Every managed model uses the [same cache footer](integrations/pi/chat-cache-footer.mjs)
+  on desktop and Opsec. The four fields are VRAM, RAM, Disk and Cold, in that order.
+  The bundled Glimmer deployment uses `activeKv: "gpu"` and `diskSnapshots: false`.
+  Explain that restriction in `limitations.diskSnapshots`. A worker without speculative
+  decoding must set `speculativeDecoding: false` and explain it in
+  `limitations.speculativeDecoding`. Unknown limitations, empty reasons and attempts
+  to waive core features fail validation. Cache placement can be GPU, RAM or unknown.
+  Snapshot-capable runners can also report a session-scoped prefix preview.
+  Glimmer reports processed prompt tokens during prefill. Cold falls to zero during
+  generation. A **last measured** reading describes the previous request’s input at
+  decode time. The next prompt can have different cache coverage.
 - **Backend controls and actionable failure reports (extension, integration).** `/backend` shows
-  status and can start or stop the selected worker. Qwen4 stop uses the shared SSH tunnel
-  and aimgr’s worker API. Qwen3.8 retains graceful stop with snapshot flush.
+  the engine version, deployment repository and revision, and model status separately.
+  Pi uses aimgr's live identity when available. A restricted relay can use the
+  installed catalogue. A conflicting build suppresses the catalogue revision.
+  Desktop Radiance profiles also support start and stop where the launcher provides control.
+  Qwen4 stop uses the shared SSH tunnel and aimgr’s worker API. Direct Qwen3.8 flushes
+  snapshots during graceful shutdown. Generic chat workers and restricted relays use
+  `/backend` for status and `/load` for GPU handover.
   `/backend-error` retrieves bounded related diagnostics. Ordinary
   connection and inference failures distinguish the local relay or tunnel from backend or model
   errors when evidence is available, and discard unrelated host events. The user can see whether the
   next action is starting the service, waiting for admission, or investigating a failed request.
+  [Worker identity and readiness](integrations/pi/aimgr-status.mjs) ·
   [Backend controls](integrations/pi/qwen-radiance-backend.mjs) ·
   [Error diagnostics](integrations/pi/qwen-radiance-errors.mjs)
 - **Per-chat priority for the whole answer (extension, Pi source, integration).** `/priority`
   persists the selected level in the chat. Level 0 uses ordinary scheduling, 1 gives precedence at
   supported admission boundaries, and 2 can request safe preemption on workers that advertise it.
-  Pi uses `/v1/chat/scheduling?model=<id>` for both managed Qwen models. It checks the
-  supported levels, renews the lease through tool calls and releases it when the answer settles.
-  aimgr translates the request and the selected worker enforces it. [Priority integration](integrations/pi/qwen-radiance-priority.mjs)
+  Desktop Pi and Pi Opsec discover scheduling through `/v1/chat/scheduling?model=<id>`.
+  Pi renews the lease through tool calls and releases it when the answer settles.
+  The default aimgr queue supports levels 0 and 1 and briefly reserves a slot between
+  tool calls. Engines with native scheduling advertise their own supported levels. [Priority integration](integrations/pi/qwen-radiance-priority.mjs)
 - **Managed cache controls (extension, integration).** The legacy snapshot profile relates cache
   generations to the verified transcript and model, can report saved or resident cache state, and
   offers `/cache flush` to persist the current tail. Native Qwen4 uses its own session labels, exact
@@ -308,21 +358,21 @@ profile determine which are available.
 - **Shared Pi code, different external providers (profile, integration).** The ordinary desktop
   launcher loads [optional desktop tools](#optional-desktop-tools) directly from
   their checkouts. A pinned desktop release
-  follows its sealed extension list. The current Opsec bundle pairs its guest web service with
-  `pi-session-search`. Private-archive and YouTube extension loading is a desktop launcher feature.
-  Current web deployments activate all seven web tools even though the checked-in defaults name the
-  initial subset. The live `/tools` output is authoritative for a specific chat.
+  follows its sealed extension list. The Opsec wrapper selects the guest tools independently
+  of the desktop checkouts. Use `/tools` for the active registry in a specific chat.
   [Shared defaults](integrations/pi/settings-radiance.json) ·
   [Profile manifest](integrations/pi/client-manifest.json)
 - **Operating prompts and user discovery (profile, extension, integration).** Desktop and Opsec
   profiles supply their own operating guidance for paths, commands, file and remote Windows tools,
   archive use, sources, and choice of web tools. Managed launchers select an explicit extension set
-  with `--no-extensions` and use `--no-context-files` with an appended system prompt. By default,
-  the desktop operating prompt and explicit user additions supply that context. Skill discovery
-  follows the selected resource settings. Installation-local instructions and recovery rules live
+  with `--no-extensions` and use `--no-context-files` with an appended system prompt. When configured, the
+  desktop launcher selects the absolute `operatingPrompt` path from
+  `~/.config/qwen-r9700/pi-radiance/client.json` in place of the bundled default.
+  Skill discovery follows the selected resource settings. Local instructions and recovery rules live
   outside source control.
+  The Opsec wrapper owns its prompt in the Opsec repository under
+  `vm/guest/prompts/qwen-radiance-opsec-operating-prompt.md`. Run `/restart` to load edits.
   [Desktop prompt](integrations/pi/prompts/qwen-radiance-desktop-operating-prompt.md) ·
-  [Opsec prompt](integrations/pi/prompts/qwen-radiance-opsec-operating-prompt.md) ·
   [Local config](docs/PI.md#local-configuration)
 
 ### Terminal rendering, navigation, and responsiveness
@@ -357,9 +407,10 @@ profile determine which are available.
   message, tool call, result, and compaction have their own styles and boundaries. Receipts use
   their card’s background. A batch footer follows the last result, with a gap between it and the
   result receipt. Pending, success and failed calls use coordinated call and result backgrounds.
-  Tool lists, finished answers, compaction cards and the next submitted message get the intended
-  spacing in live and restored views.
-  [Assistant and tool components](packages/coding-agent/src/modes/interactive/components/)
+  A [shared spacing policy](packages/coding-agent/src/modes/interactive/transcript-layout.ts)
+  leaves one plain row after turn totals, stops and failures, and around standalone notices.
+  Adjacent message and tool cards keep their coloured padding. Hidden blocks take no space.
+  Desktop and Opsec run the same checks for every pair of block types before installation.
 - **Inspect an action as the model writes it (Pi source).** Edit, write, and shell inputs stream
   into their cards before execution. With Qwen4, arrays and nested objects also appear progressively
   across tools, including task-plan steps. Only final arguments reach execution and history.
@@ -396,7 +447,9 @@ profile determine which are available.
   and generation rates, recent and average tokens per second, time to first data, latest decoding
   round and rolling speculative acceptance where the backend reports them. Stage changes update the
   active status without leaving stale spinners or pinned rows behind.
-  [Legacy progress](integrations/pi/qwen-progress.mjs) ·
+  Streamed telemetry can include the last verification round in milliseconds and the fraction
+  of draft tokens accepted over three seconds. Unreported counters remain unavailable.
+  [Stream progress](integrations/pi/qwen-progress.mjs) ·
   [Qwen4 progress](integrations/pi/qwen4-telemetry.mjs)
 - **Read timings where they happened (Pi source, extension).** A user or skill message can show its
   own measured prefill. `Tool Call` reports generation of arguments, `Tool Result` shows execution
@@ -405,6 +458,8 @@ profile determine which are available.
   separate user and tool token counts and attaches the shared prefill duration once. Timings are
   tied to the actual producing turn, survive reopen and can land after a card was rendered.
   Compaction shows its own stages, input and output counts, elapsed time and expandable checkpoint.
+  The [installed SDK tests](tests/test_transport_diagnostics_sdk.mjs) replay synthetic turns for
+  each managed chat profile, checking live cards, saved counts and streamed generation statistics.
   [Tool and prefill receipts](integrations/pi/qwen-response-receipts.mjs) ·
   [Tool result cards](packages/coding-agent/src/modes/interactive/components/tool-execution.ts)
 - **Correct turn totals and stop time (Pi source, extension).** Reasoning, commentary and answer can
@@ -448,8 +503,20 @@ profile determine which are available.
 
 ### Build identity, upgrades, and deployment
 
-- **Installed code you can identify (Pi source, extension, build and tests).** `pi --fork-version`
-  reports `UPSTREAM-forkREBASES.HISTORY_REWRITES.COMMITS-BUILD`. `--version` and the SDK package
+- **Required model checks (installer and tests).** The [chat verification suite](scripts/verify-chat-compatibility.mjs)
+  replays synthetic requests on both desktop and restricted relay transports. It runs against
+  the staged extensions and installed SDK before the desktop profile changes or an Opsec
+  archive is written. It verifies block and prefill counts, generation statistics, cache
+  display, backend status, switching, priorities, checkpoints, restart and resume.
+  A missing, skipped or failed required case blocks publication. The desktop reuses the
+  result for the same profile and SDK receipt. An SDK-free staging export is checked
+  when its SDK is installed. To repeat the checks, set `QWEN_TEST_PI_ROOT` to the installed
+  `node_modules/@earendil-works` directory and run `node scripts/verify-chat-compatibility.mjs`.
+  These offline checks exercise the client and its protocol assumptions. Qualify new engine
+  builds separately on hardware to confirm the counters they actually emit.
+
+- **Installed code you can identify (Pi source, extension, build and tests).** The startup header and
+  `pi --fork-version` show `UPSTREAM-forkREBASES.HISTORY_REWRITES.COMMITS-BUILD`. `--version` and the SDK package
   version stay compatible with the pinned upstream release. `FORK-BASE` and `FORK-HISTORY.json`
   record the port boundary and reconstruction history, and the build reserves a per-source build
   number. The install receipt and the running process record carry the same build label.
@@ -462,8 +529,8 @@ profile determine which are available.
   `client.json` as `/restart` and compare the selected SDK and desktop profile with
   the code loaded at startup. Explicit staging and pinned profiles keep their own
   launch targets. An unreadable selection preserves the last warning and reports
-  unknown in the receipt. Both actions restart through the verified launcher. A
-  profile change cannot be applied by Pi's in-process `/reload` alone.
+  unknown in the receipt. Use `/restart` to pick up the selected installation and prompt.
+  `/reload` alone cannot replace the running SDK.
   Application Launcher and compatible terminal windows can use the receipt to show
   current, restart required, installation update required, or unknown. Package metadata alone cannot
   identify code already loaded in a running process.
@@ -472,8 +539,13 @@ profile determine which are available.
 - **Restart in the same chat and pane (extension, integration).** `/restart` asks a managed launcher
   to select the current installed build and reopen the exact session and branch with its selected
   model, auth provider, and unsent editor text. `/restart <draft>` carries extra text. An unconsumed
-  draft can be saved in a private recovery file. `/exit` goes through Pi’s normal shutdown and
-  cancels active work on exit. The restart path requires an idle chat.
+  draft can be saved in a private recovery file. The restart path requires an idle chat.
+- **Detach one tmux viewer (extension, integration).** In a compatible shared pane, `/quit`
+  and `/exit` detach only the viewer that submitted the command. Even an active turn
+  continues for other viewers. Pi validates the pane token and viewer identity so a paste
+  or unrelated client cannot trigger a detach. Outside that integration the usual commands
+  shut down Pi. The registered Ctrl+Shift+C action interrupts an active turn, clears an idle
+  draft or detaches the submitting viewer when the editor is empty. [Viewer keys](integrations/pi/qwen-viewer-keys.mjs) · [Tests](tests/test_viewer_keys.mjs)
 - **External restart with a verified handoff (extension, integration).** A managed session with a
   supported launch profile exposes a private `request.json.sock`. A caller such as Application
   Launcher can authenticate the peer and match the PID, start ticks, session, and supervisor
@@ -492,11 +564,13 @@ profile determine which are available.
   [Installed build verifier](scripts/pi-build-manifest)
 - **One client inventory for desktop and Opsec (profile, build and tests, integration).** The
   manifest pins the SDK version, commit, integrity, package inventory and entry point, and selects
-  the shared extensions, profiles’ operating prompts and resources. Packaging follows each selected
+  the shared extensions, desktop prompt and resources. Packaging follows each selected
   module’s literal local imports and can resolve the companion Windows SSH transport and license.
-  This keeps the shared client and its dependencies consistent across installations while the
-  desktop adds its model-switch extension and each launcher supplies its own backend and external
-  tools. [Client manifest](integrations/pi/client-manifest.json) ·
+  Both launchers use the same model identifiers and shared extension order, including model
+  switching. The portable export lets a wrapper supply its own prompt, connection and tools.
+  The [connection profile](integrations/pi/backend-connection.mjs) selects direct worker control
+  or chat selection through a local relay. The relay enforces its own permissions.
+  [Profile tests](tests/test_chat_profiles.mjs) · [Client manifest](integrations/pi/client-manifest.json) ·
   [Packager inventory](scripts/pi-client-inventory)
 - **Fast CLI entry and clean exit (Pi source).** Simple version queries avoid loading the full CLI,
   and the CLI loads print, RPC, or interactive mode when that mode is needed. The interactive
@@ -551,8 +625,11 @@ profile determine which are available.
 | --- | --- |
 | `packages/coding-agent/src/` | CLI, session and compaction logic, tools, and interactive components |
 | `packages/agent/`, `packages/ai/`, `packages/tui/` | Tool execution and streaming, provider transport, and terminal rendering |
-| `integrations/pi/client-manifest.json` | SDK pin, extension order, profile prompts, and release resources |
-| `integrations/pi/` | Shared extensions, provider helpers, settings, profile prompts, and opt-in experiments |
+| `integrations/pi/client-manifest.json` | SDK pin, extension order, desktop fallback prompt and release resources |
+| `integrations/pi/managed-chats.json` | Bundled chat workers, release identities and model presets |
+| `integrations/pi/backend-lifecycle.json` | Pinned Radiance deployments and service configuration |
+| `integrations/pi/` | Shared extensions, provider helpers, settings and opt-in experiments |
+| `launchers/radiance/` | Desktop profile installer, session supervision, aimgr controls and launcher tests |
 | `integrations/pi/search-wrappers/` | Pinned grep2rg and find2fd runtime sources |
 | `scripts/` | Source build, manifest checks, deployment inventory, session history, replay, and verification |
 | `tools/sync_search_wrappers.py` | Refresh or check wrapper sources and provenance |
@@ -566,7 +643,9 @@ Build and verify a disposable runtime after editing Pi source or the shared clie
 stage=$(mktemp -d)
 scripts/pi-build-from-source --stage "$stage"
 scripts/pi-build-manifest --source --apply --runtime "$stage" --patch-root "$PWD"
-QWEN_TEST_PI_ROOT="$stage/node_modules/@earendil-works" scripts/verify-pi-client
+export QWEN_TEST_PI_ROOT="$stage/node_modules/@earendil-works"
+scripts/verify-pi-client
+node scripts/verify-chat-compatibility.mjs "$PWD" "$QWEN_TEST_PI_ROOT"
 ```
 
 Use `python3 scripts/fork_version.py source` to inspect the source identity. The `rebase` and
@@ -581,10 +660,17 @@ or a running GPU worker.
 launchers/radiance/scripts/install-pi-coding-agent
 launchers/radiance/scripts/pi-remote-qwen-radiance --dry-run
 scripts/pi-client-inventory --profile desktop
-scripts/pi-client-inventory --profile opsec
+scripts/pi-client-inventory --profile portable
 ```
 
 The inventory lists the Pi files for each profile. Use `--sources` to see the source paths.
+The desktop profile includes the fallback operating prompt. The portable inventory
+leaves prompt selection to its wrapper. Neither inventory exports private chat history.
+For a staged desktop release, pass its directory as the first argument to the chat
+verifier in place of `"$PWD"`. The verifier reads that release's catalogue and lifecycle
+profile. The [promotion test](launchers/radiance/tests/test_chat_release.py) registers
+a synthetic future worker and checks that a broken replacement leaves the last
+verified release selected.
 
 ### Optional desktop tools
 
@@ -613,36 +699,52 @@ An explicitly selected extension must exist.
 
 ## How Pi talks to a model
 
-Upstream Pi v1.8.0 selects an adapter from the model configuration. This fork keeps that
-choice. The Radiance profile selects `openai-completions` for both Qwen models.
+Upstream Pi v1.8.0 selects a provider adapter from the model configuration.
+The bundled managed profiles use `openai-completions`. The catalogue and
+[adapter registry](integrations/pi/pi-backends.mjs) describe each worker’s
+capabilities. Several models can use the same adapter.
 
-| Operation | Upstream Pi | Managed Qwen profile |
+| Bundled model | Context tokens | Inference software | Desktop cache and progress source |
+| --- | ---: | --- | --- |
+| Qwen3.8 27B | 327,952 | Radiance with vLLM | Direct snapshot protocol and scheduler phases |
+| Qwen4 35B A3B | 1,048,576 | Radiance | Native prefix preview and worker statistics |
+| Muse Glimmer 1.5 30B Abliterated | 786,432 | llama.cpp | Streamed usage and active GPU KV, without persistent disk snapshots |
+
+These are the bundled defaults. The installed catalogue can supply other models and
+limits. Use `/backend` for the active engine version, deployment revision where known
+and selected model state. A deployment packages a specific engine build. The adapter
+tells Pi which protocol to use.
+
+| Operation | Upstream Pi | Managed profiles |
 |---|---|---|
 | Send messages and receive streamed text and tool calls | The chosen provider's API, such as OpenAI Chat Completions, OpenAI Responses or Anthropic Messages | OpenAI Chat Completions via `POST /v1/chat/completions` on aimgr |
 | Execute a tool | Pi dispatches a registered local tool or extension | Same dispatch, with the fork's additional tools |
-| Summarise context | Pi asks its selected model for a summary | Pi also uses model-specific preparation and cache reuse checks |
+| Summarise context | Pi asks its selected model for a summary | The fork projects context, supplies Resume instructions and selects a cache path by capability |
 | Check the server and preview a cache | Provider-specific support | aimgr routes under `/v1/chat/` for health, tokenisation, scheduling and cache operations |
 | Inspect GPU scheduling across workloads | Provider-specific support | Read-only `GET /v1/manager/scheduling` for queues, waits and handover state |
 | Display GPU and worker activity | No built-in aimgr feed | `/v1/manager/telemetry` and `/v1/manager/telemetry/stream` |
-| Switch models | Select another configured provider or model | Pi requests a GPU handover through aimgr’s worker API over the shared SSH tunnel. Older managers and dedicated connections use an SSH command. |
+| Switch models | Select another configured provider or model | `/model` changes the selection. `/load` requests the GPU handover through aimgr or the restricted Opsec relay. |
 
 The normal desktop route is Pi → `127.0.0.1:18000` → SSH → the AI host's
 `127.0.0.1:18000` → aimgr → the selected worker. The endpoint mapping for earlier direct
 worker connections is in [qwen-api.mjs](integrations/pi/qwen-api.mjs).
+The [desktop chat loader](integrations/pi/backend-connection.mjs) uses
+`POST /v1/manager/workers/<worker>/load` for generic workers. The portable
+chat-only profile uses the relay's `POST /v1/chat/select` with the selected
+model ID. Its restricted connection does not grant general manager access.
 
 See the [client guide](docs/PI.md), [filesystem search guide](docs/SEARCH_WRAPPERS.md),
 [task plan guide](docs/PLAN_MODE.md), and [tool-result recovery guide](docs/TOOL_REHYDRATION.md).
 
 ## Compare with upstream
 
-The feature inventory groups the complete tracked fork diff by behavior. The audited snapshot has
-427 changed paths, including 286 additions, 114 modifications and 27 removals. The path index lists
-the complete footprint of the audited snapshot. The comparison shows the individual hunks.
-[Complete audited diff](https://github.com/Terrydaktal/pi-client/compare/867444aa64f64a5dd69efe74a620530fa5fd37ea...c054d3732d2dd0c3e0f7c0d575e30aa20d86b92c)
+The fork changes **578 paths** from [FORK-BASE](FORK-BASE), including 431 additions,
+120 modifications and 27 removals. [Compare with upstream on GitHub](https://github.com/Terrydaktal/pi-client/compare/867444aa64f64a5dd69efe74a620530fa5fd37ea...main)
+or inspect the complete list locally.
 
 ```sh
 git diff --stat "$(cat FORK-BASE)" HEAD
-git diff --name-status "$(cat FORK-BASE)" HEAD
+git diff --name-status --no-renames "$(cat FORK-BASE)" HEAD
 ```
 
 <details>
@@ -665,6 +767,7 @@ Filenames are relative to the directory above each group.
 
 **`.github/workflows/`**
 
+- **Added** `radiance.yml`
 - **Removed** `approve-contributor.yml`, `build-binaries.yml`, `ci.yml`, `issue-analysis.yml`,
   `issue-gate.yml`, `issue-triage-labels.yml`, `npm-audit.yml`, `pr-gate.yml`,
   `publish-model-catalog.yml`
@@ -699,8 +802,10 @@ Filenames are relative to the directory above each group.
 
 **`integrations/pi/`**
 
-- **Added** `backend-lifecycle.json`, `client-manifest.json`, `package-lock.json`, `package.json`, `pi-backends.mjs`, `pi-builtin-tool-descriptions.ts`, `provenance.json`,
-  `qwen-250k-qualification.mjs`, `qwen-action-receipts.mjs`, `qwen-backend-status.mjs`,
+- **Added** `aimgr-models.mjs`, `aimgr-status.mjs`, `backend-connection.mjs`, `backend-lifecycle.json`,
+  `chat-cache-footer.mjs`, `client-manifest.json`, `managed-chats.json`, `package-lock.json`,
+  `package.json`, `pi-backends.mjs`, `pi-builtin-tool-descriptions.ts`, `provenance.json`,
+  `qwen-250k-qualification.mjs`, `qwen-action-receipts.mjs`, `qwen-api.mjs`, `qwen-backend-status.mjs`,
   `qwen-build-process-record.mjs`, `qwen-cache-preview-status.mjs`, `qwen-cache-residency.mjs`,
   `qwen-cache-reuse-preview.mjs`, `qwen-client-commands.mjs`, `qwen-compaction-files.mjs`,
   `qwen-compaction-handoff.mjs`, `qwen-compaction-memory.mjs`, `qwen-compaction-records.mjs`,
@@ -709,33 +814,31 @@ Filenames are relative to the directory above each group.
   `qwen-context.mjs`, `qwen-dedicated-search.mjs`, `qwen-directory-listing.mjs`,
   `qwen-file-mutation.mjs`, `qwen-files-only-search.mjs`, `qwen-fixed-slot-resume.mjs`,
   `qwen-gpu-temperature.mjs`, `qwen-json-outcome-router.mjs`, `qwen-latency-audit.mjs`,
-  `qwen-model-switch.mjs`, `qwen-native-telemetry.mjs`, `qwen-prefix-lineage.mjs`,
-  `qwen-progress.mjs`, `qwen-radiance-backend.mjs`, `qwen-radiance-bridge.mjs`,
-  `qwen-radiance-cache.mjs`, `qwen-radiance-compaction-progress.mjs`,
+  `qwen-model-switch.mjs`, `qwen-native-health.mjs`, `qwen-native-telemetry.mjs`,
+  `qwen-prefix-lineage.mjs`, `qwen-progress.mjs`, `qwen-radiance-backend.mjs`,
+  `qwen-radiance-bridge.mjs`, `qwen-radiance-cache.mjs`, `qwen-radiance-compaction-progress.mjs`,
   `qwen-radiance-compaction.mjs`, `qwen-radiance-compaction.ts`, `qwen-radiance-connection.mjs`,
   `qwen-radiance-errors.mjs`, `qwen-radiance-identity.mjs`, `qwen-radiance-priority.mjs`,
-  `qwen-radiance-scheduler-telemetry.mjs`, `qwen-radiance-thinking.mjs`,
-  `qwen-recovery.example.json`, `qwen-repetition-guard.mjs`, `qwen-response-metrics.mjs`,
-  `qwen-response-receipts.mjs`, `qwen-running-build-title.mjs`, `qwen-running-build-title.ts`,
-  `qwen-running-build.mjs`, `qwen-searchtool-recovery.mjs`,
-  `qwen-searchtool-toolarchive-v1-compat.mjs`, `qwen-semantic-summary-no-tools.mjs`,
-  `qwen-semantic-summary-token-journal.mjs`, `qwen-shell-command.mjs`, `qwen-shell-jobs.mjs`,
-  `qwen-shell-output.mjs`, `qwen-shell-policy.mjs`, `qwen-shell-process.mjs`,
-  `qwen-shell-search-wrappers.mjs`, `qwen-soak-probe.mjs`, `qwen-stock-compaction.mjs`,
-  `qwen-structured-outcome.mjs`, `qwen-task-plan.mjs`, `qwen-task-plan.ts`,
+  `qwen-radiance-scheduler-telemetry.mjs`, `qwen-radiance-thinking.mjs`, `qwen-recovery.example.json`,
+  `qwen-repetition-guard.mjs`, `qwen-response-metrics.mjs`, `qwen-response-receipts.mjs`,
+  `qwen-running-build-title.mjs`, `qwen-running-build-title.ts`, `qwen-running-build.mjs`,
+  `qwen-searchtool-recovery.mjs`, `qwen-searchtool-toolarchive-v1-compat.mjs`,
+  `qwen-semantic-summary-no-tools.mjs`, `qwen-semantic-summary-token-journal.mjs`,
+  `qwen-shell-command.mjs`, `qwen-shell-jobs.mjs`, `qwen-shell-output.mjs`, `qwen-shell-policy.mjs`,
+  `qwen-shell-process.mjs`, `qwen-shell-search-wrappers.mjs`, `qwen-soak-probe.mjs`,
+  `qwen-stock-compaction.mjs`, `qwen-structured-outcome.mjs`, `qwen-task-plan.mjs`, `qwen-task-plan.ts`,
   `qwen-tool-call-integrity.mjs`, `qwen-tool-cycle-recorder.mjs`, `qwen-tool-cycle-timing.mjs`,
   `qwen-tool-names.mjs`, `qwen-tool-names.ts`, `qwen-tool-output-condense.mjs`,
   `qwen-tool-turn-rehydrate.mjs`, `qwen-tools.mjs`, `qwen-transactional-compaction-handoff.mjs`,
-  `qwen-transactional-compaction.mjs`, `qwen-transport-diagnostics.mjs`,
-  `qwen-windows-ssh-policy.mjs`, `qwen-windows-ssh.mjs`, `qwen-windows-ssh.ts`,
-  `qwen4-cache-preview.mjs`, `qwen4-telemetry.mjs`, `qwen4-telemetry.ts`,
+  `qwen-transactional-compaction.mjs`, `qwen-transport-diagnostics.mjs`, `qwen-viewer-keys.mjs`,
+  `qwen-windows-ssh-policy.mjs`, `qwen-windows-ssh-source.mjs`, `qwen-windows-ssh.mjs`,
+  `qwen-windows-ssh.ts`, `qwen4-cache-preview.mjs`, `qwen4-telemetry.mjs`, `qwen4-telemetry.ts`,
   `settings-radiance.json`
 
 **`integrations/pi/prompts/`**
 
 - **Added** `codex-compact-prompt.md`, `qwen-loss-sensitive-compact-prompt.md`,
-  `qwen-radiance-desktop-operating-prompt.md`, `qwen-radiance-opsec-operating-prompt.md`,
-  `qwen-searchtool-recovery.md`
+  `qwen-radiance-desktop-operating-prompt.md`, `qwen-searchtool-recovery.md`
 
 **`integrations/pi/search-wrappers/`**
 
@@ -797,12 +900,88 @@ Filenames are relative to the directory above each group.
 **`integrations/pi/search-wrappers/grep2rg/src/`**
 
 - **Added** `grep-descriptors.mjs`, `grep-files.mjs`, `grep-options.mjs`, `grep-output.mjs`,
-  `grep-posix-spans.mjs`, `grep-runtime.mjs`, `grep-stdin.mjs`, `grep-unicode.mjs`,
-  `grep-wrapper.mjs`
+  `grep-posix-spans.mjs`, `grep-runtime.mjs`, `grep-stdin.mjs`, `grep-unicode.mjs`, `grep-wrapper.mjs`
 
 **`integrations/pi/search-wrappers/grep2rg/tools/`**
 
 - **Added** `build-native.mjs`, `build-rust.mjs`
+
+**`launchers/radiance/`**
+
+- **Added** `README.md`
+
+**`launchers/radiance/benchmarks/results/`**
+
+- **Added** `pi-task-workloads.json`
+
+**`launchers/radiance/client/`**
+
+- **Added** `aimgr-v1.json`, `aimgr_client.py`, `backend.py`, `cache`, `error_report.py`,
+  `worker_http.py`
+
+**`launchers/radiance/docs/`**
+
+- **Added** `COMPACTION_MEMORY.md`, `PI.md`, `PLAN_MODE.md`, `SEARCH_WRAPPERS.md`, `TOOL_REHYDRATION.md`
+
+**`launchers/radiance/integrations/pi/`**
+
+- **Added** `backend-lifecycle.json`, `models-coherence.json`, `models-qwen4-radiance.json`,
+  `models-radiance-public-clean-snapshot.json`, `models-radiance-uncensored.json`, `models.json`
+
+**`launchers/radiance/llm/shared/`**
+
+- **Added** `pi-fleet-policy.json`
+
+**`launchers/radiance/scripts/`**
+
+- **Added** `deploy-pi-models-config`, `install-pi-client-profile`, `install-pi-coding-agent`,
+  `pi-aimgr-monitor`, `pi-client-source-root`, `pi-qwen4-radiance`, `pi-radiance-connection`,
+  `pi-radiance-launch-helper`, `pi-remote-qwen`, `pi-remote-qwen-aggressive`, `pi-remote-qwen-radiance`,
+  `pi-restart-preload.mjs`, `pi-session-launch-model.mjs`, `pi_aimgr_telemetry.py`,
+  `pi_client_source_root.py`, `pi_model_backend.py`, `pi_native_connection.py`,
+  `pi_radiance_connection.py`, `pi_runtime_preload.py`, `qwen-compacted-history-query`
+
+**`launchers/radiance/tests/`**
+
+- **Added** `pi-client-paths.mjs`, `pi_client_paths.py`, `pi_prefix_lineage_provider_driver.mjs`,
+  `test_aimgr_telemetry.py`, `test_backend_status.mjs`, `test_backend_telemetry_target.py`,
+  `test_build_process_record.mjs`, `test_chat_release.py`, `test_compaction_continuity_sdk.mjs`,
+  `test_compaction_token_count_sdk.mjs`, `test_compaction_workspace.mjs`, `test_dedicated_search.mjs`,
+  `test_files_only_search.mjs`, `test_patch_pi_footer.py`, `test_patch_pi_internal_guard_retry.py`,
+  `test_patch_pi_precontinuation_compaction.py`, `test_patch_pi_prefix_lineage.py`,
+  `test_patch_pi_project_history.py`, `test_patch_pi_streaming_usage.py`,
+  `test_patch_pi_tool_call_integrity.py`, `test_pi_aborted_context.mjs`, `test_pi_backends.mjs`,
+  `test_pi_benchmark_suite.py`, `test_pi_build_manifest.py`, `test_pi_client_commands.mjs`,
+  `test_pi_client_manifest.py`, `test_pi_client_restart.py`, `test_pi_coding_contexts.py`,
+  `test_pi_coding_json_compaction.py`, `test_pi_compaction_editor.mjs`,
+  `test_pi_connection_supervisor.py`, `test_pi_fleet_policy.py`, `test_pi_fleet_runtime_policy.py`,
+  `test_pi_managed_backend_tty.py`, `test_pi_model_backend.py`, `test_pi_model_promotion.py`,
+  `test_pi_model_switch_sdk.mjs`, `test_pi_native_connection.py`, `test_pi_offline_startup.py`,
+  `test_pi_prefill_admission.py`, `test_pi_prefix_lineage.mjs`, `test_pi_radiance_client_restart.py`,
+  `test_pi_runtime_preload.py`, `test_pi_session_history.py`, `test_pi_shell_policy.mjs`,
+  `test_pi_task_workloads.py`, `test_pi_tool_call_integrity.py`, `test_pi_tool_output_condense.py`,
+  `test_qwen_file_mutations.mjs`, `test_qwen_gpu_temperature.mjs`, `test_qwen_gpu_temperature.py`,
+  `test_qwen_model_switch.mjs`, `test_qwen_scheduler_status.py`, `test_qwen_scheduler_telemetry.mjs`,
+  `test_qwen_stock_compaction.mjs`, `test_qwen_tools.mjs`, `test_qwen_tools_sdk.mjs`,
+  `test_radiance_backend.mjs`, `test_radiance_cache_extension.mjs`,
+  `test_radiance_compaction_finish.mjs`, `test_radiance_compaction_spinner.mjs`,
+  `test_radiance_connection.mjs`, `test_radiance_errors.mjs`, `test_radiance_errors_sdk.mjs`,
+  `test_radiance_launcher_preflight.py`, `test_radiance_output_limits.mjs`,
+  `test_radiance_port_allocation.py`, `test_radiance_priority.mjs`, `test_radiance_thinking.mjs`,
+  `test_radiance_thinking_sdk.mjs`, `test_radiance_vm_bridge.mjs`, `test_running_build.mjs`,
+  `test_running_build_title.mjs`, `test_running_build_title_sdk.mjs`,
+  `test_running_build_title_tmux.mjs`, `test_searchtool_recovery.mjs`,
+  `test_searchtool_recovery_sdk.mjs`, `test_shell_search_wrappers.mjs`, `test_standalone_client.py`,
+  `test_stream_compaction_sdk.mjs`, `test_task_plan_opsec_sdk.mjs`, `test_tool_names_sdk.mjs`
+
+**`launchers/radiance/tests/fixtures/`**
+
+- **Added** `pi_0842_prefix_lineage_provider.js.gz`
+
+**`launchers/radiance/tools/`**
+
+- **Added** `benchmark_search_dispatch.mjs`, `check_pi_fleet_config.py`, `check_pi_fleet_runtime.py`,
+  `check_pi_model_promotion.py`, `coherence_pi.py`, `pi_fleet_profile.py`
 
 **`packages/agent/`**
 
@@ -853,7 +1032,7 @@ Filenames are relative to the directory above each group.
 **`packages/coding-agent/src/core/`**
 
 - **Added** `tool-name-compatibility.ts`
-- **Modified** `agent-session.ts`, `messages.ts`, `sdk.ts`, `session-manager.ts`,
+- **Modified** `agent-session.ts`, `messages.ts`, `prompt-templates.ts`, `sdk.ts`, `session-manager.ts`,
   `settings-defaults.ts`, `settings-manager.ts`, `slash-commands.ts`
 
 **`packages/coding-agent/src/core/compaction/`**
@@ -884,14 +1063,15 @@ Filenames are relative to the directory above each group.
 
 **`packages/coding-agent/src/modes/interactive/`**
 
+- **Added** `transcript-layout.ts`
 - **Modified** `interactive-mode.ts`, `model-search.ts`, `tui-renderer.ts`
 
 **`packages/coding-agent/src/modes/interactive/components/`**
 
-- **Modified** `assistant-message.ts`, `bash-execution.ts`, `compaction-summary-message.ts`,
-  `custom-editor.ts`, `custom-entry.ts`, `custom-message.ts`, `diff.ts`, `footer.ts`,
-  `mermaid.ts`, `model-selector.ts`, `skill-invocation-message.ts`, `tool-execution.ts`,
-  `user-message.ts`
+- **Modified** `assistant-message.ts`, `bash-execution.ts`, `branch-summary-message.ts`,
+  `compaction-summary-message.ts`, `custom-editor.ts`, `custom-entry.ts`, `custom-message.ts`,
+  `diff.ts`, `footer.ts`, `mermaid.ts`, `model-selector.ts`, `skill-invocation-message.ts`,
+  `tool-execution.ts`, `user-message.ts`
 
 **`packages/coding-agent/src/modes/rpc/`**
 
@@ -906,11 +1086,11 @@ Filenames are relative to the directory above each group.
 - **Added** `edit-call-streaming-preview.test.ts`
 - **Modified** `assistant-message.test.ts`, `codemode-renderer.test.ts`,
   `collapsible-message-components.test.ts`, `default-tools-setting.test.ts`, `diff.test.ts`,
-  `edit-tool-no-full-redraw.test.ts`, `footer-width.test.ts`,
-  `interactive-mode-compaction.test.ts`, `interactive-mode-startup-input.test.ts`,
-  `interactive-mode-status.test.ts`, `interactive-mode-suspend.test.ts`, `interactive-tui.test.ts`, `mermaid.test.ts`, `print-mode.test.ts`, `sdk-session-manager.test.ts`,
-  `session-id-readonly.test.ts`, `settings-manager.test.ts`, `tool-execution-component.test.ts`,
-  `tools.test.ts`
+  `edit-tool-no-full-redraw.test.ts`, `footer-width.test.ts`, `interactive-mode-compaction.test.ts`,
+  `interactive-mode-startup-input.test.ts`, `interactive-mode-status.test.ts`,
+  `interactive-mode-suspend.test.ts`, `interactive-tui.test.ts`, `mermaid.test.ts`,
+  `print-mode.test.ts`, `sdk-session-manager.test.ts`, `session-id-readonly.test.ts`,
+  `settings-manager.test.ts`, `tool-execution-component.test.ts`, `tools.test.ts`
 
 **`packages/coding-agent/test/session-manager/`**
 
@@ -919,17 +1099,21 @@ Filenames are relative to the directory above each group.
 **`packages/coding-agent/test/suite/`**
 
 - **Added** `compaction-successor.test.ts`
-- **Modified** `agent-session-compaction-model-overrides.test.ts`, `agent-session-compaction.test.ts`
+- **Modified** `agent-session-compaction-model-overrides.test.ts`, `agent-session-compaction.test.ts`,
+  `agent-session-prompt.test.ts`
 
 **`packages/coding-agent/test/suite/regressions/`**
 
 - **Modified** `4167-thinking-toggle-pending-tool-render.test.ts`,
-  `7253-manual-compact-during-response.test.ts`, `pre-prompt-compaction-no-continue.test.ts`
+  `6647-compaction-retries-transient-stream-drop.test.ts`, `7048-compaction-truncated-summary.test.ts`,
+  `7253-manual-compact-during-response.test.ts`, `9340-9777-auto-compaction-cancellation.test.ts`,
+  `pre-prompt-compaction-no-continue.test.ts`
 
 **`packages/tui/src/`**
 
 - **Added** `pi-streaming-screen.mts`, `tmux-history.ts`
-- **Modified** `index.ts`, `layout.ts`, `terminal.ts`, `tui-alt-screen.ts`, `tui-main-screen.ts`, `tui.ts`, `utils.ts`
+- **Modified** `index.ts`, `layout.ts`, `terminal.ts`, `tui-alt-screen.ts`, `tui-main-screen.ts`,
+  `tui.ts`, `utils.ts`
 
 **`packages/tui/src/components/`**
 
@@ -953,16 +1137,18 @@ Filenames are relative to the directory above each group.
   `pi_model_switch_patch.py`, `pi_precontinuation_patch_types.py`,
   `pi_precontinuation_presentation_patch.py`, `pi_precontinuation_session_patch.py`,
   `pi_radiance_footer_patch.py`, `pi_radiance_precontinuation_patch.py`,
-  `pi_radiance_provider_patch.py`, `pi_radiance_tool_prefill_patch.py`,
-  `pi_session_journal_patch.py`, `pi_shell_result_patch.py`, `pi_streaming_markdown_patch.py`,
-  `pi_streaming_screen_patch.py`, `pi_terminal_output_patch.py`, `pi_transcript_history_patch.py`, `verify-pi-client`
+  `pi_radiance_provider_patch.py`, `pi_radiance_tool_prefill_patch.py`, `pi_session_journal_patch.py`,
+  `pi_shell_result_patch.py`, `pi_streaming_markdown_patch.py`, `pi_streaming_screen_patch.py`,
+  `pi_terminal_output_patch.py`, `pi_transcript_history_patch.py`, `verify-chat-compatibility.mjs`,
+  `verify-pi-client`
 - **Modified** `build-coding-agent-bundle.mjs`
 
 **`tests/`**
 
-- **Added** `pi_test_support.py`, `test_action_receipts_sdk.mjs`, `test_build_process_record.mjs`, `test_builtin_tool_descriptions_sdk.mjs`, `test_compaction_branch_sdk.mjs`,
-  `test_compaction_files.mjs`, `test_compaction_handoff.mjs`, `test_compaction_memory.mjs`,
-  `test_compaction_records.mjs`, `test_compaction_replay.mjs`,
+- **Added** `pi_test_support.py`, `test_action_receipts_sdk.mjs`, `test_aimgr_models.mjs`,
+  `test_build_process_record.mjs`, `test_builtin_tool_descriptions_sdk.mjs`, `test_chat_profiles.mjs`,
+  `test_compaction_branch_sdk.mjs`, `test_compaction_files.mjs`, `test_compaction_handoff.mjs`,
+  `test_compaction_memory.mjs`, `test_compaction_records.mjs`, `test_compaction_replay.mjs`,
   `test_compaction_request_projection_sdk.mjs`, `test_compaction_restoration.mjs`,
   `test_compaction_tasks.mjs`, `test_context_block_deletion.mjs`, `test_context_picker.mjs`,
   `test_context_picker_sdk.mjs`, `test_control_path_sdk.mjs`, `test_dedicated_search.mjs`,
@@ -970,22 +1156,24 @@ Filenames are relative to the directory above each group.
   `test_pi_client_commands.mjs`, `test_pi_client_manifest.py`, `test_pi_client_restart.py`,
   `test_pi_context_usage.mjs`, `test_pi_escape_stop_sdk.mjs`, `test_pi_footer.mjs`,
   `test_pi_model_switch_sdk.mjs`, `test_pi_restart_control.py`, `test_pi_sdk_tool_results.py`,
-  `test_pi_session_history.py`, `test_pi_shell_policy.mjs`, `test_pi_startup_sdk.mjs`,
-  `test_pi_streaming_render.mjs`, `test_pi_streaming_usage.mjs`, `test_pi_terminal_output_sdk.mjs`, `test_pi_tmux_tool_history.mjs`, `test_pi_transcript_history.mjs`,
+  `test_pi_session_history.py`, `test_pi_shell_policy.mjs`, `test_pi_startup_header.py`,
+  `test_pi_startup_sdk.mjs`, `test_pi_streaming_render.mjs`, `test_pi_streaming_usage.mjs`,
+  `test_pi_terminal_output_sdk.mjs`, `test_pi_tmux_tool_history.mjs`, `test_pi_transcript_history.mjs`,
   `test_pi_working_indicator.mjs`, `test_qwen4_cache_preview.mjs`, `test_qwen4_telemetry.mjs`,
-  `test_qwen_cache_residency.mjs`, `test_qwen_cache_reuse_preview.mjs`,
+  `test_qwen_api.mjs`, `test_qwen_cache_residency.mjs`, `test_qwen_cache_reuse_preview.mjs`,
   `test_qwen_file_mutations.mjs`, `test_qwen_gpu_temperature.mjs`, `test_qwen_model_switch.mjs`,
-  `test_qwen_progress.mjs`, `test_qwen_response_metrics.mjs`, `test_qwen_scheduler_telemetry.mjs`, `test_qwen_shell_archive.mjs`, `test_qwen_shell_output.mjs`, `test_qwen_shell_process.mjs`,
-  `test_qwen_shell_sdk.mjs`, `test_qwen_stock_compaction.mjs`, `test_qwen_tool_cycle_recorder.mjs`, `test_qwen_tool_cycle_timing.mjs`, `test_qwen_windows_ssh.mjs`, `test_radiance_backend.mjs`,
+  `test_qwen_progress.mjs`, `test_qwen_response_metrics.mjs`, `test_qwen_scheduler_telemetry.mjs`,
+  `test_qwen_shell_archive.mjs`, `test_qwen_shell_output.mjs`, `test_qwen_shell_process.mjs`,
+  `test_qwen_shell_sdk.mjs`, `test_qwen_stock_compaction.mjs`, `test_qwen_tool_cycle_recorder.mjs`,
+  `test_qwen_tool_cycle_timing.mjs`, `test_qwen_windows_ssh.mjs`, `test_radiance_backend.mjs`,
   `test_radiance_cache_extension.mjs`, `test_radiance_compaction.mjs`,
   `test_radiance_compaction_progress.mjs`, `test_radiance_compaction_sdk.mjs`,
-  `test_radiance_compaction_spinner.mjs`, `test_radiance_connection.mjs`,
-  `test_radiance_errors.mjs`, `test_radiance_priority.mjs`, `test_radiance_thinking.mjs`,
-  `test_searchtool_recovery_sdk.mjs`, `test_searchtool_recovery_suffix.mjs`,
-  `test_session_journal_sdk.mjs`, `test_task_plan.mjs`, `test_task_plan_sdk.mjs`,
-  `test_task_plan_state.mjs`, `test_tool_names.mjs`, `test_tool_turn_rehydrate.mjs`,
-  `test_tool_turn_rehydrate_sdk.mjs`, `test_transport_diagnostics.mjs`,
-  `test_transport_diagnostics_sdk.mjs`
+  `test_radiance_compaction_spinner.mjs`, `test_radiance_connection.mjs`, `test_radiance_errors.mjs`,
+  `test_radiance_priority.mjs`, `test_radiance_thinking.mjs`, `test_searchtool_recovery_sdk.mjs`,
+  `test_searchtool_recovery_suffix.mjs`, `test_session_journal_sdk.mjs`, `test_task_plan.mjs`,
+  `test_task_plan_sdk.mjs`, `test_task_plan_state.mjs`, `test_tool_names.mjs`,
+  `test_tool_turn_rehydrate.mjs`, `test_tool_turn_rehydrate_sdk.mjs`, `test_transport_diagnostics.mjs`,
+  `test_transport_diagnostics_sdk.mjs`, `test_viewer_keys.mjs`
 
 **`tools/`**
 

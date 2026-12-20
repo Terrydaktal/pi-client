@@ -2,10 +2,24 @@
 
 ## Session controls
 
-`/exit` cancels active work and closes Pi through the same shutdown path as
-`/quit`. With a Coherence launcher, `/restart` opens the latest installed client
-in the same terminal and reopens the current chat. Wait for Pi to become idle
-first. Use `/restart <draft>` to carry text into the reopened editor.
+Type `/` to see available commands. Pi rejects an unknown slash command
+locally. To start a message with an absolute path, put some text before it,
+for example `Read /tmp/report.txt`.
+
+Use `/restart` while idle to reopen the exact chat with the current installed
+build and its selected model. The launcher rereads the operating prompt and
+extension selection. Use `/restart <draft>` to carry extra text into the editor.
+`/reload` refreshes resources inside the running process. It cannot replace
+the SDK. Reattaching a terminal also keeps the existing process.
+
+In a compatible shared tmux pane, submitting `/quit` or `/exit` detaches just
+that viewer, even during an active turn. Other viewers and the running Pi
+session stay connected. Without a registered viewer, the normal commands
+close Pi and cancel active work. Neither action unloads the GPU worker.
+
+With the registered tmux viewer shortcut, Ctrl+Shift+C interrupts an active
+turn first. While idle it clears the current draft. With an empty editor it
+detaches the requesting viewer. Terminal key mappings outside tmux can differ.
 
 Use `/history` to browse the saved transcript of the active branch, including
 turns before a compaction checkpoint. Use the arrow keys to scroll, Page Up and
@@ -13,6 +27,54 @@ Page Down to move between pages, Home and End to jump, Ctrl+O to expand tool
 output, and Escape to return to the editor. In regular terminal mode, set
 `PI_TRANSCRIPT_HISTORY_LIMITED=1` before launching to open large chats at the
 recent transcript. Pi shows **Earlier transcript** when this view omits rows.
+
+## Select a model and load it
+
+| Action | Effect on this chat | Effect on the GPU |
+| --- | --- | --- |
+| Open a saved chat | Restore the branch's model when available | Attach only |
+| `/model` | Save a different selection | No change |
+| `/backend` or `/backend status` | Inspect the selected worker and connection | Read only |
+| `/load` while idle | Request the selected model and check readiness | Can hand the shared GPU over from another worker |
+| Send a message | Check the selected worker before generation | No automatic handover |
+
+For example, if a saved chat selects Qwen4 while Muse Glimmer occupies the
+GPU, opening it keeps both choices intact. On submission Pi reports the
+selected model, required engine and any confirmed loaded engine and model.
+The blocked draft stays available. Run `/load`, wait for confirmation and
+send it again. Loading never submits the draft. If the status is unknown,
+check the connection with `/backend status` before retrying.
+
+**Backend** identifies aimgr and its reachability. **Engine** identifies the
+inference software and version or build. **Deployment** identifies the
+packaged worker and revision when known. **Model** shows the selected weights
+and their state. The owner of the GPU can be a different worker. Details such
+as uptime, request counts and worker KV capacity depend on the available feed.
+
+Desktop Radiance profiles also support `/backend start` and `/backend stop`
+where lifecycle control is available. Generic aimgr chat profiles and the
+restricted Opsec relay use `/backend` for inspection and `/load` for selection
+on the GPU. There is no general `/unload` command in Pi.
+
+Use `/priority` to inspect the saved setting. Level 0 uses normal scheduling.
+Level 1 requests precedence at the next admission opportunity. Level 2 can
+interrupt a lower-priority response only if the scheduler reports support.
+Priority does not load a model or change the GPU owner.
+
+## Read the cache and generation display
+
+The footer shows **VRAM**, **RAM**, **Disk** and **Cold** in tokens. Disk
+coverage can overlap memory. Cold is the portion that needs fresh prefill
+for the measured prompt. A last measured value describes the previous
+request, while a preview checks the current context. Changing the model,
+prompt, tool definitions or context can invalidate a previous match.
+Glimmer keeps active KV in GPU memory and has no durable snapshot store.
+The GiB figures describe the whole GPU.
+
+During prefill, progress shows processed and cached tokens when reported.
+During generation, the rate is in tokens per second. Speculative workers can
+also report the last verification round in milliseconds and the fraction of
+draft tokens accepted over three seconds. Missing measurements remain unknown.
 
 ## Choose what stays in context
 
@@ -52,13 +114,24 @@ saved transcript, and the checkpoint and recent messages become the active
 context. Use `/history` to read the earlier transcript. A saved checkpoint is
 available when the chat reopens.
 
-Managed Qwen backends use a **Resume** checkpoint and carry forward bounded,
-source-linked user requirements, corrections and observed tool results. Pi
-rebuilds those records and the current task plan for the selected branch. Recent
-turns stay available in context. Qwen 3.8 also reuses its cached conversation
-prefix when generating the checkpoint and keeps workspace evidence in the
-checkpoint receipt. Press Alt+C during Qwen 3.8 compaction to save a partial
-draft, which Pi labels as incomplete in subsequent requests.
+The default structured checkpoint carries forward bounded, source-linked
+requirements, corrections and observed tool results. Pi rebuilds the current
+branch's task plan and retains recent messages. A local recovery checkpoint
+can preserve continuity if the summary is unusable.
+
+The request path depends on engine capabilities. Pi can append the checkpoint
+instruction to the selected conversation, preserve the system prompt and tool
+definitions and disable tool calls. Qwen4 previews the prefix match. Glimmer
+reports it as prefill starts. If less than half the prompt is reusable or fewer
+than 2,048 output tokens remain, Pi can summarise the older turns separately.
+A second request can therefore be a fallback within the same compaction.
+Direct Qwen3.8 uses its authenticated token continuation and snapshot checks.
+[Checkpoint details](../launchers/radiance/docs/COMPACTION_MEMORY.md)
+
+The input counter includes cached tokens. Check **uncached** to see how much
+prefill the summary needs. The first turn after compaction can still need prefill
+because the checkpoint has replaced earlier messages. Once summary text arrives,
+press Alt+C to save the draft as an incomplete checkpoint or Esc to cancel.
 
 Pi checks the projected request against the context budget before saving the
 checkpoint. Pi may replace an oversized retained tool result with a reference
@@ -80,9 +153,11 @@ results. Pi records an observed outcome as soon as the tool returns, including
 when other calls in the same batch are still running. An attempt without an
 observed outcome appears as unknown when the chat reopens.
 
-`Message` shows prefill attributed to the user message where the provider
-supplies those measurements. `Tool Result` shows execution time and adds the
-result's measured prefill after the model continues. `Tool Batch` reports shared
+`Reasoning`, `Commentary`, `Answer` and `Tool Call` show their own elapsed
+time and generated token count when available. `Message` shows prefill
+attributed to the user message where available. `Tool Result` shows execution
+time and adds the result's measured prefill after the model continues.
+`Tool Batch` reports shared
 prefill once across the batch. Expand tool results with Ctrl+O.
 
 `Total` and `Stopped` show elapsed time and the UTC completion or stop timestamp.
@@ -145,11 +220,22 @@ With Pi's context discovery enabled, put device and machine-specific context
 in `~/.pi/agent/AGENTS.md` or under `PI_CODING_AGENT_DIR` if set. For example,
 supply the ADB serial or wireless `HOST:PORT` your Android workflow uses.
 
-Coherence's Radiance launcher disables context discovery. For that launcher,
-copy the profile's operating prompt to a user-owned `qwen-operating.local.md`,
-append your local device instructions, and pass
-`-- --append-system-prompt /absolute/path/to/qwen-operating.local.md` to the
-launcher. The local file supplies both the profile guidance and your additions.
+The Radiance desktop launcher disables automatic context file discovery.
+Set `operatingPrompt` in `~/.config/qwen-r9700/pi-radiance/client.json` to the
+absolute path of your complete local operating file. This replaces the bundled
+desktop instructions for all models. A missing or empty selection stops startup.
+If the setting is absent, Pi uses the bundled default. For a single launch
+without a configured file, put `--append-system-prompt /absolute/path/to/file.md`
+first after `--`. Additional prompt arguments keep their order.
+
+For example, the desktop can use
+`~/.config/qwen-r9700/pi-radiance/qwen-operating.local.md`. Expand the home
+directory to an absolute path in the existing `client.json` and preserve its
+`clientRoot` and `runtimeRoot` entries. Keep the configuration file private,
+owned by your user and readable only by that user (for example mode `0600`).
+
+Use `--dry-run` to check which file is selected. Ctrl+O shows the full paths
+in the startup listing. Use `/restart` to load changes in an open session.
 
 The Windows command and copy tools accept a `Host` alias from `~/.ssh/config`.
 Set `HostName`, `User`, `Port`, and `IdentityFile` there, then pass the alias as
@@ -168,12 +254,19 @@ each session. Restart Pi or run `/reload` while idle to apply changes.
 
 ## Maintain the client
 
-The client manifest selects separate operating prompts for the
-[Desktop profile](../integrations/pi/prompts/qwen-radiance-desktop-operating-prompt.md)
-and the [Opsec profile](../integrations/pi/prompts/qwen-radiance-opsec-operating-prompt.md).
+The [desktop prompt](../integrations/pi/prompts/qwen-radiance-desktop-operating-prompt.md)
+is the fallback for an unconfigured desktop. `scripts/pi-client-inventory --profile portable`
+lists the portable client files. The external launcher supplies the operating
+prompt, local connection profile and extra tools. Pi Opsec's wrapper owns
+`vm/guest/prompts/qwen-radiance-opsec-operating-prompt.md` in the Opsec
+repository. Use `/restart` to load the verified guest release. The portable
+inventory does not copy the desktop's private prompt or machine settings.
+See the [installation and verification steps](../README.md#develop-and-package).
 
-From this checkout, use `scripts/pi-build-manifest --check --runtime PATH --patch-root "$PWD"`,
+From this checkout, use `scripts/pi-build-manifest --source --check --runtime PATH --patch-root "$PWD"`,
 where `PATH` is the installation directory containing `node_modules`. This
-compares the recorded hashes with the installed SDK and the configured patch
-sources. Add `--verify-patches` to run the patch checks as well. Use `--apply`
-in place of `--check` to write the manifest after the patch checks pass.
+checks the installed SDK and build inputs against this checkout. The fork
+source version includes the commit count. A new commit can therefore make
+a previous build fail the source check even when only documentation changed.
+Build a new stage for the current revision. The `--apply` option writes the
+manifest after verification and cannot upgrade an older SDK.

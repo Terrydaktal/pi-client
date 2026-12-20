@@ -12,11 +12,11 @@ Use the built SDK under `node_modules/@earendil-works`, or point `QWEN_TEST_PI_R
 node --test tests/test_compaction_replay.mjs
 ```
 
-The loopback checks cover the Qwen 3.8 legacy checkpoint protocol, Qwen 4 stock-provider path, repeated compactions, archive recovery, and paired scoring. Their model responses are simulated.
+The loopback checks cover the Qwen 3.8 legacy checkpoint protocol, Qwen4 SDK checkpoint path, repeated compactions, archive recovery, and paired scoring. Their model responses are simulated.
 
 ## Run with models
 
-Provide a JSON config containing one profile per model. Supply the exact provider and model ID, API compatibility options, context window, maximum output, and base URL from the test endpoint's model definition. Qwen 3.8 needs the legacy `/tokenize` and `/v1/completions` endpoints. The Qwen 4 managed path requires the registered model and URL, and uses `/v1/chat/completions/cache-preview` for token counts. Use authorized inference-only test deployments.
+Provide a JSON config containing one profile per model. Supply the exact provider and model ID, API compatibility options, context window, maximum output, and base URL from the test endpoint's model definition. Qwen 3.8 needs the legacy `/tokenize` and `/v1/completions` endpoints. The Qwen4 direct replay fixture uses `/v1/chat/completions/cache-preview` for token counts. These are engine test endpoints. A normal aimgr connection uses the [managed route table](../integrations/pi/qwen-api.mjs). Use authorised inference-only test deployments.
 
 The following profile illustrates the setting names. Set the URL, model limits, and authentication for your test deployment. The `apiKeyEnv` field is optional for an endpoint that accepts an unauthenticated test key.
 
