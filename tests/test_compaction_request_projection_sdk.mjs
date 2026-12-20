@@ -14,7 +14,7 @@ import { CONTEXT_POLICY_ENTRY, contextPolicy, filterContext } from "../integrati
 import { TASK_PLAN_CONTEXT, TASK_PLAN_ENTRY, applyTaskPlanAction, replayTaskPlan } from "../integrations/pi/qwen-task-plan.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
-for (const profile of ["desktop", "opsec"]) {
+for (const profile of ["shared", "reverse-order fixture"]) {
 test(`installed SDK ordinary and checkpoint captures preserve identical projected history (${profile})`, {
   skip: !existsSync(join(root, "pi-coding-agent/dist/core/sdk.js")), timeout: 20000,
 }, async (t) => {
@@ -43,7 +43,7 @@ test(`installed SDK ordinary and checkpoint captures preserve identical projecte
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }, { projectTrusted: true });
   const resourceLoader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-    additionalExtensionPaths: ["qwen-tool-output-condense.mjs", ...(profile === "desktop"
+    additionalExtensionPaths: ["qwen-tool-output-condense.mjs", ...(profile === "shared"
       ? ["qwen-task-plan.ts", "qwen-radiance-compaction.ts"] : ["qwen-radiance-compaction.ts", "qwen-task-plan.ts"]),
       "qwen-tool-names.ts"].map((name) => resolve("integrations/pi", name)),
     systemPrompt: "Synthetic ordinary/checkpoint projection fixture." });

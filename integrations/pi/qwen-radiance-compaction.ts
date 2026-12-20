@@ -4,8 +4,8 @@ import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import * as piAi from "@earendil-works/pi-ai";
 import * as piCompat from "@earendil-works/pi-ai/compat";
 import { Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { installRadianceCompaction, usesCheckpointCompaction } from "./qwen-radiance-compaction.mjs";
-import { installStockCompaction } from "./qwen-stock-compaction.mjs";
+import { checkpointRequestContext, installRadianceCompaction, usesCheckpointCompaction } from "./qwen-radiance-compaction.mjs";
+import { getStockCompactionProgress, installStockCompaction } from "./qwen-stock-compaction.mjs";
 import { installRadianceErrors } from "./qwen-radiance-errors.mjs";
 import { installContextFilters } from "./qwen-radiance-thinking.mjs";
 import { createManagedPromptCounter, installContextPicker } from "./qwen-context.mjs";
@@ -32,7 +32,8 @@ export default function radianceCompaction(pi) {
   installContextFilters(pi, { Text });
   installContextPicker(pi, { Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, convertToLlm, streamSimpleOpenAICompletions });
   installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions, variant });
-  installStockCompaction(pi, { customCompaction: usesCheckpointCompaction, variant });
+  installStockCompaction(pi, { customCompaction: usesCheckpointCompaction, variant,
+    projectConversation: (ctx, messages) => checkpointRequestContext(ctx, messages, piAi.getCurrentTools(messages)) });
   pi.on("session_compaction_count", async (event, ctx) => {
     if (variant === "baseline" || !piBackendFor(event.model)?.tokenizer) return;
     const candidate = { ...ctx, sessionManager: {

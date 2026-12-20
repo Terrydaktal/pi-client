@@ -3590,6 +3590,14 @@ export class AgentSession {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		let request: Awaited<ReturnType<AgentSession["_getSummarizationRequestAuth"]>> | undefined;
 		preparation.allowLocalFallback = true;
+		// Replay the committed branch through the same context and image filtering as a
+		// normal turn. Its system messages already carry the tool declarations in order.
+		preparation.getContinuationContext = async () => {
+			const messages = this.sessionManager.buildSessionContext().messages;
+			const selected = this.agent.transformContext ? await this.agent.transformContext(messages, signal) : messages;
+			signal.throwIfAborted();
+			return normalizeContext({ messages: await this.agent.convertToLlm(selected) });
+		};
 		if (model && !preparation.localOnly) {
 			try {
 				request = await this._getSummarizationRequestAuth(model, signal, true);

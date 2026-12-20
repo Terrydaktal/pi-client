@@ -1,8 +1,12 @@
+import { formatRequestCache, measureStreamCache } from "./chat-cache-footer.mjs";
 import { appendCompactionTiming } from "./qwen-radiance-compaction-progress.mjs";
-import { createGenerationMeter, withContinuousUsage } from "./qwen-progress.mjs";
+import { PROMPT_PROGRESS, streamGenerationStats } from "./qwen-transport-diagnostics.mjs";
+import { createGenerationMeter, withContinuousUsage, managedStreamPayload } from "./qwen-progress.mjs";
 import { formatGenerationStats } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { checkpointSummaryWithoutLegacyPlan, sessionEntryProjection } from "./qwen-context-policy.mjs";
-import { createNativeCompactionRequest } from "./qwen-native-telemetry.mjs";
+import { createNativeCompactionRequest, nativeSessionLabel } from "./qwen-native-telemetry.mjs";
+import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
+import { preserveFutureThinking } from "./qwen-radiance-thinking.mjs";
 import { activeNativePriorityChat, nativeAnswerOwner } from "./qwen-radiance-priority.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
 import { compactionVariant, resumeInstruction, validateStockResume } from "./qwen-compaction-handoff.mjs";
@@ -26,7 +30,97 @@ export default function stockCompaction(pi) {
   installStockCompaction(pi);
 }
 
+// Avoid prefilling a long chat just to summarize its older, usually much smaller
+// portion. A hit on the static system prompt alone is rarely worth a replay.
+function reusable(total, cached) {
+  return count(total) && total > 0 && count(cached) && cached <= total && cached >= total / 2;
+}
+
+function checkpointContinuation(ctx, model, instruction, history, { projectConversation, createRequestTelemetry, fetcher }) {
+  const profile = piBackendFor(model);
+  if (profile?.compaction !== "stock" || !profile.tokenizer?.request || !profile.tokenizer.readCount ||
+      model.id !== ctx.model?.id || model.provider !== ctx.model.provider || model.baseUrl !== ctx.model.baseUrl) return;
+  // Reuse needs an exact prompt size and either a prefix preview or an
+  // early cache measurement. Disk snapshots and worker names are irrelevant.
+  const native = profile.telemetry === "native-stats" && profile.cachePreview === "native-prefix";
+  const streamed = profile.telemetry === "usage-stream" && profile.promptProgress === true;
+  if (!native && !streamed) return;
+  const label = native && nativeSessionLabel(ctx);
+  if (native && !label) return;
+  const last = history.messages.findLast(message => message.role === "assistant");
+  if (!last || last.model !== model.id || last.provider !== model.provider ||
+      !history.messages.some(message => message.role === "system")) return;
+  const telemetry = native ? createRequestTelemetry(model, activeNativePriorityChat(ctx, model),
+    nativeAnswerOwner(ctx, model), ctx.sessionManager, label) : undefined;
+  if (native && !telemetry) return;
+  const context = projectConversation(ctx, history.messages);
+  const status = { fallback: "cache check unavailable" };
+  const note = { role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() };
+  let awaitingCache = !native;
+  return {
+    context: { ...context, messages: [...context.messages, note] },
+    telemetry, status,
+    async preparePayload(original, options) {
+      const payload = preserveFutureThinking(original, ctx);
+      if (payload?.model !== model.id || !payload.stream || !Array.isArray(payload.messages)) {
+        throw new Error("Unexpected compaction request");
+      }
+      // Inspect the provider's actual projection, including thinking and tools.
+      // Runtime streams sometimes resolve their own credentials after compact().
+      const auth = options.apiKey || options.headers ? options : await ctx.modelRegistry.getApiKeyAndHeaders(model);
+      if (auth.ok === false || (auth.baseUrl && auth.baseUrl !== model.baseUrl)) throw new Error("Tokenizer unavailable");
+      const headers = { "Content-Type": "application/json", ...(auth.apiKey && { Authorization: `Bearer ${auth.apiKey}` }),
+        ...Object.fromEntries(Object.entries(auth.headers ?? {}).filter(([, value]) => value != null)) };
+      const { url, payload: body } = profile.tokenizer.request(model.baseUrl, {
+        model: payload.model, messages: payload.messages, tools: payload.tools,
+        chat_template_kwargs: payload.chat_template_kwargs, ...(label && { session_id: label, tool_choice: "none" }),
+      });
+      const signal = AbortSignal.any([options.signal, AbortSignal.timeout(15_000)]);
+      const response = await fetcher(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+      const result = await readCacheReusePreviewResult(response);
+      signal.throwIfAborted();
+      const tokens = profile.tokenizer.readCount(result);
+      if (!count(tokens) || !tokens) throw new Error("Missing exact prompt size");
+      const room = Math.min(model.contextWindow, profile.contextWindow ?? model.contextWindow) - tokens;
+      if (!count(room) || room < 2048) {
+        status.fallback = "too little room for the checkpoint";
+        throw new Error(status.fallback);
+      }
+      if (native && !reusable(tokens, result.matched_tokens)) {
+        status.fallback = "insufficient cached history";
+        throw new Error(status.fallback);
+      }
+      const prepared = { ...payload, tool_choice: "none" };
+      const limit = Object.hasOwn(payload, "max_completion_tokens") ? "max_completion_tokens" : "max_tokens";
+      prepared[limit] = Math.min(room, payload[limit] ?? model.maxTokens ?? room);
+      const request = native
+        ? telemetry.preparePayload(telemetry.supportsContinuousUsage ? withContinuousUsage(prepared) ?? prepared : prepared)
+        : managedStreamPayload(prepared, ctx, model);
+      if (!request?.return_progress) throw new Error("Compaction progress unavailable");
+      status.fallback = "continuation did not yield a usable checkpoint";
+      return request;
+    },
+    cacheMiss(event) {
+      // Progress-capable engines report the cache count as prefill starts.
+      // Only act on that first sample. Never interrupt a summary already generating.
+      if (!awaitingCache) return false;
+      const sample = event[PROMPT_PROGRESS];
+      if (sample) {
+        awaitingCache = false;
+        if (reusable(sample.total, sample.cache)) return false;
+        status.fallback = "insufficient cached history";
+        return true;
+      }
+      if (event.type === "text_delta" || event.type === "thinking_delta" || event.partial?.usage?.output > 0) {
+        awaitingCache = false;
+      }
+      return false;
+    },
+  };
+}
+
 export function installStockCompaction(pi, { customCompaction, createRequestTelemetry = createNativeCompactionRequest,
+  projectConversation, fetcher = fetch,
   variant = compactionVariant(),
   now = () => performance.now(),
   schedule = setInterval, unschedule = clearInterval } = {}) {
@@ -50,12 +144,15 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
         event.preparation.previousSummary = checkpointSummaryWithoutLegacyPlan(previous);
       }
       if (variant !== "baseline" && piBackendFor(ctx.model)?.compaction === "stock" && ctx.sessionManager.buildContextEntries) {
-        event.preparation.checkpoint = (sourceIds, retainedEntryIds) => {
+        event.preparation.checkpoint = (sourceIds, retainedEntryIds, model) => {
           const records = variant === "structured" ? captureContinuityRecords(ctx, { retainedEntryIds }) : undefined;
           const allowed = new Set([...sourceIds, ...(records?.records.flatMap(record => record.sourceEntryIds) ?? [])]);
+          const instruction = resumeInstruction({ firstKeptEntryId: event.preparation.firstKeptEntryId,
+            focus: event.customInstructions, evidence: records && renderContinuityRecords(records, { maxChars: 3000 }) });
           return {
-            instruction: resumeInstruction({ firstKeptEntryId: event.preparation.firstKeptEntryId,
-              focus: event.customInstructions, evidence: records && renderContinuityRecords(records, { maxChars: 3000 }) }),
+            instruction,
+            ...(projectConversation && { continuation: history =>
+              checkpointContinuation(ctx, model, instruction, history, { projectConversation, createRequestTelemetry, fetcher }) }),
             validate: text => validateStockResume(text, allowed),
             ...(records ? { continuity: { records } } : {}),
           };
@@ -68,7 +165,12 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
     dispose(ctx);
     const started = now();
     const previousContext = liveContexts.get(key);
-    let phase = "Preparing summary", since = started, requestTelemetry, backendProgress, input, cached, output;
+    const leaf = ctx.sessionManager.getLeafId?.();
+    let finishHandler, continuationStatus, fallback;
+    let phase = "Preparing summary", since = started, requestTelemetry, requestModel, backendProgress, input, cached, output;
+    const profile = piBackendFor(ctx.model);
+    const streamKey = profile?.telemetry === "usage-stream" ? ctx.model.provider + "-cache-residency" : undefined;
+    let lastCache;
     let generation = createGenerationMeter();
     let timer, lastMessage, running = true, requests = 0, hasStreamedOutput = false;
 
@@ -82,6 +184,12 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
       if (!running || sessions.get(key) !== controller) return;
       const ui = currentUI();
       if (!ui) { controller.finish(); return; }
+      if (streamKey) {
+        const processed = backendProgress?.phase === "generate" ? input : backendProgress?.computedTokens;
+        const cache = formatRequestCache(ui.theme, measureStreamCache(profile, input, processed));
+        if (cache !== lastCache) ui.setStatus?.(streamKey, cache);
+        lastCache = cache;
+      }
       const at = now();
       const lines = [`Compacting context · ${elapsed(at - started)} total`, `  › ${phase} · ${elapsed(at - since)}`];
       if (backendProgress?.cacheLoadStatus) lines.push(`    ${backendProgress.cacheLoadStatus}`);
@@ -103,7 +211,8 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
           averageRate === undefined ? undefined : `${averageRate.toFixed(1)} t/s avg`, stats,
         ].filter(Boolean).map(value => ` · ${value}`).join(""));
       }
-      if (requests > 1) lines.push(`  Summary request ${requests}`);
+      if (fallback) lines.push(`  Summarising older turns · ${fallback}`);
+      else if (requests > 1) lines.push(`  Summary request ${requests} · ${event.preparation?.isSplitTurn && !event.preparation?.checkpoint ? "summarising the split turn" : "additional attempt"}`);
       lines.push("Esc cancel");
       const message = lines.join("\n");
       if (message !== lastMessage) {
@@ -139,24 +248,46 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
 
     const controller = {
       get running() { return running; },
-      begin(model) {
-        requests++;
+      begin(model, continuation) {
+        requestModel = model;
+        fallback = continuationStatus?.fallback;
+        continuationStatus = continuation?.status;
+        finishHandler = undefined;
         backendProgress = input = cached = output = undefined;
         hasStreamedOutput = false;
         generation = createGenerationMeter();
-        requestTelemetry = createRequestTelemetry(model, activeNativePriorityChat(ctx, model), nativeAnswerOwner(ctx, model), ctx.sessionManager);
-        setPhase("Submitting summary request");
+        requestTelemetry = continuation ? continuation.telemetry :
+          createRequestTelemetry(model, activeNativePriorityChat(ctx, model), nativeAnswerOwner(ctx, model), ctx.sessionManager);
+        setPhase(continuation ? "Checking conversation cache" : "Submitting summary request");
         render();
       },
       payload(payload) {
+        requests++;
         setPhase("Waiting for summary output");
         render();
+        if (continuationStatus) return payload;
+        const stream = managedStreamPayload(payload, ctx, requestModel);
+        if (stream) return stream;
         const continuous = requestTelemetry?.supportsContinuousUsage ? withContinuousUsage(payload) : undefined;
         return requestTelemetry?.preparePayload(continuous ?? payload);
       },
       observeEvent(event) {
+        const sample = event?.[PROMPT_PROGRESS];
+        if (sample && !hasStreamedOutput) {
+          input = sample.total;
+          cached = sample.cache;
+          backendProgress = { phase: "prefill", computedTokens: sample.processed };
+          setPhase("Prefilling summary request");
+          render();
+          return;
+        }
         const usage = event?.partial?.usage;
-        if (count(usage?.output) && usage.output > 0) hasStreamedOutput = true;
+        if (backendProgress?.phase === "prefill" && !usage?.output && event?.type === "usage_update") return;
+        if (count(usage?.output) && usage.output > 0) {
+          hasStreamedOutput = true;
+          if (!requestTelemetry) backendProgress = { phase: "generate",
+            generationStats: streamGenerationStats(event.partial) ?? backendProgress?.generationStats };
+        }
         observeUsage(usage);
         if (["thinking_delta", "text_delta"].includes(event?.type) && event.delta) {
           generation.observe(undefined, true, now());
@@ -202,6 +333,7 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
       finish() {
         if (!running) return;
         running = false;
+        finishHandler = undefined;
         unschedule(timer);
         event.signal.removeEventListener("abort", abort);
         attempts.delete(event.signal);
@@ -211,7 +343,11 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
           if (previousContext) liveContexts.set(key, previousContext);
           else liveContexts.delete(key);
         }
-        if (ownsUI) currentUI()?.setWorkingMessage?.();
+        if (ownsUI) {
+          const ui = currentUI();
+          if (streamKey) ui?.setStatus?.(streamKey, formatRequestCache(ui.theme, undefined, undefined, false));
+          ui?.setWorkingMessage?.();
+        }
         return Math.max(0, Math.round(now() - started));
       },
     };

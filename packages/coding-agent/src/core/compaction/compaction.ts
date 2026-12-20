@@ -18,13 +18,14 @@ import {
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
+	Context,
 	Model,
 	SimpleStreamOptions,
 	SystemMessage,
 	TranscriptContext,
 	Usage,
 } from "@earendil-works/pi-ai/compat";
-import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { completeSimple, streamSimple } from "@earendil-works/pi-ai/compat";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
@@ -54,9 +55,10 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
-	/** The local checkpoint preserves excerpts and makes no completion claim. */
+	/** A local or user-finished checkpoint makes no completion claim. */
 	checkpointComplete?: false;
 	localCheckpoint?: true;
+	forcedCheckpoint?: true;
 }
 
 /**
@@ -623,8 +625,20 @@ function createSummarizationOptions(
 
 const stockCompactionAttempts = Symbol.for("coherence.pi.stock-compaction.attempts");
 
+interface CheckpointContinuation {
+	context: Context;
+	preparePayload(payload: unknown, options: SimpleStreamOptions): Promise<unknown>;
+	cacheMiss(event: AssistantMessageEvent): boolean;
+}
+
+interface CheckpointAttempt {
+	continuation?: CheckpointContinuation;
+	partial?: boolean;
+}
+
 interface StockCompactionProgress {
-	begin(model: Model<any>): void;
+	begin(model: Model<any>, continuation?: CheckpointContinuation): void;
+	setFinishHandler?(finish?: () => void): void;
 	payload(payload: unknown): unknown;
 	observeEvent(event: AssistantMessageEvent): void;
 	response(message: AssistantMessage): void;
@@ -642,11 +656,8 @@ export function getStockCompactionProgress(signal?: AbortSignal): StockCompactio
 }
 
 /**
- * Shared choke point for every compaction/branch-summary summarization call. Wraps the
- * single LLM call in {@link retryAssistantCall} so transient stream drops (e.g.
- * `terminated`, socket close) honor the configured retry policy instead of failing
- * the whole compaction on the first attempt. Deterministic errors and aborts return
- * immediately (see {@link retryAssistantCall}).
+ * Standalone summaries use the configured retry policy. A conversation continuation
+ * gets one attempt, then the caller can fall back to the standalone prompt.
  */
 export async function completeSummarization(
 	model: Model<any>,
@@ -655,43 +666,92 @@ export async function completeSummarization(
 	streamFn?: StreamFn,
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
+	attempt?: CheckpointAttempt,
 ): Promise<AssistantMessage> {
-	// Avoid cache writes for one-off summaries. Reuse caller-supplied routing when available;
-	// callers without a session ID, including branch summaries, receive a fresh routing ID.
+	const continuation = attempt?.continuation;
+	// Only a continuation uses the conversation's cache and original tool schemas.
 	const requestOptions: SimpleStreamOptions = {
 		...options,
-		cacheRetention: "none",
+		cacheRetention: continuation ? "short" : "none",
+		...(continuation ? { toolChoice: "none" as const } : {}),
 		sessionId: options.sessionId ?? uuidv7(),
 	};
 	// The signal is shared only with this stock compaction attempt. Branch summaries and ordinary
 	// requests use their usual stream unchanged.
 	const progress = getStockCompactionProgress(requestOptions.signal);
 	const produce = async () => {
-		if (!progress)
+		if (!progress && !continuation)
 			return streamFn
 				? (await streamFn(model, context, requestOptions)).result()
 				: completeSimple(model, context, requestOptions);
-		progress.begin(model);
+		progress?.begin(model, continuation);
+		// A cache miss or Alt+C stops just this stream. Esc cancels the entire transaction.
+		const child = new AbortController();
+		const signal = options.signal ? AbortSignal.any([options.signal, child.signal]) : child.signal;
 		const trackedOptions: SimpleStreamOptions = {
 			...requestOptions,
+			signal,
 			onPayload: async (payload, currentModel) => {
 				const replacement = await requestOptions.onPayload?.(payload, currentModel);
-				return progress.payload(replacement ?? payload) ?? replacement;
+				const prepared = continuation
+					? await continuation.preparePayload(replacement ?? payload, trackedOptions)
+					: replacement;
+				return progress?.payload(prepared ?? payload) ?? prepared;
 			},
 		};
-		let result: AssistantMessage;
-		if (streamFn) {
-			const stream = await streamFn(model, context, trackedOptions);
-			if (stream[Symbol.asyncIterator]) {
-				for await (const event of stream) progress.observeEvent(event);
-			}
-			result = await stream.result();
-		} else {
-			result = await completeSimple(model, context, trackedOptions);
+		const stream = await (streamFn ?? streamSimple)(model, context, trackedOptions);
+		let visible = "";
+		let partial: AssistantMessage | undefined;
+		let saved: AssistantMessage | undefined;
+		let toolCall = false;
+		function finish() {
+			if (!partial || toolCall || signal.aborted) return;
+			saved = { ...partial, content: [{ type: "text", text: visible }], stopReason: "stop" };
+			child.abort();
 		}
-		progress.response(result);
-		return result;
+		try {
+			if (stream[Symbol.asyncIterator]) {
+				for await (const event of stream) {
+					if (signal.aborted) break;
+					if (continuation?.cacheMiss(event)) {
+						child.abort();
+						break;
+					}
+					if (attempt && progress?.setFinishHandler) {
+						if (event.type === "toolcall_start" || event.type === "done" || event.type === "error") {
+							toolCall ||= event.type === "toolcall_start";
+							progress.setFinishHandler();
+						} else if (event.type === "text_delta" && !toolCall) {
+							visible += event.delta;
+							if (partial) partial = event.partial;
+							else if (/\S/.test(event.delta)) {
+								partial = event.partial;
+								progress.setFinishHandler(finish);
+							}
+						}
+					}
+					progress?.observeEvent(event);
+				}
+			}
+			const result = await stream.result();
+			if (!child.signal.aborted) {
+				options.signal?.throwIfAborted();
+				progress?.response(result);
+				return result;
+			}
+		} catch (error) {
+			if (!child.signal.aborted) throw error;
+		} finally {
+			progress?.setFinishHandler?.();
+		}
+		options.signal?.throwIfAborted();
+		if (!saved || !attempt) throw new Error("Conversation prefix unavailable for compaction");
+		attempt.partial = true;
+		progress?.response(saved);
+		return saved;
 	};
+	// Retry a failed continuation with the smaller standalone prompt, never another full replay.
+	if (continuation) return produce();
 	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
 }
 
@@ -835,6 +895,8 @@ export interface CompactionPreparation {
 	localOnly?: boolean;
 	/** Recover a failed provider summary with a bounded local checkpoint. */
 	allowLocalFallback?: boolean;
+	/** Lazily obtain the provider-facing conversation, without queued input. */
+	getContinuationContext?: () => Promise<TranscriptContext>;
 	/** Optional managed checkpoint contract. Invoked inside the compaction transaction. */
 	checkpoint?: (
 		sourceIds: readonly string[],
@@ -843,6 +905,7 @@ export interface CompactionPreparation {
 	) => {
 		instruction: string;
 		validate: (summary: string) => string;
+		continuation?: (context: TranscriptContext) => CheckpointContinuation | undefined;
 		repair?: (
 			summary: string,
 			error: unknown,
@@ -1215,17 +1278,50 @@ export async function compact(
 	let continuity: unknown;
 	let summary: string | undefined;
 	let summaryUsage: Usage | undefined;
+	let forcedCheckpoint = false;
 
 	async function generate(model: Model<any>): Promise<void> {
 		const checkpoint = preparation.checkpoint?.([...new Set(projectedSources.values())], keptIds, model);
 		if (checkpoint) {
 			continuity = checkpoint.continuity;
+			const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+			const attempt: CheckpointAttempt = {};
+			// Keep the prefix intact. Only serialize the older turns if reuse is unavailable.
+			try {
+				if (checkpoint.continuation && preparation.getContinuationContext) {
+					attempt.continuation = checkpoint.continuation(await preparation.getContinuationContext());
+					signal?.throwIfAborted();
+				}
+				if (attempt.continuation) {
+					const response = await completeSummarization(
+						model,
+						normalizeContext(attempt.continuation.context),
+						options,
+						streamFn,
+						undefined,
+						undefined,
+						attempt,
+					);
+					signal?.throwIfAborted();
+					const text = checkpoint.validate(getCheckpointText(response, "Checkpoint continuation"));
+					if (text.trim()) {
+						summary = text;
+						summaryUsage = response.usage;
+						forcedCheckpoint = !!attempt.partial;
+						return;
+					}
+				}
+			} catch (error) {
+				signal?.throwIfAborted();
+				if (attempt.partial) throw error;
+			}
+			if (attempt.partial) throw new Error("No usable checkpoint text yet");
+			attempt.continuation = undefined;
 			const history = inputMessages
 				.map((message) => serializeConversation(convertToLlm([message]), projectedSources.get(message)))
 				.filter(Boolean)
 				.join("\n\n");
 			const prompt = `${checkpoint.instruction}\n\n${JSON.stringify({ previousSummary, conversation: history })}`;
-			const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
 			const response = await completeSummarization(
 				model,
 				buildSummarizationContext(prompt),
@@ -1233,17 +1329,16 @@ export async function compact(
 				streamFn,
 				retry,
 				callbacks,
+				attempt,
 			);
 			signal?.throwIfAborted();
 			summaryUsage = response.usage;
-			const draft =
-				allowLocalFallback && response.stopReason === "stop"
-					? contentText(response.content)
-					: getCheckpointText(response, "Checkpoint generation");
+			forcedCheckpoint = !!attempt.partial;
+			const draft = getCheckpointText(response, "Checkpoint generation");
 			try {
 				summary = checkpoint.validate(draft);
 			} catch (error) {
-				if (!checkpoint.repair) throw error;
+				if (!checkpoint.repair || forcedCheckpoint) throw error;
 				const retained = source?.retained.flatMap((entry) => {
 					const original = entry.sourceEntry;
 					return original.type === "message" &&
@@ -1363,6 +1458,7 @@ export async function compact(
 			readFiles,
 			modifiedFiles,
 			...(continuity ? { continuity } : {}),
+			...(forcedCheckpoint && !localCheckpoint ? { checkpointComplete: false, forcedCheckpoint: true } : {}),
 			...(localCheckpoint ? { checkpointComplete: false, localCheckpoint: true } : {}),
 		} as CompactionDetails,
 	};

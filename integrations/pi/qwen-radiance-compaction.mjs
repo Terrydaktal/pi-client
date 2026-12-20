@@ -192,6 +192,12 @@ export function compactionRequestMessages(messages, ctx) {
 
 export function compactionRequestContext(ctx, convertToLlm, tools) {
   const messages = convertToLlm(compactionRequestMessages(ctx.sessionManager.buildSessionContext().messages, ctx));
+  return checkpointRequestContext(ctx, messages, tools);
+}
+
+// before_agent_start supplies this prompt only for the duration of an agent turn.
+// Manual compaction runs after Pi has restored the base system prompt.
+export function checkpointRequestContext(ctx, messages, tools) {
   const systemPrompt = ctx.getSystemPrompt();
   if (usesToolOutputGuidance(ctx)) {
     return {
@@ -319,10 +325,8 @@ function selectedFileOperations(ctx, fileOps) {
 }
 
 const SAFE_ENDPOINT_ERRORS = new Map([
-  ["Radiance backend was updated. Exit Pi and resume the same chat with pi-opsec --workspace <your-workspace> --continue. /reload cannot refresh the cache identity. Your transcript is retained.",
-    "snapshot identity mismatch; exit Pi and resume with pi-opsec --workspace <your-workspace> --continue. If Pi was already restarted, the host inference relay needs its configuration refreshed"],
   ["Radiance configuration is unavailable", "the host inference relay cannot read its Radiance configuration"],
-  ["invalid or unsupported inference request", "the VM inference relay rejected the request format"],
+  ["invalid or unsupported inference request", "the inference relay rejected the request format"],
 ]);
 
 async function safeEndpointError(response) {
@@ -345,7 +349,11 @@ async function safeEndpointError(response) {
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
     const value = JSON.parse(new TextDecoder().decode(bytes));
-    return typeof value?.error === "string" ? SAFE_ENDPOINT_ERRORS.get(value.error) : undefined;
+    if (typeof value?.error !== "string") return undefined;
+    if (value.error.startsWith("Radiance backend was updated.")) {
+      return "snapshot identity mismatch. Run /restart. If it persists, check the host inference relay configuration";
+    }
+    return SAFE_ENDPOINT_ERRORS.get(value.error);
   } catch { return undefined; }
   finally { clearTimeout(timer); await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }

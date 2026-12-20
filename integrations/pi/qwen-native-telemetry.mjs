@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
 import { formatCacheLoadStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
@@ -53,12 +53,13 @@ export function nativeCacheLoadStatus(load) {
     stage_wall_ms: values("wall_ms"), stage_ms: values("worker_ms") }, { stages, copyingToRam: false });
 }
 
-export function createNativeCompactionRequest(model, chatId, answerOwner, sessionManager) {
+export function createNativeCompactionRequest(model, chatId, answerOwner, sessionManager, sessionLabel) {
   const origin = nativeTelemetryOrigin(model);
   if (!origin) return;
-  // The scheduler can associate this summary with the chat's active answer
-  // while cache storage and request stats still use the isolated summary label.
-  const label = `pi-compaction-${chatId ? `${chatId}-` : ""}${randomUUID()}`;
+  // A continuation shares the chat cache, so distinguish its stats by request nonce.
+  // Standalone summaries still get their own cache namespace.
+  const label = sessionLabel ?? `pi-compaction-${chatId ? `${chatId}-` : ""}${randomUUID()}`;
+  const nonce = sessionLabel && randomBytes(16).toString("hex");
   let requestId;
   return {
     get supportsContinuousUsage() {
@@ -67,12 +68,13 @@ export function createNativeCompactionRequest(model, chatId, answerOwner, sessio
         state.provider === model.provider && state.modelId === model.id;
     },
     preparePayload(payload) {
-      // Keep the summary isolated from the chat's cached prefix and requests.
-      if (payload?.stream === true) return { ...payload, session_id: label, ...(answerOwner && { coherence_answer: answerOwner }) };
+      if (payload?.stream === true) return { ...payload, session_id: label,
+        ...(nonce && { coherence_request_nonce: nonce, return_progress: true }),
+        ...(answerOwner && { coherence_answer: answerOwner }) };
     },
     readStats(stats) {
       if (stats?.model !== model.id || !Array.isArray(stats?.requests)) return;
-      const rows = stats.requests.filter(row => row?.session_id === label && count(row.id) &&
+      const rows = stats.requests.filter(row => row?.session_id === label && (!nonce || row.request_nonce === nonce) && count(row.id) &&
         (requestId === undefined || row.id === requestId));
       if (rows.length !== 1) return;
       const [row] = rows;
