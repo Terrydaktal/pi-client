@@ -10,6 +10,7 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  * Uses same background color as custom messages for visual consistency.
  */
 export class CompactionSummaryMessageComponent extends Box {
+	readonly transcriptStart = "compaction";
 	declare compactionEntryId: string | undefined;
 	private expanded = false;
 	private message: CompactionSummaryMessage;

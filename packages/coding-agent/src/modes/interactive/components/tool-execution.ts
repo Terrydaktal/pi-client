@@ -116,6 +116,10 @@ const successfulToolResultBackground = shadeToolResultBackground("toolSuccessBg"
 const failedToolResultBackground = shadeToolResultBackground("toolErrorBg");
 
 export class ToolExecutionComponent extends Container {
+	readonly transcriptStart = "toolCall";
+	get transcriptEnd() {
+		return this.result ? "toolResult" : "toolCall";
+	}
 	private contentBox: Box;
 	private resultBox: Box;
 	private selfRenderContainer: Container | Box;

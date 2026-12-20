@@ -12,6 +12,7 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  * Uses distinct styling to differentiate from user messages.
  */
 export class CustomMessageComponent extends Container {
+	readonly transcriptStart = "custom";
 	declare contextMessageSource: CustomMessage<unknown> | undefined;
 	private message: CustomMessage<unknown>;
 	private customRenderer?: MessageRenderer;

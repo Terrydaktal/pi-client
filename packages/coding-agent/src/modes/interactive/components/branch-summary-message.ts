@@ -10,6 +10,7 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  * Uses same background color as custom messages for visual consistency.
  */
 export class BranchSummaryMessageComponent extends Box {
+	readonly transcriptStart = "branch";
 	private expanded = false;
 	private message: BranchSummaryMessage;
 	private markdownTheme: MarkdownTheme;

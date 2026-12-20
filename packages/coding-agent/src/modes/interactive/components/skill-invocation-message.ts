@@ -13,6 +13,7 @@ import { addQueryPrefillFooter, mergeQueryPrefill, type QueryPrefillReceipt } fr
  * Only renders the skill block itself - user message is rendered separately.
  */
 export class SkillInvocationMessageComponent extends Box {
+	readonly transcriptStart = "skill";
 	declare userMessageSource: UserMessage | undefined;
 	private expanded = false;
 	private skillBlock: ParsedSkillBlock;

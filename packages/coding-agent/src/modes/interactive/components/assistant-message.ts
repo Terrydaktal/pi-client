@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, type ThemeBg, theme } from "../theme/theme.ts";
+import { separateResponseBlocks, type TranscriptKind, transcriptBlock } from "../transcript-layout.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 
 import { streamingMarkdownMode, streamingMermaidTransform } from "./mermaid.ts";
@@ -297,7 +298,24 @@ export class AssistantMessageComponent extends Container {
 
 	private thinkingMarkdown = new Map<number, Markdown>();
 	private thinkingFirstChunks = new WeakMap<readonly string[], string[]>();
-	private turnTotalFooter?: Text;
+	private firstBlock: TranscriptKind = "answer";
+	transcriptEnd: TranscriptKind = "answer";
+
+	get transcriptStart(): TranscriptKind {
+		this.flushPendingContent();
+		return this.firstBlock;
+	}
+
+	private markBlock(kind: TranscriptKind): void {
+		if (!this.contentContainer.children.length) this.firstBlock = kind;
+		this.transcriptEnd = kind;
+	}
+
+	private addNotice(message: string, kind: "error" | "status" = "error"): void {
+		this.markBlock(kind);
+		this.contentContainer.separateChildren = separateResponseBlocks;
+		this.contentContainer.addChild(transcriptBlock(new Text(message, this.outputPad, 0), kind));
+	}
 	private declare replayedTurnTotal: ResponseTurnMetrics | undefined;
 	private declare contextMessageExcluded: boolean | undefined;
 	private declare contextThinkingExcluded: boolean | undefined;
@@ -426,13 +444,6 @@ export class AssistantMessageComponent extends Container {
 		this.contentContainer.addChild(footer);
 		return footer;
 	}
-	get endsWithTurnTotal(): boolean {
-		return (
-			!this.isStreaming &&
-			this.turnTotalFooter !== undefined &&
-			this.contentContainer.children.at(-1) === this.turnTotalFooter
-		);
-	}
 	override render(width: number): readonly string[] {
 		this.flushPendingContent();
 		const lines = super.render(width);
@@ -546,7 +557,8 @@ export class AssistantMessageComponent extends Container {
 		this.streamingTextBlocks = textMode === undefined ? undefined : new Map();
 		// Clear content container
 		this.contentContainer.clear();
-		this.turnTotalFooter = undefined;
+		this.contentContainer.separateChildren = undefined;
+		this.firstBlock = this.transcriptEnd = "answer";
 		const previousSlots = this.markdownSlots;
 		this.markdownSlots = [];
 		const markdownBlock = (kind: MarkdownSlot["kind"], text: string, create: () => Markdown): Markdown => {
@@ -564,7 +576,7 @@ export class AssistantMessageComponent extends Container {
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
 			if (content.type === "text" && content.text.trim()) {
-				// Assistant text messages with no background - trim the text
+				this.markBlock("answer");
 				// Set paddingY=0 to avoid extra spacing before tool executions
 				const text = content.text.trim();
 				let component = previousText?.get(i);
@@ -599,7 +611,7 @@ export class AssistantMessageComponent extends Container {
 				this.contentContainer.addChild(component);
 				this.addResponseMetrics(blockMetrics.get(i), answerBg, hasToolCalls ? "Commentary" : "Answer", deleted);
 				if (i === lastAnswer) {
-					this.turnTotalFooter = this.addResponseMetrics(total, answerBg, "Total");
+					if (this.addResponseMetrics(total, answerBg, "Total")) this.transcriptEnd = "total";
 				} else if (i !== lastStoppedBlock) this.contentContainer.addChild(deleted ? deletedPadding : answerPadding);
 			} else if (content.type === "thinking") {
 				const thinkingStart = i;
@@ -627,7 +639,7 @@ export class AssistantMessageComponent extends Container {
 				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
 				if (hidden && !this.hiddenThinkingLabel.trim()) continue;
 
-				// The thinking card supplies its own separator.
+				this.markBlock("reasoning");
 				this.contentContainer.addChild(deleted ? deletedPadding : thinkingPadding);
 
 				if (hidden) {
@@ -698,13 +710,12 @@ export class AssistantMessageComponent extends Container {
 		// Length stops can happen before a tool call is complete, so surface them here too.
 		this.hasToolCalls = hasToolCalls;
 		if (message.stopReason === "length") {
-			this.contentContainer.addChild(
-				new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0),
-			);
+			this.addNotice(theme.fg("error", "Response was truncated before completion."));
 		} else if (isStreamCompactionInterruption(message)) {
-			this.contentContainer.addChild(new Text(theme.fg("dim", message.errorMessage), this.outputPad, 0));
+			this.addNotice(theme.fg("dim", message.errorMessage), "status");
 		} else if (stopped) {
 			const background = message.content[lastStoppedBlock]?.type === "thinking" ? thinkingBg : answerBg;
+			this.markBlock("stopped");
 			this.addResponseMetrics(total, background, "Stopped");
 			if (lastStoppedBlock >= 0) {
 				this.contentContainer.addChild(background === thinkingBg ? thinkingPadding : answerPadding);
@@ -715,10 +726,10 @@ export class AssistantMessageComponent extends Container {
 					message.errorMessage && message.errorMessage !== "Request was aborted"
 						? message.errorMessage
 						: "Operation aborted";
-				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
+				this.addNotice(theme.fg("error", abortMessage.trimEnd()));
 			} else if (message.stopReason === "error") {
-				const errorMsg = message.errorMessage || "Unknown error";
-				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+				const errorMsg = message.errorMessage?.trimEnd() || "Unknown error";
+				this.addNotice(theme.fg("error", `Error: ${errorMsg}`));
 			}
 		}
 	}

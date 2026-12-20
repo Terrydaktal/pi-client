@@ -228,6 +228,7 @@ import {
 	theme,
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
+import { noticeText, TranscriptContainer, transcriptBlock } from "./transcript-layout.ts";
 import { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
 
 export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
@@ -855,8 +856,6 @@ export class InteractiveMode {
 
 	// Status line tracking (for mutating immediately-sequential status updates)
 	private lastStatusText: Text | undefined = undefined;
-	private lastStatusEndsWithGap = false;
-	private lastErrorText?: Text;
 	// Streaming message tracking
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
@@ -1012,7 +1011,7 @@ export class InteractiveMode {
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
-		this.chatContainer = new Container();
+		this.chatContainer = new TranscriptContainer();
 		this.documentContainer = new Container();
 		this.documentContainer.addChild(this.headerContainer);
 		this.documentContainer.addChild(this.loadedResourcesContainer);
@@ -1229,40 +1228,40 @@ export class InteractiveMode {
 			return;
 		}
 
-		this.chatContainer.addChild(new DynamicBorder());
+		const panel = new Container();
+		panel.addChild(new DynamicBorder());
 		if (this.changelogMarkdown) {
 			if (this.settingsManager.getCollapseChangelog()) {
 				const versionMatch = this.changelogMarkdown.match(/##\s+\[?(\d+\.\d+\.\d+)\]?/);
 				const latestVersion = versionMatch ? versionMatch[1] : this.version;
 				const condensedText = `Updated to v${latestVersion}. Use ${theme.bold("/changelog")} to view full changelog.`;
-				this.chatContainer.addChild(new Text(condensedText, 1, 0));
+				panel.addChild(new Text(condensedText, 1, 0));
 			} else {
-				this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
-				this.chatContainer.addChild(new Spacer(1));
-				this.chatContainer.addChild(this.createChangelogMarkdown(this.changelogMarkdown.trim(), 1, 0));
-				this.chatContainer.addChild(new Spacer(1));
+				panel.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
+				panel.addChild(new Spacer(1));
+				panel.addChild(this.createChangelogMarkdown(this.changelogMarkdown.trim(), 1, 0));
+				panel.addChild(new Spacer(1));
 			}
 		}
 		if (this.extensionChangelogUpdates.length > 0) {
 			if (this.changelogMarkdown) {
-				this.chatContainer.addChild(new Spacer(1));
+				panel.addChild(new Spacer(1));
 			}
 			if (this.settingsManager.getCollapseChangelog()) {
 				const condensedText = this.extensionChangelogUpdates
 					.map((update) => `Updated ${update.name} to v${update.version}.`)
 					.join("\n");
-				this.chatContainer.addChild(new Text(condensedText, 1, 0));
+				panel.addChild(new Text(condensedText, 1, 0));
 			} else {
-				this.chatContainer.addChild(
-					new ThemedText(() => theme.bold(theme.fg("accent", "Extension Updates")), 1, 0),
-				);
-				this.chatContainer.addChild(new Spacer(1));
+				panel.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "Extension Updates")), 1, 0));
+				panel.addChild(new Spacer(1));
 				const markdown = this.extensionChangelogUpdates.map((update) => update.markdown).join("\n\n");
-				this.chatContainer.addChild(this.createChangelogMarkdown(markdown, 1, 0));
-				this.chatContainer.addChild(new Spacer(1));
+				panel.addChild(this.createChangelogMarkdown(markdown, 1, 0));
+				panel.addChild(new Spacer(1));
 			}
 		}
-		this.chatContainer.addChild(new DynamicBorder());
+		panel.addChild(new DynamicBorder());
+		this.chatContainer.addChild(panel);
 	}
 
 	private mountInteractiveTui(tui: TuiMainScreen | TuiAltScreen, components: readonly Component[]): void {
@@ -3535,17 +3534,19 @@ export class InteractiveMode {
 	 * Show an extension error in the UI.
 	 */
 	private showExtensionError(extensionPath: string, error: string, stack?: string): void {
+		const panel = new Container();
 		const errorMsg = `Extension "${extensionPath}" error: ${error}`;
 		const errorText = new ThemedText(() => theme.fg("error", errorMsg), 1, 0);
-		this.chatContainer.addChild(errorText);
+		panel.addChild(errorText);
 		if (stack) {
 			// Show stack trace in dim color, indented
 			const stackLines = stack.split("\n").slice(1); // Skip first line (duplicates error message)
 			if (stackLines.length > 0) {
 				const renderStack = () => stackLines.map((line) => theme.fg("dim", `  ${line.trim()}`)).join("\n");
-				this.chatContainer.addChild(new ThemedText(renderStack, 1, 0));
+				panel.addChild(new ThemedText(renderStack, 1, 0));
 			}
 		}
+		this.chatContainer.addChild(panel);
 		this.ui.requestRender();
 	}
 
@@ -4296,7 +4297,9 @@ export class InteractiveMode {
 					if (event.reason === "manual") {
 						this.showError(event.errorMessage);
 					} else {
-						this.chatContainer.addChild(new Text(theme.fg("error", event.errorMessage), 1, 0));
+						this.chatContainer.addChild(
+							transcriptBlock(new Text(theme.fg("error", noticeText(event.errorMessage)), 1, 0), "error"),
+						);
 					}
 				}
 				if (event.successorBlocked) {
@@ -4392,7 +4395,12 @@ export class InteractiveMode {
 	private showManagedToolStatus(status: ToolStatus): void {
 		const message = status.type === "warning" ? `Warning: ${status.message}` : status.message;
 		const color = status.type === "warning" ? "warning" : "dim";
-		this.chatContainer.addChild(new Text(theme.fg(color, message), 1, 0));
+		this.chatContainer.addChild(
+			transcriptBlock(
+				new Text(theme.fg(color, noticeText(message)), 1, 0),
+				status.type === "warning" ? "warning" : "status",
+			),
+		);
 		this.lastStatusText = undefined;
 		this.ui.requestRender();
 	}
@@ -4403,19 +4411,17 @@ export class InteractiveMode {
 	 * If multiple status messages are emitted back-to-back (without anything else being added to the chat),
 	 * we update the previous status line instead of appending new ones to avoid log spam.
 	 */
-	private showStatus(message: string, padded = false): void {
-		if (padded) message = `\n${message}\n`;
+	private showStatus(message: string): void {
+		message = noticeText(message);
 		const last = this.chatContainer.children.at(-1);
-		this.lastStatusEndsWithGap = message.endsWith("\n");
 		if (this.lastStatusText && last === this.lastStatusText) {
 			this.lastStatusText.setText(theme.fg("dim", message));
 			this.ui.requestRender();
 			return;
 		}
 
-		if (last && last === this.lastErrorText && !message.startsWith("\n")) this.chatContainer.addChild(new Spacer(1));
 		const text = new Text(theme.fg("dim", message), 1, 0);
-		this.chatContainer.addChild(text);
+		this.chatContainer.addChild(transcriptBlock(text, "status"));
 		this.lastStatusText = text;
 		this.ui.requestRender();
 	}
@@ -4555,12 +4561,12 @@ export class InteractiveMode {
 			return;
 		}
 		if (["qwen-turn-stopped", "qwen-turn-terminal"].includes(entry.customType)) {
-			const label = formatStoppedResponse(
-				replaying ? (this.replayedTurnTotals?.get(entry) ?? entry.data) : entry.data,
-			);
+			const metrics = replaying ? (this.replayedTurnTotals?.get(entry) ?? entry.data) : entry.data;
+			const label = formatStoppedResponse(metrics);
 			if (label !== undefined) {
-				const footer = new Text(styleStoppedResponse(label), this.outputPad, 1);
-				this.chatContainer.addChild(footer);
+				const footer = new Text(styleStoppedResponse(label), this.outputPad, 0);
+				const kind = (metrics as ResponseTurnMetrics).terminalReason === "error" ? "failed" : "stopped";
+				this.chatContainer.addChild(transcriptBlock(footer, kind));
 				this.ui.requestRender();
 			}
 			return;
@@ -4584,17 +4590,6 @@ export class InteractiveMode {
 		}
 
 		this.chatContainer.addChild(component);
-	}
-
-	private addGapAfterTotalOrError(): void {
-		const previous = this.chatContainer.children.at(-1);
-		if (
-			previous &&
-			(previous === this.lastErrorText ||
-				(previous instanceof AssistantMessageComponent && previous.endsWithTurnTotal))
-		) {
-			this.chatContainer.addChild(new Spacer(1));
-		}
 	}
 
 	private addMessageToChat(
@@ -4653,7 +4648,7 @@ export class InteractiveMode {
 				);
 				component.compactionEntryId = (message as CompactionSummaryMessage).compactionEntryId;
 				component.setExpanded(this.toolOutputExpanded);
-				this.addGapAfterTotalOrError();
+
 				this.chatContainer.addChild(component);
 				break;
 			}
@@ -4675,7 +4670,6 @@ export class InteractiveMode {
 			case "user": {
 				const textContent = this.getUserMessageText(message);
 				if (textContent) {
-					this.addGapAfterTotalOrError();
 					const skillInvocation = parseSkillBlock(textContent);
 					const addUserMessageComponent = (component: UserMessageComponent | SkillInvocationMessageComponent) => {
 						component.userMessageSource = message;
@@ -5246,7 +5240,6 @@ export class InteractiveMode {
 		const total = { cost: entry.usage.cost.total };
 		const component = new ThemedText(() => theme.fg("dim", formatCacheWarmingUsage(total.cost, entry.note)), 1, 0);
 		this.cacheWarmingNotice = { component, total, note: entry.note };
-		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(component);
 	}
 
@@ -5261,7 +5254,6 @@ export class InteractiveMode {
 		const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 		const cost = usage.cost.total >= 0.01 ? ` (~$${usage.cost.total.toFixed(2)})` : "";
 		const label = notice.kind === "compaction" ? "Compaction" : "Branch summary";
-		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(
 			new ThemedText(() => theme.fg("warning", `${label}: ${formatTokens(tokens)} tokens billed${cost}`), 1, 0),
 		);
@@ -5289,7 +5281,6 @@ export class InteractiveMode {
 		const { provider, noun: nouns } = dropped.diagnostic;
 		const noun = nouns[dropped.count === 1 ? 0 : 1];
 		const reasons = dropped.reasons.length > 0 ? `: ${dropped.reasons.join(", ")}` : "";
-		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(
 			new ThemedText(
 				() => theme.fg("warning", `${provider} dropped ${dropped.count} ${noun}${reasons} (details in session)`),
@@ -5340,7 +5331,7 @@ export class InteractiveMode {
 			(start, end, expanded) => {
 				// Render each page with its own cards and maps while background tools update the live transcript.
 				const view: InteractiveMode = Object.assign(Object.create(this), {
-					chatContainer: new Container(),
+					chatContainer: new TranscriptContainer(),
 					pendingTools: new Map<string, ToolExecutionComponent>(),
 					completedToolCards: new Map<string, ToolExecutionComponent>(),
 					toolOutputExpanded: expanded,
@@ -5728,7 +5719,7 @@ export class InteractiveMode {
 				this.updateEditorBorderColor();
 				const thinkingStr =
 					result.model.reasoning && result.thinkingLevel !== "off" ? ` (thinking: ${result.thinkingLevel})` : "";
-				this.showStatus(`Switched to ${result.model.name || result.model.id}${thinkingStr}`, true);
+				this.showStatus(`Switched to ${result.model.name || result.model.id}${thinkingStr}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(result.model);
 			}
 		} catch (error) {
@@ -5856,22 +5847,14 @@ export class InteractiveMode {
 	}
 
 	showError(errorMessage: string): void {
-		// The editor already has a leading spacer. Add the gap on the transcript side
-		// only when the next item arrives, so repeated errors share one blank row.
-		const last = this.chatContainer.children.at(-1);
-		if (!(last instanceof Spacer) && !(last && last === this.lastStatusText && this.lastStatusEndsWithGap)) {
-			this.chatContainer.addChild(new Spacer(1));
-		}
-		this.lastErrorText = new Text(theme.fg("error", `Error: ${errorMessage.trimEnd()}`), this.outputPad, 0);
-		this.chatContainer.addChild(this.lastErrorText);
+		const text = new Text(theme.fg("error", `Error: ${noticeText(errorMessage)}`), this.outputPad, 0);
+		this.chatContainer.addChild(transcriptBlock(text, "error"));
 		this.ui.requestRender();
 	}
 
 	showWarning(warningMessage: string): void {
-		if (this.lastErrorText && this.chatContainer.children.at(-1) === this.lastErrorText) {
-			this.chatContainer.addChild(new Spacer(1));
-		}
-		this.chatContainer.addChild(new Text(theme.fg("warning", `Warning: ${warningMessage}`), 1, 0));
+		const text = new Text(theme.fg("warning", `Warning: ${noticeText(warningMessage)}`), this.outputPad, 0);
+		this.chatContainer.addChild(transcriptBlock(text, "warning"));
 		this.ui.requestRender();
 	}
 
@@ -5888,19 +5871,19 @@ export class InteractiveMode {
 		};
 		const note = release.note?.trim();
 
-		this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
-		this.chatContainer.addChild(
+		const panel = new Container();
+		panel.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+		panel.addChild(
 			new ThemedText(() => `${theme.bold(theme.fg("warning", "Update Available"))}\n${updateInstruction()}`, 1, 0),
 		);
 		if (note) {
-			this.chatContainer.addChild(new Spacer(1));
-			this.chatContainer.addChild(
-				this.createChangelogMarkdown(note, 1, 0, { color: (text) => theme.fg("muted", text) }),
-			);
-			this.chatContainer.addChild(new Spacer(1));
+			panel.addChild(new Spacer(1));
+			panel.addChild(this.createChangelogMarkdown(note, 1, 0, { color: (text) => theme.fg("muted", text) }));
+			panel.addChild(new Spacer(1));
 		}
-		this.chatContainer.addChild(new ThemedText(changelogLine, 1, 0));
-		this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+		panel.addChild(new ThemedText(changelogLine, 1, 0));
+		panel.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+		this.chatContainer.addChild(panel);
 		this.ui.requestRender();
 	}
 
@@ -5910,8 +5893,9 @@ export class InteractiveMode {
 			theme.fg("accent", `${APP_NAME} update --extensions`);
 		const packageLines = packages.map((pkg) => `- ${pkg}`).join("\n");
 
-		this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
-		this.chatContainer.addChild(
+		const panel = new Container();
+		panel.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+		panel.addChild(
 			new ThemedText(
 				() =>
 					`${theme.bold(theme.fg("warning", "Package Updates Available"))}\n${updateInstruction()}\n${theme.fg("muted", "Packages:")}\n${packageLines}`,
@@ -5919,7 +5903,8 @@ export class InteractiveMode {
 				0,
 			),
 		);
-		this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+		panel.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
+		this.chatContainer.addChild(panel);
 		this.ui.requestRender();
 	}
 
@@ -6495,7 +6480,7 @@ export class InteractiveMode {
 				await this.session.setModel(model, { persist: true });
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
-				this.showStatus(`Model: ${getModelDisplayId(model)}`, true);
+				this.showStatus(`Model: ${getModelDisplayId(model)}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
 			} catch (error) {
 				this.showError(error instanceof Error ? error.message : String(error));
@@ -8082,11 +8067,13 @@ export class InteractiveMode {
 						.join("\n\n")
 				: "No changelog entries found.";
 
-		this.chatContainer.addChild(new DynamicBorder());
-		this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
-		this.chatContainer.addChild(new Spacer(1));
-		this.chatContainer.addChild(this.createChangelogMarkdown(changelogMarkdown, 1, 1));
-		this.chatContainer.addChild(new DynamicBorder());
+		const panel = new Container();
+		panel.addChild(new DynamicBorder());
+		panel.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
+		panel.addChild(new Spacer(1));
+		panel.addChild(this.createChangelogMarkdown(changelogMarkdown, 1, 1));
+		panel.addChild(new DynamicBorder());
+		this.chatContainer.addChild(panel);
 		this.ui.requestRender();
 	}
 
@@ -8214,11 +8201,13 @@ export class InteractiveMode {
 			}
 		}
 
-		this.chatContainer.addChild(new DynamicBorder());
-		this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "Keyboard Shortcuts")), 1, 0));
-		this.chatContainer.addChild(new Spacer(1));
-		this.chatContainer.addChild(new Markdown(hotkeys.trim(), 1, 1, this.getMarkdownThemeWithSettings()));
-		this.chatContainer.addChild(new DynamicBorder());
+		const panel = new Container();
+		panel.addChild(new DynamicBorder());
+		panel.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "Keyboard Shortcuts")), 1, 0));
+		panel.addChild(new Spacer(1));
+		panel.addChild(new Markdown(hotkeys.trim(), 1, 1, this.getMarkdownThemeWithSettings()));
+		panel.addChild(new DynamicBorder());
+		this.chatContainer.addChild(panel);
 		this.ui.requestRender();
 	}
 
@@ -8229,7 +8218,7 @@ export class InteractiveMode {
 			if (result.cancelled) {
 				return;
 			}
-			this.chatContainer.addChild(new Text(`${theme.fg("accent", "✓ New session started")}`, 1, 1));
+			this.chatContainer.addChild(new Text(`${theme.fg("accent", "✓ New session started")}`, 1, 0));
 			this.ui.requestRender();
 		} catch (error: unknown) {
 			await this.handleFatalRuntimeError("Failed to create session", error);
@@ -8263,14 +8252,13 @@ export class InteractiveMode {
 		fs.writeFileSync(debugLogPath, debugData);
 
 		this.chatContainer.addChild(
-			new ThemedText(() => `${theme.fg("accent", "✓ Debug log written")}\n${theme.fg("muted", debugLogPath)}`, 1, 1),
+			new ThemedText(() => `${theme.fg("accent", "✓ Debug log written")}\n${theme.fg("muted", debugLogPath)}`, 1, 0),
 		);
 		this.ui.requestRender();
 	}
 
 	private handleArminSaysHi(): void {
 		if (playArmin3d(this.renderer)) return;
-		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new ArminComponent(this.ui));
 		this.ui.requestRender();
 	}

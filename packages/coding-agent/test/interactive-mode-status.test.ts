@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import * as path from "node:path";
-import { type AutocompleteProvider, CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
+import { type AutocompleteProvider, CombinedAutocompleteProvider, Text } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import { type Component, Container, type Focusable, type OverlayHandle, type TUI } from "../../tui/src/tui.ts";
 import { TuiMainScreen } from "../../tui/src/tui-main-screen.ts";
@@ -11,6 +11,7 @@ import type { SourceInfo } from "../src/core/source-info.ts";
 import type { AuthSelectorProvider } from "../src/modes/interactive/components/oauth-selector.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { TranscriptContainer, transcriptBlock } from "../src/modes/interactive/transcript-layout.ts";
 
 function renderLastLine(container: Container, width = 120): string {
 	const last = container.children[container.children.length - 1];
@@ -80,13 +81,13 @@ describe("InteractiveMode.showStatus", () => {
 
 	test.each([71, 101, 158])("separates consecutive local and extension errors at width %i", (width) => {
 		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
-			chatContainer: new Container(),
+			chatContainer: new TranscriptContainer(),
 			outputPad: 1,
 			ui: { requestRender: vi.fn() },
 		});
 		const widgets = new Container();
 		mode.renderWidgetContainer(widgets, new Map(), true, true);
-		mode.chatContainer.addChild(new TestFocusableComponent("Stopped"));
+		mode.chatContainer.addChild(transcriptBlock(new TestFocusableComponent("Stopped"), "stopped"));
 		const message = "Unknown slash command. Type / to see available commands.";
 		const usage = "usage: /backend [status|start|stop]";
 		mode.showError(message);
@@ -100,7 +101,6 @@ describe("InteractiveMode.showStatus", () => {
 		expect(rows()).toEqual(expected);
 		mode.showStatus("\nBackend: aimgr\n");
 		mode.showError(message);
-		mode.addGapAfterTotalOrError();
 		mode.chatContainer.addChild(new TestFocusableComponent("Next message"));
 		expect(rows()).toEqual([...expected, "Backend: aimgr", "", `Error: ${message}`, "", "Next message", ""]);
 	});

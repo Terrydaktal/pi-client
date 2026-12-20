@@ -20,6 +20,7 @@ import { truncateToVisualLines } from "./visual-truncate.ts";
 const PREVIEW_LINES = 20;
 
 export class BashExecutionComponent extends Container {
+	readonly transcriptStart = "bash";
 	declare contextMessageSource: BashExecutionMessage | undefined;
 	private command: string;
 	private outputLines: string[] = [];

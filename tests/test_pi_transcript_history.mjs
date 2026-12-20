@@ -20,11 +20,11 @@ test("regular reopen keeps full history by default and supports a recent view an
     else process.env.PI_TRANSCRIPT_HISTORY_LIMITED = previousLimit;
   });
   const [
-    { SessionManager }, { InteractiveMode }, { Container }, { getMarkdownTheme, initTheme },
+    { SessionManager }, { InteractiveMode }, { TranscriptContainer }, { getMarkdownTheme, initTheme },
   ] = await Promise.all([
     load("pi-coding-agent/dist/core/session-manager.js"),
     load("pi-coding-agent/dist/modes/interactive/interactive-mode.js"),
-    load("pi-tui/dist/index.js"),
+    load("pi-coding-agent/dist/modes/interactive/transcript-layout.js"),
     load("pi-coding-agent/dist/modes/interactive/theme/theme.js"),
   ]);
   initTheme("dark", false);
@@ -61,7 +61,7 @@ test("regular reopen keeps full history by default and supports a recent view an
     runtimeHost: { session: { settingsManager: { getNotices: () => ({ cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: false }),
       getImageWidthCells: () => 60, getShowImages: () => false }, sessionManager: manager, model: {},
     extensionRunner: { getEntryRenderer() {} } } },
-    isInitialized: true, chatContainer: new Container(), pendingTools: new Map(), completedToolCards: new Map(),
+    isInitialized: true, chatContainer: new TranscriptContainer(), pendingTools: new Map(), completedToolCards: new Map(),
     ui, outputPad: 1, footer: { invalidate() {} }, updateEditorBorderColor() {},
     getMarkdownThemeWithSettings: getMarkdownTheme, getMarkdownTransformers: () => [],
     getRegisteredToolDefinition: name => ({ name }), editor: { addToHistory: text => inputHistory.push(text) },

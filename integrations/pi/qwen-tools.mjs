@@ -25,7 +25,7 @@ export function installToolListing(pi) {
           + color("dim", "] ") + color("text", tool.name) + color("dim", ` — ${description}`);
       });
       const listing = `Loaded tools: ${tools.length} (${enabled} enabled, ${tools.length - enabled} disabled)\n\n${rows.join("\n")}`;
-      ctx.ui.notify(ctx.mode === "tui" ? `\n${listing}\n` : listing, "info");
+      ctx.ui.notify(listing, "info");
     },
   });
 }

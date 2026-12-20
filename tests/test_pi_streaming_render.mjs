@@ -18,8 +18,11 @@ const createTestMode = (InteractiveMode, options = {}) => Object.assign(Object.c
   ...options,
 });
 const getNotices = () => ({ cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: false });
-const transcriptProviders = ["qwen-r9700", "qwen4-r9700", "openai"];
+import { managedChats } from "../integrations/pi/pi-backends.mjs";
+const transcriptProviders = [...managedChats.keys(), "openai"];
 const load = (name) => import(pathToFileURL(join(root, name)));
+const layout = installed ? await load("pi-coding-agent/dist/modes/interactive/transcript-layout.js") : {};
+const { TranscriptContainer } = layout;
 const modules = async () => {
   const { initTheme, getMarkdownTheme, theme } = await load(
     "pi-coding-agent/dist/modes/interactive/theme/theme.js",
@@ -349,7 +352,7 @@ test("legacy block markers restore original prompt, reasoning, answer and tool c
       getCwd: () => process.cwd(), getEntry: (id) => sessionEntries.find(entry => entry.id === id),
     }, settingsManager: { getNotices, getShowImages: () => false,
       getImageWidthCells: () => 60 } } },
-    isInitialized: true, chatContainer: new Container(), outputPad: 1,
+    isInitialized: true, chatContainer: new TranscriptContainer(), outputPad: 1,
     pendingTools: new Map(), completedToolCards: new Map(), ui: { requestRender() {} }, footer: { invalidate() {} },
     updatePendingMessagesDisplay() {},
     getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
@@ -472,7 +475,7 @@ test("/context styles selected messages and thinking on display and replay indep
           getNotices, getShowImages: () => false, getImageWidthCells: () => 60,
         },
       } },
-      isInitialized: true, chatContainer: new Container(), outputPad: 1,
+      isInitialized: true, chatContainer: new TranscriptContainer(), outputPad: 1,
       pendingTools: new Map(), completedToolCards: new Map(), ui: { requestRender() {} }, footer: { invalidate() {} },
       updatePendingMessagesDisplay() {},
       getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
@@ -553,7 +556,7 @@ test("exact query prefill appears inside the sent prompt and survives replay", {
   const makeMode = (manager) => createTestMode(InteractiveMode, {
     runtimeHost: { session: { model: { provider }, sessionManager: manager, extensionRunner: { getEntryRenderer() {} },
       settingsManager: { getNotices } } },
-    isInitialized: true, chatContainer: new Container(), outputPad: 1,
+    isInitialized: true, chatContainer: new TranscriptContainer(), outputPad: 1,
     pendingTools: new Map(), completedToolCards: new Map(), ui: { requestRender() {} }, footer: { invalidate() {} },
     updatePendingMessagesDisplay() {}, getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
   });
@@ -660,7 +663,7 @@ test("/tools is separated from a compaction card by one plain row", { skip: !ins
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { CompactionSummaryMessageComponent } = await load("pi-coding-agent/dist/modes/interactive/components/compaction-summary-message.js");
   const { installToolListing } = await import("../integrations/pi/qwen-tools.mjs");
-  const mode = createTestMode(InteractiveMode, { chatContainer: new Container(), ui: { requestRender() {} } });
+  const mode = createTestMode(InteractiveMode, { chatContainer: new TranscriptContainer(), ui: { requestRender() {} } });
   const compact = new CompactionSummaryMessageComponent({
     role: "compactionSummary", summary: "Fixture summary", tokensBefore: 316495, elapsedMs: 58100,
   }, markdownTheme);
@@ -681,7 +684,7 @@ test("/tools is separated from a compaction card by one plain row", { skip: !ins
     assert.ok(rows[count - 1].includes(theme.getBgAnsi("customMessageBg")), "card still ends with colored padding");
     assert.ok(!rows[count].includes(theme.getBgAnsi("customMessageBg")), "external gap is uncolored");
     assert.deepEqual(rows.slice(count).map((row) => stripVTControlCharacters(row).trim()), [
-      "", "Loaded tools: 1 (1 enabled, 0 disabled)", "", "[enabled] archive_search — Search archived messages", "",
+      "", "Loaded tools: 1 (1 enabled, 0 disabled)", "", "[enabled] archive_search — Search archived messages",
     ]);
   }
 });
@@ -706,7 +709,7 @@ test("live and reopened transcripts keep compaction in order with message prefil
       runtimeHost: { session: { model: { provider }, sessionManager, extensionRunner: { getEntryRenderer() {} },
         settingsManager: { getNotices, getShowImages: () => false, getImageWidthCells: () => 60,
           getShowTerminalProgress: () => false } } },
-      chatContainer: new Container(), isInitialized: true, outputPad: 1, pendingTools: new Map(), completedToolCards: new Map(),
+      chatContainer: new TranscriptContainer(), isInitialized: true, outputPad: 1, pendingTools: new Map(), completedToolCards: new Map(),
       ui: { requestRender() {} }, footer: { invalidate() {} }, updatePendingMessagesDisplay() {},
       editor: { getText: () => "" }, updateEditorBorderColor() {}, renderProjectTrustWarningIfNeeded() {},
       clearStatusIndicator() {}, async flushCompactionQueue() {},
@@ -909,6 +912,167 @@ test("live and reopened transcripts keep compaction in order with message prefil
   }
 });
 
+test("all transcript block pairs share one spacing policy in both renderers", { skip: !installed }, async () => {
+  const { Text } = await modules();
+  const kinds = Object.keys(layout.transcriptKinds);
+  const ordinary = new Set(["user", "skill", "reasoning", "answer", "toolCall", "toolResult", "bash", "compaction", "branch", "custom"]);
+  const notices = new Set(["error", "warning", "status"]);
+  const block = (kind) => layout.transcriptBlock(new Text(kind + " with some content that can wrap", 1, 0), kind);
+  for (const a of kinds) for (const b of kinds) {
+    const chat = new TranscriptContainer();
+    const first = block(a), second = block(b);
+    chat.addChild(first);
+    chat.addChild({ render: () => [], invalidate() {} });
+    const gap = !ordinary.has(a) || !ordinary.has(b);
+    for (const width of [24, 110]) {
+      const before = [...(notices.has(a) ? [""] : []), ...first.render(width)];
+      assert.deepEqual(chat.render(width), before, "no space reserved for an invisible child");
+      chat.addChild(second);
+      const expected = [...before, ...(gap ? [""] : []), ...second.render(width)];
+      assert.deepEqual(chat[renderChunks](width).flat(), expected, a + " then " + b);
+      const rows = chat.render(width);
+      assert.deepEqual(rows, expected, "replay of " + a + " then " + b);
+      assert.equal(chat.render(width), rows, "unchanged flattened rows retain identity");
+      chat.removeChild(second);
+      assert.deepEqual(chat[renderChunks](width).flat(), before);
+    }
+  }
+});
+
+test("wrapped totals separate consecutive assistant blocks across streaming, replay and hidden reasoning", { skip: !installed }, async () => {
+  const { makeMode } = await toolCardFixture();
+  const provider = "fixture";
+  const first = { role: "assistant", provider, stopReason: "stop", content: [{ type: "text", text: "Done." }],
+    qwenResponseMetrics: { total: { elapsedMs: 3700, generationMs: 2400, toolMs: 0, prefillMs: 224, tokens: 111, prefilledTokens: 5 } } };
+  const second = { role: "assistant", provider, stopReason: "stop", content: [{ type: "thinking", thinking: "Next step." }] };
+  for (const width of [37, 160]) {
+    const live = makeMode(provider);
+    live.addMessageToChat(first);
+    const rows = mode => mode.chatContainer[renderChunks](width).flat();
+    const before = rows(live);
+    const boundary = before.length;
+    assert.ok(stripVTControlCharacters(before.at(-1)).trim(), "total ends on a nonempty row");
+    await live.handleEvent({ type: "message_start", message: { ...second, content: [] } });
+    assert.deepEqual(rows(live), before);
+    const component = live.streamingComponent;
+    await live.handleEvent({ type: "message_update", message: second, assistantMessageEvent: {
+      type: "thinking_delta", contentIndex: 0, partial: second, delta: "Next step.",
+    } });
+    const check = mode => {
+      const lines = rows(mode);
+      assert.deepEqual(lines.slice(0, boundary), before);
+      assert.equal(lines[boundary], "");
+      assert.match(lines[boundary + 1], /\x1b\[48[;:]/, "the reasoning card still has its tinted top row");
+      assert.equal(stripVTControlCharacters(lines[boundary + 2]).trim(), "Next step.");
+      assert.deepEqual(mode.chatContainer.render(width), lines);
+    };
+    check(live);
+    await live.handleEvent({ type: "message_end", message: second });
+    check(live);
+    const replay = makeMode(provider);
+    replay.renderSessionItems([first, second]);
+    check(replay);
+    component.setHiddenThinkingLabel("");
+    component.setHideThinkingBlock(true);
+    assert.deepEqual(rows(live), before, "hiding the only content removes the gap");
+    live.addMessageToChat({ ...first, qwenResponseMetrics: undefined });
+    assert.equal(rows(live)[boundary], "");
+    assert.ok(rows(live)[boundary + 1], "only one gap before the following answer");
+  }
+});
+
+test("transcript separators keep click targets and cached chunks aligned", { skip: !installed }, () => {
+  const chat = new TranscriptContainer();
+  const first = Object.freeze(["one"]), second = Object.freeze(["two"]);
+  const clicks = [];
+  chat.addChild(layout.transcriptBlock({ render: () => first }, "total"));
+  chat.addChild({ render: () => [], [renderChunks]: () => [[], []] });
+  chat.addChild({ render: () => second, handleMouse: event => { clicks.push(event.y); return { handled: true }; } });
+  const chunks = chat[renderChunks](80).filter(part => part.length);
+  assert.deepEqual(chunks.flat(), ["one", "", "two"]);
+  assert.equal(chunks[0], first);
+  assert.equal(chunks[2], second);
+  assert.deepEqual(chat.render(80), chunks.flat());
+  for (const y of [1, 2]) chat.handleMouse({ y, x: 0, height: 3, width: 80 });
+  assert.deepEqual(clicks, [0]);
+});
+
+test("legacy notification padding, warnings and failed turn receipts share one separator", { skip: !installed }, async () => {
+  const { makeMode } = await toolCardFixture();
+  const mode = makeMode("fixture");
+  mode.addMessageToChat({ role: "user", content: "First" });
+  mode.showExtensionNotify("\n\nReport\n\nParagraph\n", "info");
+  mode.showWarning("Check this.");
+  mode.showError("Request failed.\n");
+  mode.addCustomEntryToChat({ type: "custom", customType: "qwen-turn-terminal", data: {
+    elapsedMs: 100, terminalReason: "error",
+  } });
+  mode.addMessageToChat({ role: "user", content: "Next" });
+  const rows = mode.chatContainer[renderChunks](90).flat();
+  assert.deepEqual(rows.map(row => stripVTControlCharacters(row).trim()), [
+    "", "First", "", "", "Report", "", "Paragraph", "", "Warning: Check this.",
+    "", "Error: Request failed.", "", "Failed 100ms (overhead 100ms)", "", "", "Next", "",
+  ]);
+  assert.deepEqual(mode.chatContainer.render(90), rows);
+});
+
+test("wrapped provider errors have one clear row between attempts, the retry summary and the next prompt", { skip: !installed }, async () => {
+  const { makeMode, theme } = await toolCardFixture();
+  const provider = "fixture";
+  const user = { role: "user", content: "Start it" };
+  const failure = { role: "assistant", provider, stopReason: "error", content: [],
+    errorMessage: '503: {"message":"worker unreachable","retryable":true}' };
+  const live = makeMode(provider);
+  live.updatePendingMessagesDisplay = () => {};
+  await live.handleEvent({ type: "message_start", message: user });
+  for (let i = 0; i < 3; i++) {
+    await live.handleEvent({ type: "message_start", message: { ...failure, stopReason: "stop" } });
+    await live.handleEvent({ type: "message_end", message: { ...failure } });
+  }
+  const replay = makeMode(provider);
+  replay.renderSessionItems([user, ...Array.from({ length: 3 }, () => ({ ...failure }))]);
+  await live.handleEvent({ type: "auto_retry_end", success: false, attempt: 2, finalError: "Retry cancelled" });
+  for (const mode of [live, replay]) {
+    mode.addMessageToChat(user);
+    for (const width of [42, 100]) {
+      const rows = mode.chatContainer[renderChunks](width).flat();
+      assert.deepEqual(rows, mode.chatContainer.render(width));
+      const plain = rows.map(row => stripVTControlCharacters(row).trim());
+      const errors = plain.flatMap((line, i) => line.startsWith("Error:") ? [i] : []);
+      assert.equal(errors.length, mode === live ? 4 : 3);
+      const prompt = plain.lastIndexOf(user.content) - 1;
+      assert.ok(rows[prompt].includes(theme.getBgAnsi("userMessageBg")));
+      const gaps = plain.flatMap((line, i) => !line && !rows[i].includes(theme.getBgAnsi("userMessageBg")) ? [i] : []);
+      assert.deepEqual(gaps, [...errors.map(i => i - 1), prompt - 1]);
+    }
+  }
+});
+
+test("the model picker leaves a blank row on both sides of its confirmation", { skip: !installed }, async () => {
+  const { makeMode, theme } = await toolCardFixture();
+  for (const persist of [false, true]) {
+    const mode = makeMode("fixture");
+    const model = { provider: "fixture", id: "picked" };
+    mode.session.scopedModels = [];
+    mode.session.modelRuntime = { getAvailableSnapshot: () => [], getError: () => undefined };
+    mode.session.setModel = async () => {};
+    mode.settingsManager.getDefaultProvider = mode.settingsManager.getDefaultModel = () => undefined;
+    mode.updateAvailableProviderCount = mode.updateEditorBorderColor = mode.maybeWarnAboutAnthropicSubscriptionAuth = () => {};
+    let selector;
+    mode.showSelector = create => { selector = create(() => {}); };
+    mode.showError("Retry failed");
+    mode.showModelSelector();
+    selector.dispose();
+    await (persist ? selector.component.onSelectAsDefaultCallback(model) : selector.component.onSelectCallback(model));
+    mode.addMessageToChat({ role: "user", content: "Start it" });
+    const rows = mode.chatContainer[renderChunks](80).flat();
+    assert.deepEqual(rows.map(row => stripVTControlCharacters(row).trim()), [
+      "", "Error: Retry failed", "", persist ? "Default model: fixture/picked" : "Model: picked", "", "", "Start it", "",
+    ]);
+    assert.ok(rows.at(-3).includes(theme.getBgAnsi("userMessageBg")));
+  }
+});
+
 test("transcript blocks preserve colored padding and separate prompts after Total", { skip: !installed }, async () => {
   const { Container, markdownTheme, Text, theme } = await modules();
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
@@ -916,7 +1080,7 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
   const makeMode = () => createTestMode(InteractiveMode, {
     runtimeHost: { session: { model: { provider }, settingsManager: { getNotices },
       extensionRunner: { getEntryRenderer: () => () => new Text("Backend diagnostic.\nRetry the request.", 1, 0) } } },
-    chatContainer: new Container(), isInitialized: true, outputPad: 1, pendingTools: new Map(), completedToolCards: new Map(),
+    chatContainer: new TranscriptContainer(), isInitialized: true, outputPad: 1, pendingTools: new Map(), completedToolCards: new Map(),
     ui: { requestRender() {} }, footer: { invalidate() {} }, updatePendingMessagesDisplay() {},
     getMarkdownThemeWithSettings: () => markdownTheme, getMarkdownTransformers: () => [],
   });
@@ -935,8 +1099,8 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
     const rows = rowsOf(mode);
     const index = rows.findIndex((row) => plain(row) === notice);
     assert.ok(index >= 0, `the previous answer produced ${notice}`);
-    const gap = index + 1;
-    const prompt = gap + footerPadding + Number(gapBeforePrompt);
+    const gap = index + 1 + footerPadding;
+    const prompt = gap + Number(gapBeforePrompt);
     if (footerPadding) {
       const background = terminalCells(rows[index]).find(cell => cell.text.trim()).background;
       const paddingCells = terminalCells(rows[index + 1]);
@@ -960,11 +1124,11 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
     await live.handleEvent({ type: "message_end", message: { ...message } });
     assert.equal(plain(rowsOf(live).at(-1 - padding)), notice);
     await live.handleEvent({ type: "message_start", message: user });
-    assertPromptPadding(live, notice, padding, message === final);
+    assertPromptPadding(live, notice, padding, true, message === failed || message === aborted);
 
     const reopened = makeMode();
     reopened.renderSessionItems(JSON.parse(JSON.stringify([message, user])));
-    assertPromptPadding(reopened, notice, padding, message === final);
+    assertPromptPadding(reopened, notice, padding, true, message === failed || message === aborted);
   }
 
   const live = makeMode();
@@ -975,8 +1139,10 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
   const diagnosed = makeMode();
   diagnosed.renderSessionItems([failed, diagnostic, user]);
   const diagnosticRows = rowsOf(diagnosed).map(plain);
-  assert.equal(diagnosticRows[diagnosticRows.indexOf(`Error: ${failed.errorMessage}`) + 1], "Backend diagnostic.");
-  assertPromptPadding(diagnosed, "Retry the request.");
+  assert.deepEqual(diagnosticRows, [
+    "", `Error: ${failed.errorMessage}`, "", "Backend diagnostic.", "Retry the request.", "", user.content, "",
+  ]);
+  assert.ok(rowsOf(diagnosed).at(-3).includes(theme.getBgAnsi("userMessageBg")));
 
   const reloaded = makeMode();
   reloaded.addMessageToChat(stopped);
@@ -984,9 +1150,9 @@ test("transcript blocks preserve colored padding and separate prompts after Tota
   reloaded.addMessageToChat(user);
   const rows = rowsOf(reloaded);
   const stop = rows.findIndex(row => plain(row) === "Stopped 1.4s (overhead 1.4s)");
-  assert.deepEqual(rows.slice(stop + 1, stop + 3).map(plain), ["", "Reloaded keybindings"]);
+  assert.deepEqual(rows.slice(stop + 1, stop + 4).map(plain), ["", "", "Reloaded keybindings"]);
   assert.ok(!bareBlank(rows[stop + 1]), "the stopped card keeps its colored bottom padding");
-  assertPromptPadding(reloaded, "Reloaded keybindings");
+  assertPromptPadding(reloaded, "Reloaded keybindings", 0, true, true);
 
   const switched = makeMode();
   switched.findExactModelMatch = async id => ({ id, provider });
@@ -1283,7 +1449,7 @@ async function toolCardFixture() {
   const makeMode = (provider, sessionManager = { getCwd: () => process.cwd() }) => createTestMode(InteractiveMode, {
     runtimeHost: { session: { model: { provider }, sessionManager,
       settingsManager: { getNotices, getShowImages: () => false, getImageWidthCells: () => 60 } } },
-    isInitialized: true, chatContainer: new Container(), outputPad: 1,
+    isInitialized: true, chatContainer: new TranscriptContainer(), outputPad: 1,
     pendingTools: new Map(), completedToolCards: new Map(), footer: { invalidate() {} }, ui: { requestRender() {} },
     getMarkdownThemeWithSettings: () => markdownTheme,
     getMarkdownTransformers: () => [], getRegisteredToolDefinition: (name) => ({ name }),
@@ -1412,9 +1578,9 @@ async function checkToolCards(provider) {
   const promptIndex = withStatus.findIndex((row) => plain(row) === user.content);
   assert.ok(statusIndex >= 0 && promptIndex > statusIndex);
   const between = withStatus.slice(statusIndex + 1, promptIndex);
-  assert.deepEqual(between.map(plain), [""]);
-  assert.ok(between[0].includes(theme.getBgAnsi("userMessageBg")));
-  assert.ok(!withStatus.some(isUnpaintedBlank));
+  assert.deepEqual(between.map(plain), ["", ""]);
+  assert.ok(between[1].includes(theme.getBgAnsi("userMessageBg")));
+  assert.deepEqual(withStatus.flatMap((row, i) => isUnpaintedBlank(row) ? [i] : []), [statusIndex - 1, statusIndex + 1]);
 
 }
 

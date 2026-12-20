@@ -73,6 +73,7 @@ export function addQueryPrefillFooter(
  * Component that renders a user message
  */
 export class UserMessageComponent extends Container {
+	readonly transcriptStart = "user";
 	declare userMessageSource: UserMessage | undefined;
 	private text: string;
 	private markdownTheme: MarkdownTheme;

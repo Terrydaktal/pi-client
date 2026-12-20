@@ -198,12 +198,14 @@ export interface Focusable {
 }
 
 import {
+	blankRow,
 	EDITOR_ONLY_INPUT,
 	type OutputRootSnapshot,
 	RENDER_CHUNKS,
 	type RenderChunks,
 	renderChunks,
 	renderOutputComponent,
+	renderSeparatedChunks,
 } from "./pi-streaming-screen.mts";
 /** Type guard to check if a component implements Focusable */
 export function isFocusable(component: Component | null): component is Component & Focusable {
@@ -375,6 +377,9 @@ type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | Blocked
 type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
 type OverlayFocusRestorePolicy = "clear" | "preserve";
 
+type ChildSeparator = (previous: Component | undefined, next: Component) => boolean;
+const blankChild: Component = { render: () => blankRow, invalidate() {} };
+
 /** Concatenated child output of a container, kept across frames. */
 export interface ChildLines {
 	readonly width: number;
@@ -404,8 +409,25 @@ export function renderChildLines(
 	children: readonly Component[],
 	width: number,
 	previous: ChildLines | undefined,
+	separate?: ChildSeparator,
 ): ChildLines {
-	const parts = children.map((child) => renderOutputComponent(child, width));
+	const parts: (readonly string[])[] = [];
+	const layout = separate ? ([] as Component[]) : undefined;
+	let visible: Component | undefined;
+	for (const child of children) {
+		const rows = renderOutputComponent(child, width);
+		if (layout && separate && rows.length) {
+			// Give the gap its own hit region, outside either adjacent component.
+			if (separate(visible, child)) {
+				layout.push(blankChild);
+				parts.push(blankRow);
+			}
+			visible = child;
+		}
+		layout?.push(child);
+		parts.push(rows);
+	}
+	if (layout) children = layout;
 	if (
 		previous?.width === width &&
 		previous.children.length === children.length &&
@@ -444,6 +466,8 @@ export function dispatchMouseToChildLines(
 export class Container implements Component {
 	children: Component[] = [];
 	private childLines?: ChildLines;
+	/** Optional plain row between visible children. The child list itself stays unchanged. */
+	separateChildren?: ChildSeparator;
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -471,7 +495,7 @@ export class Container implements Component {
 		const layout =
 			this.childLines?.width === event.width
 				? this.childLines
-				: renderChildLines(this.children, event.width, undefined);
+				: renderChildLines(this.children, event.width, undefined, this.separateChildren);
 		const result = dispatchMouseToChildLines(layout, event);
 		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
 		return result;
@@ -481,15 +505,18 @@ export class Container implements Component {
 		// A subclass or instance can define its own render semantics.
 		if (this.render !== Container.prototype.render) return [this.render(width)];
 		const chunks = [];
+		let visible: Component | undefined;
 		for (const child of this.children) {
-			for (const rows of renderChunks(child, width)) {
+			const renderChild = this.separateChildren?.(visible, child) ? renderSeparatedChunks : renderChunks;
+			for (const rows of renderChild(child, width)) {
+				if (rows.length) visible = child;
 				chunks.push(rows);
 			}
 		}
 		return chunks;
 	}
 	render(width: number): readonly string[] {
-		this.childLines = renderChildLines(this.children, width, this.childLines);
+		this.childLines = renderChildLines(this.children, width, this.childLines, this.separateChildren);
 		return this.childLines.lines;
 	}
 }

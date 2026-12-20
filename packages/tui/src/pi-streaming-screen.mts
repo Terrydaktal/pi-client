@@ -185,6 +185,19 @@ function sameSourceRenderer(previous: SourceSnapshot | undefined, component: Ren
   return previous !== undefined && previous.render === component.render && previous.renderChunks === component[RENDER_CHUNKS];
 }
 
+export const blankRow: readonly string[] = Object.freeze([""]);
+
+// Reserve the row before capturing nested Markdown sources and tool cards.
+// A hidden child contributes neither a separator nor a scrollback offset.
+export function renderSeparatedChunks(component: Renderable, width: number): RenderChunks {
+  const frame = capture;
+  if (frame) frame.row++;
+  const chunks = renderChunks(component, width);
+  if (chunks.some(rows => rows.length)) return [blankRow, ...chunks];
+  if (frame) frame.row--;
+  return chunks;
+}
+
 export function renderChunks(component: Renderable, width: number): RenderChunks {
   const frame = capture;
   if (!frame) return componentRows(component, width);

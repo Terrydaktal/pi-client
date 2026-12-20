@@ -121,7 +121,8 @@ async function runVideoPane(ui, history, scenario) {
 async function runPane(scenario) {
   const isError = scenario === "failure";
   const streamed = scenario === "streamed-success";
-  const { Container, ProcessTerminal, Text, TuiMainScreen, getCapabilities, setCapabilities } = await load("pi-tui/dist/index.js");
+  const { TranscriptContainer } = await load("pi-coding-agent/dist/modes/interactive/transcript-layout.js");
+  const { ProcessTerminal, Text, TuiMainScreen, getCapabilities, setCapabilities } = await load("pi-tui/dist/index.js");
   const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { initTheme, theme, highlightCode } = await load("pi-coding-agent/dist/modes/interactive/theme/theme.js");
   const { createWriteToolDefinition } = await load("pi-coding-agent/dist/core/tools/write.js");
@@ -130,7 +131,7 @@ async function runPane(scenario) {
 
   const terminal = new ProcessTerminal();
   const ui = new TuiMainScreen(terminal);
-  const history = new Container();
+  const history = new TranscriptContainer();
   history.addChild(new Text(Array.from({ length: 27 }, (_, i) => `Earlier transcript row ${i}`).join("\n"), 0, 0,
     (text) => theme.bg("userMessageBg", text)));
   ui.addChild(history);

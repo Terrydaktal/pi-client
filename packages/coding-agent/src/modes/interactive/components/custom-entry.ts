@@ -10,6 +10,7 @@ import { keyHint, keyText } from "./keybinding-hints.ts";
  * The host owns transcript spacing; renderer output should provide only its content.
  */
 export class CustomEntryComponent extends Container {
+	readonly transcriptStart = "custom";
 	private entry: CustomEntry<unknown>;
 	private renderer: EntryRenderer;
 	private customComponent?: Component;

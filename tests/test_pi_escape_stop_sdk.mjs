@@ -62,6 +62,7 @@ async function fixture(t, respond, customTools = [], selectedModel = model, comp
   const { KeybindingsManager } = await load("pi-coding-agent/dist/core/keybindings.js");
   const { CustomEditor } = await load("pi-coding-agent/dist/modes/interactive/components/custom-editor.js");
   const { getEditorTheme, getMarkdownTheme, initTheme } = await load("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { TranscriptContainer } = await load("pi-coding-agent/dist/modes/interactive/transcript-layout.js");
   const { Container, TuiMainScreen } = await load("pi-tui/dist/index.js");
   const { stream } = await load("pi-ai/dist/api/openai-completions.js");
   initTheme("dark", false);
@@ -115,7 +116,7 @@ async function fixture(t, respond, customTools = [], selectedModel = model, comp
       ui, editor, defaultEditor: editor, footer: { invalidate() {} },
       pendingBashComponents: [], entriesRenderedByBoundaryCompaction: new Set(),
       programStatus: { report() {}, reset() {}, setBlocked() {}, handleEvent() {} },
-      chatContainer: new Container(), statusContainer: new Container(), pendingMessagesContainer: new Container(),
+      chatContainer: new TranscriptContainer(), statusContainer: new Container(), pendingMessagesContainer: new Container(),
       pendingTools: new Map(), completedToolCards: new Map(), toolResultCards: new WeakMap(),
       observedToolPrefills: new WeakSet(), compactionQueuedMessages: [], outputPad: 1, isBashMode: false,
       getMarkdownThemeWithSettings: getMarkdownTheme, getMarkdownTransformers: () => [],
@@ -335,7 +336,7 @@ test("Escape during a tool gives one stopped turn row without starting another r
   assert.deepEqual(stopRows(replayedRows), receipt);
   for (const rows of [live, replayedRows]) {
     const index = rows.indexOf(receipt[0]);
-    assert.deepEqual(rows.slice(index - 1, index + 2), ["", receipt[0], ""]);
+    assert.deepEqual(rows.slice(index - 1), ["", receipt[0]], "the editor supplies the final gap");
   }
   assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages), /qwen-turn-stopped/);
 });
