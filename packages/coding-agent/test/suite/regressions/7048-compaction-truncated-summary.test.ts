@@ -42,7 +42,12 @@ describe("#7048 truncated compaction summaries", () => {
 		seedCompactableSession(harness);
 		harness.setResponses([fauxAssistantMessage("partial summar", { stopReason: "length" })]);
 
-		await expect(harness.session.compact()).rejects.toThrow("generation hit the token cap");
-		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
+		const result = await harness.session.compact();
+		expect(result.details).toMatchObject({ localCheckpoint: true, checkpointComplete: false });
+		expect(result.summary).toContain("message to compact");
+		expect(result.summary).not.toContain("partial summar");
+		const checkpoints = harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction");
+		expect(checkpoints).toHaveLength(1);
+		expect(checkpoints[0]?.summary).toBe(result.summary);
 	});
 });

@@ -31,7 +31,8 @@ export default function radianceCompaction(pi) {
   installRadianceErrors(pi, { Text });
   installContextFilters(pi, { Text });
   installContextPicker(pi, { Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, convertToLlm, streamSimpleOpenAICompletions });
-  installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions, variant });
+  installRadianceCompaction(pi, { convertToLlm, streamSimpleOpenAICompletions, variant,
+    finishStock: ctx => getStockCompactionProgress(ctx)?.requestFinish(ctx) });
   installStockCompaction(pi, { customCompaction: usesCheckpointCompaction, variant,
     projectConversation: (ctx, messages) => checkpointRequestContext(ctx, messages, piAi.getCurrentTools(messages)) });
   pi.on("session_compaction_count", async (event, ctx) => {

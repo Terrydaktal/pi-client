@@ -679,6 +679,7 @@ export async function compactFromPayload({ payload, preparation, policy, customI
 export function installRadianceCompaction(pi, {
   convertToLlm,
   streamSimpleOpenAICompletions,
+  finishStock,
   flushSnapshotTail = flushRadianceSnapshotTail,
   variant = compactionVariant(),
 }) {
@@ -687,8 +688,9 @@ export function installRadianceCompaction(pi, {
   pi.registerShortcut?.("alt+c", {
     description: "Finish compaction now",
     handler(ctx) {
+      if (!usesCheckpointCompaction(ctx.model)) return finishStock?.(ctx);
       const active = activeFinish;
-      if (!active || !usesCheckpointCompaction(ctx.model)
+      if (!active
         || ctx.sessionManager.getSessionFile() !== active.sessionFile
         || ctx.sessionManager.getLeafId() !== active.leaf) return;
       if (active.control.requestFinish()) active.progress?.update({ finishRequested: true });

@@ -123,7 +123,9 @@ describe("#6647 compaction retries transient summarization failures", () => {
 		};
 		const getCallCount = useScriptedStreamFn(harness, [error]);
 
-		await expect(harness.session.compact()).rejects.toThrow("insufficient_quota");
+		const result = await harness.session.compact();
+		expect(result.details).toMatchObject({ localCheckpoint: true, checkpointComplete: false });
+		expect(result.summary).not.toContain("insufficient_quota");
 		expect(getCallCount()).toBe(1);
 		expect(harness.eventsOfType("summarization_retry_scheduled")).toHaveLength(0);
 	});
@@ -140,12 +142,14 @@ describe("#6647 compaction retries transient summarization failures", () => {
 		};
 		const getCallCount = useScriptedStreamFn(harness, [error]);
 
-		await expect(harness.session.compact()).rejects.toThrow("terminated");
+		const result = await harness.session.compact();
+		expect(result.details).toMatchObject({ localCheckpoint: true, checkpointComplete: false });
+		expect(result.summary).not.toContain("terminated");
 		expect(getCallCount()).toBe(1);
 		expect(harness.eventsOfType("summarization_retry_scheduled")).toHaveLength(0);
 	});
 
-	it("stops retrying after maxRetries and reports failure", async () => {
+	it("stops retrying after maxRetries and recovers locally", async () => {
 		const harness = await createHarness({ withConfiguredAuth: false });
 		harnesses.push(harness);
 		seedCompactableSession(harness);
@@ -157,7 +161,9 @@ describe("#6647 compaction retries transient summarization failures", () => {
 		};
 		const getCallCount = useScriptedStreamFn(harness, [error, error, error]);
 
-		await expect(harness.session.compact()).rejects.toThrow("terminated");
+		const result = await harness.session.compact();
+		expect(result.details).toMatchObject({ localCheckpoint: true, checkpointComplete: false });
+		expect(result.summary).toContain("message to compact");
 		expect(getCallCount()).toBe(3); // 1 initial + 2 retries
 		const starts = harness.eventsOfType("summarization_retry_scheduled");
 		const ends = harness.eventsOfType("summarization_retry_finished");

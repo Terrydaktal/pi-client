@@ -37,7 +37,7 @@ function sse(frames, width = 7) {
 const choice = (text = "", finish_reason = null) => ({ choices: [{ index: 0, text, finish_reason }] });
 
 test("compaction reports a stale VM snapshot identity without exposing arbitrary error bodies", async () => {
-  const stale = "Radiance backend was updated. Exit Pi and resume the same chat with pi-opsec --workspace <your-workspace> --continue. /reload cannot refresh the cache identity. Your transcript is retained.";
+  const stale = "Radiance backend was updated. Exit Pi and resume the same chat with the configured launcher. /reload cannot refresh the cache identity. Your transcript is retained.";
   await assert.rejects(postJson("http://fixture", {}, {}, signal(), async () =>
     new Response(JSON.stringify({ error: stale }), { status: 400 })), /HTTP 400: snapshot identity mismatch.*host inference relay/);
   await assert.rejects(postJson("http://fixture", {}, {}, signal(), async () =>

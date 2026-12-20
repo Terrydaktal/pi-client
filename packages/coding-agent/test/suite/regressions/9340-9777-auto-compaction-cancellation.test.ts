@@ -126,7 +126,7 @@ describe("automatic compaction cancellation regressions", () => {
 	it.each([
 		["matching error text", () => new Error("Compaction cancelled")],
 		["an unrelated AbortError", () => Object.assign(new Error("auth failed"), { name: "AbortError" })],
-	] as const)("reports %s as a failure", async (_label, createError) => {
+	] as const)("recovers locally from %s when the user did not cancel", async (_label, createError) => {
 		const harness = await createHarness({ settings: { compaction: { keepRecentTokens: 1 } } });
 		harnesses.push(harness);
 		seedCompactableSession(harness);
@@ -136,7 +136,8 @@ describe("automatic compaction cancellation regressions", () => {
 
 		const event = harness.eventsOfType("compaction_end").at(-1);
 		expect(event?.aborted).toBe(false);
-		expect(event?.errorMessage).toContain(createError().message);
+		expect(event?.result?.details).toMatchObject({ localCheckpoint: true, checkpointComplete: false });
+		expect(harness.faux.state.callCount).toBe(0);
 	});
 
 	it("reports extension cancellation as aborted", async () => {

@@ -213,7 +213,7 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
       }
       if (fallback) lines.push(`  Summarising older turns · ${fallback}`);
       else if (requests > 1) lines.push(`  Summary request ${requests} · ${event.preparation?.isSplitTurn && !event.preparation?.checkpoint ? "summarising the split turn" : "additional attempt"}`);
-      lines.push("Esc cancel");
+      lines.push(finishHandler ? "Esc cancel · Alt+C finish now" : "Esc cancel");
       const message = lines.join("\n");
       if (message !== lastMessage) {
         lastMessage = message;
@@ -248,6 +248,17 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
 
     const controller = {
       get running() { return running; },
+      setFinishHandler(handler) { finishHandler = running ? handler : undefined; },
+      requestFinish(current) {
+        if (!running || !finishHandler || event.signal.aborted || sessions.get(sessionKey(current)) !== controller ||
+            current.sessionManager.getLeafId?.() !== leaf || current.model?.id !== requestModel?.id ||
+            current.model?.provider !== requestModel?.provider) return;
+        const finish = finishHandler;
+        finishHandler = undefined;
+        finish();
+        setPhase("Saving partial checkpoint");
+        render();
+      },
       begin(model, continuation) {
         requestModel = model;
         fallback = continuationStatus?.fallback;

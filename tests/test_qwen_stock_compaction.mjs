@@ -145,7 +145,7 @@ function* compactionReplays() {
     const native = capabilities.telemetry === "native-stats";
     const scenarios = native || capabilities.promptProgress ? ["warm", "cold"] : ["standalone"];
     if (worker === "qwen4") scenarios.push("unavailable", "full", "tool-call");
-    if (worker === "glimmer" && capabilities.promptProgress) scenarios.push("headless", "short-match");
+    if (worker === "glimmer" && capabilities.promptProgress) scenarios.push("partial", "cancel", "headless", "short-match");
     for (const scenario of scenarios) yield { entry, native, scenario };
   }
 }
