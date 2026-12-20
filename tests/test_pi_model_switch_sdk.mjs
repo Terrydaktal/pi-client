@@ -80,6 +80,21 @@ test("native /new records the resident or fallback model before session start an
   }
   assert.deepEqual(calls, [["connect", false, true], ["release", true], ["attach legacy supervisor"]]);
   assert.equal(settingsManager.getDefaultModel(), legacy.id);
+
+  // The runtime factory still supplies its original legacy CLI model on /resume.
+  const saved = SessionManager.create(cwd, cwd);
+  saved.appendModelChange(native.provider, native.id);
+  saved.appendThinkingLevelChange("off");
+  saved.appendMessage({ role: "user", content: "Saved prompt", timestamp: 1 });
+  saved.appendMessage({ role: "assistant", provider: native.provider, model: native.id, api: native.api,
+    content: [{ type: "text", text: "Saved response" }], stopReason: "stop", timestamp: 2 });
+  const journal = saved.getSessionFile();
+  const before = readFileSync(journal);
+  calls.length = 0;
+  await runtimeHost.switchSession(journal);
+  assert.equal(runtimeHost.session.model, native);
+  assert.deepEqual(calls, [["connect", true, false]]);
+  assert.deepEqual(readFileSync(journal), before);
 });
 
 test("Pi model commands commit after backend readiness, with no competing request", {

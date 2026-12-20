@@ -409,39 +409,28 @@ def prepare(args, port, state, pi_args, *, prefer_resident=True, restart_model=N
     return config
 
 
-@contextmanager
 def resident_probe(helper, remote):
-    """Start a bounded GPU ownership query while the local route is resolved."""
-    probe = None
+    """Only chats with no saved selection need a bounded GPU ownership query."""
     try:
-        if helper:
-            deadline = time.monotonic() + 1.5
-            with suppress(OSError):
-                probe = subprocess.Popen(
-                    [sys.executable, helper, "current", "--host", remote, "--timeout", "1.2"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-
-        def result():
-            if probe is None:
-                return None
-            try:
-                remaining = max(0.05 if probe.poll() is not None else 0, deadline - time.monotonic())
-                output = probe.communicate(timeout=remaining)[0]
-                report = json.loads(output) if probe.returncode == 0 else None
-                return report if isinstance(report, dict) else None
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                return None
-
-        yield result
+        probe = subprocess.Popen(
+            [sys.executable, helper, "current", "--host", remote, "--timeout", "1.2"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+    try:
+        output = probe.communicate(timeout=1.5)[0]
+        report = json.loads(output) if probe.returncode == 0 else None
+        return report if isinstance(report, dict) else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
     finally:
-        if probe is not None:
-            if probe.poll() is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(probe.pid, signal.SIGKILL)
-            probe.wait()
-            probe.stdout.close()
+        if probe.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(probe.pid, signal.SIGKILL)
+        probe.wait()
+        probe.stdout.close()
 
 
 def select_launch_model(config, remote, *, restart_model=None):
@@ -480,36 +469,22 @@ def select_launch_model(config, remote, *, restart_model=None):
     controller = config["environment"].get("QWEN_PI_MODEL_BACKEND")
     unpinned = not api_key and options.keys().isdisjoint(("--model", "--models", "--provider"))
     automatic = bool(remote and controller and unpinned)
-    controller_for_probe = controller if automatic and options.keys().isdisjoint(("--fork", "--resume")) else None
-    report = None
     if resolve_session:
         request = {"cli": str(Path(cli).resolve()), "options": options, "clientProfile": config["client_profile"]}
-        if controller_for_probe:
-            request["residentProviders"] = config["backend_providers"]
-        command = ["node", str(SCRIPTS / "pi-session-launch-model.mjs")]
-        with subprocess.Popen(
-            command, env={**os.environ, **config["environment"]}, text=True,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        ) as resolver:
-            resolver.stdin.write(json.dumps(request))
-            resolver.stdin.close()
-            query = None
-            if controller_for_probe:
-                routing = resolver.stdout.readline()
-                if routing and json.loads(routing)["eligible"] is True:
-                    query = controller_for_probe
-            with resident_probe(query, remote) as check_resident:
-                output = resolver.stdout.read()
-                if resolver.wait() != 0:
-                    raise subprocess.CalledProcessError(resolver.returncode, command)
-                selection = json.loads(output)
-                report = check_resident()
-    elif controller_for_probe:
-        with resident_probe(controller_for_probe, remote) as check_resident:
-            report = check_resident()
+        result = subprocess.run(
+            ["node", str(SCRIPTS / "pi-session-launch-model.mjs")],
+            env={**os.environ, **config["environment"]}, text=True, check=True,
+            input=json.dumps(request), stdout=subprocess.PIPE,
+        )
+        selection = json.loads(result.stdout)
     backend = selection["backend"]
     model = selection.get("savedModel")
-    fresh = not selection["existingSession"] and options.keys().isdisjoint(("--resume", "--fork"))
+    # Pi resolves the selected branch later for the session picker and forks.
+    deferred = not options.keys().isdisjoint(("--resume", "--fork"))
+    fresh = not selection["existingSession"] and not deferred
+    config["restore_session"] = not fresh
+    config["environment"]["QWEN_PI_RESTORE_SESSION"] = "0" if fresh else "1"
+    report = resident_probe(controller, remote) if automatic and not deferred and not model else None
     config["new_session_auto"] = bool(controller and unpinned)
     config["environment"]["QWEN_PI_LEGACY_MODEL"] = default_model
     resident = None
@@ -534,6 +509,10 @@ def select_launch_model(config, remote, *, restart_model=None):
     elif selection.get("unavailableSavedModel"):
         saved = json.dumps(f"{model['provider']}/{model['modelId']}")
         raise LaunchError(f"Saved model {saved} is unavailable. Use --model to select a model.")
+    if deferred and unpinned:
+        # A synthetic --model would override the selection in the chosen journal.
+        del argv[1:3]
+        backend = "other"
     if backend not in ("qwen38", "other") and backend not in services:
         raise LaunchError(f"Managed backend {backend} is unavailable on this launcher")
     config["backend"] = backend
@@ -583,7 +562,7 @@ def run(args, pi_args):
             remote_port=config["remote_port"], log_directory=state_root,
             shared_gateway=config.get("shared_gateway", False),
             context_window=config["context_window"],
-            allow_start=not args.no_backend_start and config["backend"] == "qwen38",
+            allow_start=not args.no_backend_start and not config["restore_session"] and config["backend"] == "qwen38",
         )
         return run_session(args, config, connection_args, Connection, pi_args)
 
@@ -622,7 +601,7 @@ def run_session(args, config, connection_args, connect, pi_args):
                         "Backend authentication is required before generation.",
                         file=sys.stderr,
                     )
-                elif config["backend"] == "qwen38" and not background and not local_report:
+                elif config["backend"] == "qwen38" and not config.get("restore_session") and not background and not local_report:
                     while not interrupted and connection.record["state"] != "ready":
                         connection.step()
                         if connection.record["state"] == "offline" and "error" in connection.record:

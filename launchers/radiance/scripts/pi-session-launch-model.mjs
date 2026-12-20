@@ -35,10 +35,8 @@ if (!options["--no-session"] && !options["--fork"]) {
 
 let model;
 if (residentProviders) {
-  // The launcher can query the GPU while we validate the saved model in the
-  // registry. Chats belonging to other providers never need that query.
-  const eligible = !options["--resume"] && !options["--fork"] &&
-    (!savedModel || residentProviders.includes(savedModel.provider));
+  // Older running supervisors expect a probe decision before the reply.
+  const eligible = !savedModel && !options["--resume"] && !options["--fork"];
   process.stdout.write(JSON.stringify({ eligible }) + "\n");
 }
 if (savedModel || options["--model"]) {
@@ -54,5 +52,9 @@ if (savedModel || options["--model"]) {
   }
 }
 
-const backend = model ? piBackendFor(model)?.managedBackend ?? "other" : "qwen38";
+// This field selects a Radiance supervisor, not the worker serving the chat.
+// Gateway models use the shared aimgr selector, just as they do on /model.
+const profile = model && piBackendFor(model);
+const backend = !model ? "qwen38" : profile?.managedConnection === "aimgr-chat"
+  ? "other" : profile?.managedBackend ?? "other";
 process.stdout.write(JSON.stringify({ savedModel, session, backend, existingSession, unavailableSavedModel: Boolean(savedModel && !model) }));

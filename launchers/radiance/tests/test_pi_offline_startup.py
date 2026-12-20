@@ -137,7 +137,7 @@ invocation = {
         key: value for key, value in os.environ.items()
         if key.startswith("QWEN_RADIANCE_") or key in (
             "PI_CODING_AGENT_DIR", "PI_OFFLINE", "PI_QWEN_RECOVERY_CONFIG", "QWEN_PI_STARTUP_BACKEND", "QWEN_PI_REUSE_EXISTING",
-            "QWEN_PI_STARTUP_FROM_RESIDENT", "QWEN_PI_STARTUP_IF_IDLE", "QWEN_PI_NEW_SESSION_AUTO",
+            "QWEN_PI_STARTUP_FROM_RESIDENT", "QWEN_PI_STARTUP_IF_IDLE", "QWEN_PI_NEW_SESSION_AUTO", "QWEN_PI_RESTORE_SESSION",
             "QWEN_PI_LEGACY_MODEL", "QWEN_PI_LOCAL_REPORT_ONLY", "QWEN_PI_BUILD_PROFILE_FILES", "QWEN_PI_STAGED_ROOT",
         )
     },
@@ -586,7 +586,8 @@ def test_reuse_carries_the_saved_branch_model_offline(tmp_path: Path, selector: 
     assert args[args.index("--model") + 1] == QWEN4_MODEL
     assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
     assert invocation["environment"]["QWEN_PI_REUSE_EXISTING"] == "1"
-    assert [call["kind"] for call in _ssh_calls(environment)] == ["current-backend"]
+    assert invocation["environment"]["QWEN_PI_RESTORE_SESSION"] == "1"
+    assert not _ssh_calls(environment)
     assert session.read_bytes() == before
 
 
@@ -604,14 +605,15 @@ def test_normal_resume_without_a_resident_model_restores_the_saved_qwen4(tmp_pat
     assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
     assert invocation["environment"]["QWEN_PI_STARTUP_FROM_RESIDENT"] == "0"
     assert invocation["environment"]["QWEN_PI_REUSE_EXISTING"] == "0"
-    assert [call["kind"] for call in _ssh_calls(environment)] == ["current-backend"]
+    assert invocation["environment"]["QWEN_PI_RESTORE_SESSION"] == "1"
+    assert not _ssh_calls(environment)
 
 
 @pytest.mark.parametrize(
     "startup_flags, has_saved_model",
     [pytest.param((), True, id="saved-qwen38"), pytest.param(("--reuse-existing",), False, id="header-only")],
 )
-def test_resume_last_uses_resident_qwen4(tmp_path: Path, startup_flags, has_saved_model: bool) -> None:
+def test_resume_last_prefers_saved_model_over_resident_qwen4(tmp_path: Path, startup_flags, has_saved_model: bool) -> None:
     environment, _, project = _offline_environment(tmp_path, "online")
     environment["FAKE_CURRENT_BACKEND"] = "qwen4"
     session = _write_saved_chat(project, *QWEN38_MODEL.split("/", 1))
@@ -628,51 +630,29 @@ def test_resume_last_uses_resident_qwen4(tmp_path: Path, startup_flags, has_save
     invocation = json.loads(Path(environment["FAKE_PI_INVOCATION"]).read_bytes())
     args = invocation["arguments"]
     assert args[args.index("--session") + 1] == str(session)
-    assert args[args.index("--model") + 1] == QWEN4_MODEL
-    assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
-    assert invocation["environment"]["QWEN_PI_STARTUP_FROM_RESIDENT"] == "1"
-    assert [call["kind"] for call in _ssh_calls(environment)] == ["current-backend"]
+    assert args[args.index("--model") + 1] == (QWEN38_MODEL if has_saved_model else QWEN4_MODEL)
+    assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == ("qwen38" if has_saved_model else "qwen4")
+    assert invocation["environment"]["QWEN_PI_STARTUP_FROM_RESIDENT"] == ("0" if has_saved_model else "1")
+    assert invocation["environment"]["QWEN_PI_RESTORE_SESSION"] == "1"
+    calls = [call["kind"] for call in _ssh_calls(environment)]
+    if has_saved_model:
+        assert "current-backend" not in calls
+        assert "guarded-start" not in calls
+    else:
+        assert calls == ["current-backend"]
     assert session.read_bytes() == before
 
 
-def test_resume_checks_gpu_ownership_during_managed_model_resolution(tmp_path: Path) -> None:
+@pytest.mark.parametrize("selector", [["--resume"], ["-r"], ["--fork", "branch.jsonl"]])
+def test_late_session_selection_leaves_the_model_to_pi(tmp_path: Path, selector) -> None:
     environment, _, project = _offline_environment(tmp_path, "online")
-    node = shutil.which("node")
-    assert node
-    environment.update(FAKE_CURRENT_BACKEND="qwen4", REAL_NODE=node)
-    session = _write_saved_chat(project, *QWEN38_MODEL.split("/", 1))
-    _write_executable(tmp_path / "bin/node", """\
-#!/usr/bin/env python3
-import json
-import os
-from pathlib import Path
-import sys
-import time
-
-if len(sys.argv) <= 1 or Path(sys.argv[1]).name != "pi-session-launch-model.mjs":
-    os.execv(os.environ["REAL_NODE"], sys.argv)
-
-request = json.load(sys.stdin)
-assert request["residentProviders"]
-print(json.dumps({"eligible": True}), flush=True)
-calls = Path(os.environ["FAKE_SSH_CALLS"])
-deadline = time.monotonic() + 4
-while not (calls.exists() and "current-backend" in calls.read_text()):
-    if time.monotonic() >= deadline:
-        sys.exit("GPU ownership query did not start during model resolution")
-    time.sleep(0.01)
-print(json.dumps({"backend": "qwen38", "session": request["options"]["--session"], "existingSession": True}))
-""")
-    result = subprocess.run(
-        [str(RADIANCE_LAUNCHER), "--no-install", "--session", "last"],
-        cwd=project, env=environment, capture_output=True, text=True, timeout=15,
-    )
+    environment["FAKE_CURRENT_BACKEND"] = "qwen4"
+    result = _run_launcher(environment, project, "--", *selector)
     assert result.returncode == 0, result.stderr
     invocation = json.loads(Path(environment["FAKE_PI_INVOCATION"]).read_bytes())
-    args = invocation["arguments"]
-    assert args[args.index("--session") + 1] == str(session)
-    assert args[args.index("--model") + 1] == QWEN4_MODEL
-    assert [call["kind"] for call in _ssh_calls(environment)] == ["current-backend"]
+    assert "--model" not in invocation["arguments"]
+    assert invocation["environment"]["QWEN_PI_RESTORE_SESSION"] == "1"
+    assert not _ssh_calls(environment)
 
 
 @pytest.mark.parametrize("resident", ["qwen4", None])
@@ -687,23 +667,16 @@ def test_obsolete_saved_managed_model_absent_from_registry(tmp_path: Path, resid
     result = _run_launcher(environment, project, "--session", str(session))
 
     invocation_path = Path(environment["FAKE_PI_INVOCATION"])
-    if resident is None:
-        assert result.returncode != 0
-        assert f'Saved model "{obsolete}" is unavailable' in result.stderr
-        assert not invocation_path.exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        invocation = json.loads(invocation_path.read_bytes())
-        args = invocation["arguments"]
-        assert args[args.index("--model") + 1] == QWEN4_MODEL
-        assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
-    assert [call["kind"] for call in _ssh_calls(environment)] == ["current-backend"]
+    assert result.returncode != 0
+    assert f'Saved model "{obsolete}" is unavailable' in result.stderr
+    assert not invocation_path.exists()
+    assert not _ssh_calls(environment)
     assert session.read_bytes() == before
 
 
-def test_continue_uses_resident_qwen38_in_attach_only_mode(tmp_path: Path) -> None:
+def test_continue_keeps_qwen4_when_qwen38_is_resident(tmp_path: Path) -> None:
     environment, _, project = _offline_environment(tmp_path, "online")
-    environment.update(FAKE_CURRENT_BACKEND="qwen38", FAKE_PI_WAIT_FOR_READY="1")
+    environment["FAKE_CURRENT_BACKEND"] = "qwen38"
     session = _write_saved_chat(project)
     before = session.read_bytes()
 
@@ -713,15 +686,11 @@ def test_continue_uses_resident_qwen38_in_attach_only_mode(tmp_path: Path) -> No
     invocation = json.loads(Path(environment["FAKE_PI_INVOCATION"]).read_bytes())
     args = invocation["arguments"]
     assert args[args.index("--session") + 1] == str(session)
-    assert args[args.index("--model") + 1] == QWEN38_MODEL
-    assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen38"
-    assert invocation["environment"]["QWEN_PI_STARTUP_FROM_RESIDENT"] == "1"
+    assert args[args.index("--model") + 1] == QWEN4_MODEL
+    assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
+    assert invocation["environment"]["QWEN_PI_STARTUP_FROM_RESIDENT"] == "0"
     assert invocation["environment"]["QWEN_PI_REUSE_EXISTING"] == "1"
-    assert invocation["connection_after_wait"]["state"] == "ready"
-    calls = _ssh_calls(environment)
-    assert [call["kind"] for call in calls] == ["current-backend", "preflight", "authenticate-backend", "tunnel", "warmup"]
-    backend_args = calls[2]["arguments"]
-    assert backend_args[backend_args.index("--") + 6] == "1"
+    assert not _ssh_calls(environment)
     assert session.read_bytes() == before
 
 
@@ -738,7 +707,7 @@ def test_parked_qwen4_does_not_override_the_saved_qwen38(tmp_path: Path) -> None
     assert args[args.index("--model") + 1] == QWEN38_MODEL
     assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen38"
     kinds = [call["kind"] for call in _ssh_calls(environment)]
-    assert kinds[0] == "current-backend"
+    assert "current-backend" not in kinds
     assert "guarded-start" not in kinds
 
 
@@ -758,8 +727,9 @@ def test_stalled_current_backend_probe_opens_chat_and_exits(tmp_path: Path, fres
         assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
         assert invocation["environment"]["QWEN_PI_STARTUP_IF_IDLE"] == ("1" if fresh else "0")
         calls = _ssh_calls(environment)
-        assert [call["kind"] for call in calls] == ["current-backend"]
-        assert not _same_process_alive(calls[0]["pid"], calls[0]["start_ticks"])
+        assert [call["kind"] for call in calls] == (["current-backend"] if fresh else [])
+        if fresh:
+            assert not _same_process_alive(calls[0]["pid"], calls[0]["start_ticks"])
     finally:
         for call in _ssh_calls(environment):
             if _same_process_alive(call["pid"], call["start_ticks"]):
@@ -1023,12 +993,15 @@ def test_pinned_restore_uses_the_verified_runtime_and_exact_extensions(tmp_path:
     (package / "coherence-build.json").write_text(json.dumps(receipt))
     environment["FAKE_PINNED_ENTRY"] = str(cli)
     environment["FAKE_PINNED_PROFILE"] = str(profile)
+    environment["REAL_NODE"] = shutil.which("node")
     _write_executable(tmp_path / "bin/node", """\
 #!/usr/bin/env python3
 import json
 import os
 import sys
 
+if not sys.argv[1].endswith("/pi-session-launch-model.mjs"):
+    os.execv(os.environ["REAL_NODE"], ["node", *sys.argv[1:]])
 request = json.load(sys.stdin)
 assert "residentProviders" not in request
 assert request["cli"] == os.environ["FAKE_PINNED_ENTRY"]

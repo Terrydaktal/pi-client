@@ -107,8 +107,8 @@ OPTIONS
         resolved from <cwd>/.pi/sessions. `last` selects its newest session.
         With no saved session in the project, `last` opens a new one.
         An absolute path remains supported for explicit cross-project use.
-        For a local Qwen chat, prefer the model resident on the R9700. If the
-        short status check finds no resident model, use the saved branch model.
+        Restore the saved branch model without changing the GPU worker.
+        A new chat can use the model already loaded on the R9700.
         An explicit Pi --model takes precedence.
 
     --continue, -c

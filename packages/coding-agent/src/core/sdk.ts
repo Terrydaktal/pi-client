@@ -230,10 +230,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		modelRuntime.getModel(provider, modelId),
 	);
 
-	// If session has data, try to restore model from it
-	if (!model && hasExistingSession && sessionModel) {
+	// The CLI model belongs to the original launch. A session selected later
+	// with /resume or /fork has its own branch selection.
+	const restoringBranch =
+		options.sessionStartEvent?.reason === "resume" || options.sessionStartEvent?.reason === "fork";
+	if (sessionModel && (!model || restoringBranch)) {
 		const restoredModel = modelRuntime.getModel(sessionModel.provider, sessionModel.modelId);
-		if (restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider)) {
+		if (restoringBranch && !restoredModel) {
+			throw new Error(
+				`Cannot restore the saved model ${sessionModel.provider}/${sessionModel.modelId}. Select a model explicitly.`,
+			);
+		}
+		if (restoredModel && (restoringBranch || modelRuntime.hasConfiguredAuth(restoredModel.provider))) {
 			model = restoredModel;
 		}
 		if (!model) {
