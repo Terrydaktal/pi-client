@@ -13,13 +13,24 @@ export function editorKeys(ctx, token, detach) {
     // footer slot schedules a render without adding visible status text.
     ui.setStatus("tmux-viewer-keys", undefined);
   }
-  const prefix = token && "\x1b[200~agent-ctrl:" + token + ":";
+  const ctrl = token && "\x1b[200~agent-ctrl:" + token + ":";
+  const enter = token && "\x1b[200~agent-enter:" + token + ":";
   return (data) => {
     // VTE can encode Ctrl+Shift+C as ETX outside tmux. Never treat an
     // arbitrary paste or a different pane's control frame as an interrupt.
+    const submit = enter && data.startsWith(enter);
+    const prefix = submit ? enter : ctrl;
     const match = prefix && data.startsWith(prefix)
       ? /^([1-9]\d*:[1-9]\d*)\x1b\[201~$/.exec(data.slice(prefix.length))
       : null;
+    if (submit && match) {
+      // Use the viewer who submitted the command, not the last active client.
+      const command = ui.getEditorText().trim();
+      if (command !== "/quit" && command !== "/exit") return { data: "\r" };
+      clearDraft();
+      detach(match[1]);
+      return { consume: true };
+    }
     if (!match && data !== "\x1b[99;6u" && data !== "\x03") return;
     if (!ctx.isIdle()) {
       ctx.abort();
@@ -44,13 +55,14 @@ export function registerViewerKeys(ctx) {
     const { stdout } = await tmux("list-clients", "-F", "#{client_pid}:#{client_created}:#{pane_id}:#{client_tty}");
     const prefix = viewer + ":" + pane + ":";
     const tty = stdout.split("\n").find((line) => line.startsWith(prefix))?.slice(prefix.length);
-    if (!tty?.startsWith("/dev/")) return;
+    if (!tty?.startsWith("/dev/")) throw new Error("Viewer is no longer attached to this pane");
     await tmux("detach-client", "-t", tty);
   };
   const off = ui.onTerminalInput(editorKeys(ctx, token, (viewer) => {
     detach(viewer).catch(() => ui.notify("Could not detach the requesting tmux viewer.", "warning"));
   }));
-  const ready = tmux("set-option", "-p", "-t", pane, "@agent-control", token).catch(() => {
+  const ready = tmux("set-option", "-p", "-t", pane, "@agent-control", token, ";",
+    "set-option", "-p", "-t", pane, "@agent-submit", token).catch(() => {
     off();
     ui.notify("Could not enable contextual tmux shortcuts.", "warning");
   });
@@ -59,6 +71,6 @@ export function registerViewerKeys(ctx) {
     await ready;
     // A newer Pi may have already registered in this pane.
     await tmux("if-shell", "-F", "-t", pane, "#{==:#{@agent-control}," + token + "}",
-      "set-option -pu -t " + pane + " @agent-control").catch(() => {});
+      "set-option -pu -t " + pane + " @agent-submit ; set-option -pu -t " + pane + " @agent-control").catch(() => {});
   };
 }
