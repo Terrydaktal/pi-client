@@ -226,6 +226,12 @@ def options(arguments):
         if option in ("-h", "--help", "--dry-run", "--preflight-only",
                       "--backend-connection", "--supervised-backend-connection"):
             # The helper retains the CLI help and the protocol used by old clients.
+            if option == "--dry-run" and DESKTOP_CONFIG.get("operatingPrompt"):
+                arguments = list(arguments)
+                if "--" not in arguments:
+                    arguments.append("--")
+                start = arguments.index("--") + 1
+                arguments[start:start] = ["--append-system-prompt", DESKTOP_CONFIG["operatingPrompt"]]
             os.execv(HELPER, [str(HELPER), *arguments])
         if option in ("--", "--session", "--continue", "-c") or option.startswith("--session="):
             pi_args = arguments[i + (option == "--") :]

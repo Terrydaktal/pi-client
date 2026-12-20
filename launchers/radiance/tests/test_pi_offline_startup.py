@@ -955,10 +955,18 @@ def test_radiance_local_default_resumes_with_the_selected_client(tmp_path: Path)
     assert args[args.index("--session") + 1] == str(session)
     assert args[args.index("--thinking") + 1] == "xhigh"
     assert "powershell" in args[args.index("--exclude-tools") + 1].split(",")
-    assert str(prompt) in args
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "--append-system-prompt"] == [str(prompt)]
     assert invocation["environment"]["PI_QWEN_RECOVERY_CONFIG"] == str(recovery)
     assert legacy_link.readlink() == legacy_target
     assert not _ssh_calls(environment)
+
+    preview = _run_launcher(environment, project, "--dry-run")
+    assert preview.returncode == 0, preview.stderr
+    assert f"preferences:  {prompt}" in preview.stdout
+    prompt.unlink()
+    missing = _run_launcher(environment, project, "--session", "last", "-p", "/tools")
+    assert missing.returncode != 0
+    assert "operating prompt" in missing.stderr
 
 
 def test_pinned_restore_uses_the_verified_runtime_and_exact_extensions(tmp_path: Path) -> None:
@@ -1052,7 +1060,7 @@ print(json.dumps({"backend": "qwen4", "existingSession": True,
         str(external_extension), str(extension),
     ]
     assert args[args.index("--session") + 1] == str(session)
-    assert str(prompt) in args
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "--append-system-prompt"] == [str(prompt)]
     assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
     assert invocation["environment"]["PI_QWEN_RECOVERY_CONFIG"] == str(recovery)
     assert invocation["environment"]["QWEN_PI_STAGED_ROOT"] == str(stage)

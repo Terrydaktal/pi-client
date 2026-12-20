@@ -523,8 +523,21 @@ for command_name in awk chmod cmp curl date jq mkdir mktemp mv readlink sha256su
 	command -v "$command_name" >/dev/null 2>&1 || die "required command is missing: $command_name"
 done
 
+# The supervisor puts the selected desktop file first, including on /restart.
+# Consume that pair once. Preserve any further user-supplied Pi arguments.
+desktop_prompt_override=''
+if [[ ${pi_args[0]-} == --append-system-prompt && ${pi_args[1]-} == /* ]]; then
+	desktop_prompt_override=${pi_args[1]}
+	pi_args=("${pi_args[@]:2}")
+fi
+
 desktop_operating_prompt() {
 	local client_dir=$1 name
+	if [[ -n $desktop_prompt_override ]]; then
+		[[ -f $desktop_prompt_override && -r $desktop_prompt_override && -s $desktop_prompt_override ]] || return 1
+		printf '%s\n' "$desktop_prompt_override"
+		return
+	fi
 	name=$(jq -er '.operatingPrompts.desktop | select(type == "string" and test("^prompts/[a-z0-9-]+[.]md$"))' \
 		"$client_dir/client-manifest.json") || return 1
 	[[ -f $client_dir/$name && ! -L $client_dir/$name &&
