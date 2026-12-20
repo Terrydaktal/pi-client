@@ -591,15 +591,15 @@ test("footer reports observed stages, connection failures and controlled operati
   record = { state: "offline", failure_kind: "gpu_busy", next_retry_at_unix_ms: clock + 1000 };
   refresh();
   await new Promise(setImmediate);
-  assert.equal(statuses.at(-1)[1], "GPU in use · backend offline · retry in 1s");
+  assert.equal(statuses.at(-1)[1], "Startup deferred · GPU in use · retry in 1s");
   clock += 5000;
   refresh();
   await new Promise(setImmediate);
-  assert.equal(statuses.at(-1)[1], "Backend offline · previous startup deferred");
+  assert.equal(statuses.at(-1)[1], "Startup deferred · GPU was busy");
   observeBackendGpuSample({ observed_at_ms: clock, vram_used_bytes: 1024 ** 3, utilization_percent: 0 });
   refresh();
   await new Promise(setImmediate);
-  assert.equal(statuses.at(-1)[1], "Backend offline · VRAM below startup limit");
+  assert.equal(statuses.at(-1)[1], "Startup deferred · VRAM now below startup limit");
   handlers.get("session_shutdown")();
 });
 

@@ -1,3 +1,4 @@
+import { workerIdentity, workerNames, modelStates, workerStateFor, gpuWorkers, expectedInactivity, relayOrigin } from "./aimgr-status.mjs";
 import { chatUrl } from "./qwen-api.mjs";
 import { constants, closeSync, openSync, fstatSync, readSync } from "node:fs";
 import { join } from "node:path";
@@ -40,7 +41,7 @@ export function readBackendTelemetry(ctx, { env = process.env, now = Date.now(),
   const result = {};
   let chat, combined;
   try { chat = radianceChatIdentity(ctx); } catch { /* Unsaved sessions have no cache identity. */ }
-  try { combined = parseCombinedTelemetry(JSON.stringify(read(join(directory, "telemetry-v1.json"))), now); } catch { /* Opsec uses the standalone feeds. */ }
+  try { combined = parseCombinedTelemetry(JSON.stringify(read(join(directory, "telemetry-v1.json"))), now); } catch { /* Some launchers use the standalone feeds. */ }
   const schedulerCandidates = [combined && { schema: "urn:qwen-r9700:scheduler-telemetry:v2", observed_at_ms: combined.observed_at_ms,
     backend: { scheduler: combined.scheduler, worker: combined.worker } }, read(join(directory, "scheduler-v2.json")), read(join(directory, "scheduler.json"))];
   for (const candidate of schedulerCandidates) {
@@ -179,6 +180,8 @@ function colourStatusLines(lines, theme) {
   const severity = (value, label) => {
     if (/^Last (?:known|observed)\b/.test(label) || /^Request incidents$/.test(label)) return "dim";
     if (/^(?:Expected (?:model|release)|Local endpoint)$/.test(label) || /^(?:host|image|runtime|cache|expected) /.test(value)) return "accent";
+    if (label === "Requests" && /^0 (queued|paused)$/.test(value)) return "dim";
+    if (label === "Model" && /^(Inactive|Unloaded|Parked|Draining|Loading|Starting|Stopping|Unloading)$/.test(value)) return "dim";
     if (/^(?:Latest .*failure|Latest recorded request incident|Control issue|Host issues)$/.test(label) || /\b(?:failed|failure|mismatch|error)\b/i.test(value)) return "error";
     if (/\b(?:offline|unloaded|stopped|unknown|unavailable|unreachable|stale|pending|queued|paused|starting|stopping|waiting)\b|\bnot (?:ready|current|observed|managed)\b/i.test(value)) return "warning";
     if (/\b(?:online|loaded|idle|generating|transcribing|processing|running|ready|reachable|authenticated|verified|complete|matches)\b/i.test(value)) return "success";
@@ -195,37 +198,23 @@ function colourStatusLines(lines, theme) {
   }).join("\n");
 }
 
-const workerNames = new Map([
-  ["qwen4", "Qwen4"], ["qwen38", "Qwen3.8"], ["whisper", "Whisper"],
-  ["diarise-archive", "Whisper (diary archive)"], ["clip", "CLIP"], ["ocr", "OCR"],
-  ["face", "Face"], ["paddle", "PaddleOCR"], ["minilm", "MiniLM"],
-]);
-const modelStates = new Map([
-  ["ready", "Loaded"], ["generating", "Generating"], ["idle", "Loaded · Idle"], ["running", "Loaded"],
-  ["offline", "Unloaded"], ["stopped", "Unloaded"], ["cold", "Unloaded"], ["unloaded", "Unloaded"],
-  ["parked", "Parked"], ["warming", "Warming up"], ["starting", "Starting"], ["loading", "Loading"],
-  ["closing", "Unloading"], ["unloading", "Unloading"], ["stopping", "Stopping"], ["failed", "Failed"],
-]);
-
-function managerLines(profile, modelId, gateway, observed, stats) {
+function managerLines(profile, modelId, gateway, observed, stats, connection) {
   const selected = profile.managedBackend;
   const workers = gateway?.worker_status;
   const current = workers?.[selected];
-  const workerState = current?.worker_state ?? current?.state;
-  let lifecycle = gateway?.transition?.[selected] ?? observed ?? workerState;
+  const identity = workerIdentity(selected, current, stats?.version);
+  const workerState = workerStateFor(gateway, selected);
+  let lifecycle = observed ?? workerState;
   if (lifecycle === "ready" && ["ready", "generating"].includes(workerState)) {
-    lifecycle = integer(current.in_flight) ? (current.in_flight ? "generating" : "idle")
-      : workerState === "generating" ? "generating" : "idle";
+    if (integer(current.in_flight)) lifecycle = current.in_flight ? "generating" : "idle";
+    else if (workerState === "generating") lifecycle = "generating";
   }
   const owners = [];
-  for (const [name, row] of Object.entries(workers ?? {})) {
-    if (name === selected || row?.device !== "gpu") continue;
-    const state = row?.worker_state ?? row?.state;
-    if (!modelStates.has(state) || ["offline", "unloaded", "failed", "parked", "suspended", "cold", "stopped"].includes(state)) continue;
+  for (const [name, row] of gpuWorkers(gateway, selected)) {
+    const state = workerStateFor(gateway, name);
     const busy = row.kind === "chat" && integer(row.in_flight) ? row.in_flight > 0 : row.executing_gpu === true || state === "generating";
     const work = row.kind === "transcription" ? "Transcribing" : row.kind === "chat" ? "Generating" : "Processing";
-    const loaded = state === "ready" || state === "generating";
-    const phase = loaded ? (busy ? work : "Idle") : modelStates.get(state);
+    const phase = busy ? work : (integer(row.in_flight) || row.executing_gpu === false || state === "idle") ? "Idle" : "Loaded";
     const usage = integer(row.resident_gpu_bytes) && row.resident_gpu_bytes > 0
       ? ` · ${(row.resident_gpu_bytes / 2 ** 30).toFixed(2)} GiB` : "";
     owners.push(`${workerNames.get(name) ?? statusLabel(name)} · ${phase}${usage}`);
@@ -233,29 +222,50 @@ function managerLines(profile, modelId, gateway, observed, stats) {
   const cards = Array.isArray(stats?.cards) ? stats.cards.map(card => card?.name)
     .filter(name => typeof name === "string" && name.trim()).map(name => statusLabel(name)) : [];
   return [
-    `Backend: aimgr · ${gateway ? "Online" : "Unreachable"}`,
-    ...(stats ? [`Engine: Radiance${stats.version ? " " + statusLabel(stats.version) : ""}`] : []),
-    ...(stats && profile.managedRelease ? [`Build: ${statusLabel(profile.managedRelease)}`] : []),
+    `Backend: aimgr · ${gateway ? "Online" : connection ?? "Status unknown"}`,
+    `Engine: ${statusLabel(identity.engine)}`,
+    ...(identity.deployment ? [`Deployment: ${statusLabel(identity.deployment)}`] : []),
     `Model: ${statusLabel(modelId || profile.managedLabel)} · ${modelStates.get(lifecycle) ?? "Unknown"}`,
     ...(cards.length ? [`GPU: ${cards.join(", ")}`] : []),
     ...(owners.length ? [`GPU ${owners.length > 1 ? "workers" : "owner"}: ${owners.join(" / ")}`] : []),
   ];
 }
 
+// Prefer model-scoped health. A manager snapshot can explain an unavailable
+// worker, but must never mask transport errors or a model identity mismatch.
+export function workerFallback(health, gateway, worker) {
+  if (health?.apiAvailable || ![502, 503].includes(health?.httpStatus)) return;
+  const state = workerStateFor(gateway, worker);
+  if (expectedInactivity(state) || state === "failed") return state;
+}
+
+export function chatBackendDetails(ctx, profile, gateway, endpoint) {
+  const worker = profile.managedBackend;
+  const lines = managerLines(profile, ctx.model.id, gateway);
+  const state = workerStateFor(gateway, worker);
+  const connected = gateway?.listingOnly ? "Chat API reachable" : gateway ? "Manager reachable" : "Status unavailable";
+  lines.push("Connection: " + statusLabel(endpoint) + " · " + connected);
+  if (state === "failed") lines.push("The selected worker failed. Check aimgr status.");
+  return colourStatusLines(lines, ctx.ui.theme);
+}
+
 export function nativeBackendDetails(ctx, { profile, origin, route, health, stats, telemetry: gateway, controller, now }) {
   const { model } = ctx;
   const worker = profile.managedBackend;
-  const draining = Array.isArray(gateway?.draining) && gateway.draining.includes(worker);
-  const stage = draining ? "draining" : gateway?.transition?.[worker];
+  const resolved = health?.modelState ?? workerFallback(health, gateway, worker);
+
   const ready = health?.apiAvailable && !health.modelState;
   const matched = ready && stats?.model === model.id;
   const active = matched ? stats.in_flight ?? stats.running ?? gateway?.worker_status?.[worker]?.in_flight : undefined;
   const activity = integer(active) ? (active ? "generating" : "idle") : "ready";
-  const lines = managerLines(profile, model.id, gateway, ready ? activity : health?.modelState, matched ? stats : undefined);
-  const api = health?.text?.replace(/^Backend API/, "API") ?? "API not configured";
+  const connection = health?.apiAvailable ? "API reachable" :
+    health?.httpStatus ? "Status unknown" : "Unreachable";
+  const lines = managerLines(profile, model.id, gateway, ready ? activity : resolved, matched ? stats : undefined, connection);
+  const api = resolved ? (health?.apiAvailable ? "API reachable" : gateway?.listingOnly ? "Chat API reachable" : "Manager reachable") :
+    health?.text?.replace(/^Backend API/, "API") ?? "API not configured";
   const endpoint = route || origin;
-  lines.push(`Connection: ${endpoint ? endpoint + " · " : ""}${api}${stage ? " · " + statusLabel(stage) : ""}`);
-  if (!ready && controller) lines.push(`Lifecycle: ${controller}`);
+  lines.push(`Connection: ${endpoint ? endpoint + " · " : ""}${api}`);
+  if (!ready && !resolved && controller) lines.push(`Lifecycle: ${controller}`);
 
   // Gateway request counts include control operations. Only model-scoped worker
   // stats describe the inference queue, and only while that worker is ready.
@@ -284,7 +294,7 @@ export function nativeBackendDetails(ctx, { profile, origin, route, health, stat
   }
   const incident = localIncident(ctx);
   if (incident) lines.push(`Latest recorded request incident: ${incident.summary} · ${timestamp(incident.timestamp)} · /backend-error for details`);
-  if (["cold", "parked", "failed"].includes(health?.modelState)) lines.push("Use /backend start to load the selected model.");
+  if (["cold", "parked", "failed"].includes(resolved) && !relayOrigin(origin)) lines.push("Use /load to load the selected model.");
   return colourStatusLines(lines.map(line => statusLabel(line, 700)), ctx.ui.theme);
 }
 
@@ -348,7 +358,7 @@ export function backendStatusDetails({ profile, modelId, gateway, route, report,
     (finite(failure.finished_at ?? failure.started_at ?? failure.updated_at) ? ` · ${timestamp(Math.floor((failure.finished_at ?? failure.started_at ?? failure.updated_at) * 1000))}` : ""));
   if (incident) lines.push(`Latest recorded request incident: ${statusLabel(incident.summary, 240)} · ${timestamp(incident.timestamp)} · ${statusLabel(incident.source)} · /backend-error for details`);
   else lines.push("Request incidents: none recorded on this session branch");
-  if (stopped) lines.push("Use /backend start, then retry your request when ready.");
+  if (stopped) lines.push("Use /load, then retry your request when ready.");
   else if (!current || local.api?.status !== "verified") lines.push("Use /backend status to recheck host control and connection.");
   // Sanitize external fields before applying Pi's trusted theme sequences.
   return colourStatusLines(lines.map((line) => statusLabel(line, 700)), theme);

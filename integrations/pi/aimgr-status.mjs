@@ -121,3 +121,15 @@ export async function requireLoadedChat(model, signal, fetchImpl = fetch) {
     instruction,
   ].join("\n"));
 }
+
+export function workerFooter(gateway, selected) {
+  const state = workerStateFor(gateway, selected);
+  const name = workerNames.get(selected);
+  if (!name) return;
+  if (state === "failed") return name + " failed · check /backend status";
+  if (changing.has(state)) return name + " · " + modelStates.get(state);
+  if (!inactive.has(state)) return;
+  const owners = gpuWorkers(gateway, selected).map(([worker]) => workerNames.get(worker)).filter(Boolean);
+  const status = state === "parked" ? "parked" : owners.length || state === "inactive" ? "inactive" : "unloaded";
+  return name + " " + status + (owners.length ? " · GPU: " + owners.join(", ") : "");
+}

@@ -1,8 +1,10 @@
+import { connection } from "../integrations/pi/backend-connection.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import install, { BACKEND_PROGRESS_KEY, BACKEND_SCHEMA, backendCommand, backendStatusText, readTunnelRoute, validateBackendReport } from "../integrations/pi/qwen-radiance-backend.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackendKey } from "../integrations/pi/qwen-radiance-connection.mjs";
+import { workerIdentity } from "../integrations/pi/aimgr-status.mjs";
 import { readBackendLocalStatus } from "../integrations/pi/qwen-backend-status.mjs";
 import { checkpointModel } from "../integrations/pi/pi-backends.mjs";
 
@@ -74,7 +76,6 @@ test("/backend start uses the selected fleet controller and reports GPU deferral
 test("bare /backend reads only the selected worker and the shared aimgr snapshot", async () => {
   const calls = [], model = nativeModel;
   const ctx = { model };
-  const release = JSON.parse(readFileSync(new URL("../integrations/pi/backend-lifecycle.json", import.meta.url))).backends.qwen4.release;
   const f = fixture(async () => assert.fail("legacy controller"), { ctx, fetchImpl: async (input, options) => {
     const url = new URL(input);
     calls.push([url.origin, url.pathname + (url.pathname === "/v1/manager/telemetry" ? url.search : ""), url.searchParams.get("model"), options.method ?? "GET", options.redirect]);
@@ -96,7 +97,6 @@ test("bare /backend reads only the selected worker and the shared aimgr snapshot
   assert.deepEqual(text.split("\n"), [
     "Backend: aimgr · Online",
     "Engine: Radiance 2.6.0",
-    `Build: ${release}`,
     `Model: ${model.id} · Generating`,
     "GPU: AMD Radeon AI PRO R9700",
     "Connection: http://127.0.0.1:18084 · API ready",
@@ -121,11 +121,11 @@ test("idle status drops stale throughput and only shows nonzero rates during inf
   await f.command();
   const rows = f.notices[0].text.split("\n");
   assert.deepEqual(rows.map(line => line.split(":")[0]), [
-    "Backend", "Engine", "Build", "Model", "GPU", "Connection", "Uptime", "Requests", "Worker KV cache",
+    "Backend", "Engine", "Model", "GPU", "Connection", "Uptime", "Requests", "Worker KV cache",
   ]);
-  assert.equal(rows[3], `Model: ${model.id} · Loaded · Idle`);
-  assert.equal(rows[6], "Uptime: 0h 56m 30s · startup 21.0s");
-  assert.equal(rows[8], "Worker KV cache: 189,144 / 1,048,576 tokens · 1.9 GiB / 10.8 GiB");
+  assert.equal(rows[2], `Model: ${model.id} · Loaded · Idle`);
+  assert.equal(rows[5], "Uptime: 0h 56m 30s · startup 21.0s");
+  assert.equal(rows[7], "Worker KV cache: 189,144 / 1,048,576 tokens · 1.9 GiB / 10.8 GiB");
   assert.doesNotMatch(f.notices[0].text, /Throughput:|GPU owner:|Selected model:/);
   stats.in_flight = 1;
   stats.decode_tps = 0;
@@ -146,7 +146,8 @@ test("native status rejects unrelated stats and stale GPU readings without losin
   } });
   await f.command("status");
   assert.match(f.notices[0].text, /API ready.*model mismatch.*stale GPU sample/s);
-  assert.doesNotMatch(f.notices[0].text, /unrelated|48%|Engine:|Build:|GPU:/);
+  assert.match(f.notices[0].text, /^Engine: Radiance$/m);
+  assert.doesNotMatch(f.notices[0].text, /unrelated|48%|Build:|GPU:/);
 });
 
 test("native /backend status distinguishes a stopped model from an unreachable API", async () => {
@@ -177,9 +178,9 @@ test("aimgr can be reachable with a draining worker and no model API", async () 
       ? Response.json({ schema: "urn:aimgr:telemetry:v1", draining: ["qwen4"] })
       : new Response(null, { status: 503 }) });
   await f.command("status");
-  assert.equal(f.notices[0].kind, "warning");
-  assert.match(f.notices[0].text, /aimgr · Online.*HTTP 503.*draining/s);
-  assert.doesNotMatch(f.notices[0].text, /unloaded|running|API ready/);
+  assert.equal(f.notices[0].kind, "info");
+  assert.match(f.notices[0].text, /aimgr · Online.*Draining.*Manager reachable/s);
+  assert.doesNotMatch(f.notices[0].text, /unloaded|running|API ready|HTTP 503/);
 });
 
 const legacyModel = { provider: "qwen-r9700", api: "openai-completions", id: checkpointModel,
@@ -235,7 +236,7 @@ for (const model of [legacyModel, nativeModel]) {
 }
 
 for (const model of [legacyModel, nativeModel]) {
-  test(`/backend and /backend status leave one blank row on each side in the TUI (${model.provider})`, async () => {
+  test(`/backend and /backend status leave outer spacing to the TUI (${model.provider})`, async () => {
     const f = fixture(async () => status(), {
       ctx: { mode: "tui", model },
       fetchImpl: async input => new URL(input).pathname === "/health"
@@ -245,11 +246,11 @@ for (const model of [legacyModel, nativeModel]) {
     await f.command("status");
     assert.equal(f.notices.length, 2);
     assert.deepEqual(f.notices[0], f.notices[1]);
-    assert.match(f.notices[0].text, /^\nBackend: aimgr · Online\n[\s\S]*\S\n$/);
+    assert.match(f.notices[0].text, /^Backend: aimgr · Online\n[\s\S]*\S$/);
   });
 }
 
-test("backend warnings and errors keep their labels inside the blank rows", async () => {
+test("backend warnings and errors keep their labels without supplying blank rows", async () => {
   const f = fixture(async () => { throw new Error("unreachable"); }, {
     ctx: { mode: "tui", model: legacyModel }, fetchImpl: async () => managerResponse({}),
   });
@@ -260,8 +261,8 @@ test("backend warnings and errors keep their labels inside the blank rows", asyn
   await g.command();
   for (const [notice, label] of [[f.notices[0], "Error"], [g.notices[0], "Warning"]]) {
     assert.equal(notice.kind, "info");
-    assert.ok(notice.text.startsWith(`\n${label}: Backend:`));
-    assert.match(notice.text, /\S\n$/);
+    assert.ok(notice.text.startsWith(`${label}: Backend:`));
+    assert.match(notice.text, /\S$/);
   }
 });
 
@@ -276,8 +277,9 @@ for (const [model, name] of [[legacyModel, "Qwen3.8"], [nativeModel, "Qwen4"]]) 
       });
     } });
     await f.command("status");
-    assert.deepEqual(f.notices.at(-1).text.split("\n").slice(0, 3), [
-      "Backend: aimgr · Online", `Model: ${model.id} · Unloaded`, "GPU owner: Whisper · Transcribing",
+    assert.deepEqual(f.notices.at(-1).text.split("\n").slice(0, 4), [
+      "Backend: aimgr · Online", model === legacyModel ? "Engine: Radiance vLLM" : "Engine: Radiance",
+      `Model: ${model.id} · Unloaded`, "GPU owner: Whisper · Transcribing",
     ]);
   });
 }
@@ -290,6 +292,30 @@ test("Qwen3.8 probes its own model on the shared gateway", async () => {
   });
   assert.equal(local.api.status, "verified");
   assert.deepEqual(urls, ["/v1/chat/health", "/v1/chat/models"].map(path => `http://127.0.0.1:18000${path}?model=${checkpointModel}`));
+});
+
+test("Qwen3.8 shows the fork revision only for its verified release", async () => {
+  const { qwen38 } = JSON.parse(readFileSync(new URL("../launchers/radiance/client/aimgr-v1.json", import.meta.url)));
+  const worker = { state: "offline", build: qwen38.launcher.split("/").at(-2), engine_version: "Radiance vLLM f295b9ef51ad" };
+  const model = { ...legacyModel, baseUrl: connection.origin + "/v1" };
+  const f = fixture(async () => status(), { ctx: { model }, fetchImpl: async input => {
+    if (!connection.management) {
+      assert.equal(new URL(input).pathname, "/v1/models");
+      return Response.json({ data: [{ id: model.id }] });
+    }
+    return managerResponse({ qwen38: worker });
+  } });
+  await f.command();
+  assert.deepEqual(f.notices[0].text.split("\n").slice(1, 3), [
+    "Engine: Radiance 1.0.16 (vLLM 0.28.0)", "Deployment: qwen3.8-r9700 · cf8582c",
+  ]);
+  assert.doesNotMatch(f.notices[0].text, /^Build:|disk-preview-/m);
+  if (connection.management) {
+    worker.build = "different-build";
+    await f.command("status");
+    assert.equal(f.notices[1].text.split("\n")[1], "Engine: Radiance vLLM f295b9ef51ad");
+    assert.doesNotMatch(f.notices[1].text, /Deployment:|cf8582c/);
+  }
 });
 
 test("Qwen3.8 shows one model ID while retaining mismatched worker diagnostics", async () => {
@@ -596,4 +622,95 @@ test("backend lists concurrent GPU batches with their own memory usage", async (
   } });
   await f.command("status");
   assert.match(f.notices.at(-1).text, /GPU workers: Whisper · Transcribing · 9.00 GiB \/ CLIP · Processing · 1.00 GiB/);
+});
+
+test("engine and deployment stay separate across native and future workers", () => {
+  const row = { engine_version: "radiance-2.10.1", build: "radiance-2.10.1-f6ff5241ecff35e5" };
+  assert.deepEqual(workerIdentity("qwen4", row, "2.10.1"), {
+    engine: "Radiance 2.10.1", deployment: "qwen4-r9700 · 836f56c",
+  });
+  assert.deepEqual(workerIdentity("qwen4", row, "3.0.0"), { engine: "Radiance 3.0.0" });
+  assert.deepEqual(workerIdentity("another", {
+    build: "new", engine_version: "Other 1", deployment: "experiment", deployment_revision: "b".repeat(40),
+  }), { engine: "Other 1", deployment: "experiment · bbbbbbb" });
+});
+
+const museModel = { provider: "glimmer-r9700", id: "muse-glimmer-1.5-30b-abliterated",
+  api: "openai-completions", baseUrl: "http://127.0.0.1:18000/v1" };
+
+test("Muse shows its engine between backend and model on desktop and relay", async () => {
+  let calls = 0;
+  const model = { ...museModel, baseUrl: connection.origin + "/v1" };
+  let version = "llama.cpp";
+  let build = "6e57182938fdf4a0a201d12efadef3534b8bed4d";
+  const f = fixture(async () => { calls++; return status(); }, { ctx: { model },
+    fetchImpl: async input => {
+      if (!connection.management) {
+        assert.equal(new URL(input).pathname, "/v1/models");
+        return Response.json({ data: [{ id: model.id }] });
+      }
+      assert.equal(new URL(input).pathname, "/v1/manager/telemetry");
+      return managerResponse({ glimmer: { device: "gpu", state: "ready", engine_version: version, build, model_revision: "a".repeat(40) },
+        qwen4: { state: "offline", engine_version: "Radiance" } });
+    } });
+  await f.command();
+  assert.deepEqual(f.notices[0].text.split("\n").slice(0, 4), [
+    "Backend: aimgr · Online", "Engine: llama.cpp · 6e571829",
+    "Deployment: muse-glimmer-1.5-r9700 · 25cac40", `Model: ${model.id} · Loaded`,
+  ]);
+  assert.doesNotMatch(f.notices[0].text, /Idle|Qwen|Radiance|Warning/);
+  if (connection.management) {
+    build = "12345678" + "b".repeat(32);
+    await f.command();
+    assert.equal(f.notices.at(-1).text.split("\n")[1], "Engine: llama.cpp · 12345678");
+    assert.doesNotMatch(f.notices.at(-1).text, /Deployment:|25cac40/);
+    version = "llama.cpp b1234";
+    await f.command();
+    assert.equal(f.notices.at(-1).text.split("\n")[1], "Engine: llama.cpp b1234");
+  }
+  for (const action of ["start", "stop"]) {
+    await f.command(action);
+    assert.match(f.notices.at(-1).text, /unavailable for Muse Glimmer/);
+  }
+  assert.equal(calls, 0);
+});
+
+if (!connection.management) test("Relay standard chat status uses only its restricted model list", async () => {
+  const calls = [];
+  const model = { ...legacyModel, provider: "qwen-r9700", baseUrl: "http://127.0.0.1:18080/v1" };
+  const f = fixture(async () => assert.fail(), { ctx: { model }, fetchImpl: async url => {
+    calls.push(String(url));
+    return Response.json({ data: [{ id: museModel.id }] });
+  } });
+  await f.command();
+  assert.deepEqual(calls, ["http://127.0.0.1:18080/v1/models"]);
+  assert.equal(f.notices[0].kind, "info");
+  assert.match(f.notices[0].text, /Inactive.*GPU owner: Muse Glimmer 1.5 · Loaded.*Fixture relay/s);
+  assert.doesNotMatch(f.notices[0].text, /Idle|Unreachable|not ready|HTTP/);
+});
+
+test("an offline worker with an online manager is routine, failed loads are errors", async () => {
+  let worker = "offline";
+  const f = fixture(async () => assert.fail(), { ctx: { model: nativeModel }, fetchImpl: async url =>
+    new URL(url).pathname === "/v1/manager/telemetry" ? managerResponse({
+      qwen4: { device: "gpu", state: worker }, glimmer: { device: "gpu", state: "ready", kind: "chat" },
+    }) : new Response(null, { status: 503 }) });
+  await f.command();
+  assert.equal(f.notices[0].kind, "info");
+  assert.match(f.notices[0].text, /Unloaded.*GPU owner: Muse Glimmer 1.5.*Manager reachable/s);
+  assert.doesNotMatch(f.notices[0].text, /503|offline|unreachable|Idle/i);
+  worker = "failed";
+  await f.command();
+  assert.equal(f.notices[1].kind, "error");
+  assert.match(f.notices[1].text, /Failed/);
+});
+
+test("a working model API alone does not imply aimgr is unreachable", async () => {
+  const f = fixture(async () => assert.fail(), { ctx: { model: nativeModel }, fetchImpl: async input => {
+    if (new URL(input).pathname === "/health") return Response.json({ model: nativeModel.id, status: "ok" });
+    return new Response(null, { status: 403 });
+  } });
+  await f.command();
+  assert.match(f.notices[0].text, /API reachable.*API ready/s);
+  assert.doesNotMatch(f.notices[0].text, /Unreachable|Idle/);
 });

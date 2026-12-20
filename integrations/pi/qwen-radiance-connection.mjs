@@ -1,4 +1,5 @@
-import { chatUrl } from "./qwen-api.mjs";
+import { readManager, workerFooter } from "./aimgr-status.mjs";
+import { isAimgr, chatUrl } from "./qwen-api.mjs";
 import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -13,7 +14,7 @@ const MAX_STATE_AGE_MS = 3000;
 const GPU_SAMPLE_MAX_AGE_MS = 4000;
 const GPU_STARTUP_LIMIT_BYTES = 2 * 1024 ** 3;
 export const WAITING_FOR_API = "Waiting for backend API";
-const OFFLINE = "Backend offline. Check /backend status or use /backend start, then retry. Your saved chat remains available.";
+const OFFLINE = "Backend offline. Check /backend status or use /load, then retry. Your saved chat remains available.";
 const STAGE_LABELS = new Map([
   ["Starting backend", "Starting backend"],
   ["Switching to Qwen3.8", "Switching to Qwen3.8"],
@@ -36,7 +37,7 @@ const FAILURE_LABELS = new Map([
   ["host_unreachable", "Backend host unreachable"],
   ["backend_stopped", "Backend stopped"],
   ["backend_start_failed", "Backend start failed"],
-  ["other_model_active", "Another model is active · use /model to switch"],
+  ["other_model_active", "Another model is active · use /load"],
   ["backend_stop_failed", "Backend stop failed"],
   ["release_mismatch", "Backend release mismatch"],
   ["lane_mismatch", "Backend configuration mismatch"],
@@ -73,11 +74,12 @@ export function formatUnavailableStatus(record, now = Date.now(), useHardware = 
   const sample = useHardware ? recentGpuSample(now) : undefined;
   const inUse = gpuInUse(sample);
   const failure = record?.failure_kind;
-  let status = FAILURE_LABELS.get(failure) ?? (inUse ? "GPU in use · backend unavailable" : "Backend unavailable");
+  const activity = sample?.utilization_percent >= 10 ? "GPU in use" : "VRAM occupied";
+  let status = FAILURE_LABELS.get(failure) ?? (inUse ? activity + " · backend unavailable" : "Backend unavailable");
   if (failure === "gpu_busy") {
-    if (inUse) status = "GPU in use · backend offline";
-    else if (Number.isSafeInteger(sample?.vram_used_bytes)) status = "Backend offline · VRAM below startup limit";
-    else status = "Backend offline · previous startup deferred";
+    if (inUse) status = "Startup deferred · " + activity;
+    else if (Number.isSafeInteger(sample?.vram_used_bytes)) status = "Startup deferred · VRAM now below startup limit";
+    else status = "Startup deferred · GPU was busy";
   }
   const retryAt = record?.next_retry_at_unix_ms;
   return Number.isSafeInteger(retryAt) && retryAt > now
@@ -346,6 +348,7 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
     show();
     if (!managed) return;
     const active = revision;
+    let workerStatus, nextStatusCheck = 0;
     let inFlight = false;
     const refresh = async () => {
       if (inFlight) return;
@@ -364,13 +367,24 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
           lastReadyAt = observedAt;
         }
         if (record?.state === "ready") {
+          workerStatus = undefined;
+          nextStatusCheck = 0;
           if (connectionStatus !== undefined && operationStage === "Backend start failed") operationStage = undefined;
           connectionStatus = undefined;
         } else if (record?.state === "checking") {
           connectionStatus = backendStageLabel(record.stage) ?? WAITING_FOR_API;
         } else {
           if (record?.failure_kind === "backend_stopped" && operationStage === "Backend stop failed") operationStage = undefined;
-          connectionStatus = formatUnavailableStatus(record, observedAt);
+          const inactive = ["gpu_busy", "backend_stopped", "other_model_active"].includes(record?.failure_kind);
+          if (inactive && isAimgr(model?.baseUrl)) {
+            if (observedAt >= nextStatusCheck) {
+              const gateway = await readManager(new URL(model.baseUrl).origin, fetch, 1000);
+              if (active !== revision) return;
+              workerStatus = workerFooter(gateway, "qwen38");
+              nextStatusCheck = observedAt + 5000;
+            }
+          } else workerStatus = undefined;
+          connectionStatus = workerStatus ?? formatUnavailableStatus(record, observedAt);
         }
         show();
       } finally { inFlight = false; }

@@ -24,7 +24,7 @@ const LOOKUP_ISSUES = {
   host_unreachable: "The diagnostic SSH connection could not reach the AI host.",
   authentication_failed: "SSH authentication failed; backend diagnostics could not be read.",
   lookup_timeout: "The backend diagnostic lookup timed out.",
-  bridge_unavailable: "The VM's diagnostic relay could not return backend evidence.",
+  bridge_unavailable: "The diagnostic relay could not return backend evidence.",
   invalid_report: "The diagnostic probe returned an invalid report.",
   host_not_configured: "The backend host is not configured for diagnostics.",
   probe_failed: "The backend diagnostic probe failed.",
@@ -151,11 +151,11 @@ export function connectionDiagnosticLines(report, expanded) {
   let diagnosis = backend?.diagnosis;
   if ((!diagnosis || diagnosis.kind === "cause_unknown") && backend?.backend?.ready && report.local_connection?.listening === false) {
     diagnosis = { summary: "Pi's local tunnel or relay is not listening; the AI backend is ready.",
-      recovery: "Quit and relaunch Pi or pi-opsec to recreate the connection, then retry your message." };
+      recovery: "Quit and relaunch Pi to recreate the connection, then retry your message." };
   }
   if (!diagnosis && backend?.lookup_issue) diagnosis = {
     summary: LOOKUP_ISSUES[backend.lookup_issue] ?? "Backend evidence could not be retrieved; the underlying cause is unconfirmed.",
-    recovery: "Check /backend status. If the local endpoint is refused, relaunch Pi or pi-opsec to recreate its connection.",
+    recovery: "Check /backend status. If the local endpoint is refused, relaunch Pi to recreate its connection.",
   };
   const lines = diagnosis ? [diagnosis.summary, diagnosis.recovery] : [];
   lines.push(...transportDiagnosticLines(report, expanded));

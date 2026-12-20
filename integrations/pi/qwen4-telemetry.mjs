@@ -1,4 +1,5 @@
-import { chatUrl } from "./qwen-api.mjs";
+import { chatUrl, isAimgr } from "./qwen-api.mjs";
+import { readChatStatus, workerFooter, relayOrigin } from "./aimgr-status.mjs";
 import { randomBytes } from "node:crypto";
 import { piBackendFor } from "./pi-backends.mjs";
 import { createQwen4CachePreview, formatQwen4CachePreview, formatQwen4RequestCache,
@@ -8,7 +9,7 @@ import { OUTPUT_IDLE_MS, createGenerationMeter, formatFinishedProgress, formatGe
   formatRunningTools, reportedOutputTokens, withContinuousUsage } from "./qwen-progress.mjs";
 import { formatGenerationStats, formatGpuBusy, formatPrefillRate, REQUEST_PHASE_LABELS,
   requestPhaseStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
-import { managedBackend, recentGpuInUse, WAITING_FOR_API } from "./qwen-radiance-connection.mjs";
+import { managedBackend, WAITING_FOR_API } from "./qwen-radiance-connection.mjs";
 import { formatCompactionCacheBreakdown } from "./qwen-cache-residency.mjs";
 import { getStockCompactionProgress } from "./qwen-stock-compaction.mjs";
 import { withFutureThinking } from "./qwen-radiance-thinking.mjs";
@@ -305,12 +306,12 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
         const previous = state.lastMeasuredCache;
         const lastMeasured = previous && previous.generation !== state.requestGeneration ? previous.readings : undefined;
         cache = formatQwen4RequestCache(ui.theme, measured, lastMeasured);
-      } else {
-        const unloaded = state.modelState === "cold";
-        const preview = state.modelState ? { state: "unavailable", ...(unloaded ? { memoryMatchedTokens: 0 } : {}) }
-          : !state.cacheRevision && state.serverAvailable !== false && previewProvider &&
+      } else if (!state.alternateChat && !state.modelState) {
+        const preview = !state.cacheRevision && state.serverAvailable !== false && previewProvider &&
           typeof state.ctx.getCacheReusePreviewState === "function" ? { state: "checking" } : state.preview.read();
-        cache = formatQwen4CachePreview(preview, ui.theme, state.ctx.getContextUsage?.()?.tokens);
+        if (preview?.state !== "offline" || preview.lastMatch || state.serverAvailable !== false) {
+          cache = formatQwen4CachePreview(preview, ui.theme, state.ctx.getContextUsage?.()?.tokens);
+        }
       }
       if (cache !== state.footer) {
         state.footer = cache;
@@ -319,9 +320,9 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     }
     const managed = state.managedConnection === "systemd-fleet";
     const managedStatus = managed ? managedBackend()?.nativeStatus?.(state.model, { apiAvailable: state.serverAvailable }) : undefined;
-    const backend = (state.modelState ? state.health.text : undefined) ?? managedStatus ??
+    const backend = state.alternateChat ?? (state.modelState ? state.health.text : undefined) ?? managedStatus ??
       (state.serverAvailable === undefined ? WAITING_FOR_API : !state.serverAvailable
-      ? `${state.health.text}${managed && recentGpuInUse() ? " · GPU in use" : ""}`
+      ? state.health.text
       : !compacting && !state.agentRunning && !phase && state.serverStats?.requests?.some?.(row => row?.state === "decode" && row.session_id !== state.label)
         ? formatGpuBusy(state.serverStats.waiting) : undefined);
     if (backend !== state.backend) {
@@ -392,17 +393,27 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     try {
       const live = state.requestOpen || getStockCompactionProgress(state.ctx)?.running;
       const freshness = urgent ? 0 : live ? pollMs / 2 : inventoryIntervalMs;
-      const { stats, health } = await pollWorker(fetchImpl, statsUrl, freshness, async () => {
+      const { stats, health, alternateChat } = await pollWorker(fetchImpl, statsUrl, freshness, async () => {
         const received = await readNativeSample(statsUrl, fetchImpl);
         if (received?.model === state.modelId) return { stats: received };
         // The frontend serves health while the model is unloaded.
-        return { health: await readNativeHealth(state.origin, state.modelId, { fetchImpl }) };
+        const health = await readNativeHealth(state.origin, state.modelId, { fetchImpl });
+        // A stopped Qwen worker can report 503, or 502 through a relay. Only
+        // suppress that failure when the gateway confirms a different chat.
+        if (!health.apiAvailable && [502, 503].includes(health.httpStatus) &&
+            (isAimgr(state.origin) || relayOrigin(state.origin))) {
+          const worker = piBackendFor(state.model)?.managedBackend;
+          const gateway = worker && await readChatStatus(state.origin, worker, fetchImpl);
+          return { health, alternateChat: workerFooter(gateway, worker) };
+        }
+        return { health };
       });
       if (state !== active) return;
       getStockCompactionProgress(state.ctx)?.observeRequestStats(stats);
       state.serverStats = stats;
       state.sample.stats = generation === state.requestGeneration ? stats : undefined;
       state.health = health;
+      state.alternateChat = alternateChat;
       state.modelState = health?.modelState;
       state.serverAvailable = stats !== undefined || health?.apiAvailable === true;
       if (!stats || workerBoot(stats) !== state.serverStart) {

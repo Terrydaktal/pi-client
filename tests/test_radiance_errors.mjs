@@ -258,7 +258,7 @@ test("a dead local tunnel is distinguished from a stopped backend", () => {
       diagnosis: { kind: "cause_unknown", summary: "Backend is ready now." } } };
   const text = connectionDiagnosticLines(transport, false).join("\n");
   assert.match(text, /local tunnel or relay is not listening/);
-  assert.match(text, /relaunch Pi or pi-opsec/);
+  assert.match(text, /relaunch Pi/);
   assert.doesNotMatch(text, /backend start/);
 });
 

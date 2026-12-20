@@ -1,3 +1,6 @@
+import { relayLabel } from "./backend-connection.mjs";
+import { chatProfile } from "./aimgr-models.mjs";
+import { readManager, readChatStatus, relayOrigin, workerStateFor } from "./aimgr-status.mjs";
 import { chatUrl } from "./qwen-api.mjs";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -6,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
-import { backendStatusDetails, nativeBackendDetails, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
+import { backendStatusDetails, chatBackendDetails, nativeBackendDetails, workerFallback, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackend } from "./qwen-radiance-connection.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
 import { localTelemetryOrigin, nativeTelemetryOrigin, readNativeSample } from "./qwen-native-telemetry.mjs";
@@ -103,19 +106,12 @@ export function backendStatusText(report) {
   return statusLabel(`Backend: ${report.state}${details.length ? ` · ${details.join(" · ")}` : ""}`, 700);
 }
 
-async function readManager(origin, fetchImpl) {
-  if (!origin) return;
-  const sample = await readNativeSample(`${origin}/v1/manager/telemetry?detail=workers`, fetchImpl, 4500);
-  return sample?.schema === "urn:aimgr:telemetry:v1" ? sample : undefined;
-}
-
 function notifyReport(ctx, message, kind) {
   if (ctx.mode !== "tui") return ctx.ui.notify(message, kind);
-  // Pi prefixes warnings and errors before the message. Keep that label inside
-  // the padding so it doesn't occupy the blank row above the report.
+  // Colour the severity label without overriding the report's own styling.
   const label = kind === "warning" ? "Warning: " : kind === "error" ? "Error: " : "";
   const prefix = label && (ctx.ui.theme?.fg?.(kind, label) ?? label);
-  return ctx.ui.notify(`\n${prefix}${message}\n`, "info");
+  return ctx.ui.notify(`${prefix}${message}`, "info");
 }
 
 // Query the existing master only on /backend. Its TCP peer and -L destination
@@ -146,20 +142,23 @@ async function nativeStatus(ctx, profile, action, fetchImpl, wall, readRoute) {
   const { model } = ctx;
   const origin = nativeTelemetryOrigin(model);
   const detailed = origin && action === "status";
+  const relay = relayOrigin(origin);
   const [health, stats, telemetry, route] = await Promise.all([
     origin && readNativeHealth(origin, model.id, { fetchImpl, timeoutMs: 2000 }),
     detailed && readNativeSample(`${chatUrl(origin, "stats")}?${new URLSearchParams({ model: model.id })}`, fetchImpl),
-    detailed && readManager(origin, fetchImpl),
-    detailed && readRoute(origin),
+    detailed && (relay ? readChatStatus(origin, profile.managedBackend, fetchImpl) : readManager(origin, fetchImpl)),
+    detailed && (relay ? relayLabel() : readRoute(origin)),
   ]);
   if (ctx.signal?.aborted || ctx.model?.id !== model.id || ctx.model?.baseUrl !== model.baseUrl) return;
   const controller = !health?.apiAvailable && managedBackend()?.nativeStatus?.(model);
   if (action === "start") {
     const text = health?.apiAvailable ? health.text : controller ?? health?.text ?? "Backend API not configured";
-    return ctx.ui.notify(`${profile.managedLabel} · ${text}`, "info");
+    return ctx.ui.notify(`${profile.managedLabel} · ${text}`, health?.modelState === "failed" ? "error" :
+      health?.apiAvailable && !["parked", "cold", "closing"].includes(health.modelState) ? "info" : "warning");
   }
+  const state = health?.modelState ?? workerFallback(health, telemetry, profile.managedBackend);
   notifyReport(ctx, nativeBackendDetails(ctx, { profile, origin, route, health, stats, telemetry, controller, now: wall() }),
-    health?.apiAvailable && !health.modelState ? "info" : "warning");
+    state === "failed" ? "error" : health?.apiAvailable || state ? "info" : "warning");
 }
 
 export default function installBackend(pi, {
@@ -201,6 +200,25 @@ export default function installBackend(pi, {
       if (!ACTIONS.has(action)) return ctx.ui.notify("usage: /backend [status|start|stop]", "error");
       const profile = piBackendFor(ctx.model);
       const modelId = ctx.model?.id;
+      const chat = chatProfile(ctx.model);
+      const origin = localTelemetryOrigin(ctx.model);
+      if (chat && (!profile || profile.managedConnection === "aimgr-chat" || (relayOrigin(origin) && action !== "status"))) {
+        if (action !== "status") {
+          const advice = action === "start" ? " Use /load." : "";
+          return ctx.ui.notify(`/backend ${action} is unavailable for ${chat.managedLabel} in this session.${advice}`, "warning");
+        }
+        const [gateway, route] = await Promise.all([
+          readChatStatus(origin, chat.managedBackend, fetchImpl),
+          relayOrigin(origin) ? relayLabel() : origin && readRoute(origin),
+        ]);
+        if (ctx.signal?.aborted || ctx.model?.id !== modelId || localTelemetryOrigin(ctx.model) !== origin) return;
+        const state = workerStateFor(gateway, chat.managedBackend);
+        return notifyReport(ctx, chatBackendDetails(ctx, chat, gateway, route || origin || "No local endpoint"),
+          state === "failed" ? "error" : state ? "info" : "warning");
+      }
+      if (ctx.model && !profile?.managedBackend) {
+        return ctx.ui.notify("This model is not managed by aimgr.", "info");
+      }
       if (profile?.managedConnection === "systemd-fleet") {
         const label = profile.managedLabel;
         if (action === "stop") {

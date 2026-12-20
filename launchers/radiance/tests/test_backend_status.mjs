@@ -9,6 +9,9 @@ import { piExtensionUrl } from "./pi-client-paths.mjs";
 const { backendStatusDetails, readBackendLocalStatus, readBackendTelemetry, statusLabel } = await import(piExtensionUrl("qwen-backend-status.mjs"));
 const { default: install, BACKEND_SCHEMA, validateBackendReport } = await import(piExtensionUrl("qwen-radiance-backend.mjs"));
 const { radianceChatIdentity } = await import(piExtensionUrl("qwen-radiance-cache.mjs"));
+const { checkpointModel, piBackendFor } = await import(piExtensionUrl("pi-backends.mjs"));
+const managedModel = { provider: "qwen-r9700", api: "openai-completions", id: checkpointModel, baseUrl: "http://127.0.0.1:18000/v1" };
+const offlineManager = { readRoute: async () => undefined, fetchImpl: async () => new Response(null, { status: 503 }) };
 
 const now = 1_000_000;
 const abi = "a".repeat(64);
@@ -67,7 +70,7 @@ test("status separates a healthy local model connection from host control reacha
 test("confirmed stopped is reported only with positive host evidence", () => {
   const value = backendStatusDetails({ report: report({ state: "stopped", running: false, ready: false }), local: local({ api: { status: "offline" } }), now });
   assert.match(value, /stopped \(confirmed stopped\)/);
-  assert.match(value, /Use \/backend start, then retry/);
+  assert.match(value, /Use \/load, then retry/);
   const unknown = report({ state: "unavailable", running: null, ready: null, pinned: null });
   assert.equal(validateBackendReport(unknown), unknown);
   const missing = backendStatusDetails({ report: unknown, local: local(), now });
@@ -155,19 +158,21 @@ test("themed status distinguishes healthy, unavailable and failed evidence with 
 
 test("registered /backend applies the active Pi theme on successful and failed status reads", async () => {
   const theme = recordingTheme(), notices = [], commands = new Map(), ctx = context();
+  ctx.model = managedModel;
   let fail = false;
   ctx.ui = { theme, notify: (text) => notices.push(text) };
   install({ registerCommand: (name, handler) => commands.set(name, handler), on() {} }, {
+    ...offlineManager,
     run: async () => { if (fail) throw new Error("SSH unavailable"); return report(); },
     readLocal: async () => local(), wall: () => now,
   });
   await commands.get("backend").handler("status", ctx);
-  assert.equal(plainStatus(notices[0]), backendStatusDetails({ report: report(), local: local(), now }));
+  assert.equal(plainStatus(notices[0]), backendStatusDetails({ profile: piBackendFor(ctx.model), modelId: ctx.model.id, report: report(), local: local(), now }));
   assert.match(notices[0], /\x1b\[/);
   const firstCalls = theme.calls.length;
   fail = true;
   await commands.get("backend").handler("status", ctx);
-  assert.match(plainStatus(notices[1]), /^Backend: unknown/);
+  assert.match(plainStatus(notices[1]), /^Backend: aimgr · Status unknown\nEngine: Radiance vLLM\nModel:/);
   assert.match(notices[1], /\x1b\[/);
   assert.ok(theme.calls.length > firstCalls, "transport failures still use the active theme");
 });
@@ -275,13 +280,15 @@ test("cancelled read does not misclassify cancellation as backend offline", asyn
 
 test("/backend retains a host snapshot with its age after transport failure and adds no conversation messages", async () => {
   const notices = [], commands = new Map(), ctx = context(); let clock = now, calls = 0;
+  ctx.model = managedModel;
   ctx.ui = { notify: (text) => notices.push(text) };
   install({ registerCommand: (name, handler) => commands.set(name, handler), on() {}, sendMessage() { assert.fail("must not add model context"); }, sendUserMessage() { assert.fail("must not send inference"); } }, {
+    ...offlineManager,
     run: async (action) => { assert.equal(action, "status"); if (calls++) throw new Error("SSH unavailable"); return report(); },
     readLocal: async () => local(), wall: () => clock,
   });
   await commands.get("backend").handler("", ctx); clock += 12_000; await commands.get("backend").handler("status", ctx);
-  assert.match(notices[1], /^Backend: unknown/);
+  assert.match(notices[1], /^Backend: aimgr · Status unknown\nEngine: Radiance vLLM\nModel:/);
   assert.match(notices[1], /Last known host snapshot: 12.0s old; not current/);
 });
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
+import { workerFooter, readManager } from "../integrations/pi/aimgr-status.mjs";
 import installModelSwitch from "../integrations/pi/qwen-model-switch.mjs";
 import { managedBackend } from "../integrations/pi/qwen-radiance-connection.mjs";
 import { loadChatWorker } from "../integrations/pi/aimgr-models.mjs";
@@ -45,4 +46,25 @@ test("/load rejects busy, unconfirmed and incorrectly routed responses", async (
   await assert.rejects(wrong(muse), /not confirmed/);
   const bad = loader(relay, () => assert.fail("no request for an unexpected origin"));
   await assert.rejects(bad({ ...muse, baseUrl: "http://example.invalid" }), /profile/);
+});
+
+test("GPU labels reflect confirmed owners and lifecycle changes only", () => {
+  const snapshot = { worker_status: {
+    qwen4: { state: "offline" }, whisper: { device: "gpu", state: "ready" },
+    glimmer: { device: "gpu", state: "parked" }, clip: { device: "cpu", state: "ready" },
+  } };
+  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 inactive · GPU: Whisper");
+  snapshot.worker_status.whisper.state = "offline";
+  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 unloaded");
+  snapshot.worker_status.qwen4.state = "loading";
+  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 · Loading");
+  snapshot.worker_status.qwen4.state = "ready";
+  assert.equal(workerFooter(snapshot, "qwen4"), undefined);
+  snapshot.draining = ["qwen4"];
+  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 · Draining");
+});
+
+test("stale manager samples never identify a GPU owner", async () => {
+  const data = { schema: "urn:aimgr:telemetry:v1", observed_at_ms: Date.now() - 15000 };
+  assert.equal(await readManager("http://127.0.0.1:18000", async () => Response.json(data)), undefined);
 });

@@ -1,3 +1,4 @@
+import { connection } from "../integrations/pi/backend-connection.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
@@ -58,7 +59,9 @@ function harness(t, session = "saved", model = { id, provider: "qwen4-r9700", ap
       assert.equal(options.headers.get("Authorization"), "Bearer fixture");
       const requests = pathname === previewPath ? previews : warmups;
       requests.push({ payload: JSON.parse(options.body), signal: options.signal });
-    } else assert.equal(searchParams.get("model"), model.id);
+    } else if (pathname === "/v1/manager/telemetry") assert.equal(searchParams.get("detail"), "workers");
+    else if (pathname.endsWith("/models")) assert.equal(searchParams.size, 0);
+    else assert.equal(searchParams.get("model"), model.id);
     await Promise.resolve();
     const value = data[pathname];
     if (value instanceof Function) return value(options);
@@ -255,7 +258,7 @@ test("idle cache status explains the backend's structured image error and clears
   assert.equal(h.statuses.at(-1), "VRAM 0 · RAM 0 · Disk 0 · Cold 64");
 });
 
-test("an unloaded model reports available service and empty memory without trying to load it", async (t) => {
+test("an unloaded model hides unverified cache counts without trying to load it", async (t) => {
   const h = harness(t);
   let state = "cold";
   h.data["/stats"] = () => new Response("", { status: 409 });
@@ -264,7 +267,7 @@ test("an unloaded model reports available service and empty memory without tryin
   assert.equal(h.connections.at(-1), "Waiting for backend API");
   await settle();
   assert.equal(h.connections.at(-1), "Model unloaded");
-  assert.equal(h.statuses.at(-1), "VRAM 0 · RAM 0 · Disk ? · Cold ?");
+  assert.equal(h.statuses.at(-1), undefined);
   assert.deepEqual(h.paths, ["/stats", "/health"]);
   state = "loading";
   h.emit("before_provider_request", { payload: { model: id, stream: true } });
@@ -324,7 +327,7 @@ test("native health distinguishes HTTP, transport, and wrong-model failures", as
   }
 });
 
-test("an unavailable Qwen4 shows recent GPU use with no invented cache counts", async (t) => {
+test("VRAM allocation alone cannot explain an unavailable Qwen4 API", async (t) => {
   let now = 10_000;
   t.mock.method(Date, "now", () => now);
   t.after(() => observeBackendGpuSample(undefined));
@@ -334,8 +337,8 @@ test("an unavailable Qwen4 shows recent GPU use with no invented cache counts", 
   h.emit("session_start");
   await settle();
   assert.deepEqual(h.paths, ["/stats", "/health"]);
-  assert.equal(h.connections.at(-1), "Backend API unavailable (HTTP 503) · GPU in use");
-  assert.equal(h.statuses.at(-1), "Cache preview offline");
+  assert.equal(h.connections.at(-1), "Backend API unavailable (HTTP 503)");
+  assert.equal(h.statuses.at(-1), undefined);
 
   now += 4_001;
   await h.tick();
@@ -836,3 +839,45 @@ test("streamed reasoning keeps its phase until a positive native output count ar
   assert.match(h.messages.at(-1), /14 tok • measuring t\/s • round 12\.0 ms/);
   assert.ok(!h.paths.includes("/metrics"));
 });
+
+for (const [name, port, prefix, status] of [connection.management ? ["aimgr", 18000, "/v1/chat", 503] : ["relay", 18080, "", 502]]) {
+  test(name + " shows the serving model instead of a Qwen connection and cache failure", async t => {
+    let now = 10_000;
+    t.mock.method(performance, "now", () => now);
+    // Production launchers pin the lifecycle profile to the forwarded port.
+    const model = { id, provider: "qwen4-" + name, api: "openai-completions",
+      baseUrl: "http://127.0.0.1:" + port + "/v1" };
+    t.after(registerPiBackend({ ...model, capabilities: () => ({
+      telemetry: "native-stats", cachePreview: "native-prefix", managedConnection: "systemd-fleet", managedBackend: "qwen4"
+    }) }));
+    const h = harness(t, "saved", model);
+    const stats = prefix + "/stats", health = prefix + "/health", models = (prefix || "/v1") + "/models";
+    h.data[stats] = undefined;
+    h.data[health] = () => new Response("", { status });
+    const muse = { id: "muse-glimmer-1.5-30b-abliterated" };
+    h.data[models] = { data: [muse] };
+    h.emit("session_start");
+    await settle();
+    assert.deepEqual(h.paths, prefix ? [stats, health, "/v1/manager/telemetry", models] : [stats, health, models]);
+    assert.equal(h.connections.at(-1), "Qwen4 inactive · GPU: Muse Glimmer 1.5");
+    assert.equal(h.statuses.at(-1), undefined);
+    for (const data of [[{ id }], [muse, { id }], [{ id: "unrecognized" }], []]) {
+      h.data[models] = { data };
+      now += 5_001;
+      await h.tick();
+      assert.match(h.connections.at(-1), /Backend API unavailable/);
+      assert.equal(h.statuses.at(-1), undefined);
+    }
+    h.data[models] = { data: [{ id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" }] };
+    now += 5_001;
+    await h.tick();
+    assert.equal(h.connections.at(-1), "Qwen4 inactive · GPU: Qwen3.8");
+    assert.equal(h.statuses.at(-1), undefined);
+    h.data[stats] = { model: id, requests: [] };
+    now += 5_001;
+    await h.tick();
+    assert.equal(h.connections.at(-1), undefined);
+    assert.ok(!h.statuses.at(-1)?.includes("offline"));
+    assert.equal(h.paths.filter(path => path === models).length, 6);
+  });
+}

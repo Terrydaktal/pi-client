@@ -24,7 +24,7 @@ export async function readNativeHealth(origin, modelId, { fetchImpl = fetch, tim
   }
   if (!response.ok && response.status !== 503) {
     await response.body?.cancel().catch(() => {});
-    return { apiAvailable: false, text: `Backend API unavailable (HTTP ${response.status})` };
+    return { apiAvailable: false, httpStatus: response.status, text: `Backend API unavailable (HTTP ${response.status})` };
   }
   const health = await readCacheReusePreviewResult(response, { includeErrors: true }).catch(() => undefined);
   if (typeof health?.model === "string" && health.model !== modelId) {
@@ -35,6 +35,6 @@ export async function readNativeHealth(origin, modelId, { fetchImpl = fetch, tim
     const text = response.status === 503 && modelStatus.get(health.status);
     if (text) return { apiAvailable: true, modelState: health.status, text };
   }
-  return { apiAvailable: false, text: response.ok ? "Backend API health response invalid"
+  return { apiAvailable: false, httpStatus: response.status, text: response.ok ? "Backend API health response invalid"
     : `Backend API unavailable (HTTP ${response.status})` };
 }
