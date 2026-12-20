@@ -900,6 +900,17 @@ prepare_local() {
 		api_port=18000
 	fi
 
+	# All gateway presets use the same registry as Pi and portable launchers.
+	if [[ $remote_host == ai || $remote_host == lewis@ai ]]; then
+		local chat_presets
+		chat_presets=$(node --input-type=module -e '
+			const { desktopPresets } = await import(process.argv[1]);
+			process.stdout.write(JSON.stringify(desktopPresets));
+		' "$client_dir/pi-backends.mjs") || die 'Invalid managed chat registry'
+		desktop_providers=$(jq -ce --argjson extra "$chat_presets" '. + $extra' <<<"$desktop_providers")
+		native_provider_names=$(jq -ce --argjson extra "$chat_presets" '. + ($extra | keys)' <<<"$native_provider_names")
+	fi
+
 	local -a history_options=()
 	if [[ -n $restart_session ]]; then
 		history_options=(--exact-session "$restart_session")
@@ -922,6 +933,13 @@ prepare_local() {
 	  | .providers += $services
 	' "$installed_models" >"$config_stage" ||
 		die 'cannot render Pi model configuration'
+	if [[ $remote_host == ai || $remote_host == lewis@ai ]]; then
+		QWEN_PI_BACKEND_LIFECYCLE="$lifecycle" node --input-type=module -e '
+			import {readFileSync} from "node:fs";
+			const {verifyManagedChats} = await import(process.argv[1]);
+			verifyManagedChats(JSON.parse(readFileSync(process.argv[2])).providers);
+		' "$client_dir/pi-backends.mjs" "$config_stage" || die 'Managed chat compatibility check failed'
+	fi
 	"$deploy_script" --replace-provider --sync-desktop-registry --desktop-provider-names "$native_provider_names" \
 		--source "$config_stage" --destination "$config_destination" >/dev/null
 	rm -f -- "$config_stage"

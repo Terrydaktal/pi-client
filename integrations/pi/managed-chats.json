@@ -17,5 +17,71 @@
       "deployment": "qwen4-r9700",
       "revision": "836f56c5b0d35214fd05cf28515f49774607b14e"
     }
+  },
+  "glimmer": {
+    "engine": "llama.cpp",
+    "engineRelease": {
+      "build": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
+      "engine": "llama.cpp · 6e571829",
+      "deployment": "muse-glimmer-1.5-r9700",
+      "revision": "25cac406401917043ab9236ae4ca4fc79ea451c7"
+    },
+    "activeKv": "gpu",
+    "diskSnapshots": false,
+    "limitations": {
+      "diskSnapshots": "This llama.cpp worker keeps active KV on the GPU and has no persistent snapshot store."
+    },
+    "provider": "glimmer-r9700",
+    "label": "Muse Glimmer 1.5",
+    "preset": {
+      "name": "Muse Glimmer on R9700",
+      "baseUrl": "http://127.0.0.1:18000/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": true,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+          "reasoning_effort": {
+            "$var": "thinking.effort",
+            "omitWhenOff": true
+          }
+        },
+        "supportsStrictMode": false,
+        "supportsOpenAIGrammarTools": false,
+        "supportsLongCacheRetention": false
+      },
+      "models": [
+        {
+          "id": "muse-glimmer-1.5-30b-abliterated",
+          "name": "Muse Glimmer 1.5 30B Abliterated",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          },
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 786432,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
   }
 }

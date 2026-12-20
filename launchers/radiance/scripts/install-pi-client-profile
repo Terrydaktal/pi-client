@@ -63,6 +63,9 @@ def client_source_paths(client, manifest):
         binary = client / name
         if binary.exists() or binary.is_symlink():
             paths[name] = binary
+    catalogue=Path.home()/".config/aimgr/managed-chats.json"
+    if catalogue.exists() and "integrations/pi/managed-chats.json" in paths:
+        paths["integrations/pi/managed-chats.json"]=catalogue
     return paths
 
 
