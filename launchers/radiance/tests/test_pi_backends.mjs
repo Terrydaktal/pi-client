@@ -4,6 +4,7 @@ import { piExtensionUrl } from "./pi-client-paths.mjs";
 
 const { checkpointModel, piBackendFor, registerPiBackend } = await import(piExtensionUrl("pi-backends.mjs"));
 const { previewContextTokens } = await import(piExtensionUrl("qwen-context.mjs"));
+const { contextPolicy } = await import(piExtensionUrl("qwen-context-policy.mjs"));
 
 const api = "openai-completions";
 
@@ -46,12 +47,12 @@ test("a third provider uses the shared context picker with its own tokenizer con
       return Response.json({ input_count: 123 });
     },
   };
-  const policy = { active: false, preserveFutureThinking: false };
+  const policy = contextPolicy(ctx);
   assert.deepEqual(await previewContextTokens(pi, ctx, policy, dependencies), { before: 123, after: 123, capacity: 32000 });
-  assert.deepEqual(requests, Array.from({ length: 2 }, () => ({
+  assert.deepEqual(requests, [{
     url: model.baseUrl + "/measure-prompt", payload: { model: model.id, messages: [], tools: [] },
-  })));
+  }]);
   ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, baseUrl: "http://127.0.0.1:8012/v1" });
   await assert.rejects(previewContextTokens(pi, ctx, policy, dependencies), /Tokenizer connection is not configured/);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 1);
 });

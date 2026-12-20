@@ -1,0 +1,21 @@
+{
+  "qwen38": {
+    "engine": "radiance-legacy",
+    "model": "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+    "engineRelease": {
+      "build": "disk-preview-ba6bfca23e1f1b1d",
+      "engine": "Radiance 1.0.16 (vLLM 0.28.0)",
+      "deployment": "qwen3.8-r9700",
+      "revision": "cf8582c1bdd2b7db25af785b6dd3b15140fe9b22"
+    }
+  },
+  "qwen4": {
+    "engine": "systemd-fleet",
+    "engineRelease": {
+      "build": "radiance-2.10.1-f6ff5241ecff35e5",
+      "engine": "Radiance 2.10.1",
+      "deployment": "qwen4-r9700",
+      "revision": "836f56c5b0d35214fd05cf28515f49774607b14e"
+    }
+  }
+}
