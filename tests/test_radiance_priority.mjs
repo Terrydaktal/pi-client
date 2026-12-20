@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import install, { activeNativePriorityChat, nativeAnswerOwner, radianceRequestOwnership, PRIORITY_ENTRY, savedPriority, sendPriority } from "../integrations/pi/qwen-radiance-priority.mjs";
-import { registerPiBackend } from "../integrations/pi/pi-backends.mjs";
+import { managedChats, registerPiBackend } from "../integrations/pi/pi-backends.mjs";
 import { nativeChatId } from "../integrations/pi/qwen-native-telemetry.mjs";
 import { getStockCompactionProgress, installStockCompaction } from "../integrations/pi/qwen-stock-compaction.mjs";
 
@@ -445,4 +445,104 @@ test("an older gateway can negotiate the previous Qwen3.8 endpoint before writin
     return Response.json({ applied: true, priority: 1 });
   });
   assert.deepEqual(calls, [["GET", "/v1/chat/scheduling"], ["POST", "/v1/chat/priority"]]);
+});
+
+test("reading unsupported priority is informational and sends no scheduling update", async t => {
+  const f = fixture(t);
+  f.ctx.model = { provider: "glimmer-r9700", id: "muse-glimmer-1.5-30b-abliterated" };
+  await f.command();
+  assert.equal(f.notices[0].kind, "info");
+  assert.match(f.notices[0].text, /unavailable for the selected model/);
+  assert.deepEqual(f.sent, []);
+});
+
+test("a failed fallback does not promise normal scheduling", async t => {
+  const f = fixture(t, { send: async () => { throw Object.assign(new Error("conflict"), { status: 409 }); } });
+  f.pi.appendEntry(PRIORITY_ENTRY, { chat_id: f.ctx.chat.id, priority: 1 });
+  await f.event("agent_start");
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0].text, /Could not confirm normal scheduling/);
+});
+
+for (const [provider, entry] of managedChats) {
+  if (entry.capabilities.answerPriority !== "request-queue") continue;
+  test("request priority follows saved chats for " + provider, async t => {
+    const { managedStreamPayload } = await import("../integrations/pi/qwen-progress.mjs");
+    const updates = [];
+    const f = fixture(t, { fetcher: async (url, opts) => {
+      assert.equal(url.pathname, "/v1/chat/scheduling");
+      assert.equal(url.searchParams.get("model"), entry.id);
+      if (!opts.body) return Response.json({ schema: "urn:qwen-r9700:chat-scheduling:v1",
+        scheduler: "aimgr", max_priority: 1, concurrent_requests: 1, preemption: false,
+        answer_leases: true, tool_grace_seconds: 2, request_ownership: true });
+      const update = JSON.parse(opts.body);
+      updates.push(update);
+      return Response.json({ applied: true, priority: update.priority });
+    } });
+    f.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: true }) };
+    const model = f.ctx.model = { provider, id: entry.id,
+      api: "openai-completions", baseUrl: entry.baseUrls[0] };
+    f.ctx.sessionManager.getSessionFile = () => "/fixture/session.jsonl";
+    f.ctx.sessionManager.getSessionId = () => "fixture";
+    const stream = () => managedStreamPayload({ stream: true, model: model.id }, f.ctx, model);
+    assert.equal(stream().aimgr_priority, 0);
+    await f.command("1");
+    assert.equal(stream().aimgr_priority, 1);
+    await f.event("agent_start");
+    await f.command("2");
+    assert.match(f.notices.at(-1).text, /cannot be interrupted/);
+    assert.equal(stream().aimgr_priority, 1);
+    const answer = stream().aimgr_answer;
+    assert.match(answer, /^[a-f0-9]{32}$/);
+    assert.equal(updates.at(-1).answer, answer);
+    await f.event("tool_execution_end");
+    assert.equal(stream().aimgr_answer, answer);
+    assert.equal(f.timers.size, 1);
+    await f.event("agent_settled");
+    assert.equal(f.timers.size, 0);
+    assert.equal(updates.at(-1).active, false);
+    assert.equal(updates.at(-1).answer, answer);
+    assert.equal(stream().aimgr_answer, undefined);
+    f.ctx.sessionManager.getSessionId = () => "another";
+    assert.equal(stream().aimgr_priority, 0);
+    assert.deepEqual(f.sent, []);
+  });
+}
+
+test("managed streams require confirmed preemption before enabling priority two", async t => {
+  const { managedStreamPayload } = await import("../integrations/pi/qwen-progress.mjs");
+  const model = { id: "fixture+new", provider: "future-scheduler", api: "openai-completions",
+    baseUrl: "http://127.0.0.1:18000/v1" };
+  t.after(registerPiBackend({ provider: model.provider, api: model.api, baseUrl: model.baseUrl,
+    capabilities: () => ({ telemetry: "usage-stream", answerPriority: "request-queue" }) }));
+  const feature = { schema: "urn:qwen-r9700:chat-scheduling:v1", max_priority: 2,
+    request_ownership: true, answer_leases: true, scheduler: "native",
+    preemption: false, tool_grace_seconds: 2, concurrent_requests: 1 };
+  const updates = [];
+  const f = fixture(t, { fetcher: async (url, opts) => {
+    assert.equal(url.searchParams.get("model"), model.id);
+    if (!opts.body) return Response.json(feature);
+    const update = JSON.parse(opts.body);
+    updates.push(update);
+    return Response.json({ applied: true, priority: update.priority });
+  } });
+  f.ctx.model = model;
+  f.ctx.modelRegistry = { getApiKeyAndHeaders: async () => ({ ok: true }) };
+  f.ctx.sessionManager.getSessionFile = () => "/fixture/session.jsonl";
+  f.ctx.sessionManager.getSessionId = () => "fixture";
+  await f.command("2");
+  assert.equal(updates.length, 0);
+  assert.match(f.notices.at(-1).text, /cannot be interrupted/);
+  feature.preemption = true;
+  await f.command("2");
+  await f.event("agent_start");
+  const stream = managedStreamPayload({ stream: true, model: model.id }, f.ctx, model);
+  assert.equal(updates.at(-1).priority, 2);
+  assert.equal(stream.coherence_answer, updates.at(-1).answer);
+  assert.equal(stream.session_id, "coherence-" + updates.at(-1).chat_id);
+  assert.ok(!("aimgr_priority" in stream));
+  await f.event("agent_settled");
+  feature.scheduler = "aimgr";
+  await f.command("2");
+  assert.match(f.notices.at(-1).text, /no confirmed/);
 });

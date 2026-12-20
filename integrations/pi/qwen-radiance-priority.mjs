@@ -27,6 +27,26 @@ export function savedPriority(ctx, chatId) {
   return [0, 1, 2].includes(entry?.data?.priority) ? entry.data.priority : 0;
 }
 
+export function requestPriority(ctx, model) {
+  if (piBackendFor(model)?.answerPriority !== "request-queue" || !ctx.sessionManager?.getEntries) return 0;
+  const id = nativeChatId(ctx);
+  return id && savedPriority(ctx, id) === 1 ? 1 : 0;
+}
+
+// The same managed stream can use a gateway queue or an engine that
+// implements the native ownership protocol. Never reuse a different chat's lease.
+export function streamScheduling(ctx, model) {
+  const owner = nativeLeases.get(ctx.sessionManager);
+  const answer = nativeAnswerOwner(ctx, model);
+  if (answer && owner.chat.id === nativeChatId(ctx)) {
+    if (owner.control.scheduler === "native") {
+      return { session_id: "coherence-" + owner.chat.id, coherence_answer: answer };
+    }
+    return { aimgr_priority: owner.confirmedPriority, aimgr_answer: answer };
+  }
+  return { aimgr_priority: requestPriority(ctx, model) };
+}
+
 export function activeNativePriorityChat(ctx, model) {
   const owner = nativeLeases.get(ctx.sessionManager);
   if (owner?.confirmedPriority > 0 && nativeAnswerOwner(ctx, model)) return owner.chat.id;
@@ -61,7 +81,8 @@ async function postScheduling(fetcher, url, headers, chat, update) {
 }
 
 function schedulingOrigin(model) {
-  return isAimgr(model.baseUrl) ? localTelemetryOrigin(model) : nativeTelemetryOrigin(model);
+  return isAimgr(model.baseUrl) || piBackendFor(model)?.answerPriority === "request-queue"
+    ? localTelemetryOrigin(model) : nativeTelemetryOrigin(model);
 }
 
 async function schedulingControl(ctx, model, chat, fetcher) {
@@ -87,8 +108,18 @@ async function schedulingControl(ctx, model, chat, fetcher) {
     const feature = await response.json();
     if (feature?.schema !== SCHEDULING_SCHEMA || ![1, 2].includes(feature.max_priority) ||
         feature.tool_grace_seconds !== 2 || feature.request_ownership !== true) return;
+    const queued = piBackendFor(model)?.answerPriority === "request-queue";
+    // Old native endpoints predate the explicit scheduler fields. A stream
+    // needs positive identification before sending any ownership metadata.
+    const scheduler = feature.scheduler ?? (queued ? undefined : "native");
+    if (!["native", "aimgr"].includes(scheduler) ||
+        (feature.scheduler !== undefined && (feature.answer_leases !== true ||
+          !Number.isSafeInteger(feature.concurrent_requests) || feature.concurrent_requests < 1 ||
+          typeof feature.preemption !== "boolean")) ||
+        (scheduler === "aimgr" && (!queued || feature.max_priority !== 1 || feature.preemption))) return;
+    const maxPriority = feature.preemption === false ? 1 : feature.max_priority;
     headers.set("Content-Type", "application/json");
-    return { maxPriority: feature.max_priority, send: (update) => postScheduling(fetcher, url, headers, chat, update) };
+    return { scheduler, maxPriority, send: (update) => postScheduling(fetcher, url, headers, chat, update) };
   } catch { return; }
 }
 
@@ -121,7 +152,7 @@ export async function sendPriority(ctx, chat, update, fetcher = fetch) {
   return legacyPriority(ctx.model, chat, update, fetcher);
 }
 
-// Installed by the existing cache extension so host and Whonix load the same
+// Installed by the existing cache extension so all launchers load the same
 // command, with no prompt additions, fake user turns or separate tool calls.
 export default function installPriority(pi, { identity, send = sendPriority,
   supports = supportsRadianceLease, fetcher = fetch, every = setInterval, clear = clearInterval } = {}) {
@@ -130,8 +161,9 @@ export default function installPriority(pi, { identity, send = sendPriority,
   let state, commands = Promise.resolve();
   const notify = (ctx, text, kind = "info") => ctx.ui?.notify?.(text, kind);
   function select(ctx) {
-    if (piBackendFor(ctx.model)?.answerPriority === "native-lease") {
-      const id = nativeTelemetryOrigin(ctx.model) && nativeChatId(ctx);
+    const kind = piBackendFor(ctx.model)?.answerPriority;
+    if (kind === "native-lease" || kind === "request-queue") {
+      const id = schedulingOrigin(ctx.model) && nativeChatId(ctx);
       if (id) return { chat: { id }, native: true, scheduling: true };
     } else if (identity && supports(ctx)) {
       return { chat: identity(ctx), scheduling: !radianceBridgeUrl() && isAimgr(ctx.model.baseUrl) };
@@ -209,7 +241,7 @@ export default function installPriority(pi, { identity, send = sendPriority,
       sync(s).then(() => { s.warned = false; }).catch(() => {
         if (s.active && !s.warned) {
           s.warned = true;
-          notify(s.ctx, "Priority heartbeat failed; the GPU reservation expires if the connection stays unavailable.", "warning");
+          notify(s.ctx, "Could not renew scheduling for this answer. Its reservation may expire.", "warning");
         }
       });
     }, 10_000);
@@ -223,7 +255,7 @@ export default function installPriority(pi, { identity, send = sendPriority,
     forgetLease(s);
     if (wasActive && s.touched) {
       try { await sync(s); }
-      catch { notify(s.ctx, "Priority release was not confirmed; its reservation expires within 60 seconds.", "warning"); }
+      catch { notify(s.ctx, "Could not confirm the release of this answer’s scheduling reservation.", "warning"); }
     }
     forgetLease(s);
     s.control = undefined;
@@ -256,9 +288,12 @@ export default function installPriority(pi, { identity, send = sendPriority,
       if (conflict && s.active && s === state) {
         s.leasePriority = 0;
         s.sequence = 0; // A denied first acquisition does not register an owner.
-        try { await sync(s); }
-        catch (fallbackError) { notify(ctx, `Answer lease was not confirmed. ${fallbackError.message}`, "warning"); }
-        notify(ctx, error.message + " This answer will use normal scheduling.", "warning");
+        try {
+          await sync(s);
+          notify(ctx, error.message + " This answer will use normal scheduling.", "warning");
+        } catch (fallbackError) {
+          notify(ctx, `Could not confirm normal scheduling for this answer. ${fallbackError.message}`, "warning");
+        }
       } else notify(ctx, `Answer lease was not confirmed. ${error.message}`, "warning");
     }
     heartbeat(s);
@@ -271,24 +306,29 @@ export default function installPriority(pi, { identity, send = sendPriority,
         if (value && !/^[012]$/.test(value)) return notify(ctx, "Usage: /priority [0|1|2]", "warning");
         try {
           const selection = select(ctx);
-          if (!selection) throw new Error("/priority requires answer-priority support and a saved chat");
+          if (!selection) return notify(ctx, piBackendFor(ctx.model)?.answerPriority
+            ? "Priority is unavailable for this chat. It requires a saved session and scheduling support."
+            : "Priority controls are unavailable for the selected model.", "info");
           const s = await current(ctx, selection);
           const refresh = value === "2" && s.control?.maxPriority === 1;
           if (!await confirmScheduling(s, refresh)) return notify(ctx, "The selected backend has no confirmed answer-priority endpoint", "warning");
           if (s !== state) throw new Error("The selected chat or model changed");
-          if (Number(value) > maxPriority(s)) return notify(ctx, "Usage for this backend is /priority [0|1]", "warning");
+          if (Number(value) > maxPriority(s)) return notify(ctx, "Usage for this backend is /priority [0|1]. Running requests cannot be interrupted.", "warning");
+          const describe = priority => priority === 1 && s.control?.scheduler === "aimgr"
+            ? "prefer this answer in the worker queue, with a short reservation between tool calls"
+            : descriptions[priority];
           if (!value) {
             const priority = availablePriority(s);
             const detail = priority === s.priority ? "Equal priorities use normal scheduling." :
               `Saved priority ${s.priority} is unavailable on this backend.`;
-            return notify(ctx, `Chat priority: ${priority} — ${descriptions[priority]}. ${detail}`);
+            return notify(ctx, `Chat priority: ${priority} — ${describe(priority)}. ${detail}`);
           }
           const previous = s.priority;
           const previousLease = s.leasePriority;
           s.leasePriority = undefined;
           s.priority = Number(value);
           // Commands execute immediately even while Pi is streaming or in a tool.
-           if (!s.active && ctx.isIdle?.() === false) beginAnswer(s);
+          if (!s.active && ctx.isIdle?.() === false) beginAnswer(s);
           try { await sync(s); }
           catch (error) {
             s.priority = previous;
@@ -300,8 +340,10 @@ export default function installPriority(pi, { identity, send = sendPriority,
           }
           pi.appendEntry(PRIORITY_ENTRY, { priority: s.priority, chat_id: s.chat.id });
           clear(s.timer); s.timer = undefined; heartbeat(s);
-          notify(ctx, `Chat priority: ${s.priority} — ${descriptions[s.priority]}.`);
-        } catch (error) { notify(ctx, `Priority change was not confirmed: ${error.message}`, "error"); }
+          notify(ctx, `Chat priority: ${s.priority} — ${describe(s.priority)}.`);
+        } catch (error) {
+          notify(ctx, (value ? "Priority change was not confirmed: " : "Could not read chat priority: ") + error.message, "error");
+        }
       });
       commands = operation;
       return operation;

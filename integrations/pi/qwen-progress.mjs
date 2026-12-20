@@ -1,6 +1,7 @@
 import { cacheLoadProgress, cacheLoadStatus, createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus, formatGenerationStats, formatPrefillRate, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { createToolCycleTiming, toolCycleLines } from "./qwen-tool-cycle-timing.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
+import { streamScheduling } from "./qwen-radiance-priority.mjs";
 import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
 
 // The combined telemetry reader is cheap and shared across extensions. Keep
@@ -175,8 +176,17 @@ function describeSampling(values) {
 }
 
 function enableContinuousUsage(event, ctx) {
-	if (!isRadiance(ctx)) return undefined;
-	return withContinuousUsage(event?.payload);
+	if (isRadiance(ctx)) return withContinuousUsage(event?.payload);
+	if (ctx.mode === "tui") return managedStreamPayload(event?.payload, ctx, ctx.model);
+}
+
+export function managedStreamPayload(payload, ctx, model) {
+	const profile = piBackendFor(model);
+	if (profile?.telemetry !== "usage-stream" || payload?.model !== model.id) return;
+	const stream = withContinuousUsage(payload);
+	if (!stream) return;
+	return { ...stream, ...(profile.promptProgress ? { return_progress: true } : {}),
+		...streamScheduling(ctx, model) };
 }
 
 export function withContinuousUsage(payload) {
