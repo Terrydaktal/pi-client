@@ -149,6 +149,12 @@ done
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
     (local_bin / "pi").symlink_to(fake_pi)
+    # The profile installer verifies the SDK even when the test CLI is a stub.
+    if "QWEN_TEST_PI_ROOT" in os.environ:
+        sdk = Path(os.environ["QWEN_TEST_PI_ROOT"]).resolve()
+        target = home / ".local/share/qwen-r9700/pi" / sdk.parent.parent.name / "node_modules"
+        target.mkdir(parents=True)
+        (target / "@earendil-works").symlink_to(sdk, target_is_directory=True)
     # Restart tests edit the external transport without rebuilding the profile.
     windows_tools = tmp_path / "fixture-windows-tools"
     windows_tools.mkdir()

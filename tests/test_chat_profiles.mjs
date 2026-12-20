@@ -73,3 +73,51 @@ test("desktop gateway models can open and resume without a Radiance service prof
       }
     }
   });
+
+test("chat-only launch replays the same rendered-card, status, cache, rate and compaction tests", t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-launch-contract-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "lifecycle.json");
+  writeFileSync(path, JSON.stringify({ ...lifecycle, connection: restricted, backends: profiles }));
+  const env = { ...process.env, QWEN_PI_BACKEND_LIFECYCLE: path, NODE_DISABLE_COLORS: "1" };
+  delete env.FORCE_COLOR;
+  delete env.NODE_TEST_CONTEXT;
+  const pattern = ["Relay standard chat status", "relay shows the serving model", "shared cache footer",
+    "Qwen4 generation line", "uses a single structured checkpoint", "Pi updates message and tool receipts",
+    "installed stream renders", "gateway streams request"].join("|");
+  const child = spawnSync(process.execPath, ["--test", "--test-reporter=spec", "--test-name-pattern=" + pattern,
+    ...["radiance_backend", "qwen4_telemetry", "aimgr_models", "qwen_progress", "qwen_stock_compaction",
+      "transport_diagnostics_sdk"].map(name => "tests/test_" + name + ".mjs")],
+    { cwd: new URL("../", import.meta.url), env, encoding: "utf8", timeout: 60000 });
+  const report = child.stdout + child.stderr;
+  assert.equal(child.status, 0, report);
+  assert.match(report, /✔ Relay standard chat status/);
+  assert.match(report, /✔ relay shows the serving model/);
+  const relay = buildChatRegistry(catalog, profiles, backendConnection(restricted));
+  for (const [provider, entry] of relay) {
+    if (env.QWEN_TEST_PI_ROOT) {
+      assert.ok(report.includes("✔ Pi updates message and tool receipts while streaming and persists final timings (" + provider + ")"), report);
+    }
+    if (entry.capabilities.telemetry === "usage-stream") {
+      assert.ok(report.includes("✔ shared cache footer · " + provider), report);
+      assert.ok(report.includes("✔ Qwen4 generation line from streamed rounds · " + provider), report);
+      if (env.QWEN_TEST_PI_ROOT) {
+        assert.ok(report.includes("✔ stock /compact uses a single structured checkpoint for " + provider), report);
+        assert.ok(report.includes("✔ installed stream renders the Qwen4 rate, round and acceptance line (" + provider + " · " + entry.baseUrls[0] + ")"), report);
+      }
+    }
+  }
+});
+
+test("installed TUI accepts the exact-session restart and preserves the draft",
+  { skip: !process.env.QWEN_TEST_PI_ROOT }, () => {
+    const entry = join(process.env.QWEN_TEST_PI_ROOT, "pi-coding-agent/dist/bundle/cli.js");
+    const result = spawnSync("python3", ["-IB", "-m", "unittest", "discover", "-s", "tests",
+      "-p", "test_pi_restart_control.py"], {
+      cwd: new URL("../", import.meta.url), encoding: "utf8", timeout: 25000,
+      env: { ...process.env, PI_RESTART_CONTROL_TEST_ENTRY: entry },
+    });
+    const report = result.stdout + result.stderr;
+    assert.equal(result.status, 0, report);
+    assert.match(report, /Ran 1 test in .*\s+OK\s*$/);
+  });

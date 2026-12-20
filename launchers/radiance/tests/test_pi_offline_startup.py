@@ -218,6 +218,11 @@ def test_desktop_profile_install_and_launcher_use_the_same_release(tmp_path: Pat
         destination = external / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(client_root / relative, destination)
+    # The standalone installer runs chat qualification against the staged profile.
+    verifier = Path("scripts/verify-chat-compatibility.mjs")
+    shutil.copy2(client_root / verifier, external / verifier)
+    for directory in ("tests", "launchers"):
+        (external / directory).symlink_to(client_root / directory, target_is_directory=True)
     environment["COHERENCE_PI_CLIENT_ROOT"] = str(external)
     environment.pop("PI_WINDOWS_SSH_TOOLS_ROOT", None)
     environment.pop("PI_TOOLS_ROOT", None)

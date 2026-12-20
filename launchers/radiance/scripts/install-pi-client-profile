@@ -310,9 +310,20 @@ def publish(profile_root, sources, helpers, *, verified_release=None):
     if current.exists() and not current.is_symlink():
         raise ValueError("refusing to replace a regular desktop profile path")
     target = Path("releases") / release.name
-    if release == verified_release and current.readlink() == target:
-        # The selected release and every member were verified under this
-        # same update lock. Its receipt already describes the refreshed bytes.
+    # A profile export into an empty staging tree has no runnable SDK yet.
+    # A later SDK install must qualify even if the profile itself is unchanged.
+    version = json.loads(sources["integrations/pi/client-manifest.json"][0])["sdk"]["version"]
+    runtime = profile_root.parent / version
+    sdk = runtime / "node_modules/@earendil-works"
+    marker = profile_root / ".chat-verified"
+    key = None
+    if runtime.exists() or profile_root.parent == Path.home() / ".local/share/qwen-r9700/pi":
+        sdk_receipt = sdk / "pi-coding-agent/coherence-build.json"
+        key = hashlib.sha256(receipt + sdk_receipt.read_bytes()).hexdigest()
+    selected = current.is_symlink() and current.readlink() == target
+    if release == verified_release and selected and (
+        key is None or (marker.is_file() and not marker.is_symlink() and marker.read_text() == key)
+    ):
         return release
     if not release.exists():
         with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as temporary:
@@ -337,11 +348,24 @@ def publish(profile_root, sources, helpers, *, verified_release=None):
         raise ValueError("desktop Pi profile receipt differs from the selected release")
     client = client_source_root(ROOT)
     verify_release(release, load_client_module(client, "pi_client_manifest"))
-    if current.is_symlink() and current.readlink() == target:
-        return release
-    with tempfile.TemporaryDirectory(
-        prefix=".activate-", dir=profile_root
-    ) as temporary:
+    if key is not None:
+        result = subprocess.run(
+            ["node", client / "scripts/verify-chat-compatibility.mjs", release, sdk],
+            timeout=200, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if result.returncode:
+            print(result.stdout, file=sys.stderr)
+            result.check_returncode()
+        verify_release(release, load_client_module(client, "pi_client_manifest"))
+        if hashlib.sha256(receipt + sdk_receipt.read_bytes()).hexdigest() != key:
+            raise ValueError("Pi SDK changed during chat verification")
+    with tempfile.TemporaryDirectory(prefix=".activate-", dir=profile_root) as temporary:
+        if key is not None:
+            verified = Path(temporary) / "verified"
+            verified.write_text(key)
+            verified.replace(marker)
+        if selected:
+            return release
         link = Path(temporary) / "current"
         link.symlink_to(target)
         link.replace(current)

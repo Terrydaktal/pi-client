@@ -1046,3 +1046,95 @@ export default function (pi) { installRadianceErrors(pi, { Text, probe: async ()
   component.setExpanded(true);
   assert.match(component.render(100).join("\n"), /Underlying cause chain/);
 });
+
+if (process.env.AIMGR_GATE_STREAMS) {
+  for (const [provider, entry] of managedChats) {
+    if (entry.capabilities.managedConnection !== "aimgr-chat" || entry.worker === "qwen38") continue;
+    test("gateway receipts for " + entry.worker, installed, async () => {
+      const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+      const target = { ...model, id: entry.id, provider: entry.provider ?? provider, baseUrl: entry.baseUrls[0] };
+      const dir = process.env.AIMGR_GATE_STREAMS;
+      const relay = join(dir, entry.worker + ".relay.sse");
+      const raw = await readFile(process.env.AIMGR_GATE_MODE === "relay"
+        ? relay : join(dir, entry.worker + ".sse"), "utf8");
+      // The canonical stream must stand on its own in both client configurations.
+      const wire = raw.split("\n").map(line => {
+        if (!line.startsWith("data: {")) return line;
+        const frame = JSON.parse(line.slice(5));
+        delete frame.timings;
+        for (const key of Object.keys(frame.usage ?? {})) if (key.startsWith("qwen_")) delete frame.usage[key];
+        return "data: " + JSON.stringify(frame);
+      }).join("\n");
+      const { PROMPT_PROGRESS, streamGenerationStats, streamKvCache } = await import("../integrations/pi/qwen-transport-diagnostics.mjs");
+      const response = stream(target, context, { apiKey: "synthetic", maxRetries: 0,
+        onPayload: payload => ({ ...payload, return_progress: true }),
+        fetch: async () => new Response(wire, { headers: { "Content-Type": "text/event-stream" } }),
+      });
+      const key = Symbol.for("qwen-r9700:generated-block-tokens:v1");
+      let receipt, progress, stats, kv;
+      for await (const event of response) {
+        receipt = event.partial?.[key] ?? receipt;
+        progress ??= event[PROMPT_PROGRESS];
+        stats ??= streamGenerationStats(event.partial);
+        kv ??= streamKvCache(event.partial);
+      }
+      assert.deepEqual(progress, { total: 10, cache: 0, processed: 6, time_ms: 3 });
+      if (entry.capabilities.limitations.speculativeDecoding) assert.equal(stats, undefined);
+      else assert.deepEqual(stats, { last_round_ms: 10, acceptance_rate_3s: 0.5 });
+      if (wire.includes('"kv_cache"')) assert.deepEqual(kv, { gpu_tokens: 6, ram_tokens: 4 });
+      const final = await response.result();
+      assert.equal(final.usage.output, 12, final.errorMessage);
+      assert.equal(final.content.find(block => block.type === "toolCall")?.arguments?.x, 1);
+      assert.deepEqual(receipt, { reasoning: 3, text: 2, tools: [{ id: "t", tokens: 7 }] });
+      const capture = join(dir, entry.worker + ".capture.json");
+      if (existsSync(capture)) {
+        const runs = JSON.parse(await readFile(capture, "utf8"));
+        for (const step of ["answer", "warm", "tool", "continuation"]) {
+          const raw = await readFile(join(dir, entry.worker + ".candidate." + step +
+            (process.env.AIMGR_GATE_MODE === "relay" ? ".relay.sse" : ".sse")), "utf8");
+          const rows = raw.split("\n").filter(l => l.startsWith("data:") && l.slice(5).trim() !== "[DONE]")
+            .map(l => JSON.parse(l.slice(5)));
+          const events = rows.map(r => r.usage?.aimgr).filter(Boolean);
+          assert.ok(events.length >= 2, step);
+          const reply = stream(target, context, { apiKey: "synthetic", maxRetries: 0,
+            onPayload: payload => ({ ...payload, return_progress: true }),
+            fetch: async () => new Response(raw, { headers: { "Content-Type": "text/event-stream" } }),
+          });
+          let counts, prompt, rounds;
+          for await (const update of reply) {
+            counts = update.partial?.[key] ?? counts;
+            prompt ??= update[PROMPT_PROGRESS];
+            rounds ??= streamGenerationStats(update.partial);
+          }
+          const msg = await reply.result();
+          assert.ok(!["error", "aborted"].includes(msg.stopReason), step);
+          assert.equal(msg.usage.output, runs[step].tokens, step);
+          assert.equal(msg.usage.cacheRead, runs[step].cached, step);
+          assert.equal(msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite, runs[step].prompt, step);
+          if (step === "tool") {
+            assert.ok(counts?.tools?.[0]?.tokens > 0);
+            const call = msg.content.find(block => block.type === "toolCall");
+            assert.ok(call?.name === "echo" && call.arguments?.text === "one\ntwo");
+          } else {
+            assert.ok(counts?.text > 0 && msg.content.some(b => b.type === "text" && b.text.length), step);
+          }
+          if (step === "answer") {
+            assert.ok(prompt?.total > 0);
+            if (runs[step].rounds > 0 || !entry.capabilities.limitations.speculativeDecoding) {
+              assert.ok(rounds?.last_round_ms > 0);
+              assert.ok(rounds.acceptance_rate_3s >= 0 && rounds.acceptance_rate_3s <= 1);
+            }
+          }
+          if (step === "continuation") {
+            assert.ok(events.some(e => e.tool_prefill?.tools?.[0]?.tokens > 0 &&
+              e.query_prefill?.messages?.[0]?.tokens > 0));
+          }
+          if (runs[step].reasoning || events.some(e => e.generated_blocks?.some(b => b.kind === "reasoning"))) {
+            assert.ok(counts?.reasoning > 0 && msg.content.some(b => b.type === "thinking"));
+          }
+        }
+        await writeFile(join(dir, entry.worker + "." + process.env.AIMGR_GATE_MODE + ".verified"), "ok");
+      }
+    });
+  }
+}
