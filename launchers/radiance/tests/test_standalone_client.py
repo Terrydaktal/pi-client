@@ -21,7 +21,7 @@ class StandaloneClient(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
         self.env = {
-            "HOME": directory.name, "PATH": directory.name + ":" + os.environ["PATH"],
+            "HOME": directory.name, "XDG_RUNTIME_DIR": directory.name, "PATH": directory.name + ":" + os.environ["PATH"],
             "PYTHONDONTWRITEBYTECODE": "1", "PI_OFFLINE": "1",
             "AIMGR_ROOT": str(self.home / "absent"),
         }
@@ -40,7 +40,7 @@ class StandaloneClient(unittest.TestCase):
         for name in (transport, licence):
             self.assertFalse((bare / name).exists())
         inventory = ROOT.parents[1] / "scripts/pi-client-inventory"
-        for profile in ("desktop", "opsec"):
+        for profile in ("desktop", "portable"):
             files = json.loads(self.command(inventory, "--profile", profile, "--sources"))
             self.assertNotIn(str(transport), files)
             self.assertNotIn(str(licence), files)

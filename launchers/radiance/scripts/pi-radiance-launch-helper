@@ -866,8 +866,8 @@ prepare_local() {
 		return
 	fi
 	if [[ -z $pinned_profile ]]; then
-		extension_order=$(jq -er --argjson managed "$managed_available" '
-			(.extensions + (if $managed then .desktopExtensions else [] end))
+		extension_order=$(jq -er '
+			.extensions
 			| select(type == "array" and length > 0 and all(.[];
 				type == "string" and test("^[A-Za-z0-9_-]+[.](mjs|ts)$"))) | .[]
 		' "$client_dir/client-manifest.json") || die 'installed desktop Pi profile has an invalid extension list'

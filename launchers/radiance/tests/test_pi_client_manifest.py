@@ -76,7 +76,7 @@ def test_shared_profile_exports_deterministic_bundle_without_models_or_generated
     paths = json.loads(first.stdout)
     assert paths == sorted(set(paths))
     assert inventory(client_root, client_root).stdout == first.stdout
-    assert set(client_manifest["extensions"]) == set(client_manifest["opsecExtensions"])
+    assert len(set(client_manifest["extensions"])) == len(client_manifest["extensions"])
     assert "scripts/pi_client_manifest.py" in paths
     assert "scripts/pi_client_restart.py" in paths
     assert "integrations/pi/qwen-cache-reuse-preview.mjs" in paths
@@ -90,10 +90,8 @@ def test_shared_profile_exports_deterministic_bundle_without_models_or_generated
     for profile, prompt in client_manifest["operatingPrompts"].items():
         installed = inventory(client_root, client_root, "--profile", profile)
         assert installed.returncode == 0, installed.stderr
-        extensions = client_manifest["desktopExtensions"] if profile == "desktop" else []
         assert json.loads(installed.stdout) == sorted([
             *paths, f"integrations/pi/{prompt}",
-            *(f"integrations/pi/{name}" for name in extensions),
         ])
 
 
@@ -104,7 +102,7 @@ def test_inventory_rejects_invalid_relative_paths_and_symlinks(tmp_path, client_
     rejected = inventory(client_root, tmp_path)
     assert rejected.returncode == 2 and "invalid" in rejected.stderr
 
-    for bad_name in ("../desktop.md", client_manifest["operatingPrompts"]["opsec"]):
+    for bad_name in ("../desktop.md", "prompts/sub/invalid.md"):
         prompts = {**client_manifest["operatingPrompts"], "desktop": bad_name}
         manifest.write_text(json.dumps({**client_manifest, "operatingPrompts": prompts}))
         rejected = inventory(client_root, tmp_path, "--profile", "desktop")
@@ -299,8 +297,7 @@ def test_desktop_profile_copies_shared_files_and_switches_a_stable_link(tmp_path
     assert (release / MANIFEST).read_bytes() == (client_root / MANIFEST).read_bytes()
     prompt = MANIFEST.parent / client_manifest["operatingPrompts"]["desktop"]
     assert (current / prompt).read_bytes() == (client_root / prompt).read_bytes()
-    assert not (current / MANIFEST.parent / client_manifest["operatingPrompts"]["opsec"]).exists()
-    for name in client_manifest["desktopExtensions"]:
+    for name in client_manifest["extensions"]:
         relative = MANIFEST.parent / name
         assert (current / relative).read_bytes() == (client_root / relative).read_bytes()
     relative = MANIFEST.parent / "models-qwen4-radiance.json"
@@ -310,7 +307,7 @@ def test_desktop_profile_copies_shared_files_and_switches_a_stable_link(tmp_path
     reported = inventory(client_root, client_root, "--profile", "desktop", "--sources")
     assert reported.returncode == 0, reported.stderr
     sources = json.loads(reported.stdout)
-    guest = inventory(client_root, client_root, "--profile", "opsec", "--sources")
+    guest = inventory(client_root, client_root, "--profile", "portable", "--sources")
     assert guest.returncode == 0, guest.stderr
     guest_sources = json.loads(guest.stdout)
     for name in ("windows-ssh-transport.mjs", "windows-ssh-tools.LICENSE"):

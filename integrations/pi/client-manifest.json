@@ -36,35 +36,15 @@
     "qwen-tool-names.ts",
     "qwen-windows-ssh.ts",
     "qwen4-telemetry.ts",
-    "qwen-action-receipts.mjs"
-  ],
-  "desktopExtensions": [
+    "qwen-action-receipts.mjs",
     "qwen-model-switch.mjs"
-  ],
-  "opsecExtensions": [
-    "qwen-progress.mjs",
-    "qwen-response-metrics.mjs",
-    "qwen-gpu-temperature.mjs",
-    "qwen-tool-output-condense.mjs",
-    "qwen-tool-turn-rehydrate.mjs",
-    "qwen-radiance-compaction.ts",
-    "qwen-radiance-cache.mjs",
-    "qwen-searchtool-recovery.mjs",
-    "qwen-task-plan.ts",
-    "qwen-tool-names.ts",
-    "qwen-windows-ssh.ts",
-    "qwen-running-build-title.ts",
-    "qwen-client-commands.mjs",
-    "qwen4-telemetry.ts",
-    "qwen-action-receipts.mjs"
   ],
   "providerHelpers": [
     "qwen-transport-diagnostics.mjs",
     "qwen-prefix-lineage.mjs"
   ],
   "operatingPrompts": {
-    "desktop": "prompts/qwen-radiance-desktop-operating-prompt.md",
-    "opsec": "prompts/qwen-radiance-opsec-operating-prompt.md"
+    "desktop": "prompts/qwen-radiance-desktop-operating-prompt.md"
   },
   "resources": [
     "backend-lifecycle.json",

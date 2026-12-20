@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// The Opsec guest and older sealed releases have their own transport. Only a
+// Portable bundles and older sealed releases have their own transport. Only a
 // desktop profile or development checkout should consult the desktop filesystem.
 export function windowsTransportPath(env = process.env) {
   const packaged = fileURLToPath(new URL("windows-ssh-transport.mjs", import.meta.url));

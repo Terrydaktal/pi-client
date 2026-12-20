@@ -22,7 +22,7 @@ class PiClientInventoryTests(PiTestCase):
         paths = json.loads(first.stdout)
         assert paths == sorted(set(paths))
         assert inventory(ROOT).stdout == first.stdout
-        assert set(client_manifest["extensions"]) == set(client_manifest["opsecExtensions"])
+        assert len(set(client_manifest["extensions"])) == len(client_manifest["extensions"])
         assert "scripts/pi_client_manifest.py" in paths
         assert "scripts/pi_client_restart.py" in paths
         assert "integrations/pi/qwen-cache-reuse-preview.mjs" in paths
@@ -36,10 +36,8 @@ class PiClientInventoryTests(PiTestCase):
         for profile, prompt in client_manifest["operatingPrompts"].items():
             installed = inventory(ROOT, "--profile", profile)
             assert installed.returncode == 0, installed.stderr
-            extensions = client_manifest["desktopExtensions"] if profile == "desktop" else []
             assert json.loads(installed.stdout) == sorted([
                 *paths, f"integrations/pi/{prompt}",
-                *(f"integrations/pi/{name}" for name in extensions),
             ])
 
     def test_inventory_rejects_invalid_relative_paths_and_symlinks(self) -> None:
@@ -51,7 +49,7 @@ class PiClientInventoryTests(PiTestCase):
         rejected = inventory(tmp_path)
         assert rejected.returncode == 2 and "invalid" in rejected.stderr
 
-        for bad_name in ("../desktop.md", client_manifest["operatingPrompts"]["opsec"]):
+        for bad_name in ("../desktop.md", "prompts/sub/invalid.md"):
             prompts = {**client_manifest["operatingPrompts"], "desktop": bad_name}
             manifest.write_text(json.dumps({**client_manifest, "operatingPrompts": prompts}))
             rejected = inventory(tmp_path, "--profile", "desktop")

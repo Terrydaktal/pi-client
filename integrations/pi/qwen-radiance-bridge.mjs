@@ -1,4 +1,4 @@
-// Optional transport for the Whonix client; ordinary host Pi keeps its SSH path.
+// Optional local HTTP control transport for restricted launchers.
 export function radianceBridgeUrl() {
   const configured = process.env.QWEN_RADIANCE_BRIDGE_URL;
   if (!configured) return undefined;

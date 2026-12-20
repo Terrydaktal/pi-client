@@ -54,21 +54,18 @@ def load_client_manifest(root):
     patchers = names(sdk.get("patchers"))
     if not all(re.fullmatch(r"[a-z0-9-]+", name) for name in patchers):
         raise ValueError("invalid Pi client patch list")
-    for field in ("extensions", "opsecExtensions", "providerHelpers", "resources"):
+    for field in ("extensions", "providerHelpers", "resources"):
         names(manifest.get(field), directories=True)
-    desktop_extensions = names(manifest.get("desktopExtensions", []))
-    if set(desktop_extensions).intersection(manifest["extensions"]):
-        raise ValueError("duplicate shared and desktop Pi extension")
     prompts = manifest.get("operatingPrompts")
-    if not isinstance(prompts, dict) or prompts.keys() != {"desktop", "opsec"}:
-        raise ValueError("Pi client manifest requires desktop and Opsec operating prompts")
+    if not isinstance(prompts, dict) or "desktop" not in prompts or not all(re.fullmatch(r"[a-z][a-z0-9-]*", key) for key in prompts):
+        raise ValueError("Pi client manifest requires a desktop operating prompt")
     prompt_paths = names(list(prompts.values()), directories=True)
     if not all(re.fullmatch(r"prompts/[a-z0-9-]+\.md", name) for name in prompt_paths):
         raise ValueError("invalid Pi operating prompt path")
     if set(prompt_paths).intersection(manifest["resources"]):
         raise ValueError("Pi operating prompts must be profile-specific")
-    if not manifest["extensions"] or set(manifest["extensions"]) != set(manifest["opsecExtensions"]):
-        raise ValueError("Pi host and Opsec profiles have different shared extensions")
+    if not manifest["extensions"]:
+        raise ValueError("empty Pi extension list")
     names(manifest.get("patchHelpers"))
     return manifest
 

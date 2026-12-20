@@ -35,10 +35,8 @@ def inventory(root, profile, manifest):
     files.update(patch_sources(manifest))
     pending = [CLIENT_DIR / name for field in ("extensions", "providerHelpers", "resources")
                for name in manifest[field]]
-    if profile:
-        pending.append(CLIENT_DIR / manifest["operatingPrompts"][profile])
     if profile == "desktop":
-        pending.extend(CLIENT_DIR / name for name in manifest.get("desktopExtensions", []))
+        pending.append(CLIENT_DIR / manifest["operatingPrompts"]["desktop"])
     while pending:
         relative = pending.pop()
         if relative in files:
@@ -73,8 +71,8 @@ def release_sources(root, files, manifest, windows_root, profile):
     checkout = checkout.resolve()
     if checkout == root or not checkout.is_dir():
         raise ValueError(f"Windows SSH tools checkout required at {checkout}; set PI_WINDOWS_SSH_TOOLS_ROOT to select it")
-    # Only the guest needs a copy. Desktop profiles discover live tools at startup.
-    if profile != "opsec":
+    # Portable bundles need a copy. Desktop profiles discover live tools at startup.
+    if profile != "portable":
         source_file(checkout, Path("index.mjs"))
         return sources
     for name, source in (("windows-ssh-transport.mjs", "index.mjs"), ("windows-ssh-tools.LICENSE", "LICENSE")):
@@ -88,8 +86,8 @@ def release_sources(root, files, manifest, windows_root, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--profile", choices=("desktop", "opsec"),
-                        help="include the selected profile's operating prompt and extensions")
+    parser.add_argument("--profile", choices=("desktop", "portable"),
+                        help="include the desktop prompt or export a portable client for an external launcher")
     parser.add_argument("--sources", action="store_true", help="map release paths to absolute paths, including dependencies")
     parser.add_argument("--windows-ssh-tools-root", help="absolute path to the optional Windows SSH tools checkout")
     args = parser.parse_args()
