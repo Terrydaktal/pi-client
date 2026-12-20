@@ -1159,7 +1159,9 @@ function wrapSingleLine(line: string, width: number): string[] {
 
 		// Token itself is too long - break it character by character
 		if (tokenVisibleLength > width && !isWhitespace) {
-			if (currentLine) {
+			// A dropped separator can leave only the active ANSI codes here.
+			// breakLongWord reapplies them without emitting an empty row.
+			if (currentVisibleLength > 0 && visibleWidth(currentLine.trimEnd()) > 0) {
 				// Trim before adding the reset, which would otherwise block the final trimEnd()
 				currentLine = currentLine.trimEnd();
 				// Add specific reset for underline only (preserves background)

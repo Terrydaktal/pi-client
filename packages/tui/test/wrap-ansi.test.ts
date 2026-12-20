@@ -3,6 +3,14 @@ import { describe, it } from "node:test";
 import { type AnsiWrapState, visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
 
 describe("wrapTextWithAnsi", () => {
+	it("does not emit a blank row before a long word after a full coloured row or indentation", () => {
+		const red = "\x1b[31m";
+		const reset = "\x1b[39m";
+		const split = [`${red}abcd`, `${red}ef${reset}`];
+		assert.deepStrictEqual(wrapTextWithAnsi(`${red}1234 abcdef${reset}`, 4), [`${red}1234`, ...split]);
+		assert.deepStrictEqual(wrapTextWithAnsi(`${red}  abcdef${reset}`, 4), split);
+	});
+
 	describe("underline styling", () => {
 		it("should not apply underline style before the styled text", () => {
 			const underlineOn = "\x1b[4m";

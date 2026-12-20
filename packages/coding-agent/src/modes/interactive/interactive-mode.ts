@@ -61,6 +61,7 @@ import {
 	APP_TITLE,
 	CONFIG_DIR_NAME,
 	detectInstallChange,
+	FORK_VERSION,
 	getAgentDir,
 	getAuthPath,
 	getDebugLogPath,
@@ -224,7 +225,6 @@ import {
 	setRegisteredThemes,
 	stopThemeWatcher,
 	Theme,
-	type ThemeColor,
 	theme,
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
@@ -278,6 +278,28 @@ class ExpandableText extends ThemedText implements Expandable {
 	setExpanded(expanded: boolean): void {
 		this.state.expanded = expanded;
 		this.invalidate();
+	}
+}
+
+/** Keep indentation outside the text so it survives wrapping and terminal resizes. */
+class StartupResourceList extends Container implements Expandable {
+	private readonly compact: () => string;
+	private readonly details: () => ThemedText[];
+
+	constructor(compact: () => string, details: () => ThemedText[], expanded: boolean) {
+		super();
+		this.compact = compact;
+		this.details = details;
+		this.setExpanded(expanded);
+	}
+
+	setExpanded(expanded: boolean): void {
+		this.clear();
+		if (expanded) {
+			for (const row of this.details()) this.addChild(row);
+		} else {
+			this.addChild(new ThemedText(this.compact, 2, 0));
+		}
 	}
 }
 
@@ -1408,9 +1430,10 @@ export class InteractiveMode {
 			// "Pi vX" line instead, with the key hints below it.
 			const showLogo = supportsPiLogo();
 			const withLogo = (hints: string) => {
-				if (!showLogo) return `${piWordmark()} ${theme.fg("dim", `v${this.version}`)}\n${hints}`;
+				const version = theme.fg("dim", `v${FORK_VERSION ?? this.version}`);
+				if (!showLogo) return `${piWordmark()} ${version}\n${hints}`;
 				const [top, bottom] = piLogoLines();
-				return `${top} ${theme.fg("dim", `v${this.version}`)}\n${bottom} ${hints}`;
+				return `${top} ${version}\n${bottom} ${hints}`;
 			};
 
 			// Build startup instructions using keybinding hint helpers
@@ -2122,28 +2145,28 @@ export class InteractiveMode {
 			formatPath: (item: { path: string; sourceInfo?: SourceInfo }) => string;
 			formatPackagePath: (item: { path: string; sourceInfo?: SourceInfo }, source: string) => string;
 		},
-	): string {
-		const lines: string[] = [];
+	): ThemedText[] {
+		const lines: ThemedText[] = [];
 
 		for (const group of groups) {
-			lines.push(`  ${theme.fg("accent", group.scope)}`);
+			lines.push(new ThemedText(() => theme.fg("accent", group.scope), 2, 0));
 
 			const sortedPaths = [...group.paths].sort((a, b) => a.path.localeCompare(b.path));
 			for (const item of sortedPaths) {
-				lines.push(theme.fg("dim", `    ${options.formatPath(item)}`));
+				lines.push(new ThemedText(() => theme.fg("dim", options.formatPath(item)), 4, 0));
 			}
 
 			const sortedPackages = Array.from(group.packages.entries()).sort(([a], [b]) => a.localeCompare(b));
 			for (const [source, items] of sortedPackages) {
-				lines.push(`    ${theme.fg("mdLink", source)}`);
+				lines.push(new ThemedText(() => theme.fg("mdLink", source), 4, 0));
 				const sortedPackagePaths = [...items].sort((a, b) => a.path.localeCompare(b.path));
 				for (const item of sortedPackagePaths) {
-					lines.push(theme.fg("dim", `      ${options.formatPackagePath(item, source)}`));
+					lines.push(new ThemedText(() => theme.fg("dim", options.formatPackagePath(item, source)), 6, 0));
 				}
 			}
 		}
 
-		return lines.join("\n");
+		return lines;
 	}
 
 	private findSourceInfoForPath(p: string, sourceInfos: Map<string, SourceInfo>): SourceInfo | undefined {
@@ -2237,29 +2260,19 @@ export class InteractiveMode {
 			return;
 		}
 
-		const sectionHeader = (name: string, color: ThemeColor = "mdHeading") => theme.fg(color, `[${name}]`);
 		const formatCompactList = (items: string[], options?: { sort?: boolean }): string => {
 			const labels = items.map((item) => item.trim()).filter((item) => item.length > 0);
 			if (options?.sort !== false) {
 				labels.sort((a, b) => a.localeCompare(b));
 			}
-			return theme.fg("dim", `  ${labels.join(", ")}`);
+			return theme.fg("dim", labels.join(", "));
 		};
 		// Bodies are built on demand so the listing follows theme changes.
-		const addLoadedSection = (
-			name: string,
-			collapsedBody: () => string,
-			expandedBody = collapsedBody,
-			color: ThemeColor = "mdHeading",
-		): void => {
-			const section = new ExpandableText(
-				() => `${sectionHeader(name, color)}\n${collapsedBody()}`,
-				() => `${sectionHeader(name, color)}\n${expandedBody()}`,
-				this.getStartupExpansionState(),
-				0,
-				0,
+		const addLoadedSection = (name: string, collapsedBody: () => string, expandedBody: () => ThemedText[]): void => {
+			this.loadedResourcesContainer.addChild(new ThemedText(() => theme.fg("mdHeading", `[${name}]`), 0, 0));
+			this.loadedResourcesContainer.addChild(
+				new StartupResourceList(collapsedBody, expandedBody, this.getStartupExpansionState()),
 			);
-			this.loadedResourcesContainer.addChild(section);
 			this.loadedResourcesContainer.addChild(new Spacer(1));
 		};
 
@@ -2299,21 +2312,27 @@ export class InteractiveMode {
 
 		if (showListing) {
 			const systemPromptSource = this.session.resourceLoader.getSystemPromptSource();
-			const contextFiles = [
+			const prompts = [
 				...(systemPromptSource ? [systemPromptSource] : []),
 				...this.session.resourceLoader.getAppendSystemPromptSources(),
-				...this.session.resourceLoader.getAgentsFiles().agentsFiles,
 			];
+			const contextFiles = [...prompts, ...this.session.resourceLoader.getAgentsFiles().agentsFiles];
 			if (contextFiles.length > 0) {
-				this.loadedResourcesContainer.addChild(new Spacer(1));
+				// Hide installation paths for external prompts unless a basename would be ambiguous.
+				const cwd = this.sessionManager.getCwd();
+				const names = contextFiles.map((item) => path.basename(item.path));
+				const labels = contextFiles.map(({ path: file }, index) => {
+					if (index < prompts.length && path.isAbsolute(file) && getCwdRelativePath(file, cwd) === undefined) {
+						const name = path.basename(file);
+						if (names.indexOf(name) === names.lastIndexOf(name)) return name;
+					}
+					return this.formatContextPath(file);
+				});
 				const contextList = () =>
-					contextFiles.map((f) => theme.fg("dim", `  ${this.formatDisplayPath(f.path)}`)).join("\n");
-				const contextCompactList = () =>
-					formatCompactList(
-						contextFiles.map((contextFile) => this.formatContextPath(contextFile.path)),
-						{ sort: false },
+					contextFiles.map(
+						(file) => new ThemedText(() => theme.fg("dim", this.formatDisplayPath(file.path)), 2, 0),
 					);
-				addLoadedSection("Context", contextCompactList, contextList);
+				addLoadedSection("Context", () => formatCompactList(labels, { sort: false }), contextList);
 			}
 
 			const skills = skillsResult.skills;
@@ -2361,7 +2380,7 @@ export class InteractiveMode {
 					});
 				const extensionLabels = this.getCompactExtensionLabels(extensions);
 				const extensionCompactList = () => formatCompactList(extensionLabels);
-				addLoadedSection("Extensions", extensionCompactList, extList, "mdHeading");
+				addLoadedSection("Extensions", extensionCompactList, extList);
 			}
 		}
 

@@ -865,7 +865,7 @@ describe("InteractiveMode.showLoadedResources", () => {
 			getStartupExpansionState: () => (InteractiveMode as any).prototype.getStartupExpansionState.call(fakeThis),
 			shouldShowStartupDetails: () => (InteractiveMode as any).prototype.shouldShowStartupDetails.call(fakeThis),
 			buildScopeGroups: () => [],
-			formatScopeGroups: () => "resource-list",
+			formatScopeGroups: () => [new Text("resource-list", 2, 0)],
 			isPackageSource: (sourceInfo?: SourceInfo) =>
 				(InteractiveMode as any).prototype.isPackageSource.call(fakeThis, sourceInfo),
 			getShortPath: (p: string, sourceInfo?: SourceInfo) =>
@@ -1459,6 +1459,61 @@ describe("InteractiveMode.showLoadedResources", () => {
     /tmp/agent/extensions/user-index
   path
     /tmp/temp/cli-extension.ts"`);
+	});
+
+	test("keeps startup headings flush and wrapped lists consistently indented across resizes", () => {
+		const prompt = `/tmp/releases/${"f".repeat(64)}/integrations/pi/prompts/desktop-operating.md`;
+		const fakeThis = createShowLoadedResourcesThis({
+			quietStartup: false,
+			systemPromptSource: { path: prompt },
+			appendSystemPromptSources: [{ path: "/tmp/config/operating.local.md" }],
+			skills: ["audit-debuggability", "build-verification-suite", "diagnose-live-failure"].map((name) => ({
+				name,
+				filePath: `/tmp/skills/${name}/SKILL.md`,
+			})),
+			extensions: createExtensionFixtures(),
+			useRealScopeGroups: true,
+		});
+		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis);
+		const list = fakeThis.loadedResourcesContainer;
+		for (const width of [115, 32, 16, 115]) {
+			const lines = renderAll(list, width)
+				.replace(/\u001b\[[0-9;]*m/g, "")
+				.split("\n")
+				.map((line) => line.trimEnd());
+			expect(lines[0]).toBe("[Context]");
+			expect(lines[1]).toMatch(/^ {2}desktop/);
+			expect(lines.join("")).not.toContain("releases");
+			for (const [idx, line] of lines.entries()) {
+				if (line.startsWith("[")) {
+					if (idx > 0) expect(lines[idx - 1]).toBe("");
+					expect(lines[idx + 1]).toMatch(/^ {2}\S/);
+				} else if (line) {
+					expect(line).toMatch(/^ {2}\S/);
+				} else {
+					expect(lines[idx + 1] ?? "[end]").toMatch(/^\[/);
+				}
+			}
+		}
+		for (const child of list.children) child.setExpanded?.(true);
+		const expanded = normalizeRenderedOutput(list, 32).split("\n");
+		const paths = expanded.slice(1, expanded.indexOf(""));
+		expect(paths.every((line) => line.startsWith("  "))).toBe(true);
+		expect(paths.map((line) => line.trim()).join("")).toContain(prompt);
+		for (const child of list.children) child.setExpanded?.(false);
+		expect(normalizeRenderedOutput(list)).toContain("desktop-operating.md, operating.local.md");
+	});
+
+	test("keeps the path for different prompts with the same filename", () => {
+		const fakeThis = createShowLoadedResourcesThis({
+			quietStartup: false,
+			systemPromptSource: { path: "/tmp/first/operating.md" },
+			appendSystemPromptSources: [{ path: "/tmp/second/operating.md" }],
+		});
+		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis);
+		expect(normalizeRenderedOutput(fakeThis.loadedResourcesContainer)).toContain(
+			"/tmp/first/operating.md, /tmp/second/operating.md",
+		);
 	});
 
 	test("shows context paths relative to cwd while preserving full external paths", () => {
