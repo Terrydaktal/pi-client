@@ -1,12 +1,15 @@
+import { requireLoadedChat } from "./aimgr-status.mjs";
+import { chatProfile, loadChatWorker } from "./aimgr-models.mjs";
+import { connection } from "./backend-connection.mjs";
 import { chatUrl } from "./qwen-api.mjs";
 import { execFile, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { piBackendFor } from "./pi-backends.mjs";
+import { managedChatFor, managedChats, piBackendFor } from "./pi-backends.mjs";
 import { readCacheReusePreviewResult } from "./qwen-cache-reuse-preview.mjs";
-import { BACKEND_OPERATION_EVENT, managedBackendKey, recentGpuInUse, requireRadianceConnection } from "./qwen-radiance-connection.mjs";
+import { managedBackendKey, recentGpuInUse, requireRadianceConnection } from "./qwen-radiance-connection.mjs";
 
 const exec = promisify(execFile);
 const connectionReady = "COHERENCE_QWEN4_CONNECTION_READY";
@@ -14,7 +17,7 @@ const connectionState = "COHERENCE_QWEN4_CONNECTION_STATE ";
 const statusKey = "qwen-model-switch";
 const handoffKey = Symbol.for("coherence.qwen4.connection-handoff");
 
-const replacesSession = (reason) => reason === "new" || reason === "resume" || reason === "reload";
+const replacesSession = (reason) => reason === "new" || reason === "resume" || reason === "fork" || reason === "reload";
 const keepBackend = { keepBackend: true };
 
 function takeHandoff(handoff) {
@@ -36,7 +39,11 @@ function retainConnection(handoff, connection, timeoutMs, releaseOptions) {
   handoff.pending = pending;
 }
 
-const backend = (model) => piBackendFor(model)?.managedBackend;
+// Generic aimgr workers have no Radiance supervisor.
+const backend = (model) => {
+  const profile = piBackendFor(model);
+  return profile?.managedConnection === "aimgr-chat" ? undefined : profile?.managedBackend;
+};
 const service = (model) => piBackendFor(model)?.managedConnection === "systemd-fleet";
 const label = (model) => piBackendFor(model)?.managedLabel ?? model.name ?? model.id;
 const otherModelActive = (error) => typeof error.reason === "string" && error.reason.endsWith("-active");
@@ -114,21 +121,6 @@ function awaitStartup(promise, signal) {
   });
 }
 
-// Only a user prompt may reclaim an automatically parked worker. Passive
-// status, cache and health probes must leave the transcription queue alone.
-export async function resumeManagedChat(model, signal, fetcher = fetch) {
-  if (model.baseUrl !== "http://127.0.0.1:18000/v1") return;
-  const url = new URL("/v1/chat/resume", model.baseUrl);
-  url.searchParams.set("model", model.id);
-  const response = await fetcher(url, { method: "POST", redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(125_000)]) });
-  await response.body?.cancel();
-  // Older aimgr deployments do not expose the prompt preparation endpoint.
-  if (!response.ok && response.status !== 404) {
-    throw new Error(`GPU handover for ${model.id} was deferred (HTTP ${response.status}). Retry when the worker is ready.`);
-  }
-}
-
 async function serviceHealthy(signal, model) {
   try {
     const options = () => {
@@ -186,10 +178,12 @@ export default function installModelSwitch(pi, {
   connectionSocket = process.env.QWEN_PI_NATIVE_CONNECTION_SOCKET,
   helper = process.env.QWEN_PI_MODEL_BACKEND,
   restarting = Boolean(process.env.QWEN_PI_RESTART_RESTORE),
+  restoring = restarting || process.env.QWEN_PI_RESTORE_SESSION === "1",
   startupBackend = process.env.QWEN_PI_STARTUP_BACKEND,
   available = process.env.QWEN_PI_SERVICE_PROFILES && JSON.parse(process.env.QWEN_PI_SERVICE_PROFILES),
   startupFromResident = process.env.QWEN_PI_STARTUP_FROM_RESIDENT === "1",
   startupIfIdle = process.env.QWEN_PI_STARTUP_IF_IDLE === "1",
+  preferredWorker = process.env.AIMGR_DEFAULT_WORKER,
   newSessionAuto = process.env.QWEN_PI_NEW_SESSION_AUTO === "1",
   legacyModel = process.env.QWEN_PI_LEGACY_MODEL,
   probeResident = async (signal) => {
@@ -206,6 +200,8 @@ export default function installModelSwitch(pi, {
     if (request) writeFileSync(request, "", { flag: "a", mode: 0o600 });
   },
   connect = (...args) => connectService(...args, connectionSocket),
+  checkLoaded = requireLoadedChat,
+  loadWorker = loadChatWorker,
   healthy = serviceHealthy,
   requireQwen38 = requireRadianceConnection,
   readyQwen38 = waitForQwen38,
@@ -215,7 +211,7 @@ export default function installModelSwitch(pi, {
     maxBuffer: 65536,
   }),
 } = {}) {
-  if (!(connectionSocket || launcher) || !helper) return;
+  if (connection.management && (!(connectionSocket || launcher) || !helper)) return;
   // Pi reloads extension modules when the session changes. The connector belongs to the process.
   handoff ??= globalThis[handoffKey] ??= {};
   let current;
@@ -248,6 +244,19 @@ export default function installModelSwitch(pi, {
         const model = runtime.getModel(profile.provider, profile.modelId);
         if (backend(model) === candidate) return model;
       }
+    }
+    for (const [provider, entry] of managedChats) {
+      if (entry.worker !== candidate || entry.capabilities.managedConnection !== "aimgr-chat") continue;
+      const model = runtime.getModel(entry.provider ?? provider, entry.id);
+      if (piBackendFor(model)?.managedBackend === candidate && (!report.model || report.model.modelId === entry.id)) return model;
+    }
+    if (preferredWorker) {
+      for (const [provider, entry] of managedChats) {
+        if (entry.worker !== preferredWorker) continue;
+        const model = runtime.getModel(entry.provider ?? provider, entry.id);
+        if (piBackendFor(model)?.managedBackend === preferredWorker) return model;
+      }
+      throw new Error("The preferred chat worker is unavailable on this launcher.");
     }
     const fallback = available?.qwen4;
     const model = fallback && runtime.getModel(fallback.provider, fallback.modelId);
@@ -291,9 +300,9 @@ export default function installModelSwitch(pi, {
     requireServiceProfile(model);
     const existing = current;
     if (existing?.backend === backend(model)) {
-      if (await healthy(signal, model) && current === existing && !shuttingDown) return;
+      if (await healthy(signal, model) === true && current === existing && !shuttingDown) return;
       signal?.throwIfAborted();
-      if (current === existing) await release(startIfIdle || attachOnly ? keepBackend : undefined);
+      if (current === existing) await release(keepBackend);
     }
     signal?.throwIfAborted();
     if (shuttingDown) throw new Error("Pi is closing");
@@ -313,7 +322,7 @@ export default function installModelSwitch(pi, {
       const previous = current;
       own(lease);
       setStatus(model, undefined);
-      await previous?.release();
+      await previous?.release(keepBackend);
     } catch (error) {
       await lease.release(shutdownRelease);
       throw error;
@@ -332,14 +341,14 @@ export default function installModelSwitch(pi, {
         if (same) return;
       } catch (error) {
         signal?.throwIfAborted();
-        const retryAfterAttach = startIfIdle && existing.attachOnly;
+        const retryAfterAttach = !attachOnly && existing.attachOnly;
         if (same && !retryAfterAttach && (attachOnly || startIfIdle || !existing.startIfIdle || !otherModelActive(error))) throw error;
       }
     }
     signal?.throwIfAborted();
     const attempt = { backend: backend(model), startIfIdle, attachOnly };
     attempt.promise = openService(model, attachOnly, startIfIdle, signal).catch((error) => {
-      const text = otherModelActive(error) ? "Another model is active · use /model to switch"
+      const text = otherModelActive(error) ? "Another model is active · use /load"
         : error.reason === "operation-in-progress" || error.reason === "backend-transition" ? "Backend operation in progress"
           : attachOnly ? undefined : "Backend start failed";
       setStatus(model, text, error.reason || "connection-failed");
@@ -356,14 +365,7 @@ export default function installModelSwitch(pi, {
     const lease = current;
     const target = backend(model);
     const readiness = lease?.backend === target && await healthy(signal, model);
-    if (readiness === "cold" && automaticModel) {
-      // A parked API accepts the first generation request and loads its weights on demand.
-      const report = await readResident(signal);
-      signal?.throwIfAborted();
-      if (!(report?.backend === target || (report?.backend === null && report.configured_backend === target))) {
-        throw new Error(`Cannot verify the GPU is available for ${label(model)}. Use /model to switch.`);
-      }
-    }
+    if (readiness === "cold") throw new Error(`${model.id} is unloaded. Run /load, then retry.`);
     if (!readiness || current !== lease || shuttingDown) {
       signal?.throwIfAborted();
       throw new Error(`${label(model)} is unavailable. Wait for backend readiness, then retry.`);
@@ -377,27 +379,17 @@ export default function installModelSwitch(pi, {
     const signal = AbortSignal.any([cancelled, pending.signal]);
     pendingPrompt = pending;
     try {
-      if (model.baseUrl === "http://127.0.0.1:18000/v1" && backend(model)) {
-        const timer = setTimeout(() => setStatus(model, "Waiting for GPU handover"), 500);
-        try { await resumeManagedChat(model, signal); }
-        finally { clearTimeout(timer); }
-        signal.throwIfAborted();
-      }
+      await checkLoaded(model, signal);
+      signal.throwIfAborted();
+      if (!connection.management) return;
+      // Readiness can change between the status probe and attaching. Never
+      // allow the attach to start a worker or reclaim another model's GPU.
       if (service(model)) {
-        await activateService(model, reuseExisting, automaticModel && !reuseExisting, signal);
+        await activateService(model, true, false, signal);
         setStatus(model, undefined);
       } else if (piBackendFor(model)?.managedConnection === "radiance-legacy") {
-        const options = { signal, maxWaitMs: reuseExisting ? 6000 : 360_000, waitForStartup: !reuseExisting };
         requestQwen38();
-        try { await requireQwen38(model, options); }
-        catch (error) {
-          if (reuseExisting || automaticModel || error.reason !== "other_model_active") throw error;
-          signal.throwIfAborted();
-          pi.events?.emit(BACKEND_OPERATION_EVENT, "Switching to Qwen3.8");
-          const starting = startQwen38().finally(() => pi.events?.emit(BACKEND_OPERATION_EVENT, undefined));
-          await awaitStartup(starting, signal);
-          await requireQwen38(model, { ...options, maxWaitMs: 30_000, waitForHandover: true });
-        }
+        await requireQwen38(model, { signal, maxWaitMs: 6000, waitForHandover: true });
       }
       signal.throwIfAborted();
     } catch (error) {
@@ -434,45 +426,73 @@ export default function installModelSwitch(pi, {
   }
 
   const controls = {
-    supports: (model) => background && Boolean(backend(model)), preparePrompt, requireNative, newSessionModel,
+    supports: (model) => (!connection.management || background) && Boolean(managedChatFor(model) || backend(model)),
+    preparePrompt, requireNative, newSessionModel,
     nativeStatus, stopNative,
     startNative: (model, { signal } = {}) => activateService(model, false, true, signal),
   };
   globalThis[managedBackendKey] = controls;
 
-  pi.on("before_model_select", async ({ model, previousModel }, ctx) => {
-    pendingPrompt?.abort();
-    const next = backend(model);
-    if (!next) return;
-    const target = label(model);
-    ctx.ui?.setStatus?.(statusKey, `Switching to ${target}`);
-    try {
-      if (shuttingDown) throw new Error("Pi is closing");
-      if (service(model)) await activateService(model);
-      else {
-        requestQwen38();
-        try { await readyQwen38(model, 0); }
-        catch {
-          await startQwen38();
-          await readyQwen38(model);
-        }
-        await release();
+  let loading = false;
+  pi.registerCommand?.("load", {
+    description: "Load this chat’s selected model onto the GPU.",
+    handler: async (args, ctx) => {
+      if (args.trim()) return ctx.ui.notify("Usage: /load", "error");
+      const model = ctx.model;
+      if (!chatProfile(model) && !backend(model)) return ctx.ui.notify("Select a managed model with /model first.", "warning");
+      if (loading || stopping || pendingPrompt || ctx.isIdle?.() === false) {
+        return ctx.ui.notify("Wait for the current operation to finish before loading a model.", "warning");
       }
-      automaticModel = false;
-    } catch (error) {
-      if (service(previousModel) && backend(previousModel) !== next && !shuttingDown) {
-        try { await activateService(previousModel, true); }
-        catch (restore) {
-          return { error: `${target} switch failed. ${errorText(error)} · ${label(previousModel)} recovery failed. ${errorText(restore)}` };
+      loading = true;
+      ctx.ui.setStatus?.(statusKey, `Loading ${model.id}`);
+      try {
+        if (shuttingDown) throw new Error("Pi is closing");
+        if (!connection.management || !backend(model)) {
+          await loadWorker(model);
+        } else if (service(model)) {
+          await activateService(model);
+        } else {
+          requestQwen38();
+          try { await readyQwen38(model, 0); }
+          catch {
+            await startQwen38();
+            await readyQwen38(model);
+          }
         }
+        if (shuttingDown) return;
+        try {
+          await checkLoaded(model, ctx.signal);
+          ctx.ui.notify(`Loaded ${model.id} on the GPU.`, "info");
+        } catch (error) {
+          ctx.ui.notify(`Load requested for ${model.id}. Check /backend status for readiness.\n${error.message}`, "warning");
+        }
+      } catch (error) {
+        if (!shuttingDown) ctx.ui.notify(`${label(model)} load failed. ${errorText(error)}`, "error");
+      } finally {
+        loading = false;
+        if (!shuttingDown) ctx.ui.setStatus?.(statusKey, undefined);
       }
-      return { error: `${target} switch failed. ${errorText(error)}` };
-    } finally {
-      if (!shuttingDown) ctx.ui?.setStatus?.(statusKey, undefined);
-    }
+    },
   });
 
-  pi.on("model_select", async ({ model }) => { if (current?.backend !== backend(model)) await release(); });
+  // Keep the SDK's selection lock while a request is in flight. Selecting a
+  // model must never invoke a lifecycle operation or wait for the GPU.
+  pi.on("before_model_select", () => {
+    if (loading || stopping || pendingPrompt) return { error: "Wait for the current operation before changing models." };
+  });
+  pi.on("model_select", async ({ model }) => {
+    pendingPrompt?.abort();
+    automaticModel = false;
+    if (current && current.backend !== backend(model)) await release(keepBackend);
+  });
+  if (!connection.management) {
+    pi.on("session_shutdown", () => {
+      shuttingDown = true;
+      pendingPrompt?.abort();
+      if (globalThis[managedBackendKey] === controls) delete globalThis[managedBackendKey];
+    });
+    return;
+  }
   pi.on("session_start", async ({ reason }, ctx) => {
     if (process.env.QWEN_PI_LOCAL_REPORT_ONLY === "1") return;
     const replacing = replacesSession(reason);
@@ -481,17 +501,19 @@ export default function installModelSwitch(pi, {
     else if (reason === "reload") automaticModel = handoff.automaticModel ?? automaticModel;
     else if (reason !== "startup") automaticModel = false;
     if (!replacing && (reason !== "startup" || !(startupBackend === backend(model) || restarting || background))) return;
+    // Opening an existing chat and submitting prompts are attach-only.
+    const attachOnly = reuseExisting || (reason === "startup" ? restoring : reason !== "new");
     const previous = replacing ? takeHandoff(handoff) : undefined;
     if (!supportsService(model)) {
-      await previous?.release(reason === "new" ? keepBackend : undefined);
+      await previous?.release(keepBackend);
       if (reason === "new" && automaticModel && backend(model) === "qwen38") requestQwen38();
       return;
     }
     if (previous?.backend === backend(model)) own(previous);
-    else await previous?.release(reason === "new" ? keepBackend : undefined);
+    else await previous?.release(keepBackend);
     if (background) {
-      setStatus(model, reuseExisting ? "Waiting for backend API" : "Starting backend");
-      void Promise.resolve(handoff.draining).then(() => activateService(model, reuseExisting, !reuseExisting)).then(() => {
+      setStatus(model, attachOnly ? "Waiting for backend API" : "Starting backend");
+      void Promise.resolve(handoff.draining).then(() => activateService(model, attachOnly, !attachOnly)).then(() => {
         setStatus(model, undefined);
       }, () => {});
       return;
@@ -499,7 +521,7 @@ export default function installModelSwitch(pi, {
     ctx.ui?.setStatus?.(statusKey, `Connecting to ${label(model)}`);
     try {
       await handoff.draining;
-      await activateService(model, reuseExisting, (reason === "new" || automaticModel || startupFromResident) && !reuseExisting);
+      await activateService(model, attachOnly, (reason === "new" || automaticModel || startupFromResident) && !attachOnly);
     } catch (error) {
       if (!shuttingDown) ctx.ui?.notify?.(`${label(model)} connection failed. ${errorText(error)}`, "error");
     } finally {
@@ -509,7 +531,7 @@ export default function installModelSwitch(pi, {
   pi.on("session_shutdown", async ({ reason } = {}) => {
     shuttingDown = true;
     if (reason === "reload") handoff.automaticModel = automaticModel;
-    if (reason === "new") shutdownRelease = keepBackend;
+    if (replacesSession(reason)) shutdownRelease = keepBackend;
     pendingPrompt?.abort();
     if (globalThis[managedBackendKey] === controls) delete globalThis[managedBackendKey];
     const abandoned = takeHandoff(handoff);

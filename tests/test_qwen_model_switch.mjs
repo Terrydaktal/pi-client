@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import installModelSwitch, { resumeManagedChat } from "../integrations/pi/qwen-model-switch.mjs";
+import installModelSwitch from "../integrations/pi/qwen-model-switch.mjs";
 import { registerPiBackend } from "../integrations/pi/pi-backends.mjs";
 import { managedBackend, observeBackendGpuSample } from "../integrations/pi/qwen-radiance-connection.mjs";
 
@@ -20,20 +20,21 @@ function fixture(overrides = {}) {
     setStatus: (key, value) => calls.push([key, value]),
     notify: (message, level) => calls.push([level, message]),
   } };
-  installModelSwitch({ on: (event, handler) => handlers.set(event, handler) }, {
-    launcher: "/mock/launcher", helper: "/mock/helper", restarting: true, handoff: {},
+  installModelSwitch({ registerCommand: (name, cmd) => handlers.set(name, cmd.handler), on: (event, handler) => handlers.set(event, handler) }, {
+    launcher: "/mock/launcher", helper: "/mock/helper", restarting: true, restoring: false, handoff: {},
     connect: () => {
       calls.push("open Qwen4");
       let close;
       const closed = new Promise((resolve) => { close = resolve; });
       return { ready: Promise.resolve(), closed, release: async () => { calls.push("close Qwen4"); close(); } };
     },
-    healthy: async () => true,
+    checkLoaded: async () => {}, healthy: async () => true,
     readyQwen38: async (_model, budget) => { if (budget === 0) throw new Error("offline"); calls.push("Qwen3.8 ready"); },
     startQwen38: async () => calls.push("start Qwen3.8"),
     ...overrides,
   });
-  return { calls, select: (model, previousModel) => handlers.get("before_model_select")({ model, previousModel }, ctx),
+  return { calls, load: model => handlers.get("load")("", { ...ctx, model }),
+    select: (model, previousModel) => handlers.get("model_select")({ model, previousModel }, ctx),
     startup: (model, reason = "startup") => handlers.get("session_start")({ reason }, { ...ctx, model }),
     shutdown: (reason = "quit") => handlers.get("session_shutdown")({ reason }),
     backend: managedBackend(),
@@ -121,41 +122,25 @@ test("Escape cancels a pending Qwen4 prompt before busy startup can trigger hand
   } finally { await pi.shutdown(); }
 });
 
-test("a prompt can explicitly switch after Qwen4's idle startup refuses an active Qwen3.8", async () => {
-  const idle = deferredLease();
-  const explicit = deferredLease();
-  const attempts = [];
-  const pi = fixture({ background: true, connect(_launcher, attachOnly, startIfIdle) {
-    attempts.push([attachOnly, startIfIdle]);
-    return startIfIdle ? idle : explicit;
-  } });
-  try {
-    await pi.startup(qwen4);
-    const prompt = pi.backend.preparePrompt(qwen4, new AbortController().signal);
-    idle.reject(Object.assign(new Error("busy"), { reason: "qwen38-active" }));
-    explicit.resolve();
-    await prompt;
-    assert.deepEqual(attempts, [[false, true], [false, false]]);
-  } finally { await pi.shutdown(); }
-});
-
-test("a fresh default keeps startup and prompt retries idle-only until /model is used", async (t) => {
+test("a refused startup cannot become a handover until /load", async t => {
   const attempts = [];
   const busy = Object.assign(new Error("Qwen3.8 owns the GPU"), { reason: "qwen38-active" });
   const pi = fixture({ background: true, startupIfIdle: true, connect(_launcher, attachOnly, startIfIdle) {
     attempts.push([attachOnly, startIfIdle]);
     const lease = deferredLease();
-    if (startIfIdle) lease.reject(busy);
+    if (startIfIdle || attachOnly) lease.reject(busy);
     else lease.resolve();
     return lease;
   } });
   t.after(pi.shutdown);
   await pi.startup(qwen4);
+  await delay(0);
+  await pi.select(qwen4, qwen4);
+  assert.deepEqual(attempts, [[false, true]]);
   await assert.rejects(pi.backend.preparePrompt(qwen4, new AbortController().signal), busy);
-  await assert.rejects(pi.backend.preparePrompt(qwen4, new AbortController().signal), busy);
-  assert.ok(attempts.every(([attach, idle]) => !attach && idle));
-  assert.match(pi.backend.nativeStatus(), /use \/model/);
-  assert.equal(await pi.select(qwen4, qwen4), undefined);
+  assert.deepEqual(attempts.at(-1), [true, false]);
+  assert.match(pi.backend.nativeStatus(), /use \/load/);
+  await pi.load(qwen4);
   assert.deepEqual(attempts.at(-1), [false, false]);
 });
 
@@ -189,33 +174,31 @@ test("new chat validates residency against the local models and retains explicit
 });
 
 for (const reuseExisting of [false, true]) {
-  test(`Qwen3.8 prompt handover respects attach-only mode (${reuseExisting})`, async () => {
-    const observed = [];
-    const pi = fixture({ background: true, reuseExisting, requireQwen38: async (_model, options) => {
-      observed.push(options.waitForHandover ?? false);
-      if (!options.waitForHandover) throw Object.assign(new Error("busy"), { reason: "other_model_active" });
+  test(`Qwen3.8 prompts never start workers (reuseExisting=${reuseExisting})`, async t => {
+    const pi = fixture({ background: true, reuseExisting, requireQwen38: async () => {
+      throw Object.assign(new Error("busy"), { reason: "other_model_active" });
     } });
-    try {
-      const prompt = pi.backend.preparePrompt(qwen38, new AbortController().signal);
-      if (reuseExisting) await assert.rejects(prompt, /busy/);
-      else await prompt;
-      assert.deepEqual(observed, reuseExisting ? [false] : [false, true]);
-      assert.equal(pi.calls.includes("start Qwen3.8"), !reuseExisting);
-    } finally { await pi.shutdown(); }
+    t.after(pi.shutdown);
+    await assert.rejects(pi.backend.preparePrompt(qwen38, new AbortController().signal), /busy/);
+    assert.deepEqual(pi.calls, []);
   });
 }
 
-test("a qwen4 to qwen3.8 switch holds the old connection until the new tunnel is authenticated", async () => {
-  const { calls, select } = fixture();
-  assert.equal(await select(qwen4, qwen38), undefined);
-  assert.equal(await select(qwen4, qwen4), undefined);
-  assert.equal(await select(qwen38, qwen4), undefined);
-  assert.deepEqual(calls.filter((call) => typeof call === "string"),
-    ["open Qwen4", "start Qwen3.8", "Qwen3.8 ready", "close Qwen4"]);
-  assert.deepEqual(calls.at(-1), ["qwen-model-switch", undefined]);
+test("selection leaves the GPU alone until /load authenticates the requested worker", async t => {
+  const pi = fixture();
+  t.after(pi.shutdown);
+  await pi.select(qwen4, qwen38);
+  await pi.select(qwen4, qwen4);
+  assert.deepEqual(pi.calls, []);
+  await pi.load(qwen4);
+  await pi.select(qwen38, qwen4);
+  assert.deepEqual(pi.calls.filter(call => typeof call === "string"), ["open Qwen4", "close Qwen4"]);
+  await pi.load(qwen38);
+  assert.deepEqual(pi.calls.filter(call => typeof call === "string"),
+    ["open Qwen4", "close Qwen4", "start Qwen3.8", "Qwen3.8 ready"]);
 });
 
-for (const [action, expected] of [["quit", "keep-backend\n"], ["model switch", ""]]) {
+for (const [action, expected] of [["quit", "keep-backend\n"], ["model switch", "keep-backend\n"]]) {
   test(`a ready native connector receives the correct release on ${action}`, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "pi-model-release-"));
     const launcher = join(directory, "connector.mjs");
@@ -261,7 +244,7 @@ async function nativeConnectionServer(t, handleConnection) {
   return path;
 }
 
-for (const [action, reuseExisting, expected] of [["quit", false, "keep-backend\n"], ["model switch", true, ""]]) {
+for (const [action, reuseExisting, expected] of [["quit", false, "keep-backend\n"], ["model switch", true, "keep-backend\n"]]) {
   test(`the supervisor socket holds a native lease until ${action}`, { timeout: 5_000 }, async (t) => {
     const receipt = Promise.withResolvers();
     const connectionSocket = await nativeConnectionServer(t, (socket) => {
@@ -368,8 +351,8 @@ test("a third managed service can switch through the same readiness and handover
   });
   t.after(pi.shutdown);
   first.resolve();
-  await pi.select(qwen4, qwen38);
-  const switching = pi.select(third, qwen4);
+  await pi.load(qwen4);
+  const switching = pi.load(third);
   assert.deepEqual(connections, [qwen4.id, third.id]);
   assert.equal(closeFirst, 0);
   await pi.backend.requireNative(qwen4);
@@ -380,7 +363,7 @@ test("a third managed service can switch through the same readiness and handover
   await pi.backend.requireNative(third);
 });
 
-test("an authenticated fleet connection can send the first request to a cold model", async (t) => {
+test("an authenticated fleet connection still blocks a cold model", async (t) => {
   let healthModel = qwen4.id;
   let healthStatus = "cold";
   let contextWindow = 1_048_576;
@@ -394,8 +377,8 @@ test("an authenticated fleet connection can send the first request to a cold mod
   });
   const pi = fixture({ healthy: undefined, background: true });
   t.after(pi.shutdown);
-  await pi.select(qwen4, qwen38);
-  await pi.backend.requireNative(qwen4);
+  await pi.load(qwen4);
+  await assert.rejects(pi.backend.requireNative(qwen4), /Run \/load/);
   contextWindow = 8_192;
   await assert.rejects(pi.backend.requireNative(qwen4), /unavailable/);
   contextWindow = 1_048_576;
@@ -406,38 +389,77 @@ test("an authenticated fleet connection can send the first request to a cold mod
   await assert.rejects(pi.backend.requireNative(qwen4), /unavailable/);
 });
 
-test("an automatic cold fleet model verifies GPU ownership before a request can load its weights", async (t) => {
-  let report = { backend: null, configured_backend: "qwen4" };
-  t.mock.method(globalThis, "fetch", async (ref) => {
-    const url = new URL(ref);
-    if (url.pathname === "/v1/models") return Response.json({ data: [{ id: qwen4.id, max_model_len: 1_048_576 }] });
-    assert.equal(url.pathname, "/health");
-    if (url.searchParams.has("model")) return Response.json({ model: qwen4.id, status: "parked" }, { status: 503 });
-    return new Response("", { status: 503 });
-  });
-  const pi = fixture({ healthy: undefined, startupIfIdle: true, probeResident: async () => report });
+test("a cold API cannot be woken by either model selection or sending", async t => {
+  const pi = fixture({ healthy: async () => "cold", startupIfIdle: true });
   t.after(pi.shutdown);
   await pi.startup(qwen4);
-  await pi.backend.requireNative(qwen4);
-  report = { backend: "qwen38", configured_backend: "qwen38" };
-  await assert.rejects(pi.backend.requireNative(qwen4), /Cannot verify the GPU/);
-  report = undefined;
-  await assert.rejects(pi.backend.requireNative(qwen4), /Cannot verify the GPU/);
+  await assert.rejects(pi.backend.requireNative(qwen4), /Run \/load/);
   await pi.select(qwen4, qwen4);
-  await pi.backend.requireNative(qwen4);
+  await assert.rejects(pi.backend.requireNative(qwen4), /Run \/load/);
 });
 
-test("an unsuccessful handover vetoes the change and retains a healthy Qwen4 connection", async () => {
-  const { calls, select } = fixture({ startQwen38: async () => { throw new Error("Qwen4 has an active request"); } });
-  assert.equal(await select(qwen4, qwen38), undefined);
-  assert.deepEqual(await select(qwen38, qwen4), { error: "Qwen3.8 switch failed. Qwen4 has an active request" });
-  assert.deepEqual(calls.filter((call) => typeof call === "string"), ["open Qwen4"]);
-  assert.deepEqual(calls.at(-1), ["qwen-model-switch", undefined]);
+test("a refused /load reports the error and leaves selection independent", async t => {
+  const pi = fixture({ startQwen38: async () => { throw new Error("Qwen4 has an active request"); } });
+  t.after(pi.shutdown);
+  await pi.select(qwen38, qwen4);
+  assert.deepEqual(pi.calls, []);
+  await pi.load(qwen38);
+  assert.ok(pi.calls.some(([level, text]) => level === "error" && text.includes("Qwen4 has an active request")));
 });
 
-test("a failed Qwen4 startup leaves selection with the existing model", async () => {
-  const { select } = fixture({ connect: () => ({ ready: Promise.reject(new Error("listener in use")), closed: Promise.resolve(1), release: async () => {} }) });
-  assert.deepEqual(await select(qwen4, qwen38), { error: "Qwen4 switch failed. listener in use" });
+test("a failed Qwen4 load reports the startup failure", async t => {
+  const pi = fixture({ connect: () => ({ ready: Promise.reject(new Error("listener in use")), closed: Promise.resolve(1), release: async () => {} }) });
+  t.after(pi.shutdown);
+  await pi.load(qwen4);
+  assert.ok(pi.calls.some(([level, text]) => level === "error" && text.includes("listener in use")));
+});
+
+for (const reason of ["startup", "resume", "reload", "fork"]) {
+  for (const background of [true, false]) {
+    test(`${reason} only attaches to a saved worker (background=${background})`, async (t) => {
+      const attempts = [];
+      const pi = fixture({ background, restoring: reason === "startup", startupBackend: "qwen4",
+        connect(_launcher, attachOnly, startIfIdle) {
+          attempts.push({ attachOnly, startIfIdle });
+          return { ready: Promise.resolve(), closed: new Promise(() => {}), release: async () => {} };
+        },
+      });
+      t.after(() => pi.shutdown());
+      await pi.startup(qwen4, reason);
+      await delay(0);
+      assert.deepEqual(attempts, [{ attachOnly: true, startIfIdle: false }]);
+    });
+  }
+}
+
+test("a failed attachment cannot upgrade a pending prompt to a load request", async (t) => {
+  const passive = deferredLease(), requested = deferredLease(), attempts = [];
+  const pi = fixture({ background: true, restoring: true, connect(_launcher, attachOnly, startIfIdle) {
+    attempts.push([attachOnly, startIfIdle]);
+    return attachOnly ? passive : requested;
+  } });
+  t.after(() => pi.shutdown());
+  await pi.startup(qwen4);
+  await delay(0);
+  assert.deepEqual(attempts, [[true, false]]);
+  const prompt = pi.backend.preparePrompt(qwen4, new AbortController().signal);
+  passive.reject(new Error("Offline"));
+  await assert.rejects(prompt, /Offline/);
+  assert.deepEqual(attempts, [[true, false]]);
+});
+
+test("resuming a different chat releases the connection without restoring an older GPU owner", async () => {
+  const handoff = {}, releases = [];
+  const previous = fixture({ handoff, connect: () => ({
+    ready: Promise.resolve(), closed: new Promise(() => {}), release: async options => releases.push(options),
+  }) });
+  await previous.startup(qwen4);
+  await previous.shutdown("resume");
+  const next = fixture({ handoff });
+  await next.startup(qwen38, "resume");
+  assert.deepEqual(releases, [{ keepBackend: true }]);
+  assert.deepEqual(next.calls, []);
+  await next.shutdown();
 });
 
 test("a restarted Pi reacquires its Qwen4 connection without starting Qwen3.8", async () => {
@@ -564,7 +586,7 @@ test("a stale health result cannot release the transferred lease", async () => {
     return healthResult.promise;
   } });
   await previous.startup(qwen4);
-  const staleSelection = previous.select(qwen4, qwen4);
+  const staleSelection = previous.load(qwen4);
   await healthStarted.promise;
   await previous.shutdown("resume");
 
@@ -572,26 +594,10 @@ test("a stale health result cannot release the transferred lease", async () => {
   await next.startup(qwen4, "resume");
   healthResult.resolve(false);
 
-  assert.match((await staleSelection).error, /closing/);
+  await staleSelection;
   assert.deepEqual(previous.calls.filter((call) => typeof call === "string"), ["open Qwen4"]);
   await next.shutdown();
   assert.deepEqual(previous.calls.filter((call) => typeof call === "string"), ["open Qwen4", "close Qwen4"]);
-});
-
-test("only the shared aimgr gateway prepares a chat before readiness checks", async () => {
-  const { signal } = new AbortController();
-  const calls = [];
-  const fetcher = async (url, options) => {
-    calls.push([url.href, options.method, options.redirect]);
-    return new Response(null, { status: 204 });
-  };
-  await resumeManagedChat(qwen4, signal, fetcher);
-  assert.equal(calls.length, 0);
-  const shared = { ...qwen4, baseUrl: "http://127.0.0.1:18000/v1" };
-  await resumeManagedChat(shared, signal, fetcher);
-  assert.deepEqual(calls, [[`http://127.0.0.1:18000/v1/chat/resume?model=${qwen4.id}`, "POST", "error"]]);
-  await resumeManagedChat(shared, signal, async () => new Response(null, { status: 404 }));
-  await assert.rejects(resumeManagedChat(shared, signal, async () => new Response(null, { status: 503 })), /deferred/);
 });
 
 test("aimgr checks a parked Qwen4 with one scoped health request", async (t) => {
@@ -611,8 +617,8 @@ test("aimgr checks a parked Qwen4 with one scoped health request", async (t) => 
   });
   const pi = fixture({ healthy: undefined, background: true });
   t.after(pi.shutdown);
-  await pi.select(qwen4, qwen38);
-  await pi.backend.requireNative(qwen4);
+  await pi.load(qwen4);
+  await assert.rejects(pi.backend.requireNative(qwen4), /Run \/load/);
   assert.deepEqual(paths, ["/v1/chat/health", "/v1/chat/models"]);
 });
 
