@@ -66,6 +66,40 @@ test("/sampling rejects arguments instead of changing request settings", (t) => 
   assert.match(f.notices.at(-1).text, /Usage: \/sampling/);
 });
 
+for (const [provider, entry] of managedChats) {
+  if (entry.capabilities.telemetry !== "usage-stream") continue;
+  test("live token counts and throughput for " + provider, (t) => {
+    const f = fixture(t, { read: () => ({ available: true, request: { state: "queued" } }) }, provider);
+    const model = entry.id;
+    f.ctx.model.id = model;
+    f.ctx.model.baseUrl = entry.baseUrls[0];
+    const payload = { stream: true, model, stream_options: { include_usage: true } };
+    const send = () => f.emit("before_provider_request", { payload });
+    assert.deepEqual(send().stream_options, { include_usage: true, continuous_usage_stats: true });
+    assert.equal(payload.stream_options.continuous_usage_stats, undefined);
+    f.emit("after_provider_response");
+    assert.match(f.working.at(-1), /waiting for provider stream/);
+    f.update("usage_update", 1);
+    f.advance(1000);
+    f.update("thinking_delta", 61, "a");
+    assert.match(f.working.at(-1), /reasoning: 61 tok .*60\.0 t\/s, 60\.0 t\/s avg/);
+    f.advance(1000);
+    f.update("text_delta", 121, "b");
+    assert.match(f.working.at(-1), /answer: 121 tok .*60\.0 t\/s/);
+    f.advance(1000);
+    f.update("toolcall_delta", 181, "{");
+    assert.match(f.working.at(-1), /tool arguments: 181 tok .*60\.0 t\/s/);
+    f.advance(2100);
+    assert.doesNotMatch(f.working.at(-1), /scheduler/);
+    send();
+    f.update("usage_update", 1);
+    assert.match(f.working.at(-1), /1 tok .*measuring t\/s/);
+    assert.equal(f.emit("before_provider_request", { payload: { ...payload, model: "other" } }), undefined);
+    f.ctx.mode = "print";
+    assert.equal(send(), undefined);
+  });
+}
+
 test("progress redraws telemetry at 100 ms", (t) => {
   const f = fixture(t);
   f.advance(1000);
@@ -827,3 +861,47 @@ test("snapshot restore during a response ends on new output and ignores the old 
   step();
   assert.match(f.working.at(-1), /^Qwen snapshot restore · 0\/2 steps · Loading and verifying disk snapshot · 2\/4 blocks/);
 });
+
+import { managedChats } from "../integrations/pi/pi-backends.mjs";
+import { createTransportDiagnostics } from "../integrations/pi/qwen-transport-diagnostics.mjs";
+
+for (const [provider, entry] of managedChats) {
+  if (entry.capabilities.telemetry !== "usage-stream") continue;
+  for (const baseUrl of entry.baseUrls) {
+    test(`Qwen4 generation line from streamed rounds · ${provider} · ${baseUrl}`, t => {
+      const f = fixture(t, undefined, provider);
+      Object.assign(f.ctx.model, { id: entry.id, baseUrl });
+      const begin = () => f.emit("before_provider_request", { payload: { model: entry.id, stream: true } });
+      assert.equal(begin().stream_options.continuous_usage_stats, true);
+      const diagnostics = createTransportDiagnostics();
+      const partial = { responseId: "single", usage: { output: 0 } };
+      diagnostics.instrumentProvider(partial, { messages: [] });
+      const sample = (type, output, ms, rate, id = "single") => {
+        const choice = { index: 0, delta: { content: "x" } };
+        diagnostics.chunk(choice, partial, { id, choices: [choice],
+          usage: { completion_tokens: output, aimgr: { schema: "urn:aimgr:chat-usage:v1",
+            request: id, completion_tokens: output, last_round_ms: ms, acceptance_rate_3s: rate } } });
+        partial.usage.output = output;
+        f.emit("message_update", { assistantMessageEvent: { type, partial, delta: "x" } });
+      };
+      sample("thinking_delta", 9);
+      f.advance(300);
+      sample("thinking_delta", 11);
+      assert.doesNotMatch(f.working.at(-1), /round [\d.]+ ms/);
+      sample("thinking_delta", 12, 28.375, 0.7);
+      assert.match(f.working.at(-1), /12 tok • measuring t\/s • round 28.4 ms • acceptance 70.0% • first data/);
+      f.advance(500);
+      sample("text_delta", 16);
+      sample("text_delta", 17, 31.125, 11/15);
+      assert.match(f.working.at(-1), /answer: 17 tok • .*t\/s avg • round 31.1 ms • acceptance 73.3%/);
+      sample("toolcall_delta", 18, 87, 1, "other");
+      assert.match(f.working.at(-1), /tool arguments: .*round 31.1 ms • acceptance 73.3%/);
+      sample("toolcall_delta", 19, -1, 2);
+      sample("toolcall_delta", 20, 100, 0.5);
+      assert.match(f.working.at(-1), /round 100.0 ms • acceptance 50.0%/);
+      begin();
+      f.update("usage_update", 1);
+      assert.doesNotMatch(f.working.at(-1), /round|acceptance/);
+    });
+  }
+}

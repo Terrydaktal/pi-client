@@ -631,6 +631,59 @@ for (const target of timingModels) {
     installed, (t) => exerciseTimingReceipts(t, target));
 }
 
+for (const [provider, profile] of managedChats) {
+  if (profile.capabilities.telemetry !== "usage-stream") continue;
+  for (const baseUrl of profile.baseUrls) {
+    test(`installed stream renders the Qwen4 rate, round and acceptance line (${provider} · ${baseUrl})`,
+      installed, t => exerciseStreamStats(t, { ...model, provider, id: profile.id, baseUrl }));
+  }
+}
+
+async function exerciseStreamStats(t, target) {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const { default: progress } = await import("../integrations/pi/qwen-progress.mjs");
+  const { streamGenerationStats } = await import("../integrations/pi/qwen-transport-diagnostics.mjs");
+  const listeners = new Map(), working = [];
+  const ctx = { mode: "tui", model: target, getContextUsage: () => ({ tokens: 100 }), ui: { setWorkingMessage: text => working.push(text), setStatus() {} } };
+  progress({ on: (key, fn) => listeners.set(key, fn), registerCommand() {} },
+    { scheduler: { read: () => ({ available: false }) } });
+  t.after(() => listeners.get("session_shutdown")({}, ctx));
+  const id = "chatcmpl-rounds";
+  const { promptProgress, limitations } = managedChats.get(target.provider).capabilities;
+  const frames = [1, 2, 3].map(n => ({
+    id, choices: [{ index: 0, delta: { reasoning_content: "a" }, finish_reason: null }],
+    usage: { completion_tokens: n, prompt_tokens: 100, total_tokens: 100 + n, prompt_tokens_details: { cached_tokens: 85 } },
+  }));
+  if (!limitations.speculativeDecoding) {
+    const stats = { last_round_ms: 28.375, acceptance_rate_3s: 0.7 };
+    if (promptProgress) frames[1].usage.aimgr = {
+      schema: "urn:aimgr:chat-usage:v1", request: id, completion_tokens: 2, ...stats,
+    };
+    else frames[1].usage.qwen_generation_stats = stats;
+  }
+  frames.push({ id, choices: [{ index: 0, delta: { content: "x" }, finish_reason: "stop" }] });
+  const response = stream(target, context, { apiKey: "synthetic", maxRetries: 0,
+    onPayload: payload => listeners.get("before_provider_request")({ payload }, ctx),
+    fetch: async (_url, init) => {
+      assert.equal(JSON.parse(init.body).stream_options?.continuous_usage_stats, true);
+      return new Response(frames.map(row => "data: " + JSON.stringify(row) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  let seen;
+  for await (const update of response) {
+    if (!update.partial) continue;
+    listeners.get("message_update")({ assistantMessageEvent: update }, ctx);
+    if (streamGenerationStats(update.partial)?.last_round_ms) seen = working.at(-1);
+  }
+  assert.equal((await response.result()).stopReason, "stop", (await response.result()).errorMessage);
+  if (limitations.speculativeDecoding) {
+    assert.ok(working.some(line => line.includes("tok")));
+    assert.ok(working.every(line => !line.includes("acceptance")));
+  } else assert.match(seen, /tok • measuring t\/s • round 28\.4 ms • acceptance 70\.0% • first data/);
+  assert.doesNotMatch(JSON.stringify(await response.result()), /draft_n|last_round_ms|acceptance_rate_3s/);
+}
+
 async function exerciseTimingReceipts(t, target) {
   const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
   const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");

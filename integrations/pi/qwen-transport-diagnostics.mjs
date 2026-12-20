@@ -634,7 +634,17 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
         timing.points.lastOutput = at;
       }
       sawFinish ||= choice?.finish_reason != null;
-      observeNativeTimings(phases, frame.timings, frame.usage);
+      const event = measuredUsage(frame);
+      if (event?.kv_cache) timing.kvCache = event.kv_cache;
+      const stats = streamRounds(frame);
+      if (stats) timing.generationStats = stats;
+      if (event) {
+        if (validDuration(event.prompt_ms)) phases.prefillMs = event.prompt_ms;
+        if (validDuration(event.predicted_ms) && event.completion_tokens > 0) {
+          phases.generationMs = event.predicted_ms;
+          delete phases.generationEstimated;
+        }
+      } else observeNativeTimings(phases, frame.timings, frame.usage);
       observeServerPhases(phases, frame.usage?.qwen_request_timing);
     },
     clock: now,

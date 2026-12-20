@@ -1,6 +1,7 @@
 import { cacheLoadProgress, cacheLoadStatus, createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus, formatGenerationStats, formatPrefillRate, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { createToolCycleTiming, toolCycleLines } from "./qwen-tool-cycle-timing.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
+import { PROMPT_PROGRESS, streamGenerationStats } from "./qwen-transport-diagnostics.mjs";
 import { streamScheduling } from "./qwen-radiance-priority.mjs";
 import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
 
@@ -235,6 +236,8 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	let activeMode;
 	let activeUi;
 	let progressLabel;
+	let streamOnly = false;
+	let prefill;
 	let providerHeadersReceived = false;
 	let schedulerSignature;
 	let schedulerStateSince = 0;
@@ -332,6 +335,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	}
 
 	function schedulerObservation(now) {
+		if (streamOnly) return { available: false, configured: false };
 		if (!activeUi) return { available: false };
 		let observation;
 		try {
@@ -564,7 +568,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			}
 			return {
 				phase: `waiting for ${subject}`,
-				detail: `provider stream unchanged ${idleSeconds}s · scheduler telemetry not configured`,
+				detail: `provider stream unchanged ${idleSeconds}s` + (streamOnly ? "" : " · scheduler telemetry not configured"),
 			};
 		}
 		const request = observation.request;
@@ -654,11 +658,18 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			// is briefly classified as waiting (for example during a handover).
 			activeUi.setWorkingMessage(formatGenerationProgress({ phase: waiting?.phase ?? phase,
 				outputTokens: generation.outputTokens, recentRate: generation.recentRate(now), averageRate: generation.averageRate(),
-				stats: formatGenerationStats(schedulerState), firstDataMs: firstDataAt - startedAt,
+				stats: formatGenerationStats(streamOnly ? { requestPhase: requestTiming?.generationStats } : schedulerState), firstDataMs: firstDataAt - startedAt,
 				elapsedSeconds, waitingDetail: waiting?.detail, label: progressLabel }));
 			return;
 		}
 
+		if (streamOnly && prefill) {
+			const { total, cache, processed, time_ms } = prefill;
+			const rate = time_ms > 0 && processed > cache ? " · " + formatTokens(Math.round((processed - cache) * 1000 / time_ms)) + " t/s" : "";
+			activeUi.setWorkingMessage(progressLabel + " prefilling " + formatTokens(processed - cache) + " / " +
+				formatTokens(total - cache) + " tok · " + formatTokens(cache) + " cached" + rate + " · " + elapsedSeconds + "s");
+			return;
+		}
 		const schedulerPhase = firstTokenStatus(waits);
 		const request = waits.request;
 		const prefilling = waits.requestPhase
@@ -686,6 +697,8 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		activeMode = mode;
 		// The native stats adapter owns its working message. Keep observing the shared request clock.
 		const backend = piBackendFor(ctx.model);
+		streamOnly = backend?.telemetry === "usage-stream";
+		prefill = undefined;
 		progressLabel = backend?.progressLabel ?? "Pi";
 		activeUi = nativeTelemetryOrigin(ctx.model) ? undefined : ctx.ui;
 		if (activeUi) scheduler.bind?.(ctx);
@@ -788,6 +801,14 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		const update = event.assistantMessageEvent;
 		const now = monotonicNow();
 		syncRateClock(schedulerObservation(now), now);
+		if (streamOnly && update[PROMPT_PROGRESS] && generation.firstDataAt === undefined) {
+			prefill = update[PROMPT_PROGRESS];
+			render();
+			return;
+		}
+		if (streamOnly && requestTiming) {
+			requestTiming.generationStats = streamGenerationStats(update.partial) ?? requestTiming.generationStats;
+		}
 		const outputTokens = reportedOutputTokens(update);
 		const terminal = update.type === "done" || update.type === "error";
 		const hasDelta = ["thinking_delta", "text_delta", "toolcall_delta"].includes(update.type) &&
