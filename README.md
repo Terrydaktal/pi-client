@@ -722,7 +722,7 @@ tells Pi which protocol to use.
 | Summarise context | Pi asks its selected model for a summary | The fork projects context, supplies Resume instructions and selects a cache path by capability |
 | Check the server and preview a cache | Provider-specific support | aimgr routes under `/v1/chat/` for health, tokenisation, scheduling and cache operations |
 | Inspect GPU scheduling across workloads | Provider-specific support | Read-only `GET /v1/manager/scheduling` for queues, waits and handover state |
-| Display GPU and worker activity | No built-in aimgr feed | `/v1/manager/telemetry` and `/v1/manager/telemetry/stream` |
+| Display GPU and worker activity | No built-in aimgr feed | `/v1/manager/telemetry` and `/v1/manager/telemetry?stream=true&include=hardware,cache` |
 | Switch models | Select another configured provider or model | `/model` changes the selection. `/load` requests the GPU handover through aimgr or the restricted Opsec relay. |
 
 The normal desktop route is Pi → `127.0.0.1:18000` → SSH → the AI host's

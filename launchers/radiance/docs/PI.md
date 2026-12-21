@@ -505,9 +505,9 @@ GPU bank is discarded without a redundant save to handover RAM.
 
 ### Inspect durable coverage
 
-Use `aimgr llm cache` on the desktop for Qwen snapshot inventory and
-`aimgr llm cache --help` for the controls supported by the installed manager.
-Use `aimgr llm cache list` for a single report and `aimgr llm cache verify CHAT`
+Use `aimgr chat cache` on the desktop for Qwen snapshot inventory and
+`aimgr chat cache --help` for the controls supported by the installed manager.
+Use `aimgr chat cache list` for a single report and `aimgr chat cache verify CHAT`
 to inspect a specific match. The model and chat identify the store. Disk status describes the evidence for
 reuse. Activity describes what the worker is doing. A stored snapshot can
 occupy bytes even when it matches zero tokens of the next prompt.
