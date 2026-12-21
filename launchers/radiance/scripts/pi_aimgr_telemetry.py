@@ -155,7 +155,7 @@ def follow(directory, alive, write, *, host=None):
                 tunnel = dedicated
             else:
                 tunnel = SharedTunnel(path)
-            conn.request("GET", "/v1/manager/telemetry/stream")
+            conn.request("GET", "/v1/manager/telemetry?stream=true&include=hardware,cache")
             with conn.getresponse() as response:
                 if (
                     response.status != 200

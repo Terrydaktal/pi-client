@@ -25,7 +25,7 @@ def test_launcher_uses_authenticated_manager_feed(tmp_path, monkeypatch):
     write = Mock()
     feed.follow(tmp_path, Mock(side_effect=[True, False, False]), write)
     tunnel.assert_called_once_with(feed.tunnel_path())
-    http.return_value.request.assert_called_once_with("GET", "/v1/manager/telemetry/stream")
+    http.return_value.request.assert_called_once_with("GET", "/v1/manager/telemetry?stream=true&include=hardware,cache")
     assert write.call_args_list[0].args[0] == "aimgr-feed"
 
 
