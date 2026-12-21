@@ -70,7 +70,17 @@ elif "--property=ActiveState" in args:
 elif args[-4:] == ["podman", "container", "inspect", profile["container"]]:
     release = "unexpected" if os.environ.get("TEST_SSH_WRONG_RELEASE") else profile["release"]
     source = "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/" + release
-    config = source if os.environ.get("TEST_SSH_WRONG_CONFIG") else source.replace("/runtime/", "/services/")
+    config = source.replace("/runtime/", "/services/")
+    if not os.environ.get("TEST_SSH_OLD_LAYOUT"):
+        source = "/mnt/ai-nvme/chat/engines/radiance-native/qwen4-r9700/releases/" + release
+        config = "/mnt/ai-nvme/chat/deployments/qwen4-35b-a3b/services/releases/" + release
+        if os.environ.get("TEST_SSH_NESTED_LAYOUT") or os.environ.get("TEST_SSH_PREVIOUS_LAYOUT"):
+            source = source.replace("/chat/", "/llm/chat/")
+            config = config.replace("/chat/", "/llm/chat/")
+        if os.environ.get("TEST_SSH_PREVIOUS_LAYOUT"):
+            source = source.replace("/chat/engines/", "/engines/")
+    if os.environ.get("TEST_SSH_WRONG_CONFIG"):
+        config = source
     print(json.dumps([{
         "Image": "sha256:" + profile["image"], "State": {"Running": True}, "Mounts": [
             {"Source": source + "/radiance", "Destination": "/opt/radiance/bin/radiance", "RW": False},
@@ -191,7 +201,10 @@ def transport(tmp_path, monkeypatch):
             stopping.set()
 
 
-def test_attach_clients_share_the_authenticated_forward_until_last_eof(transport):
+@pytest.mark.parametrize("layout_flag", [None, "TEST_SSH_OLD_LAYOUT", "TEST_SSH_NESTED_LAYOUT", "TEST_SSH_PREVIOUS_LAYOUT"])
+def test_attach_clients_share_the_authenticated_forward_until_last_eof(transport, monkeypatch, layout_flag):
+    if layout_flag:
+        monkeypatch.setenv(layout_flag, "1")
     transport.state.mkdir(mode=0o700)
     invocation = transport.state / "invocation"
     invocation.write_text(INVOCATION + "\n")

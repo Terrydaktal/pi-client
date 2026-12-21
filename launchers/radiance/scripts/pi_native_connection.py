@@ -408,11 +408,19 @@ class NativeConnection:
         ):
             suffix = f"/{container}/releases/{release}/{name}"
             expected = f"/mnt/ai-nvme/llm/qwen/{area}/qwen4/releases/{release}/{name}"
+            canonical = (
+                f"/mnt/ai-nvme/llm/chat/engines/radiance-native/qwen4-r9700/releases/{release}/{name}"
+                if area == "runtime" else expected.replace("/llm/qwen/services/qwen4/", "/llm/chat/deployments/qwen4-35b-a3b/services/")
+            )
+            previous = canonical.replace("/chat/engines/", "/engines/").replace(
+                "/chat/deployments/qwen4-35b-a3b/services/", "/chat/services/qwen4/"
+            )
+            promoted = canonical.replace("/llm/chat/", "/chat/")
             if not any(
                 isinstance(mount, dict)
                 and mount.get("Destination") == destination
                 and isinstance(source := mount.get("Source"), str)
-                and (source == expected if container == "qwen4-radiance" else source.endswith(suffix))
+                and (source in (expected, promoted, canonical, previous) if container == "qwen4-radiance" else source.endswith(suffix))
                 and mount.get("RW") is False
                 for mount in mounts
             ):

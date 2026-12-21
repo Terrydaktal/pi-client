@@ -367,7 +367,7 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     assert f"ExecStartPre=/usr/bin/test -s {model_root}/{model}/{model}.rad" in lines
 
 
-def test_qwen38_launcher_mounts_the_shared_model_directory():
+def test_qwen38_pinned_launcher_and_relocated_chat_paths():
     launcher = ROOT / RUNTIME / "qwen3.8/launch_public_clean_snapshot_server.sh"
     digest = hashlib.sha256(launcher.read_bytes()).hexdigest()
     layout = json.loads((MANAGER / "benchmarks/results/radiance-llm-layout-20261214.json").read_text())
@@ -383,7 +383,10 @@ def test_qwen38_launcher_mounts_the_shared_model_directory():
     assert f"readonly launcher_root={services['qwen38_service']}" in launcher.read_text()
     assert "/home/lewis/" not in launcher.read_text()
     helper = (ROOT / "scripts/pi-radiance-launch-helper").read_text()
-    assert f"readonly REMOTE_ROOT={services['qwen38_service']}" in helper.splitlines()
+    release = Path(services["qwen38_service"]).name
+    assert f"readonly REMOTE_ROOT=/mnt/ai-nvme/chat/deployments/qwen3.8-27b/services/releases/{release}" in helper.splitlines()
+    assert "readonly REMOTE_CACHE=/mnt/ai-nvme/chat/deployments/qwen3.8-27b/state" in helper.splitlines()
+    assert '/mnt/ai-nvme/chat/deployments/qwen3.8-27b/snapshots/$SNAPSHOT_ABI/abi.json' in helper
     assert f"readonly REMOTE_LAUNCHER_SHA256={digest}" in helper.splitlines()
     model_root = layout["model_root"]
     assert f"-v {model_root}:/models:ro" in launcher.read_text()

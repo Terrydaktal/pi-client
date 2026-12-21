@@ -212,7 +212,11 @@ attested_worker() {
 		def mounted($area; $file; $target):
 			any(.Mounts[]; .Destination == $target and .RW == false and
 				(if $container == "qwen4-radiance" then
-					.Source == ("/mnt/ai-nvme/llm/qwen/" + $area + "/qwen4/releases/" + $release + "/" + $file)
+					.Source == ("/mnt/ai-nvme/llm/qwen/" + $area + "/qwen4/releases/" + $release + "/" + $file) or
+					($area == "services" and .Source == ("/mnt/ai-nvme/llm/chat/services/qwen4/releases/" + $release + "/" + $file)) or
+					($area == "runtime" and .Source == ("/mnt/ai-nvme/llm/engines/radiance-native/qwen4-r9700/releases/" + $release + "/" + $file)) or
+					.Source == ((if $area == "runtime" then "/mnt/ai-nvme/llm/chat/engines/radiance-native/qwen4-r9700/" else "/mnt/ai-nvme/llm/chat/deployments/qwen4-35b-a3b/services/" end) + "releases/" + $release + "/" + $file) or
+					.Source == ((if $area == "runtime" then "/mnt/ai-nvme/chat/engines/radiance-native/qwen4-r9700/" else "/mnt/ai-nvme/chat/deployments/qwen4-35b-a3b/services/" end) + "releases/" + $release + "/" + $file)
 				 else
 					(.Source | endswith("/" + $container + "/releases/" + $release + "/" + $file))
 				 end));

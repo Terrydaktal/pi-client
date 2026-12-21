@@ -67,8 +67,8 @@ readonly AUTO_LOCAL_PORT_FIRST=8012
 readonly AUTO_LOCAL_PORT_LAST=8099
 readonly DEFAULT_THINKING=xhigh
 readonly REMOTE_PORT=8080
-readonly REMOTE_ROOT=/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/disk-preview-ba6bfca23e1f1b1d
-readonly REMOTE_CACHE=/mnt/ai-nvme/llm/qwen/state/qwen3.8
+readonly REMOTE_ROOT=/mnt/ai-nvme/chat/deployments/qwen3.8-27b/services/releases/disk-preview-ba6bfca23e1f1b1d
+readonly REMOTE_CACHE=/mnt/ai-nvme/chat/deployments/qwen3.8-27b/state
 readonly CONTAINER=qwen38-27b-uncensored-mxfp4-public-snapshot-candidate
 
 usage() {
@@ -214,7 +214,7 @@ PATHS
 		Shared tmpfs temperature and scheduler samples, singleton locks, and
 		live Pi client heartbeats.
 
-    /mnt/ai-nvme/llm/qwen/snapshots/qwen3.8/
+    /mnt/ai-nvme/chat/deployments/qwen3.8-27b/snapshots/
         Remote content-addressed durable hybrid snapshots.
 
 SECURITY NOTES
@@ -612,7 +612,7 @@ jq -e '.defaultTools | type == "array" and length > 0 and all(.[]; type == "stri
 	$(stat -c '%u:%h' -- "$history_program") == "$EUID:1" ]] ||
 	die "project session history helper is missing or unsafe: $history_program"
 readonly client_pins="$project_root/client/aimgr-v1.json"
-readonly CLIENT_PINS_SHA256=a08286a33f612bf53ade6ffa11ed28251cca596b165697c0d3de43b0a789270e
+readonly CLIENT_PINS_SHA256=e33783fa566fbc437b278c2e47d6177b6d92ec8540c3cd9b78eb1908b11cb1cc
 [[ $(sha256sum -- "$client_pins" | awk '{print $1}') == "$CLIENT_PINS_SHA256" ]] || die 'aimgr client release hash mismatch'
 if [[ $forward_port != 18000 || (-d $project_root/llm/qwen3.8 && $preflight_only == 1) ]]; then
 	[[ -f $abi_source && ! -L $abi_source ]] || die 'snapshot ABI is missing or unsafe'
@@ -1083,7 +1083,7 @@ fi
 readonly backend_controller="$project_root/client/backend.py"
 remote_launcher="$REMOTE_ROOT/launch_public_clean_snapshot_server.sh"
 remote_patch="$REMOTE_ROOT/radiance-vllm-mxfp4/patch_streaming_snapshot.py"
-remote_abi="/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8/$SNAPSHOT_ABI/abi.json"
+remote_abi="/mnt/ai-nvme/chat/deployments/qwen3.8-27b/snapshots/$SNAPSHOT_ABI/abi.json"
 
 authenticate_remote_release() {
 	((connection_worker == 0)) || printf 'COHERENCE_PI_CONNECTION_STAGE authenticate\n'
