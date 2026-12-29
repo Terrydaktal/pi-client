@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  AIMGR_SKIP_AUDIO_INTEGRATION: "1"
 jobs:
   standalone-client:
     runs-on: ubuntu-latest
@@ -28,7 +30,7 @@ jobs:
     defaults: &coherence_run_defaults
       run:
         shell: bash
-        working-directory: inference
+        working-directory: aimgr/verification
     env: &pi_windows_env
       COHERENCE_PI_CLIENT_ROOT: ${{ github.workspace }}/pi-client
       PI_WINDOWS_SSH_TOOLS_ROOT: ${{ github.workspace }}/pi-windows-tools
@@ -97,7 +99,7 @@ jobs:
       - &link_workspace
         name: Connect engine and launcher integration paths
         working-directory: ${{ github.workspace }}
-        run: python3 aimgr/tools/link_workspace.py --legacy
+        run: python3 aimgr/tools/link_workspace.py --integration
       - &verify_pi_client
         name: Verify the selected Pi client checkout
         env:

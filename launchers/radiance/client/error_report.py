@@ -24,7 +24,7 @@ MAX_TRACE = 32768
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 PREFIX = re.compile(r"\[([^\]\s]+\.py:\d+)\] ?")
 FATAL = ("EngineCore encountered a fatal error.", "EngineCore failed to start.")
-CACHE_ROOT = Path("/mnt/ai-nvme/chat/deployments/qwen3.8-27b/state")
+CACHE_ROOT = Path("/mnt/ai-nvme/chat/deployments/qwen3.8-27b-uncensored/state")
 
 
 def clean(text: str) -> str:

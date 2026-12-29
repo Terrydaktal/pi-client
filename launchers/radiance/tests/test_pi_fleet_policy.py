@@ -274,16 +274,25 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     profile = json.loads((ROOT / PI / "backend-lifecycle.json").read_text())
     assert profile["backends"]["qwen4"]["release"] == production["release"]
     services = json.loads((MANAGER / "benchmarks/results/radiance-services-20261214.json").read_text())
-    name = Path(production['release']).name
-    release = f"/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/{name}"
-    service = f"/mnt/ai-nvme/llm/qwen/services/qwen4/releases/{name}"
-    assert release == production["qwen4_runtime"]
-    assert service == production["qwen4_service"]
-    lines = unit.read_text().replace("\\\n", " ").splitlines()
+    import runpy
+
+    render = runpy.run_path(str(MANAGER / "worker_layout.py"))["render_launch"]
+    policy = json.loads((MANAGER / "configs/models.json").read_text())
+    deployment = json.loads((MANAGER / "configs/radiance.json").read_text())["qwen4"]
+    deployment["deployment_id"] = policy["deployment_ids"]["qwen4"]
+
+    def installed(source):
+        return render(source, deployment, policy["drive"], "radiance-native")
+
+    release = production["qwen4_runtime"]
+    service = production["qwen4_service"]
+    assert Path(release).name == Path(service).name == production["release"]
+    rendered = installed(unit.read_text())
+    lines = rendered.replace("\\\n", " ").splitlines()
     assert f"WorkingDirectory={service}" in lines
     assert f"ExecStartPre={service}/check-card.sh" in lines
     assert any(line.startswith("ExecStartPre=") and line.endswith(f" {service}/radiance.yaml") for line in lines)
-    assert f"ExecStartPre=/usr/bin/sha256sum --strict --status -c {service}/native.sha256" in lines
+    assert "ExecStartPre=/usr/bin/sha256sum --strict --status -c %h/.local/share/aimgr/current/native.sha256" in lines
     (command,) = [
         line.removeprefix("ExecStart=")
         for line in lines
@@ -303,10 +312,10 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     layout = json.loads((MANAGER / "benchmarks/results/radiance-llm-layout-20261214.json").read_text())
     tier = Path(production["tier_path"]).name.removeprefix("qwen4-snapshots-")
     assert layout["model_root"] == "/mnt/ai-nvme/llm/qwen/models"
-    assert production["tier_path"] == f"/mnt/ai-nvme/llm/qwen/snapshots/qwen4/{tier}"
+    assert production["tier_path"] == installed(f"/mnt/ai-nvme/llm/qwen/snapshots/qwen4/{tier}")
     assert layout["tier_path"] == traffic["rollback_pool"]
     assert predecessor["rollback_pool"] == traffic["tier_path"]
-    assert production["tier_path"] == predecessor["tier_path"]
+    assert production["tier_path"] == installed(predecessor["tier_path"])
     assert production["tier_path"] != predecessor["rollback_pool"]
     assert f"{release}/libsqlite3.so.0:/usr/lib/x86_64-linux-gnu/libsqlite3.so.0:ro" in volumes
     assert f"{production['tier_path']}:/snapshots" in volumes
@@ -327,14 +336,24 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
         assert f"{release}/{kernel}:{plugins}/kernels/{kernel}:ro" in volumes
     assert predecessor["previous_release"] == traffic["release"]
     assert predecessor["previous_unit_sha256"] == traffic["verified_live_unit_sha256"]
-    assert production["previous_release"] == predecessor["release"]
-    assert production["previous_unit_sha256"] == predecessor["verified_live_unit_sha256"]
+    previous_build = json.loads((NATIVE / "benchmarks/results/qwen4-f6ff5241-qualification-20261218.json").read_text())
+    assert previous_build["previous_release"] == predecessor["release"]
+    assert previous_build["previous_unit_sha256"] == predecessor["verified_live_unit_sha256"]
+    assert production["previous_release"] == previous_build["release"]
+    # This promotion changed only the release paths in the service unit.
+    prior = unit.read_text().replace(production["release"], previous_build["release"])
+    assert hashlib.sha256(prior.encode()).hexdigest() == previous_build["verified_live_unit_sha256"]
+    assert hashlib.sha256(installed(prior).encode()).hexdigest() == production["previous_unit_sha256"]
+    assert production["fingerprint"] == previous_build["fingerprint"]
     assert production["fingerprint"] == predecessor["fingerprint"]
     assert production["fingerprint"] != traffic["fingerprint"]
     assert production["build"]["source_revision"] == "fb0b4a3cfdf4f810592f1bdb3d02dd1f10fa8949"
     series = unit.parent / "upstream-2.10.1"
     for patch, expected in production["build"]["patches"].items():
-        assert hashlib.sha256((series / patch).read_bytes()).hexdigest() == expected
+        source = series / patch
+        if not source.is_file():
+            source = series / "backports" / patch
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == expected
     storage = json.loads((MANAGER / "benchmarks/results/radiance-model-storage-20261214.json").read_text())
     mixed = json.loads((NATIVE / "benchmarks/results/qwen4-mixed-prefill-production-20261213.json").read_text())
     assert storage["previous_unit_sha256"] == mixed["verified_live_unit_sha256"]
@@ -354,17 +373,17 @@ def test_qwen4_unit_uses_the_verified_production_release_and_its_snapshot_tier()
     assert traffic["fingerprint"] == uncapped["fingerprint"]
     assert traffic["tier_path"] == snapshots["tier_path"]
     assert traffic["fingerprint"] == snapshots["fingerprint"]
-    assert hashlib.sha256(unit.read_bytes()).hexdigest() == production["verified_live_unit_sha256"]
+    assert hashlib.sha256(rendered.encode()).hexdigest() == production["verified_live_unit_sha256"]
     deployed = []
     for line in (unit.parent / "native.sha256").read_text().splitlines():
         digest, filename = line.split()
         directory = service if filename == "radiance.yaml" else release
         deployed.append(f"{digest}  {(Path(directory) / filename).resolve()}\n")
     assert hashlib.sha256("".join(deployed).encode()).hexdigest() == production["qwen4_deployed_manifest_sha256"]
-    model_root = layout["model_root"]
-    model = "qwen4-35b-a3b-uncensored-iq4r-v4-df2"
+    model_root = installed(layout["model_root"])
+    model = deployment["weights"]
     assert f"{model_root}/{model}:/models:ro" in volumes
-    assert f"ExecStartPre=/usr/bin/test -s {model_root}/{model}/{model}.rad" in lines
+    assert f"ExecStartPre=/usr/bin/test -s {model_root}/{model}/{deployment['files'][0]}" in lines
 
 
 def test_qwen38_pinned_launcher_and_relocated_chat_paths():
@@ -384,9 +403,9 @@ def test_qwen38_pinned_launcher_and_relocated_chat_paths():
     assert "/home/lewis/" not in launcher.read_text()
     helper = (ROOT / "scripts/pi-radiance-launch-helper").read_text()
     release = Path(services["qwen38_service"]).name
-    assert f"readonly REMOTE_ROOT=/mnt/ai-nvme/chat/deployments/qwen3.8-27b/services/releases/{release}" in helper.splitlines()
-    assert "readonly REMOTE_CACHE=/mnt/ai-nvme/chat/deployments/qwen3.8-27b/state" in helper.splitlines()
-    assert '/mnt/ai-nvme/chat/deployments/qwen3.8-27b/snapshots/$SNAPSHOT_ABI/abi.json' in helper
+    assert f"readonly REMOTE_ROOT=/mnt/ai-nvme/chat/deployments/qwen3.8-27b-uncensored/services/releases/{release}" in helper.splitlines()
+    assert "readonly REMOTE_CACHE=/mnt/ai-nvme/chat/deployments/qwen3.8-27b-uncensored/state" in helper.splitlines()
+    assert '/mnt/ai-nvme/chat/deployments/qwen3.8-27b-uncensored/snapshots/$SNAPSHOT_ABI/abi.json' in helper
     assert f"readonly REMOTE_LAUNCHER_SHA256={digest}" in helper.splitlines()
     model_root = layout["model_root"]
     assert f"-v {model_root}:/models:ro" in launcher.read_text()
