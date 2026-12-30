@@ -298,8 +298,10 @@ function allSourceIds(state) {
 const stringSchema = (maxLength) => ({ type: "string", minLength: 1, maxLength });
 const enumSchema = (values) => ({ type: "string", enum: values });
 const objectSchema = (properties, required = []) => ({ type: "object", additionalProperties: false, properties, required });
-const sourceSchema = { type: "array", maxItems: MAX_EXPLICIT_SOURCES, uniqueItems: true, items: stringSchema(256) };
-const fileSchema = { type: "array", maxItems: 40, uniqueItems: true, items: stringSchema(512) };
+// Grammar converters cannot enforce uniqueItems. Keep the duplicate checks
+// in sources() and files() so every provider enforces the same rule.
+const sourceSchema = { type: "array", maxItems: MAX_EXPLICIT_SOURCES, description: "Distinct source entry IDs.", items: stringSchema(256) };
+const fileSchema = { type: "array", maxItems: 40, description: "Distinct file paths.", items: stringSchema(512) };
 const annotationSchema = objectSchema({ text: stringSchema(400), sourceEntryIds: sourceSchema }, ["text"]);
 const stepIdSchema = { type: "string", pattern: ID.source };
 const stepFields = {

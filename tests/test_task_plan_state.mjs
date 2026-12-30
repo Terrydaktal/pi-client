@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  TASK_PLAN_ENTRY, applyTaskPlanAction, filterTaskPlanForContext, installTaskPlan,
+  TASK_PLAN_ENTRY, TASK_PLAN_PARAMETERS, applyTaskPlanAction, filterTaskPlanForContext, installTaskPlan,
   replayTaskPlan, taskPlanState, validateTaskPlanState,
 } from "../integrations/pi/qwen-task-plan.mjs";
 
@@ -19,6 +19,20 @@ const create = (changes = {}) => applyTaskPlanAction(initial(), {
   relevantFiles: ["README.md"], steps: [{ title: "Read original records", relevantFiles: ["README.md"] }, { title: "Summarize" }],
   ...changes,
 }, [original]);
+
+test("task plan advertises portable arrays and enforces uniqueness before applying edits", () => {
+  assert.doesNotMatch(JSON.stringify(TASK_PLAN_PARAMETERS), /"uniqueItems":/);
+  const ids = [original.id, original.id];
+  const files = ["README.md", "README.md"];
+  for (const changes of [
+    { goalSourceEntryIds: ids }, { relevantFileSources: { "README.md": ids } },
+    { constraints: [{ text: "Keep", sourceEntryIds: ids }] },
+    { notes: [{ text: "Check", sourceEntryIds: ids }] },
+    { steps: [{ title: "Read", sourceEntryIds: ids }] },
+  ]) assert.throws(() => create(changes), /Duplicate source entry IDs/);
+  assert.throws(() => create({ relevantFiles: files }), /Duplicate relevant files/);
+  assert.throws(() => create({ steps: [{ title: "Read", relevantFiles: files }] }), /Duplicate relevant files/);
+});
 
 test("restated plan content keeps its source across updates and explicit new citations", () => {
   const before = create();
