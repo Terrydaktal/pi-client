@@ -92,7 +92,7 @@ mkdir -m 700 -- "$state" 2>/dev/null || [[ -d $state ]] || die "cannot create pr
 exec 8<>"$state/clients.lock" 9<>"$state/setup.lock"
 flock -x 9
 flock -s 8
-pi_pid='' hold_pid='' restore_backend='' active_invocation=''
+pi_pid='' hold_pid='' active_invocation=''
 # The connection's stdin reader returns this status for an explicit detach.
 readonly keep_backend_status=42
 
@@ -120,15 +120,6 @@ cleanup() {
 	if [[ -n $hold_pid ]]; then
 		kill "$hold_pid" 2>/dev/null || :
 		wait "$hold_pid" 2>/dev/null || :
-	fi
-	if [[ -n $restore_backend ]]; then
-		flock -u 9
-		local -a restore_args=("$restore_backend" --host ai --if-free)
-		if jq -e --arg id "$restore_backend" '.backends[$id].adapter == "systemd-fleet"' <<<"$profiles" >/dev/null; then
-			restore_args+=(--start-service)
-		fi
-		/usr/bin/python3 "$backend_helper" "${restore_args[@]}" >/dev/null ||
-			printf 'pi-qwen4-radiance: could not restore %s after %s failed to start\n' "$restore_backend" "$label" >&2
 	fi
 	exit "$result"
 }
@@ -179,8 +170,6 @@ else
 		die "invalid $label startup receipt"
 	active_invocation=$(jq -er '(.active_invocation_id // .invocation_id // "") | strings | select(. == "" or test("^[a-f0-9]{32}$"))' <<<"$report") ||
 		die "invalid $label active invocation"
-	restore_backend=$(jq -er '.previous_backend // "" | strings | select(. == "" or test("^[a-z0-9][a-z0-9-]{0,63}$"))' <<<"$report") ||
-		die "invalid $label previous backend receipt"
 fi
 if [[ -n $invocation ]]; then
 	[[ $invocation =~ ^[[:xdigit:]]{32}$ ]] || die 'invalid systemd invocation ID'
@@ -215,8 +204,8 @@ attested_worker() {
 					.Source == ("/mnt/ai-nvme/llm/qwen/" + $area + "/qwen4/releases/" + $release + "/" + $file) or
 					($area == "services" and .Source == ("/mnt/ai-nvme/llm/chat/services/qwen4/releases/" + $release + "/" + $file)) or
 					($area == "runtime" and .Source == ("/mnt/ai-nvme/llm/engines/radiance-native/qwen4-r9700/releases/" + $release + "/" + $file)) or
-					.Source == ((if $area == "runtime" then "/mnt/ai-nvme/llm/chat/engines/radiance-native/qwen4-r9700/" else "/mnt/ai-nvme/llm/chat/deployments/qwen4-35b-a3b/services/" end) + "releases/" + $release + "/" + $file) or
-					.Source == ((if $area == "runtime" then "/mnt/ai-nvme/chat/engines/radiance-native/qwen4-r9700/" else "/mnt/ai-nvme/chat/deployments/qwen4-35b-a3b/services/" end) + "releases/" + $release + "/" + $file)
+					.Source == ((if $area == "runtime" then "/mnt/ai-nvme/llm/chat/engines/radiance-native/qwen4-r9700/" else "/mnt/ai-nvme/llm/chat/deployments/qwen4-35b-a3b-uncensored/services/" end) + "releases/" + $release + "/" + $file) or
+					.Source == ((if $area == "runtime" then "/mnt/ai-nvme/chat/engines/radiance-native/qwen4-r9700/" else "/mnt/ai-nvme/chat/deployments/qwen4-35b-a3b-uncensored/services/" end) + "releases/" + $release + "/" + $file)
 				 else
 					(.Source | endswith("/" + $container + "/releases/" + $release + "/" + $file))
 				 end));
@@ -256,7 +245,6 @@ while :; do
 		read_status=0
 		IFS= read -r -t 1 disposition || read_status=$?
 		if ((read_status == 0)) && [[ $disposition == keep-backend ]]; then
-			restore_backend=''
 			exit 0
 		fi
 		((read_status != 1)) || exit 0
@@ -267,7 +255,6 @@ done
 
 # Preserve the terminal or piped stdin when running Pi as a monitored child.
 exec {pi_input}<&0
-restore_backend=''
 if ((connection_only)); then
 	connection_state ready api-ready
 	printf 'COHERENCE_QWEN4_CONNECTION_READY\n'

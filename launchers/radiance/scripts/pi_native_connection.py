@@ -96,7 +96,6 @@ class NativeConnection:
         self.hold = None
         self.shared_socket = None
         self.active_invocation = ""
-        self.restore_backend = ""
         self.pending = bytearray()
 
     def _send(self, line):
@@ -157,7 +156,6 @@ class NativeConnection:
                     if self.stopping.is_set() and not shutting_down:
                         if not cleaning:
                             raise Released
-                        # A remote restoration ignores SIGHUP once it starts.
                         deadline = min(deadline, now + 5)
                         shutting_down = True
                     remaining = deadline - now
@@ -194,7 +192,7 @@ class NativeConnection:
                 raise ConnectionFailure("aimgr desktop tunnel is offline")
             return
         if self._control("check").returncode:
-            port = 18000 if self.backend == "qwen4" else self.profile["port"]
+            port = 18000 if self.profile.get("adapter") == "systemd-fleet" else self.profile["port"]
             forward = f"127.0.0.1:{self.profile['localPort']}:127.0.0.1:{port}"
             result = self._command(
                 "ssh",
@@ -242,17 +240,6 @@ class NativeConnection:
                     break
         raise ConnectionFailure("SSH session failed during setup")
 
-    def _controller(self, backend, *, if_free, use_control_socket, cleaning=False):
-        argv, program, timeout = remote_command(
-            backend,
-            host=HOST,
-            start_service=self.profiles[backend]["adapter"] == "systemd-fleet",
-            if_free=if_free,
-            control_socket=self.socket if use_control_socket else None,
-            profiles=self.profiles,
-        )
-        return self._command(*argv, program=program, timeout=timeout, cleaning=cleaning)
-
     def _prepare_backend(self):
         if self.reuse_existing:
             if self._remote(
@@ -262,9 +249,15 @@ class NativeConnection:
             return 0
 
         self._state("starting", "checking-gpu")
-        result = self._controller(
-            self.backend, if_free=self.start_if_idle, use_control_socket=True
+        argv, program, timeout = remote_command(
+            self.backend,
+            host=HOST,
+            start_service=True,
+            if_free=self.start_if_idle,
+            control_socket=self.socket,
+            profiles=self.profiles,
         )
+        result = self._command(*argv, program=program, timeout=timeout)
         report = object_value(json_value(result.stdout))
         if self.start_if_idle and result.returncode in (DEFERRED, GPU_BUSY):
             reason = report.get("reason")
@@ -300,14 +293,6 @@ class NativeConnection:
             raise ConnectionFailure(
                 f"{self.profile['label']} startup invocation changed"
             )
-        if not self.start_if_idle:
-            previous = report.get("previous_backend")
-            if previous not in (None, ""):
-                if not isinstance(previous, str) or previous not in self.profiles:
-                    raise ConnectionFailure(
-                        f"invalid {self.profile['label']} previous backend receipt"
-                    )
-                self.restore_backend = previous
         if invocation:
             descriptor, temporary = tempfile.mkstemp(
                 prefix=".invocation-", dir=self.directory
@@ -344,7 +329,7 @@ class NativeConnection:
         return 0, b""
 
     def _api_ready(self):
-        if self.backend == "qwen4":
+        if self.profile.get("adapter") == "systemd-fleet":
             status, body = self._http("/v1/chat/health?" + self.model_query, 65536)
             if 200 <= status < 300:
                 return True
@@ -406,21 +391,30 @@ class NativeConnection:
             ("runtime", "radiance", "/opt/radiance/bin/radiance"),
             ("services", "radiance.yaml", "/etc/radiance.yaml"),
         ):
-            suffix = f"/{container}/releases/{release}/{name}"
+            model = self.profile["model"]
+            engine = self.profile.get("engineRepository", "qwen4-r9700")
+            if not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", s) for s in (engine, model, release)):
+                return False
+            scoped = (
+                f"/mnt/ai-nvme/chat/engines/radiance-native/{engine}/releases/{release}/{name}"
+                if area == "runtime" else
+                f"/mnt/ai-nvme/chat/deployments/{model}/services/releases/{release}/{name}"
+            )
             expected = f"/mnt/ai-nvme/llm/qwen/{area}/qwen4/releases/{release}/{name}"
             canonical = (
                 f"/mnt/ai-nvme/llm/chat/engines/radiance-native/qwen4-r9700/releases/{release}/{name}"
-                if area == "runtime" else expected.replace("/llm/qwen/services/qwen4/", "/llm/chat/deployments/qwen4-35b-a3b/services/")
+                if area == "runtime" else expected.replace("/llm/qwen/services/qwen4/", "/llm/chat/deployments/qwen4-35b-a3b-uncensored/services/")
             )
             previous = canonical.replace("/chat/engines/", "/engines/").replace(
-                "/chat/deployments/qwen4-35b-a3b/services/", "/chat/services/qwen4/"
+                "/chat/deployments/qwen4-35b-a3b-uncensored/services/", "/chat/services/qwen4/"
             )
             promoted = canonical.replace("/llm/chat/", "/chat/")
             if not any(
                 isinstance(mount, dict)
                 and mount.get("Destination") == destination
                 and isinstance(source := mount.get("Source"), str)
-                and (source in (expected, promoted, canonical, previous) if container == "qwen4-radiance" else source.endswith(suffix))
+                and (source == scoped or (container == "qwen4-radiance" and
+                     source in (expected, promoted, canonical, previous)))
                 and mount.get("RW") is False
                 for mount in mounts
             ):
@@ -461,7 +455,6 @@ class NativeConnection:
             while b"\n" in self.pending:
                 line, _, self.pending = self.pending.partition(b"\n")
                 if line == b"keep-backend":
-                    self.restore_backend = ""
                     raise Released
             if len(self.pending) > 64:
                 raise ConnectionFailure("invalid connection release message")
@@ -471,7 +464,7 @@ class NativeConnection:
         while True:
             self._check_hold()
             status, body = (
-                self._http("/v1/chat/models?" + self.model_query if self.backend == "qwen4" else "/v1/models", 65536)
+                self._http("/v1/chat/models?" + self.model_query if self.profile.get("adapter") == "systemd-fleet" else "/v1/models", 65536)
                 if self._api_ready() else (0, b"")
             )
             if 200 <= status < 300:
@@ -550,17 +543,6 @@ class NativeConnection:
                     except subprocess.TimeoutExpired:
                         self.hold.kill()
             fcntl.flock(clients, fcntl.LOCK_UN)
-            if self.restore_backend:
-                result = self._controller(
-                    self.restore_backend,
-                    if_free=True,
-                    use_control_socket=False,
-                    cleaning=True,
-                )
-                if result.returncode:
-                    raise ConnectionFailure(
-                        f"could not restore {self.restore_backend} after {self.profile['label']} failed to start"
-                    )
 
     def run(self):
         if not isinstance(self.backend, str) or not BACKEND_ID.fullmatch(self.backend):
@@ -612,7 +594,7 @@ class NativeConnection:
         provider = object_value(
             object_value(config.get("providers")).get(self.profile["provider"])
         )
-        if self.backend == "qwen4" and provider.get("baseUrl") == "http://127.0.0.1:18000/v1":
+        if self.profile.get("adapter") == "systemd-fleet" and provider.get("baseUrl") == "http://127.0.0.1:18000/v1":
             self.socket = runtime / "aimgr-tunnel/ssh"
             metadata = self.socket.lstat()
             if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
@@ -662,7 +644,6 @@ class NativeConnection:
                     return result
                 fcntl.flock(setup, fcntl.LOCK_UN)
                 self._await_ready()
-                self.restore_backend = ""
                 self._state("ready", "api-ready")
                 self._send(READY)
                 self._await_release()

@@ -436,7 +436,6 @@ def test_third_profile_swaps_services_and_restores_after_failed_readiness(
             "target": destination.name,
             "stopped": True,
             "invocation_id": "b" * 32,
-            "previous_backend": original.name,
         }
         expected = destination
     else:

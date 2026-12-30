@@ -272,8 +272,10 @@ def refreshed_client_inventory(profile_root):
     # The supervisor checks the service release on each connection.
     # Refresh a release-only change without replacing pinned SDK or model files.
     current_profiles = load_profiles()
-    if "qwen4" in profiles and "qwen4" in current_profiles:
-        updated = {**profiles, "qwen4": {**profiles["qwen4"], "release": current_profiles["qwen4"]["release"]}}
+    if current_profiles.keys() == profiles.keys():
+        updated = {name: {**profile, "release": current_profiles[name]["release"]}
+                   if profile.get("adapter") == "systemd-fleet" and "release" in current_profiles[name]
+                   else profile for name, profile in profiles.items()}
         if updated != profiles and updated == current_profiles:
             lifecycle = manifest.CLIENT_DIR / "backend-lifecycle.json"
             sources[str(lifecycle)] = owned_file(PROFILE_ROOT / lifecycle)

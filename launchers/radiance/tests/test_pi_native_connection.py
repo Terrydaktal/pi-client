@@ -59,10 +59,13 @@ elif args[-2:] == ["~/.local/bin/aimgr", "request"]:
     if os.environ.get("TEST_SSH_BUSY"):
         print(json.dumps({"target": "qwen4", "state": "busy", "reason": "gpu-busy"}))
         sys.exit(76)
-    print(json.dumps({"target": "qwen4", "state": "starting", "invocation_id": "a" * 32,
-                      "active_invocation_id": "a" * 32}))
+    receipt = {"target": "qwen4", "state": "starting", "invocation_id": "a" * 32,
+               "active_invocation_id": "a" * 32}
+    if previous := os.environ.get("TEST_SSH_PREVIOUS_BACKEND"):
+        receipt.update(stopped=True, previous_backend=previous)
+    print(json.dumps(receipt))
 elif args[-5:] == ["systemctl", "--user", "is-active", "--quiet", profile["unit"]]:
-    sys.exit(0)
+    sys.exit(3 if os.environ.get("TEST_SSH_OFFLINE") else 0)
 elif "--property=InvocationID" in args:
     print("a" * 32)
 elif "--property=ActiveState" in args:
@@ -73,7 +76,7 @@ elif args[-4:] == ["podman", "container", "inspect", profile["container"]]:
     config = source.replace("/runtime/", "/services/")
     if not os.environ.get("TEST_SSH_OLD_LAYOUT"):
         source = "/mnt/ai-nvme/chat/engines/radiance-native/qwen4-r9700/releases/" + release
-        config = "/mnt/ai-nvme/chat/deployments/qwen4-35b-a3b/services/releases/" + release
+        config = "/mnt/ai-nvme/chat/deployments/qwen4-35b-a3b-uncensored/services/releases/" + release
         if os.environ.get("TEST_SSH_NESTED_LAYOUT") or os.environ.get("TEST_SSH_PREVIOUS_LAYOUT"):
             source = source.replace("/chat/", "/llm/chat/")
             config = config.replace("/chat/", "/llm/chat/")
@@ -231,6 +234,34 @@ def test_attach_clients_share_the_authenticated_forward_until_last_eof(transport
     assert sum("exit" in args and "-O" in args for args in commands) == 1
     assert all("-O" in args or "-L" in args or args[-1] == "cat" or "is-active" in args or
                "--property=InvocationID" in args or "inspect" in args for args in commands)
+
+
+@pytest.mark.parametrize("previous", ["", "glimmer", "future.engine-v2"])
+def test_handover_needs_only_the_destination_profile(transport, monkeypatch, previous):
+    monkeypatch.setenv("TEST_SSH_PREVIOUS_BACKEND", previous)
+    client, output, result = transport.connect(reuse_existing=False)
+    assert output.ready.wait(3), result.exception(timeout=1)
+    assert (transport.state / "invocation").read_text() == INVOCATION + "\n"
+    client.shutdown(socket.SHUT_WR)
+    assert result.result(timeout=5) == 0
+    assert sum(event["args"][-1] == "request" for event in transport.events()) == 1
+
+
+def test_failed_attach_does_not_attempt_client_side_rollback(transport, monkeypatch):
+    from unittest.mock import Mock
+
+    native = importlib.import_module("pi_native_connection")
+    command = Mock(wraps=native.remote_command)
+    monkeypatch.setattr(native, "remote_command", command)
+    monkeypatch.setenv("TEST_SSH_PREVIOUS_BACKEND", "qwen38")
+    monkeypatch.setenv("TEST_SSH_WRONG_CONFIG", "1")
+    _, output, result = transport.connect(reuse_existing=False)
+    with pytest.raises(transport.connection_failure, match="release and service invocation"):
+        result.result(timeout=5)
+    assert not output.ready.is_set()
+    command.assert_called_once()
+    assert not (transport.state / "invocation").exists()
+    assert sum(event["args"][-1] == "request" for event in transport.events()) == 1
 
 
 def test_start_if_idle_reports_busy_and_releases_its_forward(transport, monkeypatch):

@@ -11,11 +11,13 @@
   },
   "qwen4": {
     "engine": "systemd-fleet",
+    "model": "qwen4-35b-a3b-uncensored",
+    "contextWindow": 1048576,
     "engineRelease": {
-      "build": "radiance-2.10.1-f6ff5241ecff35e5",
+      "build": "radiance-2.10.1-c5827b2440f97562",
       "engine": "Radiance 2.10.1",
       "deployment": "qwen4-r9700",
-      "revision": "836f56c5b0d35214fd05cf28515f49774607b14e"
+      "revision": "d272ea4ce848d73aa42a0f2f63ce81a9076cc08c"
     }
   },
   "glimmer": {

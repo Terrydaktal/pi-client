@@ -18,6 +18,20 @@ for (const worker of Object.values(profiles)) {
   if (worker.adapter === "radiance-legacy") worker.chatAdapter = "aimgr-chat";
 }
 
+test("older desktop profiles inherit only a matching model's missing context limit", () => {
+  const old = structuredClone(lifecycle.backends);
+  delete old.qwen4.release;
+  delete old.qwen4.contextWindow;
+  const read = () => buildChatRegistry(catalog, old, backendConnection());
+  assert.equal(read().get(old.qwen4.provider).capabilities.contextWindow, catalog.qwen4.contextWindow);
+  assert.equal(old.qwen4.contextWindow, undefined);
+  old.qwen4.contextWindow = catalog.qwen4.contextWindow + 1;
+  assert.throws(read, /Invalid managed chat configuration/);
+  delete old.qwen4.contextWindow;
+  old.qwen4.model = "another-model";
+  assert.throws(read, /Invalid managed chat configuration/);
+});
+
 test("both transports register the same providers and models, including new workers", () => {
   const next = structuredClone(catalog.glimmer);
   next.provider = "another-provider";

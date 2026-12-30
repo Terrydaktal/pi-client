@@ -82,14 +82,22 @@ export function buildChatRegistry(entries, lifecycle, transport = connection) {
       throw new Error("Invalid deployment receipt for " + worker);
     }
     if (row.providerGroup !== undefined && !validName(row.providerGroup)) throw new Error("Invalid provider group");
-    const pinned = lifecycle[worker];
+    const profile = lifecycle[worker];
+    // Early desktop profiles predate both the release and context pins.
+    // Recover the limit only for the exact model in the local catalogue.
+    const pinned = profile?.adapter === "systemd-fleet" && profile.release === undefined &&
+        profile.contextWindow === undefined && profile.model && profile.model === row.model &&
+        Number.isSafeInteger(row.contextWindow) && row.contextWindow > 0
+      ? { ...profile, contextWindow: row.contextWindow } : profile;
     const preset = row.preset;
     const id = pinned?.model ?? row.model ?? preset?.models?.[0]?.id;
     const provider = pinned?.provider ?? row.provider;
     const label = pinned?.label ?? row.label;
     if (!validName(worker) || !validName(provider) || typeof id !== "string" || !id ||
         ids.has(id) || typeof label !== "string" || !label ||
-        (pinned ? pinned.adapter !== row.engine || preset :
+        (pinned ? pinned.adapter !== row.engine || preset ||
+          (pinned.model && row.model && row.model !== pinned.model) ||
+          (row.contextWindow !== undefined && row.contextWindow !== pinned.contextWindow) :
           typeof row.engine !== "string" || !/^[a-z][a-z0-9._-]*$/.test(row.engine) ||
           ["radiance-legacy", "systemd-fleet"].includes(row.engine) ||
           preset?.api !== "openai-completions" || preset.models?.length !== 1 ||
@@ -135,7 +143,11 @@ export function buildChatRegistry(entries, lifecycle, transport = connection) {
     });
     const engine = row.engine === "systemd-fleet" ? "Radiance" :
       row.engine === "radiance-legacy" ? "Radiance vLLM" : row.engine;
-    result.set(provider, { id, worker, label, engine, engineRelease: row.engineRelease, baseUrls, capabilities, provider: row.providerGroup ?? provider });
+    // Old catalogues carry Pi transport names instead of aimgr adapter IDs.
+    const engineAdapter = row.engineRelease?.adapter ?? ({
+      "radiance-legacy": "radiance-vllm", "systemd-fleet": "radiance-native", openai: "openai-compatible",
+    })[row.engine] ?? row.engine;
+    result.set(provider, { id, worker, label, engine, engineAdapter, engineRelease: row.engineRelease, baseUrls, capabilities, provider: row.providerGroup ?? provider });
   }
   for (const key of Object.keys(lifecycle)) {
     if (!Object.hasOwn(entries, key)) throw new Error("Missing managed chat configuration for " + key);

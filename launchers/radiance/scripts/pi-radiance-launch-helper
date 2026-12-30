@@ -833,14 +833,14 @@ prepare_local() {
 	local installed_settings="$client_dir/settings-radiance.json"
 	local backend_controller="$project_root/scripts/pi_model_backend.py"
 	local lifecycle="$project_root/integrations/pi/backend-lifecycle.json"
-	local profiles inventory backend_providers native_provider_names
+	local profiles inventory backend_providers native_provider_names unavailable_providers='{}'
 	profiles=$(/usr/bin/python3 "$backend_controller" profiles) || die 'cannot load Pi backend profiles'
-	inventory=$(jq -er --arg port "$local_port" '
+	inventory=$(jq -er '
 		.backends as $backends
 		| ($backends | [.[].provider]) as $providers
 		| ($backends | to_entries | map(select(.value.adapter == "systemd-fleet"))) as $native
 		| [($providers | @json), ($native | [.[].value.provider] | @json)] | @tsv,
-			($native[] | select((.value.localPort | tostring) != $port)
+			($native[]
 				| [.key, .value.provider, .value.model, .value.localPort,
 					(.value.contextWindow // "-"), (.value.modelFile // "-")] | @tsv)
 	' <<<"$profiles") || die 'cannot select managed service profiles'
@@ -867,6 +867,12 @@ prepare_local() {
 				and .models[0].contextWindow == $c and (.models[0].maxTokens |
 					type == "number" and floor == . and . > 0 and . <= $c))
 			' "$client_dir/$model_file") || die "invalid installed Pi model configuration for $provider/$model"
+			# Validate every installed preset, including those hidden from this
+			# session because the legacy connection owns their local port.
+			if [[ $service_port == "$local_port" ]]; then
+				unavailable_providers=$(jq -c --arg p "$provider" --argjson d "$definition" '.[$p] = $d' <<<"$unavailable_providers")
+				continue
+			fi
 			desktop_providers=$(jq -c --arg p "$provider" --argjson d "$definition" '.[$p] = $d' <<<"$desktop_providers")
 			managed_profiles=$(jq -c --arg id "$key" --arg p "$provider" --arg m "$model" '
 				.[$id] = {provider: $p, modelId: $m}
@@ -950,8 +956,8 @@ prepare_local() {
 		QWEN_PI_BACKEND_LIFECYCLE="$lifecycle" node --input-type=module -e '
 			import {readFileSync} from "node:fs";
 			const {verifyManagedChats} = await import(process.argv[1]);
-			verifyManagedChats(JSON.parse(readFileSync(process.argv[2])).providers);
-		' "$client_dir/pi-backends.mjs" "$config_stage" || die 'Managed chat compatibility check failed'
+			verifyManagedChats({ ...JSON.parse(process.argv[3]), ...JSON.parse(readFileSync(process.argv[2])).providers });
+		' "$client_dir/pi-backends.mjs" "$config_stage" "$unavailable_providers" || die 'Managed chat compatibility check failed'
 	fi
 	"$deploy_script" --replace-provider --sync-desktop-registry --desktop-provider-names "$native_provider_names" \
 		--source "$config_stage" --destination "$config_destination" >/dev/null
