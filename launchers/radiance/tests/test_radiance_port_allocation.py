@@ -252,7 +252,7 @@ def test_concurrent_radiance_launchers_reserve_distinct_ports(tmp_path: Path) ->
     selected = home / "selected-ports"
     command = [str(RADIANCE_LAUNCHER), "--reuse-existing", "--no-install"]
     lock_root = (
-        home / ".local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate/port-locks"
+        home / ".local/state/pi-client/desktop/port-locks"
     )
     lock_root.mkdir(mode=0o700, parents=True)
     blocked_port = next(

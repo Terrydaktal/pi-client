@@ -140,7 +140,7 @@ async function drain() {
   writing = true;
   let directoryHandle;
   try {
-    const directory = join(homedir(), ".local/state/qwen-r9700/diagnostics");
+    const directory = join(homedir(), ".local/state/pi-client/diagnostics");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     directoryHandle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     const metadata = await directoryHandle.stat();

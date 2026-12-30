@@ -454,7 +454,7 @@ console.log(JSON.stringify({{ bytes: inspection.bytes, elapsedMs }}));
 def test_archive_roots_and_retained_output_source_integrity(tmp_path: Path) -> None:
     harness = f"""
 import assert from "node:assert/strict";
-import {{ existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync }} from "node:fs";
+import {{ existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync }} from "node:fs";
 import {{ join, resolve }} from "node:path";
 const {{ default: condense }} = await import({json.dumps(EXTENSION.as_uri())});
 const {{ default: rehydrate }} = await import({json.dumps(REHYDRATE.as_uri())});
@@ -483,7 +483,23 @@ const assertUnavailable = (result) => {{
   assert.match(result.content[0].text, /archive could not be saved/);
 }};
 assertUnavailable(await handlers.get("tool_result")(event({{}})));
-assert.equal(existsSync(join(process.env.XDG_STATE_HOME, "qwen-r9700", "pi-tool-results")), false, "an invalid configured root never publishes into the default directory");
+for (const parent of ["pi-client", "qwen-r9700"]) {{
+  assert.equal(existsSync(join(process.env.XDG_STATE_HOME, parent, "pi-tool-results")), false, "an invalid configured root never publishes into the default directory");
+}}
+
+delete process.env.QWEN_PI_TOOL_RESULT_DIR;
+const oldRoot = join(process.env.XDG_STATE_HOME, "qwen-r9700", "pi-tool-results");
+const newRoot = join(process.env.XDG_STATE_HOME, "pi-client", "pi-tool-results");
+mkdirSync(oldRoot, {{ recursive: true, mode: 0o700 }});
+const oldResult = await handlers.get("tool_result")(event({{}}));
+assert.ok(oldResult.details.fullOutputPath.startsWith(oldRoot + "/sha256/"));
+mkdirSync(join(process.env.XDG_STATE_HOME, "pi-client"), {{ mode: 0o700 }});
+renameSync(oldRoot, newRoot);
+const moved = await tool.execute("synthetic", {{ sha256: oldResult.details.qwenToolResultArchive.sha256, start_line: 1, end_line: 1 }});
+assert.ok(moved.content[0].text.includes("inline-0"));
+const newResult = await handlers.get("tool_result")(event({{}}));
+assert.ok(newResult.details.fullOutputPath.startsWith(newRoot + "/sha256/"));
+assert.equal(existsSync(oldRoot), false);
 
 mkdirSync(join(root, "actual-parent"), {{ mode: 0o700 }});
 symlinkSync(join(root, "actual-parent"), join(root, "linked-parent"));
@@ -602,14 +618,17 @@ for (const ending of ["", "\\n", "\\n\\n"]) {{
       assert.equal(readFileSync(sourcePath, "utf8"), original, "original Pi retained output is unchanged");
       exitCode = 7;
       const failure = await bash.execute("failed", {{ command: "synthetic failure" }}).catch(error => error);
-      assert.equal(failure.shellResultDetails.shellExit.code, 7);
+      // Old SDKs throw for exit 7. Current Pi returns a structured tool error.
+      const failedDetails = failure.shellResultDetails ?? failure.details;
+      assert.ok(failure instanceof Error || failure.isError === true);
+      assert.equal(failedDetails.shellExit.code, 7);
       try {{
-        const failed = await handlers.get("tool_result")({{ ...event, content: [{{ type: "text", text: failure.message }}],
-          details: failure.shellResultDetails, isError: true }});
+        const failed = await handlers.get("tool_result")({{ ...event, content: failure.content ?? [{{ type: "text", text: failure.message }}],
+          details: failedDetails, isError: true }});
         assert.match(failed.content[0].text, /Exit status: 7/);
         assert.equal(readFileSync(failed.details.fullOutputPath, "utf8"), original, "the full failing output is archived");
       }} finally {{
-        unlinkSync(failure.shellResultDetails.fullOutputPath);
+        unlinkSync(failedDetails.fullOutputPath);
         exitCode = 0;
       }}
     }}

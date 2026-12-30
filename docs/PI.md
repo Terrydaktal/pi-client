@@ -269,6 +269,29 @@ startup receipts and pinned paths before invoking `~/.local/bin/trash`.
 Missing evidence or a failed Trash command defers cleanup. Pinned launches,
 explicit staging overrides and dry runs do not trigger cleanup.
 
+### Desktop state and diagnostics
+
+Pi keeps its desktop state under `~/.local/state/pi-client/`. The launcher
+and ApplicationLauncher share the same `desktop/port-locks/` and
+`desktop/agent-<port>/` directories. Each agent holds its settings, model
+catalogue, lifecycle file, activity records and compaction receipts.
+`desktop/node-compile-cache/` is shared by the local sessions. Project chat
+transcripts remain in each project's `.pi/sessions/`.
+
+The workstation migration preserved older session files and compaction data
+under `recovery/`. This directory and the [tool-result archive](TOOL_REHYDRATION.md)
+are outside log retention. Keep the old agent path available to pre-migration
+processes until their last restart. The launcher checks for those processes
+before moving the tool archive and retiring the temporary link.
+
+On normal desktop startup and `/restart`, the launcher keeps the eight newest
+inactive traces per kind for up to 14 days in `diagnostics/`. This covers
+prefix lineage, cache previews and tool cycles. A rotated file stays with
+its trace. The same limits apply to inactive tunnel logs in `desktop/`.
+Live process IDs and leased tunnel ports are protected. Cleanup uses
+`~/.local/bin/trash` and defers on failure. Pinned launches and local
+information requests skip maintenance.
+
 ### Windows tools
 
 The Windows command and copy tools accept a `Host` alias from `~/.ssh/config`.

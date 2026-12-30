@@ -17,9 +17,12 @@ returned. If publication fails, Pi sends a bounded tail with an unavailable
 notice and no archive digest. Background job headers preserve the reported state,
 exit code and output offsets in either case. The default inline budget is 8 KiB.
 Archives use SHA-256 names under
-`$XDG_STATE_HOME/qwen-r9700/pi-tool-results`, falling back to
-`~/.local/state/qwen-r9700/pi-tool-results`. `QWEN_PI_TOOL_RESULT_DIR` selects an
-absolute alternative; writer and reader normalize it identically. Symlinked
+`$XDG_STATE_HOME/pi-client/pi-tool-results`, falling back to
+`~/.local/state/pi-client/pi-tool-results`. During the desktop migration the
+reader and writer continue to use an existing `qwen-r9700/pi-tool-results`
+directory until the last legacy Pi exits. The next normal desktop launch
+moves the directory intact. `QWEN_PI_TOOL_RESULT_DIR` selects an absolute
+alternative. The writer and reader normalize it identically. Symlinked
 archive paths are rejected. Directories are owned mode `0700`, payloads owned
 mode `0400` with one link after publication or interrupted-publication recovery.
 

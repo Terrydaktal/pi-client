@@ -78,7 +78,7 @@ def test_real_patched_provider_records_hooks_after_payload_callbacks(tmp_path):
 
 @pytest.mark.parametrize("existing_mode", [None, 0o755])
 def test_default_recorder_preserves_only_numeric_comparisons_in_private_files(tmp_path, existing_mode):
-    directory = tmp_path / ".local/state/qwen-r9700/diagnostics"
+    directory = tmp_path / ".local/state/pi-client/diagnostics"
     if existing_mode is not None:
         directory.mkdir(parents=True, mode=existing_mode)
         directory.chmod(existing_mode)
@@ -92,7 +92,7 @@ observer.converted(payload); observer.wire(payload);
 observer.fetch('http://127.0.0.1/v1/chat/completions', {{ body: JSON.stringify(payload) }});
 observer.responseId('chatcmpl-synthetic');
 observer.assembled({{ role: 'assistant', content: [{{ type: 'text', text: 'private-answer-text' }}] }});
-for (let i = 0; prefixLineageHealth().pending && i < 100; i++) await new Promise(r => setTimeout(r, 5));
+for (let i = 0; prefixLineageHealth().written < 6 && !prefixLineageHealth().errors && i < 100; i++) await new Promise(r => setTimeout(r, 5));
 console.log(JSON.stringify(prefixLineageHealth()));
 """
     result = subprocess.run(["node", "--input-type=module", "-e", source], env={**os.environ, "HOME": str(tmp_path)},
@@ -109,7 +109,7 @@ console.log(JSON.stringify(prefixLineageHealth()));
 
 
 def test_default_recorder_rejects_symlink_directory_without_affecting_request(tmp_path):
-    parent = tmp_path / ".local/state/qwen-r9700"
+    parent = tmp_path / ".local/state/pi-client"
     parent.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir(mode=0o755)
@@ -119,7 +119,7 @@ def test_default_recorder_rejects_symlink_directory_without_affecting_request(tm
     source = f"""
 import {{ createPrefixLineage, prefixLineageHealth }} from {json.dumps(module.as_uri())};
 createPrefixLineage({{ context: {{ messages: [] }} }});
-for (let i = 0; prefixLineageHealth().pending && i < 100; i++) await new Promise(r => setTimeout(r, 5));
+for (let i = 0; !prefixLineageHealth().errors && i < 100; i++) await new Promise(r => setTimeout(r, 5));
 console.log(JSON.stringify(prefixLineageHealth()));
 """
     result = subprocess.run(["node", "--input-type=module", "-e", source], env={**os.environ, "HOME": str(tmp_path)},
@@ -137,7 +137,7 @@ import {{ createPrefixLineage, prefixLineageHealth }} from {json.dumps(module.as
 import {{ chmod, link, readFile, readdir, symlink, unlink, writeFile }} from 'node:fs/promises';
 import {{ execFileSync }} from 'node:child_process';
 import {{ join }} from 'node:path';
-const directory = join(process.env.HOME, '.local/state/qwen-r9700/diagnostics');
+const directory = join(process.env.HOME, '.local/state/pi-client/diagnostics');
 createPrefixLineage({{ context: {{ messages: [] }} }});
 for (let i = 0; prefixLineageHealth().written < 1 && i < 100; i++) await new Promise(r => setTimeout(r, 5));
 const path = join(directory, (await readdir(directory)).find(name => name.endsWith('.jsonl')));

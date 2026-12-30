@@ -200,10 +200,10 @@ FILES
         Optional installed Formal English Audit extension, loaded explicitly.
 
 PATHS
-    ~/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate/
+    ~/.local/state/pi-client/desktop/
         Generated Pi configuration and tunnel/backend logs.
 
-    ~/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate/port-locks/
+    ~/.local/state/pi-client/desktop/port-locks/
         Persistent zero-byte lock files. Advisory locks, rather than file
         presence, record which local ports are currently reserved.
 
@@ -321,7 +321,7 @@ resolve_project_session_args() {
 project_root=$(cd "$(dirname "${launcher_original_script:-${BASH_SOURCE[0]}}")/.." && pwd)
 project_cwd=$(pwd -P)
 readonly project_cwd
-readonly state_root="$HOME/.local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
+readonly state_root="$HOME/.local/state/pi-client/desktop"
 remote_host=$DEFAULT_REMOTE
 local_port=''
 local_port_explicit=0

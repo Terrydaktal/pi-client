@@ -695,7 +695,7 @@ def select_launch_model(config, remote, *, restart_model=None):
 def run(args, pi_args):
     from pi_radiance_connection import Connection
 
-    state_root = Path.home() / ".local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
+    state_root = Path.home() / ".local/state/pi-client/desktop"
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     info = runtime.lstat()
     if not runtime.is_absolute() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -737,6 +737,12 @@ def run(args, pi_args):
                     pass  # Another launcher is refreshing the store.
                 except (ImportError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
                     print(f"Pi release cleanup deferred: {error}", file=sys.stderr)
+        if DESKTOP_CONFIG and not args.pinned_client_profile and not local_report_only(pi_args):
+            try:
+                from pi_desktop_state import maintain
+                maintain(Path.home())
+            except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                print(f"Pi state cleanup deferred: {error}", file=sys.stderr)
         connection_args = argparse.Namespace(
             state=state, launcher=HELPER, remote=args.remote, local_port=port,
             remote_port=config["remote_port"], log_directory=state_root,

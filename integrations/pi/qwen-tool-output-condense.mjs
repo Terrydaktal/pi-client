@@ -3,6 +3,7 @@ import {
     chmodSync,
     closeSync,
     constants,
+    existsSync,
     fstatSync,
     fsyncSync,
     linkSync,
@@ -32,11 +33,12 @@ const OUTPUT_DIR_ENV = "QWEN_PI_TOOL_RESULT_DIR";
 const FIXED_SLOT_RESUME_ENV = "QWEN_PI_FIXED_SLOT_RESUME";
 export const LIVE_ARCHIVE_SCHEMA = "qwen-pi-live-tool-result-v1";
 const REHYDRATE_TOOL_NAME = canonicalToolName("qwen_rehydrate_tool_turn");
-const DEFAULT_OUTPUT_DIR = join(
-    process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
-    "qwen-r9700",
-    "pi-tool-results",
-);
+// The launcher moves this directory once the last pre-migration Pi exits.
+function defaultOutputDirectory() {
+    const state = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+    const old = join(state, "qwen-r9700/pi-tool-results");
+    return existsSync(old) ? old : join(state, "pi-client/pi-tool-results");
+}
 const ERROR_PATTERN =
     /\b(error|errors|warning|warnings|warn|failed|failure|fatal|exception|traceback|panic|segmentation fault|denied|timeout|timed out)\b/i;
 const MULTILINE_ERROR_START_PATTERN =
@@ -108,7 +110,7 @@ export function toolResultContextMaxBytes() {
         : DEFAULT_MAX_CONTEXT_BYTES;
 }
 
-function outputDirectory(configured = DEFAULT_OUTPUT_DIR) {
+function outputDirectory(configured = defaultOutputDirectory()) {
     if (typeof configured !== "string" || !isAbsolute(configured)) {
         throw new Error(`${OUTPUT_DIR_ENV} must name an absolute archive root`);
     }

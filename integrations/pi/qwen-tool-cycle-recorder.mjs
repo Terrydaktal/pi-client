@@ -16,7 +16,7 @@ function processAlive(pid) {
 // The consumer supplies an allowlisted numeric summary. No transcript, request,
 // tool argument/output or exception object should be passed to this recorder.
 export function createPiDiagnosticRecorder(kind, {
-  directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "qwen-r9700/diagnostics"),
+  directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "pi-client/diagnostics"),
   maxBytes = 2 * MIB, maxPending = 128, maxRecordBytes = 64 * 1024,
   retainInactive = 8, now = () => Date.now(), isProcessAlive = processAlive,
   schedule = (callback) => setImmediate(callback),
