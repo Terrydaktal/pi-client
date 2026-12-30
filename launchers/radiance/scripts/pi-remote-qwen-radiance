@@ -523,7 +523,6 @@ def select_launch_model(config, remote, *, restart_model=None):
         raise LaunchError(f"Managed backend {backend} is unavailable on this launcher")
     config["backend"] = backend
     config["resident_model_selected"] = bool(resident)
-    config["startup_if_idle"] = automatic and fresh
     if model:
         provider, model_id = model["provider"], model["modelId"]
         if options.get("--provider", provider) != provider:
@@ -568,7 +567,9 @@ def run(args, pi_args):
             remote_port=config["remote_port"], log_directory=state_root,
             shared_gateway=config.get("shared_gateway", False),
             context_window=config["context_window"],
-            allow_start=not args.no_backend_start and not config["restore_session"] and config["backend"] == "qwen38",
+            # The supervisor only attaches, including on a fresh Qwen3.8 chat.
+            # Explicit /load goes through the model controller separately.
+            allow_start=False,
         )
         return run_session(args, config, connection_args, Connection, pi_args)
 
@@ -598,7 +599,6 @@ def run_session(args, config, connection_args, connect, pi_args):
             rpc = any((option == "--mode" and value == "rpc") or option == "--mode=rpc"
                       for option, value in pi_options(pi_args))
             background = rpc or (tty is not None and interactive_args(pi_args))
-            connection_args.start_if_free = background or config["startup_if_idle"] or config["resident_model_selected"]
             connection = connect(connection_args, foreground=None if background else foreground)
             try:
                 if config["backend"] == "qwen38" and args.no_backend_start and not local_report:
@@ -618,9 +618,9 @@ def run_session(args, config, connection_args, connect, pi_args):
                     qwen38_request.unlink(missing_ok=True)
                     environment["QWEN_PI_STARTUP_BACKEND"] = config["backend"]
                     environment["QWEN_PI_STARTUP_FROM_RESIDENT"] = "1" if config.get("resident_model_selected") else "0"
-                    environment["QWEN_PI_STARTUP_IF_IDLE"] = "1" if config["startup_if_idle"] else "0"
+                    environment["QWEN_PI_STARTUP_IF_IDLE"] = "0"
                     environment["QWEN_PI_NEW_SESSION_AUTO"] = "1" if new_session_auto else "0"
-                    environment["QWEN_PI_REUSE_EXISTING"] = "1" if args.no_backend_start else "0"
+                    environment["QWEN_PI_REUSE_EXISTING"] = "1"
                     environment["QWEN_PI_BACKGROUND_BACKEND"] = "1" if background else "0"
                     environment["QWEN_PI_LOCAL_REPORT_ONLY"] = "1" if local_report else "0"
                     environment["QWEN_PI_QWEN38_REQUEST"] = str(qwen38_request)

@@ -351,7 +351,11 @@ def test_regular_desktop_registry_matches_the_host_and_preserves_unrelated_entri
     assert json.loads(path.read_bytes()) == registry
     assert alternate["backend_providers"] == launch["backend_providers"]
     assert "QWEN_PI_QWEN4_LAUNCHER" not in alternate["environment"]
-    assert all(Path(argument).name != "qwen-model-switch.mjs" for argument in alternate["argv"])
+    # The common extension also serves chat-only clients. Alternate hosts must
+    # never inherit the desktop's privileged model control helpers.
+    assert sum(Path(argument).name == "qwen-model-switch.mjs" for argument in alternate["argv"]) == 1
+    assert "QWEN_PI_SERVICE_LAUNCHER" not in alternate["environment"]
+    assert "QWEN_PI_MODEL_BACKEND" not in alternate["environment"]
 
     environment.pop("NODE_DISABLE_COMPILE_CACHE")
     environment["NODE_COMPILE_CACHE"] = str(tmp_path / "custom-cache")
@@ -462,7 +466,7 @@ def test_resume_flags_open_an_empty_workspace(tmp_path: Path, resume_args, forwa
     assert args[-(len(forwarded) + 2):] == [*forwarded, "--name", "Fresh chat"]
     assert args[args.index("--session-dir") + 1] == str(project / ".pi" / "sessions")
     assert args[args.index("--model") + 1] == QWEN4_MODEL
-    assert invocation["environment"]["QWEN_PI_STARTUP_IF_IDLE"] == "1"
+    assert invocation["environment"]["QWEN_PI_STARTUP_IF_IDLE"] == "0"
     assert [call["kind"] for call in _ssh_calls(environment)] == ["current-backend"]
 
 
@@ -508,7 +512,8 @@ def test_new_chat_uses_resident_model_or_qwen4(tmp_path: Path, selector, residen
     assert env["QWEN_PI_STARTUP_BACKEND"] == (resident or "qwen4")
     assert env["QWEN_PI_LEGACY_MODEL"] == QWEN38_MODEL
     assert env["QWEN_PI_STARTUP_FROM_RESIDENT"] == ("1" if resident else "0")
-    assert env["QWEN_PI_STARTUP_IF_IDLE"] == env["QWEN_PI_NEW_SESSION_AUTO"] == "1"
+    assert env["QWEN_PI_STARTUP_IF_IDLE"] == "0"
+    assert env["QWEN_PI_NEW_SESSION_AUTO"] == "1"
     kinds = [call["kind"] for call in _ssh_calls(environment)]
     assert kinds.count("current-backend") == 1
     assert "guarded-start" not in kinds
@@ -525,14 +530,14 @@ def test_fresh_qwen4_fallback_requires_its_configured_port(tmp_path: Path) -> No
     assert not Path(environment["FAKE_PI_INVOCATION"]).exists()
 
 
-def test_new_chat_rechecks_gpu_before_starting_selected_qwen38(tmp_path: Path) -> None:
+def test_new_chat_never_starts_qwen38_if_residency_changes(tmp_path: Path) -> None:
     environment, _, project = _offline_environment(tmp_path, "other-model-active")
     environment["FAKE_CURRENT_BACKEND"] = "qwen38"  # Ownership changes after this sample.
     result = subprocess.run([str(RADIANCE_LAUNCHER), "--no-install"], cwd=project, env=environment,
                             capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 2
     assert [call["kind"] for call in _ssh_calls(environment)] == [
-        "current-backend", "preflight", "authenticate-backend", "guarded-start",
+        "current-backend", "preflight", "authenticate-backend",
     ]
     assert not Path(environment["FAKE_PI_INVOCATION"]).exists()
 
@@ -609,7 +614,7 @@ def test_normal_resume_without_a_resident_model_restores_the_saved_qwen4(tmp_pat
     assert args[args.index("--model") + 1] == QWEN4_MODEL
     assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
     assert invocation["environment"]["QWEN_PI_STARTUP_FROM_RESIDENT"] == "0"
-    assert invocation["environment"]["QWEN_PI_REUSE_EXISTING"] == "0"
+    assert invocation["environment"]["QWEN_PI_REUSE_EXISTING"] == "1"
     assert invocation["environment"]["QWEN_PI_RESTORE_SESSION"] == "1"
     assert not _ssh_calls(environment)
 
@@ -730,7 +735,7 @@ def test_stalled_current_backend_probe_opens_chat_and_exits(tmp_path: Path, fres
         args = invocation["arguments"]
         assert args[args.index("--model") + 1] == QWEN4_MODEL
         assert invocation["environment"]["QWEN_PI_STARTUP_BACKEND"] == "qwen4"
-        assert invocation["environment"]["QWEN_PI_STARTUP_IF_IDLE"] == ("1" if fresh else "0")
+        assert invocation["environment"]["QWEN_PI_STARTUP_IF_IDLE"] == "0"
         calls = _ssh_calls(environment)
         assert [call["kind"] for call in calls] == (["current-backend"] if fresh else [])
         if fresh:
@@ -1131,7 +1136,7 @@ def test_launch_modes_share_the_authenticated_tunnel(tmp_path: Path, startup_fla
     ]
     assert [call["kind"] for call in calls] == ["current-backend", "preflight", "authenticate-backend", "tunnel", "warmup"]
     backend_args = calls[2]["arguments"]
-    assert backend_args[backend_args.index("--") + 6] == ("1" if startup_flag else "0")
+    assert backend_args[backend_args.index("--") + 6] == "1"
     tunnel = calls[3]
     assert tunnel["parent_pid"] == ready["supervisor_pid"]
     assert tunnel["parent_pid"] == invocation["parent_pid"]
@@ -1226,13 +1231,11 @@ assert draft == "synthetic input"
 deadline = time.monotonic() + 5
 while time.monotonic() < deadline:
     current = json.loads(state.read_text())
-    if mode in ("online", "backend-free") and current["state"] == "ready":
+    if mode == "online" and current["state"] == "ready":
         break
     if mode == "transport-stalled" and Path(os.environ["FAKE_SSH_CALLS"]).exists():
         break
-    deferred = {"other-model-active": "other_model_active", "gpu-busy": "gpu_busy"}.get(mode)
-    if (deferred and current.get("failure_kind") == deferred
-        and current["connection_attempt"] >= 2 and "next_retry_at_unix_ms" in current):
+    if mode in ("other-model-active", "gpu-busy", "backend-free") and "next_retry_at_unix_ms" in current:
         assert current["state"] == "offline"
         break
     time.sleep(.01)
@@ -1300,12 +1303,12 @@ sys.exit(7)
         kinds = [call["kind"] for call in calls]
         if backend_mode == "online":
             assert kinds == ["preflight", "authenticate-backend", "tunnel", "warmup"]
-        elif backend_mode == "backend-free":
-            assert kinds == ["preflight", "authenticate-backend", "guarded-start", "authenticate-backend", "tunnel", "warmup"]
         elif backend_mode == "transport-stalled":
             assert kinds == ["preflight"]
         else:
-            assert kinds == ["preflight", "authenticate-backend", "guarded-start", "preflight", "authenticate-backend"]
+            assert kinds == ["preflight", "authenticate-backend"]
+            args = calls[1]["arguments"]
+            assert args[args.index("--") + 6] == "1"
         if not print_mode:
             assert all("BatchMode=yes" in call["arguments"] for call in calls)
     finally:

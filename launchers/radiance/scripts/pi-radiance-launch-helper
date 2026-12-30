@@ -96,7 +96,7 @@ OPTIONS
 
     --local-port PORT
         Use a dedicated loopback forward for Qwen3.8. By default desktop Pi
-        shares the Coherence tunnel on port 18000 and reserves a private agent
+        shares the aimgr tunnel on port 18000 and reserves a private agent
         directory using the first available slot in 8012..8099.
 
     --thinking LEVEL
@@ -147,12 +147,12 @@ OPERATION
     A new chat on the managed R9700 uses the resident GPU model. If none
     can be confirmed, it selects qwen4-35b-a3b-uncensored. An explicit Pi
     --model overrides this choice.
-    Interactive Pi opens before backend authentication finishes. It connects
-    to the selected model or starts it when the GPU is free. If another model
-    takes the GPU, use /model to switch. Noninteractive runs wait
-    for the selected backend before sending requests. The launcher rejects
+    Interactive Pi opens before backend authentication finishes. Opening Pi
+    or using /new only attaches to an existing model, even on an empty GPU.
+    Use /model to select a model and /load to load it or switch GPU ownership.
+    Noninteractive requests require a loaded model. The launcher rejects
     unknown listeners and containers. Pi closes only forwards it owns.
-    The shared Coherence tunnel remains available to other clients.
+    The shared aimgr tunnel remains available to other clients.
     Automatic local-port locks are held for the lifetime of Pi and released by
     the kernel on exit, so concurrent launchers cannot choose the same port.
 	GPU edge/junction temperatures come from one host-keyed monitor shared by

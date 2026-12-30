@@ -32,6 +32,7 @@ recent transcript. Pi shows **Earlier transcript** when this view omits rows.
 
 | Action | Effect on this chat | Effect on the GPU |
 | --- | --- | --- |
+| Open Pi or use `/new` | Prefer the resident model or select the configured default unless pinned | Attach only, even if the GPU is free |
 | Open a saved chat | Restore the branch's model when available | Attach only |
 | `/model` | Save a different selection | No change |
 | `/backend` or `/backend status` | Inspect the selected worker and connection | Read only |

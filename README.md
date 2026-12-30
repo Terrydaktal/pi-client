@@ -131,8 +131,9 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   The editor, history and local commands work while the service is cold or offline. Requests
   and exact counts need a verified worker. Startup distinguishes unavailable,
   parking, loading, waiting, and ready states where reported. Authenticated supervisor and service
-  receipts tie readiness to the expected model, endpoint and build. The launcher’s
-  `--no-backend-start` or `--reuse-existing` mode only attaches to an existing worker.
+  receipts tie readiness to the expected model, endpoint and build. The launcher only attaches to an existing
+  worker on entry, including a fresh chat, `/new`, a restart or an explicit `--model`.
+  The older `--no-backend-start` and `--reuse-existing` flags remain accepted.
   [Backend capabilities](integrations/pi/pi-backends.mjs) ·
   [Connection](integrations/pi/qwen-radiance-connection.mjs)
 - **Select and load models independently (extension, Pi source, integration).** On desktop and
@@ -141,7 +142,8 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   Pi keeps the draft and shows the required and loaded engines and models. Run `/load` to request
   the selected model on the shared GPU, then send the message again.
   Loading never sends a draft. With automatic selection enabled, a fresh desktop chat prefers
-  a verified resident model, then the configured Qwen4 default. Explicit model
+  a verified resident model, then the configured Qwen4 default. If the GPU is empty, the
+  selected model stays unloaded until you request a load. Explicit model
   choices take precedence. Desktop and Opsec also offer Muse Glimmer 1.5 30B Abliterated
   for text and images. The [aimgr client](integrations/pi/aimgr-models.mjs) checks the
   worker identity in the load response. Opsec routes all three choices through its restricted

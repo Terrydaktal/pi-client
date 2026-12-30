@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -202,6 +203,21 @@ def transport(tmp_path, monkeypatch):
                                   events=events, profile=profile, state=state, api_probe=api_probe)
         finally:
             stopping.set()
+
+
+def test_direct_pi_entry_checks_existing_service_without_starting_it(transport, tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_SSH_OFFLINE", "1")
+    pi = tmp_path / "pi"
+    pi.symlink_to("/usr/bin/false")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    result = subprocess.run(
+        [ROOT / "scripts/pi-qwen4-radiance"], capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0
+    assert "is offline on ai" in result.stderr, result.stderr
+    commands = [event["args"] for event in transport.events()]
+    assert any("is-active" in args for args in commands)
+    assert not any("request" in args or "start" in args for args in commands)
 
 
 @pytest.mark.parametrize("layout_flag", [None, "TEST_SSH_OLD_LAYOUT", "TEST_SSH_NESTED_LAYOUT", "TEST_SSH_PREVIOUS_LAYOUT"])

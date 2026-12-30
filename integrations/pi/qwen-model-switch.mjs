@@ -178,11 +178,8 @@ export default function installModelSwitch(pi, {
   connectionSocket = process.env.QWEN_PI_NATIVE_CONNECTION_SOCKET,
   helper = process.env.QWEN_PI_MODEL_BACKEND,
   restarting = Boolean(process.env.QWEN_PI_RESTART_RESTORE),
-  restoring = restarting || process.env.QWEN_PI_RESTORE_SESSION === "1",
   startupBackend = process.env.QWEN_PI_STARTUP_BACKEND,
   available = process.env.QWEN_PI_SERVICE_PROFILES && JSON.parse(process.env.QWEN_PI_SERVICE_PROFILES),
-  startupFromResident = process.env.QWEN_PI_STARTUP_FROM_RESIDENT === "1",
-  startupIfIdle = process.env.QWEN_PI_STARTUP_IF_IDLE === "1",
   preferredWorker = process.env.AIMGR_DEFAULT_WORKER,
   newSessionAuto = process.env.QWEN_PI_NEW_SESSION_AUTO === "1",
   legacyModel = process.env.QWEN_PI_LEGACY_MODEL,
@@ -191,7 +188,6 @@ export default function installModelSwitch(pi, {
       process.env.QWEN_RADIANCE_CACHE_HOST ?? "ai", "--timeout", "1.2"], { signal, timeout: 1500, maxBuffer: 65536 });
     return JSON.parse(stdout);
   },
-  reuseExisting = process.env.QWEN_PI_REUSE_EXISTING === "1",
   background = process.env.QWEN_PI_BACKGROUND_BACKEND === "1",
   handoff,
   handoffTimeoutMs = 30_000,
@@ -220,7 +216,6 @@ export default function installModelSwitch(pi, {
   let starting, stopping = false;
   let status;
   let pendingPrompt;
-  let automaticModel = startupIfIdle;
   let shutdownRelease;
 
   const supportsService = (model) => service(model) && (!available || Object.hasOwn(available, backend(model)));
@@ -331,7 +326,7 @@ export default function installModelSwitch(pi, {
     }
   }
 
-  async function activateService(model, attachOnly = false, startIfIdle = false, signal) {
+  async function activateService(model, attachOnly = true, startIfIdle = false, signal) {
     if (stopping) throw new Error("Backend unload in progress");
     while (starting) {
       const existing = starting;
@@ -450,7 +445,7 @@ export default function installModelSwitch(pi, {
         if (!connection.management || !backend(model)) {
           await loadWorker(model);
         } else if (service(model)) {
-          await activateService(model);
+          await activateService(model, false);
         } else {
           requestQwen38();
           try { await readyQwen38(model, 0); }
@@ -482,7 +477,6 @@ export default function installModelSwitch(pi, {
   });
   pi.on("model_select", async ({ model }) => {
     pendingPrompt?.abort();
-    automaticModel = false;
     if (current && current.backend !== backend(model)) await release(keepBackend);
   });
   if (!connection.management) {
@@ -497,23 +491,20 @@ export default function installModelSwitch(pi, {
     if (process.env.QWEN_PI_LOCAL_REPORT_ONLY === "1") return;
     const replacing = replacesSession(reason);
     const model = ctx.model;
-    if (reason === "new") automaticModel = newSessionAuto;
-    else if (reason === "reload") automaticModel = handoff.automaticModel ?? automaticModel;
-    else if (reason !== "startup") automaticModel = false;
     if (!replacing && (reason !== "startup" || !(startupBackend === backend(model) || restarting || background))) return;
-    // Opening an existing chat and submitting prompts are attach-only.
-    const attachOnly = reuseExisting || (reason === "startup" ? restoring : reason !== "new");
+    // Session entry may select a model, but only an explicit load may start it.
+    const attach = () => activateService(model, true);
     const previous = replacing ? takeHandoff(handoff) : undefined;
     if (!supportsService(model)) {
       await previous?.release(keepBackend);
-      if (reason === "new" && automaticModel && backend(model) === "qwen38") requestQwen38();
+      if (reason === "new" && newSessionAuto && backend(model) === "qwen38") requestQwen38();
       return;
     }
     if (previous?.backend === backend(model)) own(previous);
     else await previous?.release(keepBackend);
     if (background) {
-      setStatus(model, attachOnly ? "Waiting for backend API" : "Starting backend");
-      void Promise.resolve(handoff.draining).then(() => activateService(model, attachOnly, !attachOnly)).then(() => {
+      setStatus(model, "Waiting for backend API");
+      void Promise.resolve(handoff.draining).then(attach).then(() => {
         setStatus(model, undefined);
       }, () => {});
       return;
@@ -521,7 +512,7 @@ export default function installModelSwitch(pi, {
     ctx.ui?.setStatus?.(statusKey, `Connecting to ${label(model)}`);
     try {
       await handoff.draining;
-      await activateService(model, attachOnly, (reason === "new" || automaticModel || startupFromResident) && !attachOnly);
+      await attach();
     } catch (error) {
       if (!shuttingDown) ctx.ui?.notify?.(`${label(model)} connection failed. ${errorText(error)}`, "error");
     } finally {
@@ -530,7 +521,6 @@ export default function installModelSwitch(pi, {
   });
   pi.on("session_shutdown", async ({ reason } = {}) => {
     shuttingDown = true;
-    if (reason === "reload") handoff.automaticModel = automaticModel;
     if (replacesSession(reason)) shutdownRelease = keepBackend;
     pendingPrompt?.abort();
     if (globalThis[managedBackendKey] === controls) delete globalThis[managedBackendKey];

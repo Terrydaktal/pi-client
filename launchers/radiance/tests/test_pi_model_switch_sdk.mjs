@@ -37,7 +37,8 @@ test("native /new records the resident or fallback model before session start an
   const settingsManager = SettingsManager.inMemory({ defaultProvider: legacy.provider, defaultModel: legacy.id });
   const models = [legacy, native];
   const modelRuntime = { getModel: (provider, id) => models.find((model) => model.provider === provider && model.id === id),
-    refresh: async () => ({}), checkAuth: async () => true };
+    refresh: async () => ({ errors: new Map() }), checkAuth: async () => true, getError: () => undefined,
+    settleCredentialWrites: async () => {} };
   const calls = [];
   const handoff = {};
   let report;
@@ -79,7 +80,7 @@ test("native /new records the resident or fallback model before session start an
     assert.deepEqual(runtimeHost.session.sessionManager.getEntries().filter((e) => e.type === "model_change")
       .map((e) => [e.provider, e.modelId]), [[expected.provider, expected.id]]);
   }
-  assert.deepEqual(calls, [["connect", false, true], ["release", true], ["attach legacy supervisor"]]);
+  assert.deepEqual(calls, [["connect", true, false], ["release", true], ["attach legacy supervisor"]]);
   assert.equal(settingsManager.getDefaultModel(), legacy.id);
 });
 
