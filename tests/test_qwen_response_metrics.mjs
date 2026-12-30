@@ -82,6 +82,7 @@ test("completed backend boundaries update live block counts and persist exact me
   const mixed = assistant([reasoning("Check now"), answer("Done")], { output: 15 });
   update(400, "text_delta", 1, mixed, "Done");
   update(400, "thinking_delta", 0, mixed, " now");
+  assert.deepEqual(mixed.qwenResponseMetrics.blocks.map(block => block.index), [0]);
   const live = update(410, "usage_update", undefined, mixed, undefined, { reasoning: 9 });
   assert.deepEqual(live.blocks.find(({ index }) => index === 0), { index: 0, elapsedMs: 100, tokens: 9, exact: true });
   const final = assistant(mixed.content, { output: 19 }, "stop");
@@ -116,7 +117,7 @@ test("withdrawn exact counts fall back and additional deltas cannot inherit an o
   const partial = assistant([reasoning("Check")]);
   update(220, "thinking_delta", 0, partial, "Check");
   update(240, "usage_update", undefined, partial, undefined, { reasoning: 7 });
-  assert.equal(partial.qwenResponseMetrics.blocks[0].exact, true);
+  assert.equal(partial.qwenResponseMetrics, undefined);
   update(250, "usage_update", undefined, partial, undefined, {});
   assert.equal(partial.qwenResponseMetrics, undefined);
   const larger = assistant([reasoning("Check again")], { output: 20 }, "stop");

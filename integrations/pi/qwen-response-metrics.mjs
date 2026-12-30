@@ -211,14 +211,10 @@ function observeGeneratedBlockCounts(response, counts) {
     if (state.exactTokens === tokens && state.exactElapsedMs === elapsedMs) continue;
     state.exactTokens = tokens;
     state.exactElapsedMs = elapsedMs;
-    const completed = response.completed.get(state.index);
-    if (tokens === undefined && completed?.receiptOnly) {
-      response.completed.delete(state.index);
-    } else {
-      response.completed.set(state.index, {
-        ...completed, metric: blockMetric(state), receiptOnly: completed?.receiptOnly ?? !completed,
-      });
-    }
+    // A provider can send cumulative counts with every delta. Only update
+    // a summary that a later block has already made visible.
+    if (!response.completed.has(state.index)) continue;
+    response.completed.set(state.index, blockMetric(state));
     response.snapshot = undefined;
   }
 }
@@ -228,17 +224,19 @@ function observeTextBlock(response, update, block, now) {
   const text = blockText(block);
   const hasDelta = (type === "text_delta" || type === "thinking_delta") &&
     typeof delta === "string" && delta.length > 0 && typeof text === "string";
-  const movesToNext = (hasDelta || type === "text_start" || type === "thinking_start" || type === "toolcall_start") &&
-    response.active !== undefined && response.active !== index;
-  const endsBlock = type === "text_end" || type === "thinking_end";
-  const completeIndex = movesToNext ? response.active : endsBlock ? index : undefined;
-  const complete = response.observed.get(completeIndex);
-  const completed = response.completed.get(completeIndex);
-  if (complete && (!completed || movesToNext || completed.receiptOnly)) {
-    response.completed.set(completeIndex, { metric: blockMetric(complete), followedByAnotherBlock: movesToNext });
-    response.snapshot = undefined;
+  // Content indices follow transcript order. Interleaved updates to an
+  // earlier block must never close the answer currently being appended.
+  // The trailing block gets its summary at message_end, including when
+  // the SDK emits text_end before it has finished assembling the message.
+  const startsBlock = type === "text_start" || type === "thinking_start" || type === "toolcall_start";
+  if ((startsBlock || hasDelta) && index > response.latestIndex) {
+    const previous = response.observed.get(response.latestIndex);
+    if (previous) {
+      response.completed.set(previous.index, blockMetric(previous));
+      response.snapshot = undefined;
+    }
+    response.latestIndex = index;
   }
-  if (completeIndex === response.active) response.active = undefined;
   if (!hasDelta) return;
 
   // The adapter can resume a provisional block after an interleaved delta.
@@ -253,8 +251,10 @@ function observeTextBlock(response, update, block, now) {
   state.characters += delta.length;
   state.exactTokens = undefined;
   state.exactElapsedMs = undefined;
-  if (response.completed.delete(index)) response.snapshot = undefined;
-  response.active = index;
+  if (index < response.latestIndex) {
+    response.completed.set(index, blockMetric(state));
+    response.snapshot = undefined;
+  }
 }
 
 function messageTokenEstimate(message) {
@@ -462,7 +462,7 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
       turn ??= newTurn();
       turn.seenAssistant = true;
       response = {
-        observed: new Map(), active: undefined, completed: new Map(), snapshot: undefined,
+        observed: new Map(), latestIndex: -1, completed: new Map(), snapshot: undefined,
         observedTools: new Map(), completedTools: new Map(),
       };
     }
@@ -505,7 +505,7 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
 
     if (response.completed.size || response.completedTools.size) {
       response.snapshot ??= Object.freeze({
-        blocks: Object.freeze([...response.completed.values()].map(({ metric }) => metric)),
+        blocks: Object.freeze([...response.completed.values()]),
         ...(response.completedTools.size ? {
           toolCalls: Object.freeze([...response.completedTools.values()].map(({ metric }) => metric)),
         } : {}),
@@ -557,8 +557,9 @@ export default function qwenResponseMetrics(pi, { now = () => performance.now(),
     for (const state of response?.observed.values() ?? []) {
       const block = message.content?.[state.index];
       const text = blockText(block);
-      if (block?.type === state.type && text?.length &&
-          (!interrupted || state.exactTokens !== undefined || response.completed.get(state.index)?.followedByAnotherBlock)) {
+      // On interruption a cumulative token count measures the partial reply.
+      // Keep it for the stopped total without marking the open block complete.
+      if (block?.type === state.type && text?.length && (!interrupted || response.completed.has(state.index))) {
         blocks.push(blockMetric(state, text.length));
       }
     }

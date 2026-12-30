@@ -643,6 +643,9 @@ async function exerciseStreamStats(t, target) {
   const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
   const { default: progress } = await import("../integrations/pi/qwen-progress.mjs");
   const { streamGenerationStats } = await import("../integrations/pi/qwen-transport-diagnostics.mjs");
+  const { default: installMetrics } = await import("../integrations/pi/qwen-response-metrics.mjs");
+  const metrics = new Map();
+  installMetrics({ on: (key, fn) => metrics.set(key, fn) });
   const listeners = new Map(), working = [];
   const ctx = { mode: "tui", model: target, getContextUsage: () => ({ tokens: 100 }), ui: { setWorkingMessage: text => working.push(text), setStatus() {} } };
   progress({ on: (key, fn) => listeners.set(key, fn), registerCommand() {} },
@@ -651,17 +654,17 @@ async function exerciseStreamStats(t, target) {
   const id = "chatcmpl-rounds";
   const { promptProgress, limitations } = managedChats.get(target.provider).capabilities;
   const frames = [1, 2, 3].map(n => ({
-    id, choices: [{ index: 0, delta: { reasoning_content: "a" }, finish_reason: null }],
-    usage: { completion_tokens: n, prompt_tokens: 100, total_tokens: 100 + n, prompt_tokens_details: { cached_tokens: 85 } },
+    id, choices: [{ index: 0, delta: { content: "a" }, finish_reason: null }],
+    usage: { qwen_generated_blocks: [{ kind: "text", tokens: n }], completion_tokens: n, prompt_tokens: 100, total_tokens: 100 + n, prompt_tokens_details: { cached_tokens: 85 } },
   }));
   if (!limitations.speculativeDecoding) {
     const stats = { last_round_ms: 28.375, acceptance_rate_3s: 0.7 };
     if (promptProgress) frames[1].usage.aimgr = {
-      schema: "urn:aimgr:chat-usage:v1", request: id, completion_tokens: 2, ...stats,
+      schema: "urn:aimgr:chat-usage:v1", request: id, completion_tokens: 2, generated_blocks: frames[1].usage.qwen_generated_blocks, ...stats,
     };
     else frames[1].usage.qwen_generation_stats = stats;
   }
-  frames.push({ id, choices: [{ index: 0, delta: { content: "x" }, finish_reason: "stop" }] });
+  frames.push({ id, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
   const response = stream(target, context, { apiKey: "synthetic", maxRetries: 0,
     onPayload: payload => listeners.get("before_provider_request")({ payload }, ctx),
     fetch: async (_url, init) => {
@@ -671,12 +674,25 @@ async function exerciseStreamStats(t, target) {
     },
   });
   let seen;
+  const liveCounts = [];
+  metrics.get("message_start")({ message: { role: "assistant" } }, ctx);
   for await (const update of response) {
     if (!update.partial) continue;
-    listeners.get("message_update")({ assistantMessageEvent: update }, ctx);
+    const event = { message: update.partial, assistantMessageEvent: update };
+    listeners.get("message_update")(event, ctx);
+    metrics.get("message_update")(event, ctx);
+    const counts = update[Symbol.for("qwen-r9700:generated-block-tokens:v1")];
+    if (counts?.text) {
+      liveCounts.push(counts.text);
+      assert.match(working.at(-1), /tok/);
+    }
+    assert.equal(event.message.qwenResponseMetrics, undefined, "only the spinner reports an in-progress answer");
     if (streamGenerationStats(update.partial)?.last_round_ms) seen = working.at(-1);
   }
   assert.equal((await response.result()).stopReason, "stop", (await response.result()).errorMessage);
+  assert.deepEqual(liveCounts, [1, 2, 3]);
+  const saved = metrics.get("message_end")({ message: await response.result() }, ctx).message;
+  assert.deepEqual(saved.qwenResponseMetrics.blocks.map(block => block.tokens), [3]);
   if (limitations.speculativeDecoding) {
     assert.ok(working.some(line => line.includes("tok")));
     assert.ok(working.every(line => !line.includes("acceptance")));
@@ -757,10 +773,17 @@ async function exerciseTimingReceipts(t, target) {
           clock_id: clockId, prefill_started_ms: 2375,
           tools: [{ tool_call_id: ids[0], tokens: 100 }, { tool_call_id: ids[1], tokens: 475 }] },
       } },
-      chunk({ reasoning_content: "SYNTHETIC_PRIVATE_REASONING" }),
+      { ...chunk({ reasoning_content: "SYNTHETIC_PRIVATE_REASONING" }),
+        usage: { prompt_tokens: 100800, completion_tokens: 8, total_tokens: 100808,
+          qwen_generated_blocks: [{ kind: "reasoning", tokens: 8 }] } },
       { ...chunk({ content: "SYNTHETIC_PRIVATE_ANSWER" }),
         usage: { prompt_tokens: 100800, completion_tokens: 32, total_tokens: 100832,
           qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }] } },
+      ...[12, 18].map(tokens => ({
+        ...chunk({ content: "." }),
+        usage: { prompt_tokens: 100800, completion_tokens: 32 + tokens, total_tokens: 100832 + tokens,
+          qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }, { kind: "text", tokens }] },
+      })),
       { ...chunk({}, "stop"),
         usage: { prompt_tokens: 100800, completion_tokens: 61, total_tokens: 100861,
           qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }, { kind: "text", tokens: 24 }] } },
@@ -791,6 +814,7 @@ async function exerciseTimingReceipts(t, target) {
   let queryAtFirstReasoningStart;
   let archivedMessageFooter;
   let queryReceiptsAtFirstAssistantEnd;
+  const liveBlocks = [];
   let metricsAtAnswerStart;
   let reasoningMetricsWhileAnswerStreams;
   const live = { sessionManager, observedToolPrefills: new WeakSet(), toolResultCards: new WeakMap(),
@@ -847,6 +871,11 @@ async function exerciseTimingReceipts(t, target) {
     }
     if (event.assistantMessageEvent?.type === "text_start") metricsAtAnswerStart = event.message.qwenResponseMetrics;
     const blockCounts = update?.[Symbol.for("qwen-r9700:generated-block-tokens:v1")];
+    if (nonces.length === 2 && blockCounts) {
+      assistantCard.updateContent(event.message, true);
+      liveBlocks.push({ tokens: blockCounts.text ?? blockCounts.reasoning,
+        rows: assistantCard.render(180).map(row => stripVTControlCharacters(row).trim()) });
+    }
     if (metricsAtAnswerStart && blockCounts?.reasoning === 15 && blockCounts.text === undefined) {
       reasoningMetricsWhileAnswerStreams = event.message.qwenResponseMetrics?.blocks[0];
     }
@@ -910,6 +939,11 @@ async function exerciseTimingReceipts(t, target) {
   assert.deepEqual(toolCalls, generatedToolCalls, "tool call generation metrics are available at the live boundary and survive reload");
   assert.deepEqual(toolCalls.map(call => [call.id, call.tokens, call.exact]), [[ids[0], 11, true], [ids[1], 15, true]]);
   assert.ok(toolCalls.every(call => Number.isFinite(call.elapsedMs) && call.elapsedMs >= 0));
+  assert.deepEqual(liveBlocks.map(frame => frame.tokens), [8, 15, 12, 18, 24]);
+  for (const { tokens, rows } of liveBlocks) {
+    assert.ok(!rows.some(row => /^Answer /.test(row)), "a running count must not print an Answer summary");
+    assert.equal(rows.filter(row => /^Reasoning /.test(row)).length, tokens === 8 ? 0 : 1);
+  }
   assert.equal(metricsAtAnswerStart?.blocks.length, 1);
   assert.equal(metricsAtAnswerStart.blocks[0].index, 0);
   assert.equal(reasoningMetricsWhileAnswerStreams?.tokens, 15);
@@ -959,6 +993,7 @@ async function exerciseTimingReceipts(t, target) {
   });
   assert.match(cards[0], /Reasoning [^\n]+ · 12 tok/);
   assert.match(cards[1], /Reasoning [^\n]+ · 15 tok/);
+  assert.equal(cards[1].match(/^Answer /gm)?.length, 1);
   assert.match(cards[1], /Answer [^\n]+ · 24 tok/);
   assert.match(cards[1], /104 generated · 642 prefilled/);
   const reopenedCard = new UserMessageComponent(prompt);

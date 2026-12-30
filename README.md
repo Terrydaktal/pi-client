@@ -529,6 +529,9 @@ profile determine which are available.
   the staged extensions and installed SDK before the desktop profile changes or an Opsec
   archive is written. It verifies block and prefill counts, generation statistics, cache
   display, backend status, switching, priorities, checkpoints, restart and resume.
+  Every provider receives repeated token counts during reasoning and answer generation.
+  Only the spinner reports the active block. Pi prints a block summary when the next
+  block starts or the message ends, and saves the final counts for replay.
   A missing, skipped or failed required case blocks publication. The desktop reuses the
   result for the same profile and SDK receipt. An SDK-free staging export is checked
   when its SDK is installed. To repeat the checks, set `QWEN_TEST_PI_ROOT` to the installed
