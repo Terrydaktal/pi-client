@@ -39,7 +39,7 @@ recent transcript. Pi shows **Earlier transcript** when this view omits rows.
 | Open Pi or use `/new` | Prefer the resident model or select the configured default unless pinned | Attach only, even if the GPU is free |
 | Open a saved chat | Restore the branch's model when available | Attach only |
 | `/model` | Save a different selection | No change |
-| `/backend` or `/backend status` | Inspect the selected worker and connection | Read only |
+| `/backend` or `/backend status` | Inspect the connection, CPU and GPU deployments, and independent GPU processes | Read only |
 | `/load` while idle | Request the selected model and check readiness | Can hand the shared GPU over from another worker |
 | Send a message | Check the selected worker before generation | No automatic handover |
 
@@ -55,6 +55,20 @@ inference software and version or build. **Deployment** identifies the
 packaged worker and revision when known. **Model** shows the selected weights
 and their state. The owner of the GPU can be a different worker. Details such
 as uptime, request counts and worker KV capacity depend on the available feed.
+
+On a full aimgr connection, `/backend` and `/backend details` show the shared
+request queue once under **Backend**. **GPU** and **CPU** each show the
+number of loaded and loading models, followed by their deployments.
+CPU utilisation and RAM describe the machine running aimgr. Worker RAM
+is the resident size of the service's main process. Shared pages may count
+towards several workers. Older managers can omit these measurements.
+The manager process figures in `/backend details` cover only aimgr itself.
+
+Both reports list unmanaged
+GPU processes separately with their PID and allocated VRAM. They show the
+engine and model family when recognised. A family name alone does not identify
+the exact weights. The scheduler counts only managed workers. Chat-only
+connections cannot report processes running elsewhere on the GPU.
 
 Desktop Radiance profiles also support `/backend start` and `/backend stop`
 where lifecycle control is available. Generic aimgr chat profiles and the

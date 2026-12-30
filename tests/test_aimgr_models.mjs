@@ -266,8 +266,8 @@ for (const [provider, { id, worker, capabilities, label, baseUrls }] of managedC
       await hooks.get("model_select")({ model }, ctx);
       assert.deepEqual(calls, []);
       await assert.rejects(backend.preparePrompt(model, new AbortController().signal), error => {
-        // This fixture has no live build ID. Only the chat relay uses its catalogue pin.
-        const expectedEngine = entry => connection.management ? entry.engine : entry.engineRelease?.engine ?? entry.engine;
+        // With no live release metadata, use the selected engine name on either transport.
+        const expectedEngine = entry => entry.engineRelease?.deployment ?? entry.engine;
         const lines = error.message.split("\n");
         assert.ok(lines.includes("Required engine: " + expectedEngine(target)), error.message);
         assert.ok(lines.includes("Loaded engine: " + expectedEngine(owner)), error.message);

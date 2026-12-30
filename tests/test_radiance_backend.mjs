@@ -5,8 +5,8 @@ import test from "node:test";
 import install, { BACKEND_PROGRESS_KEY, BACKEND_SCHEMA, backendCommand, backendStatusText, readTunnelRoute, validateBackendReport } from "../integrations/pi/qwen-radiance-backend.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackendKey } from "../integrations/pi/qwen-radiance-connection.mjs";
 import { workerIdentity } from "../integrations/pi/aimgr-status.mjs";
-import { readBackendLocalStatus } from "../integrations/pi/qwen-backend-status.mjs";
-import { checkpointModel } from "../integrations/pi/pi-backends.mjs";
+import { backendSnapshotDetails, readBackendLocalStatus } from "../integrations/pi/qwen-backend-status.mjs";
+import { checkpointModel, managedChats } from "../integrations/pi/pi-backends.mjs";
 
 const status = (changes = {}) => ({ schema: BACKEND_SCHEMA, state: "stopped", ready: false,
   running: false, pinned: true, busy: false, operation: null, ...changes });
@@ -96,11 +96,11 @@ test("bare /backend reads only the selected worker and the shared aimgr snapshot
   assert.equal(kind, "info");
   assert.deepEqual(text.split("\n"), [
     "Backend: aimgr · Online",
-    "Engine: Radiance 2.6.0",
+    "Adapter: radiance-native", "Engine: Unknown", "Upstream engine: Radiance 2.6.0",
     `Model: ${model.id} · Generating`,
     "GPU: AMD Radeon AI PRO R9700",
     "Connection: http://127.0.0.1:18084 · API ready",
-    "Uptime: 1h 1m 52s · startup 21.0s",
+    "Deployment uptime: 1h 1m 52s · startup 21.0s",
     "Requests: 1 running · 2 queued · 0 paused",
     "Throughput: prefill 2020.0 tok/s · generation 201.5 tok/s",
     "Worker KV cache: 4,096 / 1,048,576 tokens · 0.0 GiB / 1.0 GiB",
@@ -121,11 +121,11 @@ test("idle status drops stale throughput and only shows nonzero rates during inf
   await f.command();
   const rows = f.notices[0].text.split("\n");
   assert.deepEqual(rows.map(line => line.split(":")[0]), [
-    "Backend", "Engine", "Model", "GPU", "Connection", "Uptime", "Requests", "Worker KV cache",
+    "Backend", "Adapter", "Engine", "Upstream engine", "Model", "GPU", "Connection", "Deployment uptime", "Requests", "Worker KV cache",
   ]);
-  assert.equal(rows[2], `Model: ${model.id} · Loaded · Idle`);
-  assert.equal(rows[5], "Uptime: 0h 56m 30s · startup 21.0s");
-  assert.equal(rows[7], "Worker KV cache: 189,144 / 1,048,576 tokens · 1.9 GiB / 10.8 GiB");
+  assert.equal(rows[4], `Model: ${model.id} · Loaded · Idle`);
+  assert.equal(rows[7], "Deployment uptime: 0h 56m 30s · startup 21.0s");
+  assert.equal(rows[9], "Worker KV cache: 189,144 / 1,048,576 tokens · 1.9 GiB / 10.8 GiB");
   assert.doesNotMatch(f.notices[0].text, /Throughput:|GPU owner:|Selected model:/);
   stats.in_flight = 1;
   stats.decode_tps = 0;
@@ -146,7 +146,7 @@ test("native status rejects unrelated stats and stale GPU readings without losin
   } });
   await f.command("status");
   assert.match(f.notices[0].text, /API ready.*model mismatch.*stale GPU sample/s);
-  assert.match(f.notices[0].text, /^Engine: Radiance$/m);
+  assert.match(f.notices[0].text, /^Upstream engine: Radiance$/m);
   assert.doesNotMatch(f.notices[0].text, /unrelated|48%|Build:|GPU:/);
 });
 
@@ -267,7 +267,7 @@ test("backend warnings and errors keep their labels without supplying blank rows
 });
 
 for (const [model, name] of [[legacyModel, "Qwen3.8"], [nativeModel, "Qwen4"]]) {
-  test(`${name} reports Whisper independently of the selected chat worker`, async () => {
+  test(`${name} shows GPU and CPU workers on the older manager fallback`, async () => {
     const f = fixture(async () => status(), { ctx: { model }, fetchImpl: async input => {
       if (new URL(input).pathname !== "/v1/manager/telemetry") return new Response(null, { status: 503 });
       return managerResponse({
@@ -277,10 +277,9 @@ for (const [model, name] of [[legacyModel, "Qwen3.8"], [nativeModel, "Qwen4"]]) 
       });
     } });
     await f.command("status");
-    assert.deepEqual(f.notices.at(-1).text.split("\n").slice(0, 4), [
-      "Backend: aimgr · Online", model === legacyModel ? "Engine: Radiance vLLM" : "Engine: Radiance",
-      `Model: ${model.id} · Unloaded`, "GPU owner: Whisper · Transcribing",
-    ]);
+    const text = f.notices.at(-1).text;
+    assert.match(text, /^Backend: aimgr · Online\nModel: Whisper · Transcribing\nCPU model: CLIP · Processing\nConnection:/);
+    assert.doesNotMatch(text, /qwen|Unloaded|GPU owner|GPU workers|\/load/i);
   });
 }
 
@@ -294,7 +293,7 @@ test("Qwen3.8 probes its own model on the shared gateway", async () => {
   assert.deepEqual(urls, ["/v1/chat/health", "/v1/chat/models"].map(path => `http://127.0.0.1:18000${path}?model=${checkpointModel}`));
 });
 
-test("Qwen3.8 shows the fork revision only for its verified release", async () => {
+test("Qwen3.8 suppresses the configured engine for a conflicting build", async () => {
   const { qwen38 } = JSON.parse(readFileSync(new URL("../launchers/radiance/client/aimgr-v1.json", import.meta.url)));
   const worker = { state: "offline", build: qwen38.launcher.split("/").at(-2), engine_version: "Radiance vLLM f295b9ef51ad" };
   const model = { ...legacyModel, baseUrl: connection.origin + "/v1" };
@@ -306,14 +305,14 @@ test("Qwen3.8 shows the fork revision only for its verified release", async () =
     return managerResponse({ qwen38: worker });
   } });
   await f.command();
-  assert.deepEqual(f.notices[0].text.split("\n").slice(1, 3), [
-    "Engine: Radiance 1.0.16 (vLLM 0.28.0)", "Deployment: qwen3.8-r9700 · cf8582c",
+  assert.deepEqual(f.notices[0].text.split("\n").map(line => line.trim()).filter(line => /^(Adapter|Engine|Upstream engine):/.test(line)), [
+    "Adapter: radiance-vllm", "Engine: qwen3.8-r9700", "Upstream engine: Radiance 1.0.16 (vLLM 0.28.0)",
   ]);
   assert.doesNotMatch(f.notices[0].text, /^Build:|disk-preview-/m);
   if (connection.management) {
     worker.build = "different-build";
     await f.command("status");
-    assert.equal(f.notices[1].text.split("\n")[1], "Engine: Radiance vLLM f295b9ef51ad");
+    assert.match(f.notices[1].text, /Engine: Unknown\nUpstream engine: Radiance vLLM f295b9ef51ad/);
     assert.doesNotMatch(f.notices[1].text, /Deployment:|cf8582c/);
   }
 });
@@ -343,7 +342,7 @@ test("Qwen3.8 retains the loaded idle worker, shared GPU users and legacy diagno
     }),
   });
   await f.command();
-  assert.ok(f.notices[0].text.includes(`Model: ${legacyModel.id} · Loaded · Idle\nGPU owner: CLIP · Processing\nConnection:`));
+  assert.ok(f.notices[0].text.includes(`Model: ${legacyModel.id} · Loaded · Idle\nModel: CLIP · Processing\nConnection:`));
   assert.match(f.notices[0].text, /Release: matches pinned/);
 });
 
@@ -353,7 +352,7 @@ test("a failed chat probe preserves the live diary worker, and an inactive worke
   const f = fixture(async () => { throw new Error("control unavailable"); },
     { ctx: { model: legacyModel }, fetchImpl: async () => managerResponse(rows) });
   await f.command();
-  assert.match(f.notices.at(-1).text, /GPU owner: Whisper \(diary archive\) · Transcribing/);
+  assert.match(f.notices.at(-1).text, /Model: Whisper \(diary archive\) · Transcribing/);
   delete rows["diarise-archive"];
   await f.command();
   assert.doesNotMatch(f.notices.at(-1).text, /GPU owner:|Selected model:/);
@@ -613,6 +612,14 @@ test("status exposes last failure and respects a foreign container", () => {
 
 test("backend lists concurrent GPU batches with their own memory usage", async () => {
   const f = fixture(async () => status(), { ctx: { model: nativeModel }, fetchImpl: async input => {
+    if (new URL(input).pathname === "/v1/manager/models") {
+      assert.equal(new URL(input).search, "?view=weights");
+      return Response.json({ models: {
+        "large-v3": { workers: [{ id: "whisper" }] },
+        "ViT-L-16-SigLIP2-384": { workers: [{ id: "clip" }] },
+        "not-loaded": { workers: [{ id: "ocr" }] },
+      } });
+    }
     if (new URL(input).pathname !== "/v1/manager/telemetry") return new Response(null, { status: 503 });
     return managerResponse({
       qwen4: { device: "gpu", state: "suspended" },
@@ -621,28 +628,43 @@ test("backend lists concurrent GPU batches with their own memory usage", async (
     });
   } });
   await f.command("status");
-  assert.match(f.notices.at(-1).text, /GPU workers: Whisper · Transcribing · 9.00 GiB \/ CLIP · Processing · 1.00 GiB/);
+  assert.match(f.notices.at(-1).text, /Model: large-v3 · Transcribing · 9.00 GiB\nModel: ViT-L-16-SigLIP2-384 · Processing · 1.00 GiB/);
+  assert.doesNotMatch(f.notices.at(-1).text, /not-loaded|qwen|GPU owner|GPU workers|503/i);
 });
 
-test("engine and deployment stay separate across native and future workers", () => {
-  const row = { engine_version: "radiance-2.10.1", build: "radiance-2.10.1-f6ff5241ecff35e5" };
+test("engine, upstream engine and adapter stay separate across native and future workers", () => {
+  const build = managedChats.get(nativeModel.provider).engineRelease.build;
+  assert.match(build, /^radiance-2\.10\.1-[0-9a-f]{16}$/);
+  const row = { engine_version: "radiance-2.10.1", build };
+  assert.equal(workerIdentity("qwen4", { ...row, build: "other-build" }, "2.10.1").engine, "Unknown");
   assert.deepEqual(workerIdentity("qwen4", row, "2.10.1"), {
-    engine: "Radiance 2.10.1", deployment: "qwen4-r9700 · 836f56c",
+    engine: "qwen4-r9700", upstream: "Radiance 2.10.1", adapter: "radiance-native",
   });
-  assert.deepEqual(workerIdentity("qwen4", row, "3.0.0"), { engine: "Radiance 3.0.0" });
+  assert.deepEqual(workerIdentity("qwen4", row, "3.0.0"), { engine: "Unknown", upstream: "Radiance 3.0.0", adapter: "radiance-native" });
   assert.deepEqual(workerIdentity("another", {
-    build: "new", engine_version: "Other 1", deployment: "experiment", deployment_revision: "b".repeat(40),
-  }), { engine: "Other 1", deployment: "experiment · bbbbbbb" });
+    build: "new", adapter: "openai-compatible", engine_version: "Other 1", deployment: "experiment", deployment_revision: "b".repeat(40),
+  }), { engine: "experiment", upstream: "Other 1", adapter: "openai-compatible" });
 });
 
 const museModel = { provider: "glimmer-r9700", id: "muse-glimmer-1.5-30b-abliterated",
   api: "openai-completions", baseUrl: "http://127.0.0.1:18000/v1" };
 
+const museBuild = managedChats.get(museModel.provider).engineRelease.build;
+const museUpstream = "llama.cpp · " + museBuild.slice(0, 8);
+
+function assertRelayLayout(text, id) {
+  assert.deepEqual(text.split("\n\n"), [
+    "Backend\n  Manager: aimgr · Chat API reachable\n  Connection: " + connection.label + " (" + connection.origin + ")",
+    ["Deployment: " + id, "  Adapter: llama.cpp", "  Engine: muse-glimmer-1.5-r9700",
+      "  Upstream engine: " + museUpstream, "  Model: " + id, "  Status: Loaded"].join("\n"),
+  ]);
+}
+
 test("Muse shows its engine between backend and model on desktop and relay", async () => {
   let calls = 0;
   const model = { ...museModel, baseUrl: connection.origin + "/v1" };
   let version = "llama.cpp";
-  let build = "6e57182938fdf4a0a201d12efadef3534b8bed4d";
+  let build = museBuild;
   const f = fixture(async () => { calls++; return status(); }, { ctx: { model },
     fetchImpl: async input => {
       if (!connection.management) {
@@ -654,19 +676,20 @@ test("Muse shows its engine between backend and model on desktop and relay", asy
         qwen4: { state: "offline", engine_version: "Radiance" } });
     } });
   await f.command();
-  assert.deepEqual(f.notices[0].text.split("\n").slice(0, 4), [
-    "Backend: aimgr · Online", "Engine: llama.cpp · 6e571829",
-    "Deployment: muse-glimmer-1.5-r9700 · 25cac40", `Model: ${model.id} · Loaded`,
+  if (!connection.management) assertRelayLayout(f.notices[0].text, model.id);
+  else assert.deepEqual(f.notices[0].text.split("\n").slice(0, 5), [
+    "Backend: aimgr · Online", "Adapter: llama.cpp", "Engine: muse-glimmer-1.5-r9700",
+    "Upstream engine: " + museUpstream, `Model: ${model.id} · Loaded`,
   ]);
   assert.doesNotMatch(f.notices[0].text, /Idle|Qwen|Radiance|Warning/);
   if (connection.management) {
     build = "12345678" + "b".repeat(32);
     await f.command();
-    assert.equal(f.notices.at(-1).text.split("\n")[1], "Engine: llama.cpp · 12345678");
+    assert.match(f.notices.at(-1).text, /Adapter: llama\.cpp\nEngine: Unknown\nUpstream engine: llama\.cpp/);
     assert.doesNotMatch(f.notices.at(-1).text, /Deployment:|25cac40/);
     version = "llama.cpp b1234";
     await f.command();
-    assert.equal(f.notices.at(-1).text.split("\n")[1], "Engine: llama.cpp b1234");
+    assert.equal(f.notices.at(-1).text.split("\n")[3], "Upstream engine: llama.cpp b1234");
   }
   for (const action of ["start", "stop"]) {
     await f.command(action);
@@ -685,8 +708,36 @@ if (!connection.management) test("Relay standard chat status uses only its restr
   await f.command();
   assert.deepEqual(calls, ["http://127.0.0.1:18080/v1/models"]);
   assert.equal(f.notices[0].kind, "info");
-  assert.match(f.notices[0].text, /Inactive.*GPU owner: Muse Glimmer 1.5 · Loaded.*Fixture relay/s);
-  assert.doesNotMatch(f.notices[0].text, /Idle|Unreachable|not ready|HTTP/);
+  assertRelayLayout(f.notices[0].text, museModel.id);
+  assert.doesNotMatch(f.notices[0].text, /Idle|Unreachable|not ready|HTTP(?!:)|GPU owner|Inactive|qwen/i);
+});
+
+test("backend shows only the resident model and its engine when another chat model is selected", async () => {
+  const { managedChats } = await import("../integrations/pi/pi-backends.mjs");
+  const model = { ...nativeModel, baseUrl: managedChats.get(nativeModel.provider).baseUrls[0] };
+  const requests = [];
+  const f = fixture(async () => assert.fail(), { ctx: { model }, fetchImpl: async (url, init) => {
+    const path = new URL(url).pathname;
+    requests.push([init?.method ?? "GET", path]);
+    if (path === "/v1/models" || path === "/v1/chat/models") return Response.json({ data: [{ id: museModel.id }] });
+    if (path === "/v1/manager/telemetry") return managerResponse({
+      qwen4: { device: "gpu", state: "offline" },
+      glimmer: { kind: "chat", worker_state: "ready", device: "gpu", resident_gpu_bytes: 31226351616,
+        engine_version: museUpstream, deployment: "muse-glimmer-1.5-r9700", adapter: "llama.cpp" },
+    });
+    return new Response(null, { status: 503 });
+  } });
+  await f.command("status");
+  const text = f.notices[0].text;
+  if (!connection.management) assertRelayLayout(text, museModel.id);
+  else assert.deepEqual(text.split("\n").slice(0, 5), [
+    "Backend: aimgr · Online", "Adapter: llama.cpp", "Engine: muse-glimmer-1.5-r9700",
+    "Upstream engine: " + museUpstream, "Model: " + museModel.id + " · Loaded" + " · 29.08 GiB",
+  ]);
+  assert.equal(text.match(/^ *Model:/gm)?.length, 1);
+  assert.doesNotMatch(text, /qwen|Unloaded|Inactive|GPU owner|Radiance|\/load|503/i);
+  assert.equal(model.id, nativeModel.id);
+  assert.ok(requests.every(([method, path]) => method === "GET" && !path.includes("/manager/models")));
 });
 
 test("an offline worker with an online manager is routine, failed loads are errors", async () => {
@@ -697,8 +748,8 @@ test("an offline worker with an online manager is routine, failed loads are erro
     }) : new Response(null, { status: 503 }) });
   await f.command();
   assert.equal(f.notices[0].kind, "info");
-  assert.match(f.notices[0].text, /Unloaded.*GPU owner: Muse Glimmer 1.5.*Manager reachable/s);
-  assert.doesNotMatch(f.notices[0].text, /503|offline|unreachable|Idle/i);
+  assert.match(f.notices[0].text, /Model: muse-glimmer-1.5-30b-abliterated · Loaded.*Manager reachable/s);
+  assert.doesNotMatch(f.notices[0].text, /503|offline|unreachable|Idle|Unloaded|GPU owner|qwen/i);
   worker = "failed";
   await f.command();
   assert.equal(f.notices[1].kind, "error");
@@ -713,4 +764,327 @@ test("a working model API alone does not imply aimgr is unreachable", async () =
   await f.command();
   assert.match(f.notices[0].text, /API reachable.*API ready/s);
   assert.doesNotMatch(f.notices[0].text, /Unreachable|Idle/);
+});
+
+function backendSample() {
+  const id = museModel.id;
+  return {
+    schema: "urn:aimgr:telemetry:v1", observed_at_ms: 999970,
+    worker_status: {
+      glimmer: { device: "gpu", kind: "chat", state: "ready", model_id: id, model: id,
+        adapter: "llama.cpp", deployment: "muse-glimmer-1.5-r9700", engine_version: "llama.cpp · abc",
+        gpu_policy: "exclusive", resident_gpu_bytes: 28 * 2 ** 30, quantisation: "INT4 · Q4_K", context_tokens: 786432,
+        pid: 4242, port: 8085, weights_dir: "/models/test", package_bytes: 2 ** 30,
+        build: "abc", draft: "draft.gguf", draft_label: "DFlash2", draft_quantisation: "INT4 · Q4_K",
+        draft_tokens: 7, startup_s: 12.3, kv_precision: "FP16" },
+      qwen4: { device: "gpu", state: "offline", model: nativeModel.id },
+    },
+    hardware: { observed_at_ms: 999900, name: "R9700", vram_total_bytes: 32 * 2 ** 30,
+      vram_used_bytes: 29 * 2 ** 30, fan_percent: 28, socket_power_w: 11, utilization_percent: 3,
+      edge_millicelsius: 30000, junction_millicelsius: 32000, memory_c: 30,
+      gfx_clock_mhz: 41, memory_clock_mhz: 96 },
+    models: { [id]: { model_id: id, uptime_seconds: 3661, active: 0, queued: 0, requests: 34,
+      running: [], last_sample: { generation_tps: 765, cached_tokens: 1234 } } },
+    manager: { uptime_seconds: 4012, process: { cpu_percent: 2.1, rss_bytes: 50 * 2 ** 20 },
+      http: { connections: 7, time_to_headers_ms: { p50: 0.25, p95: 0.7 } }, inference: { requests: 100 } },
+    scheduler: { queued: 0, queue: [], handover: {},
+      gpu_capacity: { headroom_mib: 3072, available_mib: 0, exclusive: true } },
+  };
+}
+
+test("backend status and details use one read-only snapshot and respect chat-only transport", async () => {
+  const calls = [];
+  const model = { ...museModel, baseUrl: connection.origin + "/v1" };
+  const f = fixture(async () => assert.fail("mutation"), { ctx: { model }, fetchImpl: async (url, init) => {
+    calls.push([init.method ?? "GET", url]);
+    if (!connection.management) return Response.json({ data: [{ id: model.id }] });
+    return Response.json(backendSample());
+  } });
+  assert.equal(f.commands.get("backend").getArgumentCompletions("det")[0].value, "details");
+  await f.command();
+  await f.command("details");
+  if (!connection.management) {
+    assert.ok(calls.every(([method, url]) => method === "GET" && url === connection.origin + "/v1/models"));
+    assert.match(f.notices.at(-2).text, /chat-only/);
+    assert.match(f.notices.at(-1).text, /muse-glimmer/);
+    return;
+  }
+  assert.deepEqual(calls, ["backend", "diagnostics"].map(k => ["GET", connection.origin + "/v1/telemetry?detail=" + k]));
+  const [basic, detail] = f.notices.map(n => n.text);
+  assert.equal(basic, [
+    "Backend",
+    "  Manager: aimgr · Online · 1h 6m 52s uptime",
+    "  Connection: " + connection.origin,
+    "  Scheduler: 0 queued",
+    "",
+    "GPU",
+    "  Device: R9700",
+    "  VRAM: 29.00 GiB / 32.00 GiB · 3.00 GiB free",
+    "  Utilisation: 3% · 11 W · 28% fan",
+    "  Temperature: 30°C edge · 32°C junction · 30°C memory",
+    "  Scheduler: 1 loaded · 0 loading",
+    "",
+    "Deployment: muse-glimmer-1.5-30b-abliterated",
+    "  Adapter: llama.cpp",
+    "  Engine: muse-glimmer-1.5-r9700",
+    "  Upstream engine: llama.cpp · abc",
+    "  Model: muse-glimmer-1.5-30b-abliterated",
+    "  Quantisation: Q4_K",
+    "  Drafter: DFlash2",
+    "  Drafter quantisation: Q4_K",
+    "  Context limit: 786,432 tokens",
+    "  Context quantisation: FP16",
+    "  GPU policy: Exclusive",
+    "  Status: Loaded · Idle",
+    "  Uptime: 1h 1m 1s · startup 12.3s",
+    "  Requests: 0 running · 0 queued",
+    "  VRAM allocated: 28.00 GiB",
+    "",
+    "CPU",
+    "  Scheduler: 0 loaded · 0 loading",
+    "  Managed models: None loaded on CPU",
+  ].join("\n"));
+  const [backend, gpu, deployment, cpu] = detail.split("\n\n");
+  assert.equal(detail.split("\n\n").length, 4);
+  assert.equal(cpu, basic.split("\n\n")[3]);
+  assert.match(backend, /^Backend\n  Manager: aimgr · Online · 1h 6m 52s uptime.*Manager process: CPU/s);
+  assert.match(deployment, /^Deployment: muse-glimmer-1.5-30b-abliterated.*Model: muse-glimmer.*Build: abc.*Draft settings:/s);
+  assert.match(deployment, /  Status: Loaded · Idle.*PID 4242/s);
+  assert.ok(backend.startsWith(basic.split("\n\n")[0] + "\n"));
+  assert.match(gpu, /VRAM scheduling: 3.00 GiB safety reserve · 0.00 GiB available \(exclusive GPU\)/);
+  assert.match(gpu, /GPU clocks: core 41 MHz · memory 96 MHz/);
+  assert.doesNotMatch(basic, /draft\.gguf|tokens maximum/);
+  assert.equal(detail.match(/Context quantisation:/g)?.length, 1);
+  assert.match(basic, /3.00 GiB free/);
+  assert.doesNotMatch(basic, /Worker KV|Throughput|Build:|PID|Weight|Manager process:|GPU clocks|safety reserve|765/);
+  for (const token of ["Build: abc", "1.00 GiB", "PID 4242", "port 8085", "Draft settings: draft.gguf",
+    "7 tokens maximum", "28%", "CPU 2.1%", "RAM 50.0 MiB", "p95 0.70 ms", "100 total", "Telemetry:"]) {
+    assert.ok(detail.includes(token), token);
+  }
+});
+
+test("backend measurements follow the resident model and active stage across engines", async () => {
+  if (!connection.management) return;
+  const data = backendSample();
+  const sample = data.models[museModel.id];
+  const f = fixture(async () => assert.fail(), { ctx: { model: legacyModel }, fetchImpl: async () => Response.json(data) });
+  const render = async () => { await f.command(); return f.notices.at(-1).text; };
+  const row = data.worker_status.glimmer;
+  row.draft_quantisation = "INT8 · Q8_0";
+  assert.match(await render(), /Drafter quantisation: Q8_0/);
+  delete row.draft_quantisation;
+  assert.doesNotMatch(await render(), /Drafter quantisation:/);
+  delete row.draft;
+  delete row.draft_label;
+  assert.doesNotMatch(await render(), /Drafter:/);
+  sample.active = 1;
+  sample.queued = 2;
+  data.scheduler.queue = [{ model_id: museModel.id, position: 2, wait_ms: 5400 }];
+  sample.running = [{ stage: "prefilling", prefill_tps: 945, prompt_tokens: 10000, cached_tokens: 1000, prefilled_tokens: 4100 }];
+  const prefill = await render();
+  assert.match(prefill, /Prefilling/);
+  assert.match(prefill, /5,100 \/ 10,000 tokens · 1,000 cached/);
+  assert.match(prefill, /945.0 tok\/s/);
+  assert.match(prefill, /position 2 · waiting 5.4s/);
+  assert.doesNotMatch(prefill, /qwen|765|Speculation/);
+  sample.running = [{ stage: "generating", generation_tps: 101.23, last_round_ms: 12.4, acceptance_rate_3s: 0.563 }];
+  assert.match(await render(), /101.2 tok\/s\n  Speculation: 56.3% accepted · 12.4 ms\/round/);
+  sample.running[0].observed_at_ms = 1;
+  assert.doesNotMatch(await render(), /Throughput|Speculation/);
+  sample.model_id = "unrelated";
+  sample.engine_metrics = { kv_tokens_used: 90, kv_tokens_max: 100, running: 1, preempted: 1 };
+  assert.doesNotMatch(await render(), /Worker KV|paused|  Uptime:/);
+  sample.model_id = museModel.id;
+  assert.match(await render(), /1 paused.*Worker KV cache: 90 \/ 100 tokens/s);
+  data.hardware.observed_at_ms = 10;
+  data.worker_status.glimmer.state = "loading";
+  data.worker_status.glimmer.stage = "Mapping weights";
+  data.worker_status.glimmer.stage_elapsed_seconds = 9;
+  data.scheduler.handover.reason = "Waiting for batch";
+  const loading = await render();
+  assert.match(loading, /Mapping weights · 9.0s elapsed/);
+  assert.match(loading, /GPU handover: Waiting for batch/);
+  assert.match(loading, /stale GPU sample/);
+  assert.match(loading, /Scheduler: 0 queued\n\nGPU.*Scheduler: 0 loaded · 1 loading/s);
+  assert.doesNotMatch(loading, /VRAM:|Temperature:|Utilisation:/);
+});
+
+test("a new GPU worker shares the display and suppresses conflicting stats", async () => {
+  if (!connection.management) return;
+  const data = backendSample();
+  const row = { ...data.worker_status.glimmer, adapter: "future-adapter", deployment: "future-engine",
+    engine_version: "Project 3.0", model_id: "future-7b-uncensored", model: "engine-private", idle_unload_seconds: 71 };
+  data.worker_status = { future: row, qwen38: { model: legacyModel.id, device: "gpu", state: "offline" } };
+  data.models = { "future-7b-uncensored": { active: 0, queued: 0, engine_metrics: { kv_tokens_used: 42, kv_tokens_max: 512 } } };
+  const f = fixture(async () => assert.fail(), { ctx: { model: legacyModel }, fetchImpl: async () => Response.json(data) });
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Deployment: future-7b-uncensored\n/);
+  assert.match(f.notices.at(-1).text, /Adapter: future-adapter\n  Engine: future-engine\n  Upstream engine: Project 3.0\n  Model: future-7b-uncensored/);
+  assert.match(f.notices.at(-1).text, /Idle unload in: 1m 11s/);
+  assert.match(f.notices.at(-1).text, /Worker KV cache: 42 \/ 512 tokens/);
+  row.stats_mismatch = true;
+  await f.command();
+  assert.match(f.notices.at(-1).text, /Worker stats: model mismatch/);
+  assert.doesNotMatch(f.notices.at(-1).text, /Worker KV cache:/);
+  data.worker_status.qwen38.state = "failed";
+  data.worker_status.qwen38.failure = "exit-code 1";
+  await f.command();
+  assert.equal(f.notices.at(-1).kind, "error");
+  assert.match(f.notices.at(-1).text, /Selected worker failure: exit-code 1/);
+  assert.doesNotMatch(f.notices.at(-1).text, /qwen3\.8/);
+});
+
+test("shared GPU keeps each model’s live measurements under its deployment", () => {
+  const data = backendSample();
+  const worker = (model, gib) => ({ model, model_id: model, device: "gpu", state: "ready",
+    gpu_policy: "shared", resident_gpu_bytes: gib * 2 ** 30 });
+  data.worker_status = {
+    whisper: { ...worker("large-v3", 9), kind: "transcription" },
+    clip: { ...worker("SigLIP2", 1), kind: "clip" },
+  };
+  data.models = {
+    "large-v3": { active: 1, uptime_seconds: 2394 },
+    SigLIP2: { active: 0, uptime_seconds: 11 },
+  };
+  data.manager.uptime_seconds = 332;
+  const render = () => backendSnapshotDetails({ model: museModel, ui: {} }, data, "tunnel", { now: 1000000 });
+  const blocks = render().split("\n\n");
+  assert.deepEqual(blocks.map(b => b.split("\n")[0]), [
+    "Backend", "GPU", "Deployment: large-v3", "Deployment: SigLIP2", "CPU",
+  ]);
+  assert.match(blocks[0], /  Manager: aimgr · Online · 5m 32s uptime\n  Connection: tunnel\n  Scheduler: 0 queued$/);
+  assert.match(blocks[1], /^GPU\n  Device: R9700\n  VRAM: /);
+  assert.equal(render().match(/  VRAM: /g).length, 1);
+  assert.match(blocks[1], /Scheduler: 2 loaded · 0 loading$/);
+  assert.match(blocks[2], /Model: large-v3\n  GPU policy: Shared/);
+  assert.match(blocks[2], /Transcribing\n  Uptime: 39m 54s.*VRAM allocated: 9.00 GiB/s);
+  assert.match(blocks[3], /Model: SigLIP2\n  GPU policy: Shared/);
+  assert.match(blocks[3], /Idle\n  Uptime: 11s.*VRAM allocated: 1.00 GiB/s);
+  assert.equal(render().match(/Connection:/g).length, 1);
+  data.worker_status = {};
+  assert.match(render(), /Scheduler: 0 loaded · 0 loading\n  Managed models: None loaded on GPU/);
+  assert.doesNotMatch(render(), /Deployment|Instance|VRAM allocated/);
+});
+
+test("backend groups mixed deployments by device with one shared queue and separate host readings", () => {
+  const data = backendSample();
+  data.scheduler.queued = 5;
+  data.host = { cpu_name: "Server CPU", observed_at_ms: 999980, cpu_percent: 0,
+    ram: { total_bytes: 32 * 2 ** 30, available_bytes: 12 * 2 ** 30 } };
+  const cpu = { device: "cpu", kind: "ocr", adapter: "python", engine_version: "2.10",
+    state: "ready", gpu_policy: "shared", resident_gpu_bytes: 0 };
+  Object.assign(data.worker_status, {
+    ocr: { ...cpu, model_id: "easyocr", pid: 132, rss_bytes: 320 * 2 ** 20 },
+    minilm: { ...cpu, model_id: "minilm", kind: "text" },
+    paddle: { ...cpu, model_id: "paddle", state: "starting", stage: "Loading weights" },
+    stopped: { ...cpu, model_id: "stopped", state: "offline" },
+  });
+  Object.assign(data.models, {
+    easyocr: { active: 1, queued: 2, uptime_seconds: 91, device: "cpu", requests: 12 },
+    minilm: { active: 0, queued: 0, uptime_seconds: 10 },
+  });
+  const render = details => backendSnapshotDetails({ model: museModel, ui: {} }, data, "tunnel", { now: 1000000, details });
+  for (const details of [false, true]) {
+    const text = render(details);
+    const [backend, gpu, chat, cpu, ocr, minilm, paddle] = text.split("\n\n");
+    assert.equal(text.match(/5 queued/g).length, 1);
+    assert.match(backend, /Scheduler: 5 queued/);
+    assert.match(gpu, /^GPU\n.*Scheduler: 1 loaded · 0 loading/s);
+    assert.match(chat, /VRAM allocated: 28.00 GiB/);
+    assert.equal(cpu, "CPU\n  Device: Server CPU\n  RAM: 20.00 GiB / 32.00 GiB · 12.00 GiB available\n  Utilisation: 0%\n  Scheduler: 2 loaded · 1 loading");
+    assert.match(ocr, /^Deployment: easyocr\n  Adapter: python/);
+    assert.match(ocr, /Processing\n  Uptime: 1m 31s\n  Requests: 1 running · 2 queued\n  Worker RAM \(RSS\): 320.0 MiB/);
+    assert.match(minilm, /^Deployment: minilm.*Idle\n  Uptime: 10s/s);
+    assert.match(paddle, /^Deployment: paddle.*Status: Starting\n  Loading: Loading weights/s);
+    assert.doesNotMatch(text.split("\n\nCPU\n")[1], /GPU|VRAM|stopped|Engine: Unknown/);
+    assert.equal(ocr.includes("service PID 132"), details);
+    assert.equal(ocr.includes("Engine version: 2.10"), details);
+    assert.equal(ocr.includes("Model requests: 12 total"), details);
+    assert.equal(backend.includes("Manager process: CPU 2.1% · RAM 50.0 MiB"), details);
+  }
+});
+
+test("CPU-only backends tolerate older, stale and ambiguous telemetry without borrowing GPU counters", () => {
+  const data = backendSample();
+  data.worker_status = { ocr: { device: "cpu", state: "ready", model_id: "easyocr" },
+    unknown: { device: "auto", state: "offline" } };
+  data.models = { easyocr: { device: "cpu", active: 0, uptime_seconds: 42 } };
+  const render = () => backendSnapshotDetails({ model: museModel, ui: {} }, data, "tunnel", { now: 1000000 });
+  assert.match(render(), /None loaded on GPU\n\nCPU\n  Scheduler: 1 loaded · 0 loading\n\nDeployment: easyocr.*Idle\n  Uptime: 42s/s);
+  assert.doesNotMatch(render(), /\bRAM: |Worker RAM|Manager process|muse-glimmer/);
+  data.models.easyocr.device = "gpu";
+  data.models.easyocr.active = 4;
+  data.host = { observed_at_ms: 1, cpu_percent: 50, ram: { total_bytes: 4096, available_bytes: 0 } };
+  data.worker_status.ocr.rss_bytes = 100 * 2 ** 20;
+  data.observed_at_ms = 1;
+  assert.match(render(), /stale host sample/);
+  assert.doesNotMatch(render().split("\n\nCPU\n")[1], /RAM|Utilisation|Processing|Uptime|Requests/);
+  data.host = { observed_at_ms: 999999, cpu_percent: 110, ram: { total_bytes: 4096, available_bytes: 8192 } };
+  assert.doesNotMatch(render().split("\n\nCPU\n")[1], /RAM|Utilisation/);
+  data.worker_status.unknown = { state: "unreachable", device: "gpu" };
+  assert.match(render(), /GPU residency: Unconfirmed\n\nCPU\n  Scheduler: 1 loaded/);
+  data.worker_status.unknown.device = "cpu";
+  assert.match(render(), /None loaded on GPU\n\nCPU\n  CPU residency: Unconfirmed\n\nDeployment: easyocr/);
+  data.worker_status.unknown.device = "auto";
+  assert.match(render(), /GPU residency: Unconfirmed\n\nCPU\n  CPU residency: Unconfirmed/);
+  data.worker_status.unknown = { device: "auto", state: "ready", model_id: "unplaced-model" };
+  assert.match(render(), /GPU residency: Unconfirmed\n\nCPU\n  CPU residency: Unconfirmed/);
+  assert.doesNotMatch(render(), /Deployment: unplaced-model/);
+  data.listingOnly = true;
+  assert.doesNotMatch(render(), /CPU|easyocr|Scheduler|GPU|process|RAM/);
+});
+
+test("backend shows independent ROCm processes without inventing deployments or guessing activity", () => {
+  const data = backendSample();
+  const render = (details = false) => backendSnapshotDetails({ model: museModel, ui: {} }, data, "tunnel", { now: 1000000, details });
+  data.unmanaged_gpu = [
+    { pid: 2570048, engine: "CTranslate2 4.8.5 (ROCm)", model_family: "Faster-Whisper", resident_gpu_bytes: 5188796 * 1024 },
+  ];
+  const mixed = render();
+  assert.match(mixed, /Scheduler: 1 managed · 0 loading\n/);
+  assert.equal(mixed.match(/Deployment: /g).length, 1);
+  assert.match(mixed, /Unmanaged GPU processes: 1/);
+  data.worker_status = { whisper: { state: "offline", device: "auto" } };
+  for (const details of [false, true]) {
+    const text = render(details);
+    assert.match(text, /Scheduler: 0 managed · 0 loading\n/);
+    assert.match(text, /Unmanaged GPU process · PID 2570048\n  Model family: Faster-Whisper\n  Engine: CTranslate2 4.8.5 \(ROCm\)\n  VRAM allocated: 4.95 GiB/);
+    assert.doesNotMatch(text, /None loaded on GPU|Deployment:|Transcribing|Generating|Idle/);
+  }
+  data.unmanaged_gpu.push({ pid: 22, resident_gpu_bytes: 2 ** 30 }, null, { pid: 55, resident_gpu_bytes: 0 });
+  assert.match(render(), /Unmanaged GPU processes: 2.*Unmanaged GPU process · PID 22\n  VRAM allocated: 1.00 GiB\n\nCPU/s);
+  data.unmanaged_gpu = null;
+  assert.match(render(), /Managed models: None loaded on GPU\n  GPU process scan: Unavailable/);
+  assert.doesNotMatch(render(), /Unmanaged GPU process/);
+});
+
+test("backend reports zero readings and distinguishes queued requests from GPU transitions", () => {
+  const data = backendSample();
+  const render = () => backendSnapshotDetails({ model: museModel, ui: {} }, data, "tunnel", { now: 1000000, details: true });
+  data.hardware = { observed_at_ms: 999900, utilization_percent: 0, fan_percent: 0, memory_c: 31 };
+  data.worker_status.glimmer.state = "unloading";
+  data.worker_status.qwen4.state = "warming";
+  data.scheduler.queued = 7;
+  data.scheduler.gpu_capacity = { headroom_mib: 2048 };
+  assert.match(render(), /Scheduler: 7 queued\n/);
+  assert.match(render(), /Utilisation: 0% · 0% fan\n  Temperature: 31°C memory\n  Scheduler: 0 loaded · 1 loading\n/);
+  assert.match(render(), /VRAM scheduling: 2.00 GiB safety reserve\n/);
+  data.worker_status.qwen4.state = "unreachable";
+  data.hardware.observed_at_ms = 1;
+  data.scheduler.gpu_capacity.available_mib = 1024;
+  assert.match(render(), /Scheduler: 7 queued\n/);
+  assert.match(render(), /GPU residency: Unconfirmed/);
+  assert.doesNotMatch(render(), /Utilisation:|Temperature:|GiB available/);
+});
+
+test("backend headings, indentation and blank lines survive theming and untrusted fields", () => {
+  const data = backendSample();
+  data.hardware.name = "R9700\n\x1b[31mBad";
+  const theme = { fg: (role, s) => `<${role}>${s}</${role}>`, bold: s => `<b>${s}</b>` };
+  const text = backendSnapshotDetails({ model: museModel, ui: { theme } }, data, "tunnel", { now: 1000000 });
+  assert.ok(text.startsWith("<b><accent>Backend</accent></b>\n  <b><text>"));
+  assert.ok(text.includes("\n\n<b><accent>Deployment: " + museModel.id + "</accent></b>\n  <b><text>"));
+  assert.match(text, /<success>Idle<\/success>/);
+  assert.match(text, /R9700 Bad/);
+  assert.doesNotMatch(text, /\x1b/);
 });

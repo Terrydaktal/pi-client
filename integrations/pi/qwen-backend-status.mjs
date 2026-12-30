@@ -1,4 +1,5 @@
-import { workerIdentity, workerNames, modelStates, workerStateFor, gpuWorkers, expectedInactivity, relayOrigin } from "./aimgr-status.mjs";
+import { workerIdentity, workerModelId, workerNames, modelStates, workerStateFor, deviceDeployments, gpuWorkers, expectedInactivity, relayOrigin } from "./aimgr-status.mjs";
+import { chatWorker } from "./aimgr-models.mjs";
 import { chatUrl } from "./qwen-api.mjs";
 import { constants, closeSync, openSync, fstatSync, readSync } from "node:fs";
 import { join } from "node:path";
@@ -180,10 +181,10 @@ function colourStatusLines(lines, theme) {
   const severity = (value, label) => {
     if (/^Last (?:known|observed)\b/.test(label) || /^Request incidents$/.test(label)) return "dim";
     if (/^(?:Expected (?:model|release)|Local endpoint)$/.test(label) || /^(?:host|image|runtime|cache|expected) /.test(value)) return "accent";
-    if (label === "Requests" && /^0 (queued|paused)$/.test(value)) return "dim";
-    if (label === "Model" && /^(Inactive|Unloaded|Parked|Draining|Loading|Starting|Stopping|Unloading)$/.test(value)) return "dim";
+    if (/^(Requests|Scheduler)$/.test(label) && /^0 (queued|paused)$/.test(value)) return "dim";
+    if ((label === "Model" || label === "Status") && /^(Inactive|Unloaded|Parked|Draining|Loading|Starting|Stopping|Unloading)$/.test(value)) return "dim";
     if (/^(?:Latest .*failure|Latest recorded request incident|Control issue|Host issues)$/.test(label) || /\b(?:failed|failure|mismatch|error)\b/i.test(value)) return "error";
-    if (/\b(?:offline|unloaded|stopped|unknown|unavailable|unreachable|stale|pending|queued|paused|starting|stopping|waiting)\b|\bnot (?:ready|current|observed|managed)\b/i.test(value)) return "warning";
+    if (/\b(?:offline|unloaded|stopped|unknown|unavailable|unreachable|unconfirmed|stale|pending|queued|paused|starting|stopping|waiting)\b|\bnot (?:ready|current|observed|managed)\b/i.test(value)) return "warning";
     if (/\b(?:online|loaded|idle|generating|transcribing|processing|running|ready|reachable|authenticated|verified|complete|matches)\b/i.test(value)) return "success";
     if (/\b(?:old|ago|elapsed|attempt|sample|no successful connection recorded)\b/i.test(value)) return "dim";
     return "accent";
@@ -198,37 +199,346 @@ function colourStatusLines(lines, theme) {
   }).join("\n");
 }
 
+function engineLines(identity) {
+  return [
+    `Adapter: ${statusLabel(identity.adapter)}`,
+    `Engine: ${statusLabel(identity.engine)}`,
+    `Upstream engine: ${statusLabel(identity.upstream)}`,
+  ];
+}
+
+function duration(value) {
+  const t = Math.floor(value);
+  return (t >= 3600 ? Math.floor(t / 3600) + "h " : "") + (t >= 60 ? Math.floor(t / 60) % 60 + "m " : "") + t % 60 + "s";
+}
+
+const gib = value => (value / 2 ** 30).toFixed(2) + " GiB";
+const title = text => text[0].toUpperCase() + text.slice(1);
+const group = (lines, label, parts) => {
+  const values = parts.filter(Boolean);
+  if (values.length) lines.push(label + ": " + values.join(" · "));
+};
+const fresh = (at, now) => integer(at) && at >= now - 5000 && at <= now + 1000;
+
+function weightFormat(value) {
+  // Drop a redundant bit width only when the GGUF format carries the same precision.
+  return String(value).replace(/^INT(\d+) · (?=I?Q\1(?:_|$))/i, "");
+}
+
+function managerStatus(gateway, connection) {
+  if (!gateway) return "aimgr · " + (connection ?? "Status unknown");
+  if (gateway.listingOnly) return "aimgr · Chat API reachable";
+  const uptime = gateway.manager?.uptime_seconds;
+  return "aimgr · Online" + (finite(uptime) ? " · " + duration(uptime) + " uptime" : "");
+}
+
+function workerMeasurements(lines, row, sample, gateway, now) {
+  if (row.stats_mismatch) lines.push("Worker stats: model mismatch");
+  const engine = row.stats_mismatch ? {} : sample.engine_metrics ?? {};
+  const running = engine.running ?? row.in_flight ?? sample.active;
+  const queues = [engine.waiting, row.waiting, sample.queued].filter(integer);
+  // A request can wait at either layer and may be counted at both.
+  const queued = queues.length ? Math.max(...queues) : undefined;
+  const startup = engine.startup_s ?? row.startup_s;
+  if (finite(sample.uptime_seconds)) {
+    group(lines, "Uptime", [duration(sample.uptime_seconds), finite(startup) && "startup " + seconds(startup)]);
+  } else if (finite(startup)) lines.push("Startup: " + seconds(startup));
+  group(lines, "Requests", [
+    integer(running) && count(running) + " running",
+    integer(queued) && count(queued) + " queued",
+    integer(engine.preempted) && count(engine.preempted) + " paused",
+  ]);
+  if (row.device === "cpu") {
+    if (integer(row.rss_bytes) && fresh(gateway.observed_at_ms, now) &&
+        (gateway.host?.observed_at_ms === undefined || fresh(gateway.host.observed_at_ms, now))) {
+      lines.push("Worker RAM (RSS): " + (row.rss_bytes / 2 ** 20).toFixed(1) + " MiB");
+    }
+  } else {
+    const allocated = row.resident_gpu_bytes ?? sample.resident_gpu_bytes;
+    if (integer(allocated)) lines.push("VRAM allocated: " + gib(allocated));
+  }
+  const waits = gateway.scheduler?.queue;
+  if (queued && Array.isArray(waits)) {
+    for (const item of waits.filter(q => q?.model_id === row.model_id && integer(q.position)).slice(0, 3)) {
+      group(lines, "Queue", ["position " + item.position, finite(item.wait_ms) && "waiting " + seconds(item.wait_ms / 1000)]);
+    }
+  }
+  if (row.stage) group(lines, "Loading", [row.stage, finite(row.stage_elapsed_seconds) && seconds(row.stage_elapsed_seconds) + " elapsed"]);
+  if (!running && !queued && finite(row.idle_unload_seconds)) lines.push("Idle unload in: " + duration(row.idle_unload_seconds));
+  if ((running || (row.device === "gpu" && row.executing_gpu)) && !row.stage) {
+    const jobs = Array.isArray(sample.running) ? sample.running.filter(job => job &&
+      (job.observed_at_ms === undefined || fresh(job.observed_at_ms, now))) : [];
+    // Only show individual measurements when a single running request owns them.
+    const job = jobs.length === 1 && running === 1 ? jobs[0] : {};
+    const prefill = job.stage === "prefilling";
+    const generation = job.stage === "generating" || job.generated_tokens > 0;
+    const prefillRate = engine.prefill_tps ?? (!generation && job.prefill_tps);
+    const decodeRate = engine.decode_tps ?? (!prefill && job.generation_tps);
+    if (prefill && integer(job.prefilled_tokens) && integer(job.prompt_tokens)) {
+      const done = job.prefilled_tokens + (integer(job.cached_tokens) ? job.cached_tokens : 0);
+      if (done <= job.prompt_tokens) group(lines, "Prefill", [
+        count(done) + " / " + count(job.prompt_tokens) + " tokens",
+        integer(job.cached_tokens) && count(job.cached_tokens) + " cached",
+      ]);
+    }
+    group(lines, "Throughput", [
+      finite(prefillRate) && prefillRate > 0 && "prefill " + prefillRate.toFixed(1) + " tok/s",
+      finite(decodeRate) && decodeRate > 0 && "generation " + decodeRate.toFixed(1) + " tok/s",
+    ]);
+    const acceptance = job.acceptance_rate_3s ?? engine.acceptance_rate_3s;
+    const round = job.last_round_ms ?? engine.last_round_ms;
+    if (!prefill) group(lines, "Speculation", [
+      finite(acceptance) && acceptance <= 1 && (100 * acceptance).toFixed(1) + "% accepted",
+      finite(round) && round > 0 && round.toFixed(1) + " ms/round",
+    ]);
+  }
+  // Request prefix hits and maximum-ever token counts do not measure current KV occupancy.
+  group(lines, "Worker KV cache", [
+    integer(engine.kv_tokens_used) && count(engine.kv_tokens_used) +
+      (integer(engine.kv_tokens_max) ? " / " + count(engine.kv_tokens_max) : "") + " tokens",
+    integer(engine.kv_bytes_used) && gib(engine.kv_bytes_used) +
+      (integer(engine.kv_bytes_total) ? " / " + gib(engine.kv_bytes_total) : ""),
+  ]);
+}
+
+function workerDiagnostics(deployment, instance, row, sample) {
+  if (row.build) deployment.push((row.engine_revision === row.build ? "Build and engine revision: " : "Build: ") + row.build);
+  if (row.engine_revision && row.engine_revision !== row.build) deployment.push("Engine revision: " + row.engine_revision);
+  if (row.deployment_revision) deployment.push("Package revision: " + row.deployment_revision);
+  if (row.model_revision) deployment.push("Model revision: " + row.model_revision);
+  group(deployment, "Weights", [row.weights_dir, integer(row.package_bytes) && gib(row.package_bytes) + " registered files"]);
+  group(deployment, "Draft settings", [row.draft_label && row.draft !== row.draft_label && row.draft,
+    row.draft_type, integer(row.draft_tokens) && row.draft_tokens + " tokens maximum"]);
+  group(instance, "Worker", [integer(row.pid) && "service PID " + row.pid, integer(row.port) && "internal port " + row.port]);
+  const kv = sample.engine_metrics;
+  if (row.kind === "chat" && !row.stats_mismatch && !integer(kv?.kv_tokens_used) && !integer(kv?.kv_bytes_used)) {
+    instance.push("Worker KV cache: Current occupancy not reported");
+  }
+  group(instance, "Model requests", ["requests", "errors", "cancelled", "timeouts", "rejected"]
+    .map(key => integer(sample[key]) && count(sample[key]) + (key === "requests" ? " total" : " " + key)));
+}
+
+function hardwareDiagnostics(lines, gpu, capacity, now) {
+  const current = fresh(gpu.observed_at_ms, now);
+  group(lines, "VRAM scheduling", [
+    integer(capacity?.headroom_mib) && gib(capacity.headroom_mib * 2 ** 20) + " safety reserve",
+    current && integer(capacity?.available_mib) && gib(capacity.available_mib * 2 ** 20) +
+      " available" + (capacity.exclusive ? " (exclusive GPU)" : ""),
+  ]);
+  if (current) {
+    group(lines, "GPU clocks", [finite(gpu.gfx_clock_mhz) && "core " + gpu.gfx_clock_mhz + " MHz",
+      finite(gpu.memory_clock_mhz) && "memory " + gpu.memory_clock_mhz + " MHz"]);
+  }
+}
+
+function managerDiagnostics(lines, gateway, now) {
+  const gpu = gateway.hardware ?? {};
+  const { process: proc, http, inference } = gateway.manager ?? {};
+  group(lines, "Manager process", [
+    finite(proc?.cpu_percent) && "CPU " + proc.cpu_percent + "%",
+    integer(proc?.rss_bytes) && "RAM " + (proc.rss_bytes / 2 ** 20).toFixed(1) + " MiB"]);
+  const latency = http?.time_to_headers_ms;
+  group(lines, "HTTP", [integer(http?.connections) && http.connections + " connections",
+    integer(http?.requests) && count(http.requests) + " requests",
+    finite(latency?.p50) && "headers p50 " + latency.p50.toFixed(2) + " ms",
+    finite(latency?.p95) && "p95 " + latency.p95.toFixed(2) + " ms"]);
+  group(lines, "All inference", ["requests", "errors", "cancelled", "timeouts", "rejected"]
+    .map(key => integer(inference?.[key]) && count(inference[key]) + (key === "requests" ? " total" : " " + key)));
+  group(lines, "Telemetry", ["snapshot " + age(gateway.observed_at_ms, now),
+    integer(gpu.observed_at_ms) && "GPU " + age(gpu.observed_at_ms, now),
+    integer(gateway.host?.observed_at_ms) && "host " + age(gateway.host.observed_at_ms, now)]);
+}
+
+// Sanitize each field before adding trusted indentation, spacing and theme codes.
+function renderSections(sections, theme) {
+  return sections.filter(section => section.lines.length).map(({ heading, lines }) => {
+    const body = colourStatusLines(lines.map(line => statusLabel(line, 700)), theme);
+    const label = theme?.fg?.("accent", heading) ?? heading;
+    return (theme?.bold?.(label) ?? label) + "\n" + body.replace(/^/gm, "  ");
+  }).join("\n\n");
+}
+
+// The public model ID identifies both the deployment and its telemetry.
+// A restricted listing can supply only the engine's served model name.
+function deploymentSection({ key, row, state, transitioning }, gateway, details, now) {
+  const data = gateway.models?.[row.model_id];
+  const sample = data && (!data.device || data.device === row.device) &&
+    (data.model_id === undefined || data.model_id === row.model_id) ? data : {};
+  const model = row.model_id || workerModelId(key, row) || key;
+  const busy = sample.active > 0 || sample.engine_metrics?.running > 0 || row.in_flight > 0 || (row.device === "gpu" && row.executing_gpu) || state === "generating";
+  const job = Array.isArray(sample.running) && sample.running.length === 1 && sample.running[0];
+  const prefilling = job?.stage === "prefilling" && (job.observed_at_ms === undefined || fresh(job.observed_at_ms, now));
+  const activity = row.kind === "chat" ? (prefilling ? "Prefilling" : "Generating") :
+    row.kind === "transcription" ? "Transcribing" : "Processing";
+  const phase = transitioning ? modelStates.get(state) :
+    busy ? "Loaded · " + activity : integer(sample.active) || state === "idle" ? "Loaded · Idle" : "Loaded";
+  const deployment = [];
+  const instance = ["Status: " + (phase ?? "Unknown")];
+  if (row.device === "cpu" && !row.deployment && row.kind !== "chat") {
+    if (row.adapter) deployment.push("Adapter: " + row.adapter);
+    if (details && row.engine_version) deployment.push("Engine version: " + row.engine_version);
+  } else if (row.kind === "chat" || row.adapter) {
+    deployment.push(...engineLines(workerIdentity(key, row, gateway.listingOnly ? sample.engine_metrics?.version : undefined)));
+  }
+  deployment.push("Model: " + model);
+  if (row.quantisation) deployment.push("Quantisation: " + weightFormat(row.quantisation));
+  const drafter = row.draft_label || row.draft;
+  if (drafter) {
+    deployment.push("Drafter: " + drafter);
+    if (row.draft_quantisation) deployment.push("Drafter quantisation: " + weightFormat(row.draft_quantisation));
+  }
+  if (integer(row.context_tokens)) deployment.push("Context limit: " + count(row.context_tokens) + " tokens");
+  if (row.kv_precision) deployment.push("Context quantisation: " + row.kv_precision);
+  if (row.device === "gpu" && typeof row.gpu_policy === "string" && row.gpu_policy) deployment.push("GPU policy: " + title(row.gpu_policy));
+  workerMeasurements(instance, row, sample, gateway, now);
+  if (details) workerDiagnostics(deployment, instance, row, sample);
+  return { heading: "Deployment: " + statusLabel(model, 700), lines: [...deployment, ...instance] };
+}
+
+function deviceSummary(lines, device, group, unmanaged = 0) {
+  if (group.unconfirmed) {
+    lines.push(device + " residency: Unconfirmed");
+    return;
+  }
+  lines.push("Scheduler: " + count(group.loaded) + (unmanaged ? " managed" : " loaded") +
+    " · " + count(group.loading) + " loading");
+  if (!group.deployments.length && !unmanaged) lines.push("Managed models: None loaded on " + device);
+}
+
+function appendCPU(lines, host, now) {
+  if (host?.cpu_name) lines.push("Device: " + host.cpu_name);
+  if (!integer(host?.observed_at_ms)) return;
+  if (!fresh(host.observed_at_ms, now)) {
+    lines.push("Resources: stale host sample (" + age(host.observed_at_ms, now) + ")");
+    return;
+  }
+  const { total_bytes: total, available_bytes: available } = host.ram ?? {};
+  if (integer(total) && total > 0 && integer(available) && available <= total) {
+    lines.push("RAM: " + gib(total - available) + " / " + gib(total) + " · " + gib(available) + " available");
+  }
+  if (finite(host.cpu_percent) && host.cpu_percent <= 100) lines.push("Utilisation: " + host.cpu_percent + "%");
+}
+
+export function backendSnapshotDetails(ctx, gateway, endpoint, { details = false, now = Date.now() } = {}) {
+  const lines = ["Manager: " + managerStatus(gateway), "Connection: " + endpoint];
+  const sections = [{ heading: "Backend", lines }];
+  // The manager queue can contain work for either device.
+  if (!gateway.listingOnly && integer(gateway.scheduler?.queued)) {
+    lines.push("Scheduler: " + count(gateway.scheduler.queued) + " queued");
+  }
+  const selected = gateway.worker_status[chatWorker(ctx.model.id)] ??
+    Object.entries(gateway.worker_status).find(([, row]) => row?.model === ctx.model.id)?.[1];
+  if (selected?.state === "unreachable") lines.push("Selected worker: Unreachable");
+  if (selected?.failure) lines.push("Selected worker failure: " + selected.failure);
+  if (details) {
+    managerDiagnostics(lines, gateway, now);
+    const incident = localIncident(ctx);
+    if (incident) lines.push("Latest recorded request incident: " + incident.summary + " · " + timestamp(incident.timestamp) + " · /backend-error for details");
+  }
+
+  const gpu = deviceDeployments(gateway, "gpu");
+  const gpuLines = [];
+  // Outside processes hold real VRAM, but have no aimgr queue, lease or model controls.
+  const unmanaged = Array.isArray(gateway.unmanaged_gpu) && !gateway.listingOnly
+    ? gateway.unmanaged_gpu.filter(row => integer(row?.pid) && row.pid > 0 &&
+      integer(row.resident_gpu_bytes) && row.resident_gpu_bytes > 0)
+    : [];
+  if (!gateway.listingOnly) {
+    const hardware = gateway.hardware ?? {};
+    if (hardware.name) gpuLines.push("Device: " + hardware.name);
+    appendGPU(gpuLines, hardware, now);
+    deviceSummary(gpuLines, "GPU", gpu, unmanaged.length);
+    if (details) hardwareDiagnostics(gpuLines, hardware, gateway.scheduler?.gpu_capacity, now);
+    if (gateway.scheduler?.handover?.reason) gpuLines.push("GPU handover: " + gateway.scheduler.handover.reason);
+    if (unmanaged.length) gpuLines.push("Unmanaged GPU processes: " + count(unmanaged.length));
+    if (gateway.unmanaged_gpu === null) gpuLines.push("GPU process scan: Unavailable");
+    sections.push({ heading: "GPU", lines: gpuLines });
+  }
+  for (const worker of gpu.deployments) sections.push(deploymentSection(worker, gateway, details, now));
+  for (const row of unmanaged) {
+    const info = [];
+    if (row.model_id) info.push("Model: " + statusLabel(row.model_id));
+    else if (row.model_family) info.push("Model family: " + statusLabel(row.model_family));
+    if (row.engine) info.push("Engine: " + statusLabel(row.engine));
+    info.push("VRAM allocated: " + gib(row.resident_gpu_bytes));
+    sections.push({ heading: "Unmanaged GPU process · PID " + row.pid, lines: info });
+  }
+
+  if (!gateway.listingOnly) {
+    const cpu = deviceDeployments(gateway, "cpu");
+    const cpuLines = [];
+    appendCPU(cpuLines, gateway.host, now);
+    deviceSummary(cpuLines, "CPU", cpu);
+    sections.push({ heading: "CPU", lines: cpuLines });
+    for (const worker of cpu.deployments) sections.push(deploymentSection(worker, gateway, details, now));
+  }
+  return renderSections(sections, ctx.ui.theme);
+}
+
+function appendGPU(lines, gpu, now) {
+  if (!integer(gpu.observed_at_ms)) return;
+  if (!fresh(gpu.observed_at_ms, now)) {
+    lines.push("Resources: stale GPU sample (" + age(gpu.observed_at_ms, now) + ")");
+    return;
+  }
+  const { vram_total_bytes: total, vram_used_bytes: used } = gpu;
+  if (integer(total) && integer(used) && used <= total && total > 0) {
+    lines.push("VRAM: " + gib(used) + " / " + gib(total) + " · " + gib(total - used) + " free");
+  }
+  group(lines, "Utilisation", [
+    finite(gpu.utilization_percent) && gpu.utilization_percent <= 100 && gpu.utilization_percent + "%",
+    finite(gpu.socket_power_w) && gpu.socket_power_w + " W",
+    finite(gpu.fan_percent) && gpu.fan_percent <= 100 && gpu.fan_percent + "% fan",
+  ]);
+  group(lines, "Temperature", [
+    finite(gpu.edge_millicelsius) && Math.round(gpu.edge_millicelsius / 1000) + "°C edge",
+    finite(gpu.junction_millicelsius) && Math.round(gpu.junction_millicelsius / 1000) + "°C junction",
+    finite(gpu.memory_c) && Math.round(gpu.memory_c) + "°C memory",
+  ]);
+}
+
+function residentLines(name, row, state, transitioning = false) {
+  const gpu = row.device === "gpu";
+  const busy = integer(row.in_flight) && (!gpu || row.kind === "chat") ? row.in_flight > 0 :
+    (gpu && row.executing_gpu === true) || state === "generating";
+  const work = row.kind === "transcription" ? "Transcribing" : row.kind === "chat" ? "Generating" : "Processing";
+  const idle = integer(row.in_flight) || (gpu && row.executing_gpu === false) || state === "idle";
+  const phase = transitioning ? modelStates.get(state) : busy ? work : idle ? "Idle" : "Loaded";
+  const usage = gpu && integer(row.resident_gpu_bytes) && row.resident_gpu_bytes > 0
+    ? ` · ${(row.resident_gpu_bytes / 2 ** 30).toFixed(2)} GiB` : "";
+  const id = row.model_id || workerModelId(name, row) || workerNames.get(name) || name;
+  const lines = row.kind === "chat" || row.deployment ? engineLines(workerIdentity(name, row)) : [];
+  lines.push(`${gpu ? "Model" : "CPU model"}: ${statusLabel(id)} · ${phase}${usage}`);
+  return lines;
+}
+
 function managerLines(profile, modelId, gateway, observed, stats, connection) {
   const selected = profile.managedBackend;
-  const workers = gateway?.worker_status;
-  const current = workers?.[selected];
-  const identity = workerIdentity(selected, current, stats?.version);
+  const current = gateway?.worker_status?.[selected];
   const workerState = workerStateFor(gateway, selected);
   let lifecycle = observed ?? workerState;
   if (lifecycle === "ready" && ["ready", "generating"].includes(workerState)) {
     if (integer(current.in_flight)) lifecycle = current.in_flight ? "generating" : "idle";
     else if (workerState === "generating") lifecycle = "generating";
   }
-  const owners = [];
-  for (const [name, row] of gpuWorkers(gateway, selected)) {
-    const state = workerStateFor(gateway, name);
-    const busy = row.kind === "chat" && integer(row.in_flight) ? row.in_flight > 0 : row.executing_gpu === true || state === "generating";
-    const work = row.kind === "transcription" ? "Transcribing" : row.kind === "chat" ? "Generating" : "Processing";
-    const phase = busy ? work : (integer(row.in_flight) || row.executing_gpu === false || state === "idle") ? "Idle" : "Loaded";
-    const usage = integer(row.resident_gpu_bytes) && row.resident_gpu_bytes > 0
-      ? ` · ${(row.resident_gpu_bytes / 2 ** 30).toFixed(2)} GiB` : "";
-    owners.push(`${workerNames.get(name) ?? statusLabel(name)} · ${phase}${usage}`);
+  const lines = ["Backend: " + managerStatus(gateway, connection)];
+  const others = gpuWorkers(gateway, selected);
+  const otherOnly = others.length > 0 && !["ready", "running", "idle", "generating"].includes(lifecycle);
+  if (!otherOnly) {
+    lines.push(...engineLines(workerIdentity(selected, current, stats?.version)),
+      `Model: ${statusLabel(modelId || profile.managedLabel)} · ${modelStates.get(lifecycle) ?? "Unknown"}`);
   }
+  for (const [name, row] of others) lines.push(...residentLines(name, row, workerStateFor(gateway, name)));
   const cards = Array.isArray(stats?.cards) ? stats.cards.map(card => card?.name)
     .filter(name => typeof name === "string" && name.trim()).map(name => statusLabel(name)) : [];
-  return [
-    `Backend: aimgr · ${gateway ? "Online" : connection ?? "Status unknown"}`,
-    `Engine: ${statusLabel(identity.engine)}`,
-    ...(identity.deployment ? [`Deployment: ${statusLabel(identity.deployment)}`] : []),
-    `Model: ${statusLabel(modelId || profile.managedLabel)} · ${modelStates.get(lifecycle) ?? "Unknown"}`,
-    ...(cards.length ? [`GPU: ${cards.join(", ")}`] : []),
-    ...(owners.length ? [`GPU ${owners.length > 1 ? "workers" : "owner"}: ${owners.join(" / ")}`] : []),
-  ];
+  if (cards.length) lines.push(`GPU: ${cards.join(", ")}`);
+  if (gateway && !gateway.listingOnly) {
+    for (const { key, row, state, transitioning } of deviceDeployments(gateway, "cpu").deployments) {
+      if (key !== selected) lines.push(...residentLines(key, row, state, transitioning));
+    }
+  }
+  if (otherOnly && lifecycle === "failed") lines.push("Selected worker: Failed");
+  return { lines, otherOnly };
 }
 
 // Prefer model-scoped health. A manager snapshot can explain an unavailable
@@ -241,11 +551,12 @@ export function workerFallback(health, gateway, worker) {
 
 export function chatBackendDetails(ctx, profile, gateway, endpoint) {
   const worker = profile.managedBackend;
-  const lines = managerLines(profile, ctx.model.id, gateway);
+  if (gateway?.listingOnly) return backendSnapshotDetails(ctx, gateway, endpoint);
+  const { lines, otherOnly } = managerLines(profile, ctx.model.id, gateway);
   const state = workerStateFor(gateway, worker);
-  const connected = gateway?.listingOnly ? "Chat API reachable" : gateway ? "Manager reachable" : "Status unavailable";
+  const connected = gateway ? "Manager reachable" : "Status unavailable";
   lines.push("Connection: " + statusLabel(endpoint) + " · " + connected);
-  if (state === "failed") lines.push("The selected worker failed. Check aimgr status.");
+  if (!otherOnly && state === "failed") lines.push("The selected worker failed. Check aimgr status.");
   return colourStatusLines(lines, ctx.ui.theme);
 }
 
@@ -257,15 +568,27 @@ export function nativeBackendDetails(ctx, { profile, origin, route, health, stat
   const ready = health?.apiAvailable && !health.modelState;
   const matched = ready && stats?.model === model.id;
   const active = matched ? stats.in_flight ?? stats.running ?? gateway?.worker_status?.[worker]?.in_flight : undefined;
+  // A restricted listing confirms only the serving model. Attach native counters
+  // only when the health check, stats and listing agree about its identity.
+  if (gateway?.listingOnly && gpuWorkers(gateway, worker).length) {
+    return backendSnapshotDetails(ctx, gateway, route || origin, { now });
+  }
+  if (gateway?.listingOnly && matched && gateway.worker_status[worker]?.model === model.id) {
+    const sample = { model_id: model.id, uptime_seconds: stats.uptime_s, active, engine_metrics: stats };
+    const row = { ...gateway.worker_status[worker], model_id: model.id };
+    const snapshot = { ...gateway, worker_status: { [worker]: row }, models: { [model.id]: sample } };
+    return backendSnapshotDetails(ctx, snapshot, route || origin, { now });
+  }
   const activity = integer(active) ? (active ? "generating" : "idle") : "ready";
   const connection = health?.apiAvailable ? "API reachable" :
     health?.httpStatus ? "Status unknown" : "Unreachable";
-  const lines = managerLines(profile, model.id, gateway, ready ? activity : resolved, matched ? stats : undefined, connection);
-  const api = resolved ? (health?.apiAvailable ? "API reachable" : gateway?.listingOnly ? "Chat API reachable" : "Manager reachable") :
+  const { lines, otherOnly } = managerLines(profile, model.id, gateway, ready ? activity : resolved, matched ? stats : undefined, connection);
+  const api = otherOnly ? (gateway.listingOnly ? "Chat API reachable" : "Manager reachable") :
+    resolved ? (health?.apiAvailable ? "API reachable" : gateway?.listingOnly ? "Chat API reachable" : "Manager reachable") :
     health?.text?.replace(/^Backend API/, "API") ?? "API not configured";
   const endpoint = route || origin;
   lines.push(`Connection: ${endpoint ? endpoint + " · " : ""}${api}`);
-  if (!ready && !resolved && controller) lines.push(`Lifecycle: ${controller}`);
+  if (!otherOnly && !ready && !resolved && controller) lines.push(`Lifecycle: ${controller}`);
 
   // Gateway request counts include control operations. Only model-scoped worker
   // stats describe the inference queue, and only while that worker is ready.
@@ -276,7 +599,7 @@ export function nativeBackendDetails(ctx, { profile, origin, route, health, stat
       timing.push(`${Math.floor(uptime / 3600)}h ${Math.floor(uptime / 60) % 60}m ${uptime % 60}s`);
     }
     if (finite(stats.startup_s)) timing.push(`startup ${seconds(stats.startup_s)}`);
-    if (timing.length) lines.push(`Uptime: ${timing.join(" · ")}`);
+    if (timing.length) lines.push(`Deployment uptime: ${timing.join(" · ")}`);
     lines.push(`Requests: ${count(stats.running)} running · ${count(stats.waiting)} queued · ${count(stats.preempted)} paused`);
     // Rates can linger after a request ends or round to zero during startup.
     if (activity === "generating" && [stats.prefill_tps, stats.decode_tps].some(value => finite(value) && value.toFixed(1) !== "0.0")) {
@@ -294,7 +617,7 @@ export function nativeBackendDetails(ctx, { profile, origin, route, health, stat
   }
   const incident = localIncident(ctx);
   if (incident) lines.push(`Latest recorded request incident: ${incident.summary} · ${timestamp(incident.timestamp)} · /backend-error for details`);
-  if (["cold", "parked", "failed"].includes(resolved) && !relayOrigin(origin)) lines.push("Use /load to load the selected model.");
+  if (!otherOnly && ["cold", "parked", "failed"].includes(resolved) && !relayOrigin(origin)) lines.push("Use /load to load the selected model.");
   return colourStatusLines(lines.map(line => statusLabel(line, 700)), ctx.ui.theme);
 }
 
@@ -305,7 +628,14 @@ export function backendStatusDetails({ profile, modelId, gateway, route, report,
   const backendUnknown = current && report.running === null;
   const selectedModel = profile?.managedBackend && (modelId || local.expected_model || report?.release?.expected?.model);
   if (profile?.managedBackend) {
-    lines.push(...managerLines(profile, selectedModel, gateway, current && !backendUnknown ? report.state : undefined));
+    const summary = managerLines(profile, selectedModel, gateway, current && !backendUnknown ? report.state : undefined);
+    lines.push(...summary.lines);
+    // This controller's release, probes and cache describe only the selected model.
+    if (summary.otherOnly) {
+      lines.push("Connection: " + statusLabel(route || local.endpoint || host) + " · Manager reachable");
+      if (error) lines.push(`Control issue: ${statusLabel(error.message ?? error, 240)}`);
+      return colourStatusLines(lines, theme);
+    }
     if (backendUnknown) lines.push("Model service: host reachable, container inspection unavailable");
     else if (!current) lines.push("Model service: host status unavailable");
   } else lines.push(backendUnknown ? "Backend: unknown (host reachable; container inspection unavailable)" :

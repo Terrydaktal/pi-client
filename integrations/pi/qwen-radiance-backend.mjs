@@ -1,7 +1,7 @@
-import { relayLabel } from "./backend-connection.mjs";
+import { connection, relayLabel } from "./backend-connection.mjs";
 import { chatProfile } from "./aimgr-models.mjs";
-import { readManager, readChatStatus, relayOrigin, workerStateFor } from "./aimgr-status.mjs";
-import { chatUrl } from "./qwen-api.mjs";
+import { readManager, readChatStatus, relayOrigin, workerStateFor, withModelIds } from "./aimgr-status.mjs";
+import { chatUrl, isAimgr } from "./qwen-api.mjs";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { isIP } from "node:net";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { radianceBridgeRequest, radianceBridgeUrl } from "./qwen-radiance-bridge.mjs";
-import { backendStatusDetails, chatBackendDetails, nativeBackendDetails, workerFallback, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
+import { backendSnapshotDetails, backendStatusDetails, chatBackendDetails, nativeBackendDetails, workerFallback, readBackendLocalStatus, statusLabel } from "./qwen-backend-status.mjs";
 import { BACKEND_OPERATION_EVENT, managedBackend } from "./qwen-radiance-connection.mjs";
 import { piBackendFor } from "./pi-backends.mjs";
 import { localTelemetryOrigin, nativeTelemetryOrigin, readNativeSample } from "./qwen-native-telemetry.mjs";
@@ -146,7 +146,8 @@ async function nativeStatus(ctx, profile, action, fetchImpl, wall, readRoute) {
   const [health, stats, telemetry, route] = await Promise.all([
     origin && readNativeHealth(origin, model.id, { fetchImpl, timeoutMs: 2000 }),
     detailed && readNativeSample(`${chatUrl(origin, "stats")}?${new URLSearchParams({ model: model.id })}`, fetchImpl),
-    detailed && (relay ? readChatStatus(origin, profile.managedBackend, fetchImpl) : readManager(origin, fetchImpl)),
+    detailed && (relay ? readChatStatus(origin, profile.managedBackend, fetchImpl) :
+      readManager(origin, fetchImpl).then(data => withModelIds(data, origin, fetchImpl))),
     detailed && (relay ? relayLabel() : readRoute(origin)),
   ]);
   if (ctx.signal?.aborted || ctx.model?.id !== model.id || ctx.model?.baseUrl !== model.baseUrl) return;
@@ -192,23 +193,46 @@ export default function installBackend(pi, {
     pending = undefined;
   });
   pi.registerCommand("backend", {
-    description: "Show, start or stop the selected backend.",
-    getArgumentCompletions: (prefix) => [...ACTIONS].filter((value) => value.startsWith(prefix))
+    description: "Show GPU and CPU deployments, inspect details, or start or stop the selected backend.",
+    getArgumentCompletions: (prefix) => [...ACTIONS, "details"].filter((value) => value.startsWith(prefix))
       .map((value) => ({ value, label: value })),
     handler: async (args, ctx) => {
-      const action = args.trim() || "status";
-      if (!ACTIONS.has(action)) return ctx.ui.notify("usage: /backend [status|start|stop]", "error");
+      const details = args.trim() === "details";
+      const action = details ? "status" : args.trim() || "status";
+      if (!ACTIONS.has(action)) return ctx.ui.notify("usage: /backend [status|details|start|stop]", "error");
       const profile = piBackendFor(ctx.model);
       const modelId = ctx.model?.id;
       const chat = chatProfile(ctx.model);
       const origin = localTelemetryOrigin(ctx.model);
+      // Read a single manager snapshot for all protocols. Older managers and
+      // chat-only relays retain their existing, narrower status probes.
+      if (action === "status" && profile?.managedBackend && connection.management &&
+          origin && isAimgr(origin) && !relayOrigin(origin)) {
+        const level = details ? "diagnostics" : "backend";
+        const snapshot = await readNativeSample(origin + "/v1/telemetry?detail=" + level, fetchImpl, 4500);
+        if (ctx.signal?.aborted || ctx.model?.id !== modelId || localTelemetryOrigin(ctx.model) !== origin) return;
+        if (snapshot?.schema === "urn:aimgr:telemetry:v1" && snapshot.worker_status && snapshot.models &&
+            Number.isSafeInteger(snapshot.observed_at_ms) && snapshot.observed_at_ms >= wall() - 10000 &&
+            snapshot.observed_at_ms <= wall() + 1000) {
+          const endpoint = await readRoute(origin) || origin;
+          if (ctx.signal?.aborted || ctx.model?.id !== modelId || localTelemetryOrigin(ctx.model) !== origin) return;
+          const state = workerStateFor(snapshot, profile.managedBackend);
+          return notifyReport(ctx, backendSnapshotDetails(ctx, snapshot, endpoint, { details, now: wall() }),
+            state === "failed" ? "error" : state === "unreachable" ? "warning" : "info");
+        }
+      }
+      if (details && profile?.managedBackend) {
+        ctx.ui.notify(relayOrigin(origin) || !connection.management ?
+          "Manager diagnostics are unavailable on a chat-only connection. Showing chat status." :
+          "Manager diagnostics unavailable. Showing basic status.", "warning");
+      }
       if (chat && (!profile || profile.managedConnection === "aimgr-chat" || (relayOrigin(origin) && action !== "status"))) {
         if (action !== "status") {
           const advice = action === "start" ? " Use /load." : "";
           return ctx.ui.notify(`/backend ${action} is unavailable for ${chat.managedLabel} in this session.${advice}`, "warning");
         }
         const [gateway, route] = await Promise.all([
-          readChatStatus(origin, chat.managedBackend, fetchImpl),
+          readChatStatus(origin, chat.managedBackend, fetchImpl).then(data => withModelIds(data, origin, fetchImpl)),
           relayOrigin(origin) ? relayLabel() : origin && readRoute(origin),
         ]);
         if (ctx.signal?.aborted || ctx.model?.id !== modelId || localTelemetryOrigin(ctx.model) !== origin) return;
@@ -291,7 +315,7 @@ export default function installBackend(pi, {
           const origin = localTelemetryOrigin(ctx.model);
           const [hostResult, localResult, managerResult, routeResult] = await Promise.allSettled([
             run(action), readLocal(ctx, { now: wall() }),
-            profile?.managedBackend && readManager(origin, fetchImpl),
+            profile?.managedBackend && readManager(origin, fetchImpl).then(data => withModelIds(data, origin, fetchImpl)),
             profile?.managedBackend && readRoute(origin),
           ]);
           if (routeResult.status === "fulfilled") route = routeResult.value;

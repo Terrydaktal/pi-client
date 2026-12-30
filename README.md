@@ -179,10 +179,29 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   Glimmer reports processed prompt tokens during prefill. Cold falls to zero during
   generation. A **last measured** reading describes the previous request’s input at
   decode time. The next prompt can have different cache coverage.
-- **Backend controls and actionable failure reports (extension, integration).** `/backend` shows
-  the engine version, deployment repository and revision, and model status separately.
+- **Backend controls and actionable failure reports (extension, integration).** `/backend` opens
+  with aimgr status, uptime, the connection route and the shared request queue.
+  The **GPU** and **CPU** sections each count loaded and loading models.
+  Each **Deployment** under a device shows the model ID, activity, uptime
+  and request counts when available. For example, you can see EasyOCR
+  processing a request on the CPU while Glimmer is idle on the GPU.
+  The GPU section reports card-wide VRAM usage, utilisation, power, fan speed
+  and temperatures. GPU deployments include allocated VRAM, GPU policy,
+  adapter, engine, upstream engine, quantisation, drafter, drafter quantisation,
+  context limit and KV precision where applicable. The CPU section shows
+  host utilisation and system RAM when aimgr supplies them. Worker RAM (RSS)
+  measures the main process and can include memory shared with other workers.
+  Startup time and KV occupancy appear when measured.
+  Active work adds queue waits, prefill progress, generation speed, speculative
+  acceptance and round time where available. Loading and GPU handovers report
+  their current stage or reason. `/backend details` adds package revisions,
+  weight location and size, service PID and port, draft and cache configuration,
+  GPU clocks, VRAM safety reserve and estimated capacity for additional GPU work,
+  manager CPU and memory use, inference counters, HTTP latency and sample ages.
+  Both commands are read-only. A chat-only connection can
+  show the serving model but cannot request host diagnostics.
   Pi uses aimgr's live identity when available. A restricted relay can use the
-  installed catalogue. A conflicting build suppresses the catalogue revision.
+  installed catalogue. A conflicting build suppresses the catalogue identity.
   Desktop Radiance profiles also support start and stop where the launcher provides control.
   Qwen4 stop uses the shared SSH tunnel and aimgr’s worker API. Direct Qwen3.8 flushes
   snapshots during graceful shutdown. Generic chat workers and restricted relays use
@@ -717,9 +736,11 @@ capabilities. Several models can use the same adapter.
 | Muse Glimmer 1.5 30B Abliterated | 786,432 | llama.cpp | Streamed usage and active GPU KV, without persistent disk snapshots |
 
 These are the bundled defaults. The installed catalogue can supply other models and
-limits. Use `/backend` for the active engine version, deployment revision where known
-and selected model state. A deployment packages a specific engine build. The adapter
-tells Pi which protocol to use.
+limits. `/backend` groups loaded models by the device running them. When another model
+occupies the GPU, Pi shows its engine details and memory usage. **Engine** names the
+customised package, such as `qwen3.8-r9700`. **Upstream engine** identifies the
+underlying software, such as Radiance 1.0.16 (vLLM 0.28.0). **Adapter** names
+the protocol implementation aimgr uses to communicate with it, such as `radiance-vllm`.
 
 | Operation | Upstream Pi | Managed profiles |
 |---|---|---|

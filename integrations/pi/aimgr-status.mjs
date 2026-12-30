@@ -36,6 +36,29 @@ export function gpuWorkers(gateway, selected) {
     name !== selected && row?.device === "gpu" && loaded.has(workerStateFor(gateway, name)));
 }
 
+// Only the reported device establishes placement. A configured "auto" worker
+// can run on either device and an unreachable worker may have lost its label.
+export function deviceDeployments(gateway, device) {
+  const residents = [], transitions = [];
+  let unconfirmed = false, loading = 0;
+  for (const [key, row] of Object.entries(gateway?.worker_status ?? {})) {
+    const state = workerStateFor(gateway, key);
+    const placed = row?.device === "cpu" || row?.device === "gpu";
+    if (row?.state === "unreachable" || state === "unreachable") {
+      if (row?.device === device || !placed) unconfirmed = true;
+      continue;
+    }
+    if (!placed && (loaded.has(state) || changing.has(state))) unconfirmed = true;
+    if (row?.device !== device) continue;
+    if (loaded.has(state)) residents.push({ key, row, state });
+    if (changing.has(state)) {
+      transitions.push({ key, row, state, transitioning: true });
+      if (["warming", "loading", "starting"].includes(state)) loading++;
+    }
+  }
+  return { deployments: [...residents, ...transitions], loaded: residents.length, loading, unconfirmed };
+}
+
 export function expectedInactivity(state) {
   return inactive.has(state) || changing.has(state);
 }
@@ -65,37 +88,57 @@ export async function readChatStatus(origin, selected, fetchImpl) {
   const worker = chatWorker(listing.data[0]?.id);
   if (!worker) return;
   return { listingOnly: true, worker_status: {
-    [selected]: { state: "inactive" }, [worker]: { state: "ready", device: "gpu", kind: "chat" },
+    [selected]: { state: "inactive" }, [worker]: { state: "ready", device: "gpu", kind: "chat", model: listing.data[0].id },
   } };
 }
 
 const byWorker = new Map([...managedChats.values()].map(entry => [entry.worker, entry]));
 const display = value => typeof value === "string" && value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, 180);
+export function workerModelId(worker, row) {
+  return display(row?.model) || byWorker.get(worker)?.id;
+}
+
+// Resolve missing IDs only for confirmed residents outside Pi's chat
+// catalogue. A weights listing alone says nothing about what is loaded.
+export async function withModelIds(snapshot, origin, fetchImpl) {
+  if (!snapshot || snapshot.listingOnly || !origin || !connection.management || relayOrigin(origin)) return snapshot;
+  const missing = Object.entries(snapshot.worker_status ?? {}).filter(([key, row]) =>
+    (row?.device === "gpu" || row?.device === "cpu") && loaded.has(workerStateFor(snapshot, key)) &&
+    !row.model_id && !workerModelId(key, row));
+  if (!missing.length) return snapshot;
+  const inventory = await readNativeSample(origin + "/v1/manager/models?view=weights", fetchImpl, 900);
+  const rows = { ...snapshot.worker_status };
+  for (const [key, row] of missing) {
+    const matches = Object.entries(inventory?.models ?? {}).filter(([, model]) =>
+      Array.isArray(model?.workers) && model.workers.some(worker => worker?.id === key));
+    if (matches.length === 1) rows[key] = { ...row, model: matches[0][0] };
+  }
+  return { ...snapshot, worker_status: rows };
+}
+
 export function workerIdentity(worker, row, statsVersion) {
-  const { engine, engineRelease } = byWorker.get(worker) ?? {};
+  const { engine: fallback, engineRelease, engineAdapter } = byWorker.get(worker) ?? {};
   const observed = display(row?.engine_version);
-  // Old managers provide only a build ID. Chat-only connections can only
-  // use the installed catalogue. Never mix revisions from different builds.
+  const adapter = display(row?.adapter) || display(engineAdapter) || "Unknown";
+  // The relay only provides a model ID. Use its installed release, but never
+  // attach catalogue details to a conflicting live build or native version.
+  const live = display(row?.deployment);
   const pinned = engineRelease?.build && (row?.build === engineRelease.build ||
     (!connection.management && !row?.build && !observed)) ? engineRelease : undefined;
-  const live = display(row?.deployment);
-  const deployment = live || display(pinned?.deployment);
-  const revision = live ? row.deployment_revision : pinned?.revision;
   const version = (live && observed) || display(pinned?.engine) || observed;
+  const upstream = version ? version.replace(/^radiance-(?=\d)/i, "Radiance ") : fallback || "Unknown";
   const native = display(statsVersion);
-  let label = version ? version.replace(/^radiance-(?=\d)/i, "Radiance ") : engine || "Unknown";
-  if (native) {
-    const measured = "Radiance " + native;
-    if (label !== measured) return { engine: measured };
-  } else if (engine && (!version || version === engine) && typeof row?.build === "string" && /^[a-f0-9]{40}$/i.test(row.build)) {
-    label = engine + " · " + row.build.slice(0, 8);
+  if (native && upstream !== "Radiance " + native) {
+    return { engine: "Unknown", upstream: "Radiance " + native, adapter };
   }
-  const suffix = typeof revision === "string" && /^[a-f0-9]{40}$/i.test(revision) ? " · " + revision.slice(0, 7) : "";
-  return { engine: label, deployment: deployment ? deployment + suffix : undefined };
+  const configured = !row?.build && !observed && !native ? engineRelease : undefined;
+  const engine = live || display((pinned ?? configured)?.deployment) || "Unknown";
+  return { engine, upstream, adapter };
 }
 
 export function engineLabel(worker, row) {
-  return workerIdentity(worker, row).engine;
+  const identity = workerIdentity(worker, row);
+  return identity.engine === "Unknown" ? identity.upstream : identity.engine;
 }
 
 // An unscoped model listing is the only residency information the relay exposes.
@@ -113,7 +156,7 @@ export async function requireLoadedChat(model, signal, fetchImpl = fetch) {
   const owners = gpuWorkers(snapshot, entry.worker);
   const empty = !state ? "Unknown" : "None";
   const engines = owners.map(([key, row]) => engineLabel(key, row));
-  const models = owners.map(([key, row]) => byWorker.get(key)?.id || display(row.model) || workerNames.get(key) || display(key));
+  const models = owners.map(([key, row]) => workerModelId(key, row) || workerNames.get(key) || display(key));
   const instruction = !state ? "Cannot verify GPU status. Check /backend status. Use /load if the selected model is unloaded." :
     changing.has(state) ? "Wait for the GPU transition to finish, then retry." :
       "Run /load to load the selected model onto the GPU, then resend your message.";

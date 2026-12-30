@@ -172,7 +172,7 @@ test("registered /backend applies the active Pi theme on successful and failed s
   const firstCalls = theme.calls.length;
   fail = true;
   await commands.get("backend").handler("status", ctx);
-  assert.match(plainStatus(notices[1]), /^Backend: aimgr · Status unknown\nEngine: Radiance vLLM\nModel:/);
+  assert.match(plainStatus(notices[1]), /^Backend: aimgr · Status unknown\nAdapter: radiance-vllm\nEngine: qwen3\.8-r9700\nUpstream engine: Radiance vLLM\nModel:/);
   assert.match(notices[1], /\x1b\[/);
   assert.ok(theme.calls.length > firstCalls, "transport failures still use the active theme");
 });
@@ -288,7 +288,7 @@ test("/backend retains a host snapshot with its age after transport failure and 
     readLocal: async () => local(), wall: () => clock,
   });
   await commands.get("backend").handler("", ctx); clock += 12_000; await commands.get("backend").handler("status", ctx);
-  assert.match(notices[1], /^Backend: aimgr · Status unknown\nEngine: Radiance vLLM\nModel:/);
+  assert.match(notices[1], /^Backend: aimgr · Status unknown\nAdapter: radiance-vllm\nEngine: qwen3\.8-r9700\nUpstream engine: Radiance vLLM\nModel:/);
   assert.match(notices[1], /Last known host snapshot: 12.0s old; not current/);
 });
 
