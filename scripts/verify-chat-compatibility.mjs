@@ -68,6 +68,12 @@ async function replay() {
     assert.equal(selected.connection?.port, 18080);
     for (const preset of Object.values(providers)) preset.baseUrl = "http://127.0.0.1:18080/v1";
   }
+  for (const [name, entry] of managedChats) {
+    const preset = providers[entry.provider ?? name];
+    if (preset && entry.baseUrls && !entry.baseUrls.includes(preset.baseUrl)) {
+      throw new Error("Pi backend profiles differ for " + name + ". Check the configured API port.");
+    }
+  }
   verifyManagedChats(providers);
   const plan = new Map();
   function check(file, name) {
@@ -78,17 +84,27 @@ async function replay() {
     }
     plan.get(path).add(name);
   }
+  check("task_plan_state", "task plan advertises portable arrays and enforces uniqueness before applying edits");
+  check("task_plan_state", "advertised action schemas survive the pinned provider transport and validate in Pi");
+  check("chat_parity", "each registered chat uses a reviewed capability set and resolves its actual provider");
+  check("chat_parity", "managed chat spinners agree at each transition for identical measurements");
+  check("chat_parity", "managed transcript rows agree across receipt schedules, interruption and replay");
+  check("chat_parity", "shared checkpoint progress agrees for stream and native measurements");
   check("pi_streaming_render", "all transcript block pairs share one spacing policy in both renderers");
   check("pi_streaming_render", "wrapped totals separate consecutive assistant blocks across streaming, replay and hidden reasoning");
   check("pi_streaming_render", "wrapped provider errors have one clear row between attempts, the retry summary and the next prompt");
   check("radiance_priority", "managed streams require confirmed preemption before enabling priority two");
   check("aimgr_models", "only unavailable engine features with an explicit explanation can be waived");
+  check("radiance_backend", "backend status and details use one read-only snapshot and respect chat-only transport");
   check("radiance_backend", "Muse shows its engine between backend and model on desktop and relay");
-  check("radiance_backend", "Qwen3.8 shows the fork revision only for its verified release");
-  check("radiance_backend", "engine and deployment stay separate across native and future workers");
+  check("radiance_backend", "backend shows only the resident model and its engine when another chat model is selected");
+  check("radiance_backend", "Qwen3.8 suppresses the configured engine for a conflicting build");
+  check("radiance_backend", "engine, upstream engine and adapter stay separate across native and future workers");
   check("qwen_cache_residency", "cache tiers count each token once, in order of fastest available restore");
   check("transport_diagnostics_sdk", "a queued user message keeps its count and the tool result shows the shared prompt time");
   check("transport_diagnostics_sdk", "the installed SDK exposes actual query prefill before the first answer text");
+  check("transport_diagnostics_sdk", "Pi updates message and tool receipts while streaming and persists final timings (future-managed)");
+  check("qwen_response_metrics", "completed backend boundaries update live block counts and persist exact metrics");
   check("pi_footer", "installed footer uses the same layout and provider-scoped cache readings for every model");
   check("chat_profiles", "installed TUI accepts the exact-session restart and preserves the draft");
   check("pi_client_commands", "external restart is exact-session, idle-only and preserves the unsent editor");
@@ -97,6 +113,8 @@ async function replay() {
   if (!relay) {
     check("qwen4_telemetry", "working message shows only this chat's native prompt, output and cache reuse");
     check("qwen4_telemetry", "continuous usage drives the same exact counts and decode timing before and between content chunks");
+    check("radiance_backend", "a new GPU worker shares the display and suppresses conflicting stats");
+    check("radiance_backend", "backend measurements follow the resident model and active stage across engines");
     check("radiance_backend", "native /backend status distinguishes a stopped model from an unreachable API");
     check("qwen4_telemetry", "streamed reasoning keeps its phase until a positive native output count arrives");
     check("qwen_stock_compaction", "Qwen4 compaction pins native progress to the current isolated summary request");

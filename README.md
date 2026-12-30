@@ -533,7 +533,7 @@ profile determine which are available.
   Only the spinner reports the active block. Pi prints a block summary when the next
   block starts or the message ends, and saves the final counts for replay.
   A missing, skipped or failed required case blocks publication. The desktop reuses the
-  result for the same profile and SDK receipt. An SDK-free staging export is checked
+  result while the profile, SDK receipt, verifier and test files are unchanged. An SDK-free staging export is checked
   when its SDK is installed. To repeat the checks, set `QWEN_TEST_PI_ROOT` to the installed
   `node_modules/@earendil-works` directory and run `node scripts/verify-chat-compatibility.mjs`.
   These offline checks exercise the client and its protocol assumptions. Qualify new engine
@@ -699,6 +699,33 @@ verifier in place of `"$PWD"`. The verifier reads that release's catalogue and l
 profile. The [promotion test](launchers/radiance/tests/test_chat_release.py) registers
 a synthetic future worker and checks that a broken replacement leaves the last
 verified release selected.
+
+### Checking differences between chat models
+
+The [cross-model tests](tests/test_chat_parity.mjs) replay the same measurements against
+every registered chat with a controlled clock. They strip the model label from the
+spinner and compare the remaining text to fixed expectations. They also compare the
+terminal rows, including colours, at 39, 80 and 160 columns before and after saving.
+Changing when token counts arrive must never add an extra Answer line. A stopped or
+failed answer keeps its total without marking the interrupted block complete.
+
+| Desktop chat | Progress measurements | Cache evidence | Scheduling |
+| --- | --- | --- | --- |
+| Qwen3.8 | Scheduler phases | Legacy chat cache | Radiance lease |
+| Qwen4 | Native request statistics | Native prefix preview | Native lease |
+| Glimmer and other streaming registrations | Stream events | Measured prompt usage and supported snapshot data | Request queue |
+
+The restricted relay uses the streaming adapter for Qwen3.8. Its direct desktop
+integration also has a separate checkpoint implementation. Qwen4 and streaming
+registrations share structured checkpoint progress and cache formatting. A known
+miss displays zero disk reuse. A cache hit alone leaves the disk contribution unknown
+unless the engine has no disk tier.
+
+When adding an adapter, review its capability mapping and supply the corresponding
+events to the replay. The release check rejects unreviewed capability keys.
+An engine without a speculative decoder cannot report acceptance. Compare the
+behaviour for the same measurements and qualify the live engine separately for
+measurement accuracy, timing and availability.
 
 ### Optional desktop tools
 
@@ -1176,7 +1203,7 @@ Filenames are relative to the directory above each group.
 **`tests/`**
 
 - **Added** `pi_test_support.py`, `test_action_receipts_sdk.mjs`, `test_aimgr_models.mjs`,
-  `test_build_process_record.mjs`, `test_builtin_tool_descriptions_sdk.mjs`, `test_chat_profiles.mjs`,
+  `test_build_process_record.mjs`, `test_builtin_tool_descriptions_sdk.mjs`, `test_chat_parity.mjs`, `test_chat_profiles.mjs`,
   `test_compaction_branch_sdk.mjs`, `test_compaction_files.mjs`, `test_compaction_handoff.mjs`,
   `test_compaction_memory.mjs`, `test_compaction_records.mjs`, `test_compaction_replay.mjs`,
   `test_compaction_request_projection_sdk.mjs`, `test_compaction_restoration.mjs`,

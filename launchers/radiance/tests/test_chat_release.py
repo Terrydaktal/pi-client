@@ -11,6 +11,25 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
+def test_chat_verification_key_tracks_the_tests_and_verifier(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    key = runpy.run_path(str(SCRIPTS / "install-pi-client-profile"))["chat_verification_key"]
+    sdk = tmp_path / "sdk.json"
+    inputs = [sdk, tmp_path / "scripts/verify-chat-compatibility.mjs",
+              tmp_path / "tests/test_pi_restart_control.py", tmp_path / "tests/test_chat_parity.mjs"]
+    for path in inputs:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"original")
+    before = key(tmp_path, b"profile", sdk)
+    for path in inputs:
+        path.write_bytes(b"modified")
+        assert key(tmp_path, b"profile", sdk) != before
+        path.write_bytes(b"original")
+    assert key(tmp_path, b"profile", sdk) == before
+    (tmp_path / "tests/test_future.mjs").touch()
+    assert key(tmp_path, b"profile", sdk) != before
+
+
 @pytest.mark.skipif("QWEN_TEST_PI_ROOT" not in os.environ, reason="requires the built Pi SDK")
 def test_new_model_passes_and_regression_preserves_last_good_profile(tmp_path, monkeypatch, capfd):
     monkeypatch.syspath_prepend(str(SCRIPTS))
@@ -26,7 +45,7 @@ def test_new_model_passes_and_regression_preserves_last_good_profile(tmp_path, m
     future = json.loads(data)["glimmer"]
     future.update(engine="future.engine", provider="future-chat", label="Future model", speculativeDecoding=False)
     future["preset"]["models"][0]["id"] = "future-model"
-    future["limitations"]["speculativeDecoding"] = "No draft model is installed."
+    future.setdefault("limitations", {})["speculativeDecoding"] = "No draft model is installed."
     entries["future"] = future
     sibling = json.loads(data)["glimmer"]
     sibling.update(provider="sibling-chat", label="Another model on the same engine")
