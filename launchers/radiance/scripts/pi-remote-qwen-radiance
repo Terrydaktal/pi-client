@@ -48,11 +48,6 @@ def use_configured_tmux():
                      str(SCRIPTS / "pi-remote-qwen-radiance"), *sys.argv[1:]], environment)
 
 
-if __name__ == "__main__":
-    # Hand off before selecting the client profile or allocating local/remote resources.
-    use_configured_tmux()
-
-
 def desktop_client_config_path():
     directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return directory / "qwen-r9700/pi-radiance/client.json"
@@ -81,7 +76,108 @@ def desktop_client_config(*, read_overridden_settings=False):
     return config
 
 
+def desktop_arguments(arguments):
+    """Expand the short desktop command before tmux records the launch recipe."""
+    options = ["--no-install"]
+    remaining = iter(arguments)
+    resume = True
+    for arg in remaining:
+        name, equals, value = arg.partition("=")
+        if name in {"--thinking", "--local-port", "--remote"}:
+            if not equals:
+                value = next(remaining, None)
+            if not value:
+                raise ValueError(f"{name} requires a value")
+            options.extend((name, value))
+        elif arg in {"--no-backend-start", "--reuse-existing", "--dry-run", "--preflight-only"}:
+            options.append(arg)
+        elif arg == "--new":
+            resume = False
+        elif arg == "--no-install":
+            continue
+        else:
+            # Session selectors and explicit SDK invocations own the rest of
+            # the command line. Never inject a second session into them.
+            if arg not in {"--", "--session", "--continue", "-c", "--help", "-h"} and name != "--session":
+                options.append("--")
+            options.extend((arg, *remaining))
+            resume = False
+            break
+    if resume:
+        if "--thinking" not in options:
+            options.extend(("--thinking", "xhigh"))
+        options.extend(("--session", "last"))
+    return options
+
+
+def desktop_entry(arguments):
+    # The public pi link and the runtime's private bin/pi must remain distinct.
+    # In particular the helper may probe the public link with --version when
+    # the desktop configuration is missing. Never launch the supervisor again.
+    if arguments in (["--version"], ["--fork-version"], ["-v"]):
+        root = os.environ.get("QWEN_PI_STAGED_ROOT") or desktop_client_config().get("runtimeRoot")
+        if not root or not Path(root).is_absolute():
+            raise ValueError("no desktop Pi runtime configured")
+        cli = Path(root) / "bin/pi"
+        if cli.samefile(__file__):
+            raise ValueError("desktop Pi runtime points to its own launcher")
+        os.execv(cli, [str(cli), "--fork-version" if arguments == ["--fork-version"] else "--version"])
+    if arguments in (["--help"], ["-h"]):
+        print("""NAME
+    pi - open the desktop Pi fork in the current project
+
+SYNOPSIS
+    pi [--thinking LEVEL] [--new | --session ID|PATH|last]
+    pi [--dry-run] [-- PI_OPTIONS...]
+
+DESCRIPTION
+    Defaults to --no-install --thinking xhigh --session last.
+
+OPTIONS
+    --new             Start a fresh chat on a new launch.
+    --session ID      Select a saved session by ID, path or last.
+    --thinking LEVEL  Choose off, low, medium or xhigh.
+    --dry-run         Check launcher options locally.
+    --version         Show the SDK package version.
+    --fork-version    Show the installed fork build.
+    --help            Show this help.
+
+OPERATION
+    Interactive Fish reattaches to an existing project tmux session.
+    A new launch resumes the latest chat or creates one if none exists.
+    Use pi-remote-qwen-radiance --help for advanced launcher options.
+
+EXAMPLES
+    pi
+    pi --thinking low
+    pi --new
+    pi -- --no-session -p "Summarise this project"
+
+FILES
+    .pi/sessions/ contains project chat history.
+
+PATHS
+    ~/.config/qwen-r9700/pi-radiance/client.json selects the desktop runtime.
+
+SECURITY NOTES
+    Keep private chat history out of version control.
+
+EXIT STATUS
+    Returns the launcher or attached client's exit status.
+
+AUTHORS
+    Pi client contributors.""")
+        raise SystemExit(0)
+    # Preserve the supervisor identity used by tmux, /restart and ApplicationLauncher.
+    launcher = SCRIPTS / "pi-remote-qwen-radiance"
+    os.execv(launcher, [str(launcher), *desktop_arguments(arguments)])
+
+
 try:
+    if __name__ == "__main__":
+        if Path(sys.argv[0]).name == "pi":
+            desktop_entry(sys.argv[1:])
+        use_configured_tmux()
     DESKTOP_CONFIG = desktop_client_config()
     if DESKTOP_CONFIG:
         os.environ["COHERENCE_PI_CLIENT_ROOT"] = DESKTOP_CONFIG["clientRoot"]

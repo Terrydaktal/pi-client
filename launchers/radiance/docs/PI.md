@@ -7,25 +7,27 @@ GPU allocation, engine deployments and inference on the AI host. The
 
 ## Start or resume a workspace
 
-Run the launcher from the workspace whose history you want to use. These
-examples assume the repository is at `~/repos/pi-client` and the SSH alias
-`ai` reaches the model host.
+Run `pi` in the workspace whose history you want to use. Interactive Fish
+reattaches to an existing project tmux session before starting another Pi.
+Launch arguments apply when starting a process. On a new launch, `pi` uses
+the installed desktop build and resumes the newest project chat with
+`xhigh` thinking. If the workspace has no history, it starts a chat.
 
 ```sh
-launcher="$HOME/repos/pi-client/launchers/radiance/scripts/pi-remote-qwen-radiance"
-"$launcher" --dry-run
-"$launcher" --remote ai
-"$launcher" --remote ai --no-backend-start --session last
+pi
+pi --new
+pi --thinking low
+pi --session SESSION_ID
+pi --fork-version
 ```
 
-The first command previews the launch. The second opens a fresh chat.
-With automatic model selection, a fresh desktop chat can use a confirmed
-resident model, otherwise it uses the configured default (normally Qwen4).
-A fresh launch can start a worker on an idle GPU. Explicit options take
-precedence. Use `--no-backend-start` to prevent automatic startup.
+The desktop shortcut expands to
+`pi-remote-qwen-radiance --no-install --thinking xhigh --session last`.
+The long command remains available for explicit launcher invocations.
+Use `pi --` followed by SDK arguments for direct option forwarding.
+The previous standalone installation on this desktop is available as
+`pi-stock`. Use `pi-opsec` for the isolated environment.
 
-The last command resumes the most recent workspace session, or creates a
-chat if none exists. `--continue` or `-c` also resumes the most recent chat.
 Pi restores the selected branch's saved model. A different worker can remain
 resident. Opening history, choosing a model and sending a message never
 request a GPU handover. Only use `/load` when you want the selected model

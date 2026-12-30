@@ -27,7 +27,12 @@ python3 tests/test_standalone_client.py
 
 To stage a private build, pass `--install-root /absolute/stage/install --bin-dir /absolute/stage/bin` to the installer. Set `QWEN_PI_STAGED_ROOT=/absolute/stage` when launching it.
 
-Run `scripts/pi-remote-qwen-radiance` from the project to open Pi. A managed chat needs the configured AI host, its SSH tunnel and a compatible aimgr release. Other Pi providers use their own model settings.
+On a desktop with a separate staged runtime selected in `client.json`, the public
+`pi` command links to `scripts/pi-remote-qwen-radiance`. The private runtime keeps
+its own `bin/pi` SDK entry point. Give the installer its own `--bin-dir` when
+updating that runtime. The short command expands to
+`pi-remote-qwen-radiance --no-install --thinking xhigh --session last`.
+The long name keeps its explicit launch options. A managed chat needs the configured AI host, its SSH tunnel and a compatible aimgr release. Other Pi providers use their own model settings.
 
 The launcher reads [six optional tool checkouts](../../README.md#optional-desktop-tools)
 directly from `~/Dev` or `PI_TOOLS_ROOT`. To override just the Windows transport,

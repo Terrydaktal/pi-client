@@ -243,3 +243,57 @@ def test_radiance_restart_selects_the_current_desktop_client(
         assert launched[-1][1]["PI_QWEN_RECOVERY_CONFIG"] == str(recovery)
     assert connection.call_count == 2
     assert connection.return_value.close.call_count == 2
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [
+    ([], ["--thinking", "xhigh", "--session", "last"]),
+    (["--thinking", "low"], ["--thinking", "low", "--session", "last"]),
+    (["--no-install", "--thinking=xhigh", "--session", "last"],
+     ["--thinking", "xhigh", "--session", "last"]),
+    (["--session", "a b.jsonl"], ["--session", "a b.jsonl"]),
+    (["--session=abc"], ["--session=abc"]),
+    (["-c"], ["-c"]),
+    (["--new"], []),
+    (["--no-session"], ["--", "--no-session"]),
+    (["--", "-p", "a b"], ["--", "-p", "a b"]),
+    (["--dry-run"], ["--dry-run", "--thinking", "xhigh", "--session", "last"]),
+])
+def test_desktop_command_executes_recognised_supervisor(monkeypatch, arguments, expected):
+    launcher = load_launcher(monkeypatch)
+    execute = Mock()
+    monkeypatch.setattr(launcher.os, "execv", execute)
+    launcher.desktop_entry(arguments)
+    execute.assert_called_once_with(LAUNCHER, [str(LAUNCHER), "--no-install", *expected])
+
+
+def test_desktop_command_cannot_recurse_into_public_link(tmp_path, monkeypatch):
+    command = tmp_path / "bin/pi"
+    command.parent.mkdir()
+    command.symlink_to(LAUNCHER)
+    monkeypatch.setenv("QWEN_PI_STAGED_ROOT", str(tmp_path))
+    launcher = load_launcher(monkeypatch)
+    with pytest.raises(ValueError, match="own launcher"):
+        launcher.desktop_entry(["--version"])
+    with pytest.raises(ValueError, match="requires a value"):
+        launcher.desktop_arguments(["--thinking"])
+
+
+@pytest.mark.parametrize("flag", ["--version", "--fork-version"])
+def test_public_pi_uses_selected_private_sdk_for_version(tmp_path, flag):
+    public = tmp_path / "pi"
+    public.symlink_to(LAUNCHER)
+    runtime = tmp_path / "runtime"
+    sdk = runtime / "bin/pi"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_text("#!/usr/bin/python3\nimport sys\nprint(sys.argv[1:])\n")
+    sdk.chmod(0o700)
+    config = tmp_path / ".config/qwen-r9700/pi-radiance/client.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"clientRoot": str(pi_client_root()), "runtimeRoot": str(runtime)}))
+    config.chmod(0o600)
+    result = subprocess.run(
+        [public, flag], cwd=tmp_path, env={"HOME": str(tmp_path), "PATH": "/usr/bin"},
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    assert result.stdout.strip() == repr([flag])
+    assert not (tmp_path / ".pi").exists()

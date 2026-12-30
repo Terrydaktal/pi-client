@@ -2,6 +2,10 @@
 
 ## Session controls
 
+On the configured desktop, run `pi` in the project directory to reattach
+or resume its latest chat. See the [desktop launcher guide](../launchers/radiance/docs/PI.md#start-or-resume-a-workspace)
+for defaults, session selection and the standalone command.
+
 Type `/` to see available commands. Pi rejects an unknown slash command
 locally. To start a message with an absolute path, put some text before it,
 for example `Read /tmp/report.txt`.
