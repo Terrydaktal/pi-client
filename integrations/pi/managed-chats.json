@@ -22,17 +22,8 @@
   },
   "glimmer": {
     "engine": "llama.cpp",
-    "engineRelease": {
-      "build": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
-      "engine": "llama.cpp · 6e571829",
-      "deployment": "muse-glimmer-1.5-r9700",
-      "revision": "25cac406401917043ab9236ae4ca4fc79ea451c7"
-    },
     "activeKv": "gpu",
-    "diskSnapshots": false,
-    "limitations": {
-      "diskSnapshots": "This llama.cpp worker keeps active KV on the GPU and has no persistent snapshot store."
-    },
+    "diskSnapshots": true,
     "provider": "glimmer-r9700",
     "label": "Muse Glimmer 1.5",
     "preset": {
@@ -84,6 +75,12 @@
           }
         }
       ]
+    },
+    "engineRelease": {
+      "build": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
+      "engine": "llama.cpp · 6e571829",
+      "deployment": "muse-glimmer-1.5-r9700",
+      "revision": "25cac406401917043ab9236ae4ca4fc79ea451c7"
     }
   }
 }

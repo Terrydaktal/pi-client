@@ -790,9 +790,10 @@ test("snapshot restore keeps one line and never regresses as scheduler samples c
   assert.match(working(), /^Qwen snapshot restore · 0\/2 steps · Disk snapshot load failed/);
 
   Object.assign(failed, { phase: "prefill", cached_tokens: 0, computed_tokens: 500, cache_load_progress: null });
+  // The first sample after a failed restore has no baseline for a live rate.
   failed.timings_ms.prefill = 500;
   step();
-  assert.match(working(), /^Qwen cold prefill · 500 \/ 10,000 tok · 1,000 t\/s · \d+\.\ds$/);
+  assert.match(working(), /^Qwen cold prefill · 500 \/ 10,000 tok · \d+\.\ds$/);
   assert.doesNotMatch(working(), /snapshot restore/);
 
   f.end(0);
@@ -807,7 +808,7 @@ test("snapshot restore keeps one line and never regresses as scheduler samples c
   // means the status must not treat the lookup as a successful restore.
   Object.assign(cold, { phase: "prefill", cached_tokens: 0, computed_tokens: 500 });
   step();
-  assert.match(working(), /^Qwen cold prefill · 500 \/ 10,000 tok · 1,000 t\/s · \d+\.\ds · Cache load attempt · 0 tokens reused · 2\.4s wall$/);
+  assert.match(working(), /^Qwen cold prefill · 500 \/ 10,000 tok · \d+\.\ds · Cache load attempt · 0 tokens reused · 2\.4s wall$/);
   assert.doesNotMatch(working(), /snapshot restore/);
 
   f.emit("session_switch");

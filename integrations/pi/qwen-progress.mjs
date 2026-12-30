@@ -11,6 +11,12 @@ import { nativeTelemetryOrigin } from "./qwen-native-telemetry.mjs";
 const TICK_MS = 100;
 const MIN_LIVE_RATE_SECONDS = 0.5;
 export const OUTPUT_IDLE_MS = 2000;
+export const OPEN_RESPONSE = "backend response open · waiting for provider stream";
+
+export function silentResponse(label, now, lastProgressAt) {
+	if (lastProgressAt === undefined || now - lastProgressAt < 30_000) return;
+	return `${label} response open · no progress reported for ${Math.floor((now - lastProgressAt) / 1000)}s · Esc to stop`;
+}
 const ROLLING_RATE_MS = 3000;
 const STATUS_KEY = "qwen-output-rate";
 const isRadiance = (ctx) => piBackendFor(ctx?.model)?.telemetry === "radiance-phase-feed";
@@ -43,6 +49,31 @@ export function formatRequestProgress({ phase, contextTokens, elapsedSeconds, la
 	const formattedContext = formatContextTokens(contextTokens);
 	const context = formattedContext === undefined ? "" : ` (~${formattedContext} ctx)`;
 	return `${label} ${phase}${context} • ${elapsedSeconds}s`;
+}
+
+export function samplePrefill(previous, sample) {
+	const { prepared, elapsed } = sample;
+	// Readmission can retain already computed tokens but reset the phase clock.
+	// Measure within one continuous prefill period using backend samples.
+	if (!previous || previous.id !== sample.id || previous.prompt !== sample.prompt || previous.cached !== sample.cached ||
+			previous.prepared > prepared || previous.elapsed > elapsed) {
+		return { ...sample, startPrepared: prepared, startElapsed: elapsed };
+	}
+	const { startPrepared, startElapsed } = previous;
+	const rate = prepared === previous.prepared ? previous.rate
+		: formatPrefillRate(prepared - startPrepared, elapsed - startElapsed);
+	return { ...sample, startPrepared, startElapsed, rate };
+}
+
+export function formatPrefillProgress(observation, { label, elapsedSeconds, rate, diskLoad, submit }) {
+	// Suppress the whole-request average until two samples establish the rate
+	// for this admission. A restored prefix may predate the current clock.
+	const status = requestPhaseStatus(observation, undefined, { diskLoad, prefillRate: rate ?? "" });
+	const cached = observation.requestPhase.cached_tokens;
+	const detail = Number.isFinite(submit) && submit >= 0 && cached > 0
+		? `${status.detail} · cache restore submission ${(submit / 1000).toFixed(1)}s` : status.detail;
+	const phase = `${status.phase} · ${detail}`;
+	return cached === 0 ? `${label} ${phase}` : formatRequestProgress({ phase, elapsedSeconds, label });
 }
 
 export function formatRunningTools(tools, now, label = "Qwen") {
@@ -238,7 +269,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	let progressLabel;
 	let streamOnly = false;
 	let prefill;
-	let providerHeadersReceived = false;
+	let providerHeadersReceived = false, lastProgressAt;
 	let schedulerSignature;
 	let schedulerStateSince = 0;
 	let schedulerComputedTokens;
@@ -462,7 +493,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		if (!observation.available) {
 			return providerHeadersReceived
 				? observation.configured === false
-					? "backend response open · waiting for provider stream"
+					? OPEN_RESPONSE
 					: "scheduler telemetry unavailable · backend wait unknown"
 				: undefined;
 		}
@@ -643,10 +674,17 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			!(phaseRow.cache_load_progress?.job_id > snapshot.load.job_id);
 		const waits = finishedSnapshotPhase ? { ...schedulerState, requestPhase: undefined } : schedulerState;
 		const { firstDataAt, lastOutputAt } = generation;
-		if (waits.requestPhase?.phase === "prefill" && waits.requestPhase.cached_tokens === 0 &&
-			(firstDataAt === undefined || now - lastOutputAt >= OUTPUT_IDLE_MS)) {
-			const prefill = requestPhaseStatus(waits);
-			activeUi.setWorkingMessage(`${progressLabel} ${prefill.phase} · ${prefill.detail}`);
+		const row = waits.requestPhase;
+		if (!streamOnly) {
+			prefill = row?.phase === "prefill" && Number.isFinite(row.phase_elapsed_ms) &&
+				Number.isSafeInteger(row.cached_tokens) && row.computed_tokens >= row.cached_tokens
+				? samplePrefill(prefill, { id: row.request_id, prompt: row.input_tokens, cached: row.cached_tokens,
+					prepared: Math.min(row.computed_tokens, row.input_tokens) - row.cached_tokens, elapsed: row.phase_elapsed_ms })
+				: undefined;
+		}
+		if (row?.phase === "prefill" && (firstDataAt === undefined ||
+			(row.cached_tokens === 0 && now - lastOutputAt >= OUTPUT_IDLE_MS))) {
+			activeUi.setWorkingMessage(formatPrefillProgress(waits, { label: progressLabel, elapsedSeconds, rate: prefill?.rate }));
 			return;
 		}
 		if (firstDataAt !== undefined) {
@@ -663,11 +701,18 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			return;
 		}
 
+		if (waits.configured === false && !waits.request && !waits.requestPhase) {
+			const warning = silentResponse(progressLabel, now, lastProgressAt);
+			if (warning) {
+				activeUi.setWorkingMessage(warning);
+				return;
+			}
+		}
 		if (streamOnly && prefill) {
-			const { total, cache, processed, time_ms } = prefill;
-			const rate = time_ms > 0 && processed > cache ? " · " + formatTokens(Math.round((processed - cache) * 1000 / time_ms)) + " t/s" : "";
-			activeUi.setWorkingMessage(progressLabel + " prefilling " + formatTokens(processed - cache) + " / " +
-				formatTokens(total - cache) + " tok · " + formatTokens(cache) + " cached" + rate + " · " + elapsedSeconds + "s");
+			const { prompt, cached, prepared, elapsed, rate } = prefill;
+			activeUi.setWorkingMessage(formatPrefillProgress({ requestPhase: { phase: "prefill", input_tokens: prompt,
+				computed_tokens: cached + prepared, cached_tokens: cached, phase_elapsed_ms: elapsed } },
+				{ label: progressLabel, elapsedSeconds, rate }));
 			return;
 		}
 		const schedulerPhase = firstTokenStatus(waits);
@@ -705,6 +750,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		startedAt = monotonicNow();
 		finishedAt = 0;
 		providerHeadersReceived = false;
+		lastProgressAt = undefined;
 		resetSchedulerObservation();
 		toolsFinishedAt = 0;
 		argumentsStartedAt = 0;
@@ -790,6 +836,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		cycleTiming.headers();
 		if (startedAt === 0) return;
 			providerHeadersReceived = true;
+			lastProgressAt = monotonicNow();
 			if (requestTiming) requestTiming.headersMs = monotonicNow() - startedAt;
 		phase = "backend response open; locating scheduler state";
 		render();
@@ -802,7 +849,9 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		const now = monotonicNow();
 		syncRateClock(schedulerObservation(now), now);
 		if (streamOnly && update[PROMPT_PROGRESS] && generation.firstDataAt === undefined) {
-			prefill = update[PROMPT_PROGRESS];
+			lastProgressAt = now;
+			const { total, cache, processed, time_ms } = update[PROMPT_PROGRESS];
+			prefill = samplePrefill(prefill, { prompt: total, cached: cache, prepared: processed - cache, elapsed: time_ms });
 			render();
 			return;
 		}

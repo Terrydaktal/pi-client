@@ -224,6 +224,7 @@ export function installChatFooter(pi, fetchImpl = fetch) {
       clear() { this.sequence = (this.sequence ?? 0) + 1; this.open = false; setCache(unknown); },
       begin(payload) {
         this.progressSeen = false;
+        this.diskPrefix = undefined;
         this.sequence = (this.sequence ?? 0) + 1;
         this.decoded = undefined;
         this.open = payload?.model === model.id && payload.stream === true;
@@ -241,6 +242,14 @@ export function installChatFooter(pi, fetchImpl = fetch) {
           if (disposed || !this.open || this.sequence !== sequence || this.progressSeen || this.decoded || !value) return;
           const { input_tokens: total, matched_tokens: matched, disk_saved_tokens: diskSaved,
             vram_tokens: gpu, ram_tokens: ram } = value;
+          if (matched === null && Number.isSafeInteger(total) && total > 0 && total <= profile.contextWindow &&
+              Number.isSafeInteger(diskSaved) && diskSaved >= 0 && diskSaved <= total &&
+              value.disk_prefix_tokens === diskSaved) {
+            // A recognised disk prefix cannot tell us what's already resident.
+            this.diskPrefix = { total, diskSaved };
+            setCache(formatRequestCache(ui.theme, { diskSaved }));
+            return;
+          }
           if (![total, matched, diskSaved, gpu, ram].every(n => Number.isSafeInteger(n) && n >= 0) ||
               total > profile.contextWindow || matched > total || gpu + ram > matched || diskSaved > total) return;
           setCache(formatRequestCache(ui.theme, { gpu, ram, diskSaved, disk: matched - gpu - ram, cold: total - matched }));
@@ -250,10 +259,15 @@ export function installChatFooter(pi, fetchImpl = fetch) {
       progress({ cache, processed, total }) {
         if (this.decoded || !Number.isSafeInteger(cache) || cache < 0 || cache > processed) return;
         const reading = measureStreamCache(profile, total, processed);
+        if (reading && this.diskPrefix?.total === total) reading.diskSaved = this.diskPrefix.diskSaved;
         if (reading) { this.progressSeen = true; setCache(formatRequestCache(ui.theme, reading)); }
       },
       usage(usage, done, kv) {
         const reading = measureDecodedPrompt(profile, usage, kv);
+        if (!done && reading && reading.diskSaved === undefined &&
+            this.diskPrefix?.total === usage.input + usage.cacheRead + usage.cacheWrite) {
+          reading.diskSaved = this.diskPrefix.diskSaved;
+        }
         if (done) setCache(formatRequestCache(ui.theme, undefined, reading, false));
         // Most decode events repeat exactly the same input count.
         else if (reading && (!this.decoded || this.decoded.gpu !== reading.gpu || this.decoded.ram !== reading.ram || this.decoded.disk !== reading.disk)) {

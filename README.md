@@ -101,7 +101,7 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   [Session admission](packages/coding-agent/src/core/agent-session.ts)
 - **Reuse the conversation cache during compaction (extension, Pi source, integration).** Pi appends
   one checkpoint instruction to the current conversation when the engine can count the prompt
-  and report cached tokens before submission (Qwen4) or at the start of prefill (Muse Glimmer).
+  and report saved prefixes for supported engines. Muse confirms actual reuse during prefill and reports newly saved prompt tokens when a snapshot completes.
   Pi keeps the system prompt, active tool schemas and context selections. If reuse cannot be measured,
   less than half the prompt is cached or fewer than 2,048 tokens remain, Pi uses the same structured
   checkpoint instructions with just the older history. Desktop and Opsec release checks replay
@@ -733,7 +733,7 @@ capabilities. Several models can use the same adapter.
 | --- | ---: | --- | --- |
 | Qwen3.8 27B | 327,952 | Radiance with vLLM | Direct snapshot protocol and scheduler phases |
 | Qwen4 35B A3B | 1,048,576 | Radiance | Native prefix preview and worker statistics |
-| Muse Glimmer 1.5 30B Abliterated | 786,432 | llama.cpp | Streamed usage and active GPU KV, without persistent disk snapshots |
+| Muse Glimmer 1.5 30B Abliterated | 786,432 | llama.cpp | Streamed usage, active GPU KV and persistent per-chat disk snapshots |
 
 These are the bundled defaults. The installed catalogue can supply other models and
 limits. `/backend` groups loaded models by the device running them. When another model

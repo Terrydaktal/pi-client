@@ -1,4 +1,4 @@
-import { formatRequestCache, measureStreamCache } from "./chat-cache-footer.mjs";
+import { formatCompactionCacheBreakdown, formatRequestCache } from "./chat-cache-footer.mjs";
 import { appendCompactionTiming } from "./qwen-radiance-compaction-progress.mjs";
 import { PROMPT_PROGRESS, streamGenerationStats } from "./qwen-transport-diagnostics.mjs";
 import { createGenerationMeter, withContinuousUsage, managedStreamPayload } from "./qwen-progress.mjs";
@@ -185,8 +185,7 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
       const ui = currentUI();
       if (!ui) { controller.finish(); return; }
       if (streamKey) {
-        const processed = backendProgress?.phase === "generate" ? input : backendProgress?.computedTokens;
-        const cache = formatRequestCache(ui.theme, measureStreamCache(profile, input, processed));
+        const cache = formatCompactionCacheBreakdown(controller.getCacheProgress(), ui.theme);
         if (cache !== lastCache) ui.setStatus?.(streamKey, cache);
         lastCache = cache;
       }
@@ -337,6 +336,11 @@ export function installStockCompaction(pi, { customCompaction, createRequestTele
           return { phase: "wait", inputTokens: input };
         }
         const { phase, computedTokens, residency } = backendProgress;
+        if (streamKey) {
+          return { phase, inputTokens: input, cachedTokens: cached, diskSnapshots: profile.diskSnapshots,
+            computedTokens: phase === "generate" ? input : computedTokens,
+            resident: profile.activeKv === "cpu" ? "ram" : profile.activeKv === "gpu" ? "gpu" : undefined };
+        }
         return { phase, inputTokens: input,
           computedTokens: count(computedTokens) ? Math.min(input, computedTokens) : undefined,
           cachedTokens: cached, resident: residency };

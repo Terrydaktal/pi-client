@@ -57,9 +57,9 @@ export function formatCompactionCacheBreakdown(progress, theme) {
     : computed !== undefined && cached !== undefined ? inputTokens - Math.max(computed, cached) : undefined;
   const gpu = resident === "gpu" ? computed : resident === "ram" || computed === 0 ? 0 : undefined;
   const ram = resident === "ram" ? computed : resident === "gpu" || computed === 0 ? 0 : undefined;
-  // The saved transcript's disk count may cover a different prompt. Only a
-  // confirmed cache miss establishes that none of this request was reused.
-  const disk = cached === 0 ? 0 : undefined;
+  // A cache hit does not identify the tier. A miss or an absent disk tier
+  // rules out disk reuse for this request.
+  const disk = cached === 0 || (progress?.diskSnapshots === false && computed !== undefined) ? 0 : undefined;
   return formatCacheBreakdown({ gpu, ram, disk, diskSaved: disk, cold }, undefined, undefined, theme, true);
 }
 
@@ -86,6 +86,9 @@ export function measureDecodedPrompt(profile, usage, kv) {
     const { gpu_tokens: gpu, ram_tokens: ram, disk_tokens: disk } = kv;
     const tiers = [gpu, ram, disk].filter(n => n !== undefined);
     if (tiers.length && tiers.every(n => count(n) && n <= total)) {
+      if (gpu === undefined && ram === undefined) {
+        return { ...measureStreamCache(profile, total, total), disk, diskSaved: disk };
+      }
       return { gpu, ram, disk, diskSaved: disk, cold: 0 };
     }
   }

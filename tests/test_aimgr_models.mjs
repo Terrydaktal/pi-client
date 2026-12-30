@@ -130,7 +130,9 @@ test("all managed chat models inherit the shared Pi behaviour, including future 
   handlers.get("message_update")({ assistantMessageEvent: {
     [PROMPT_PROGRESS]: { total: 26000, processed: 11000, cache: 9000 },
   } });
-  assert.equal(statuses.get("fixture-r9700-cache-residency"), "VRAM 11,000 · RAM 0 · Disk 0 · Cold 15,000");
+  assert.equal(profile.capabilities.diskSnapshots, true);
+  // A progress event alone cannot establish the size of the persisted prefix.
+  assert.equal(statuses.get("fixture-r9700-cache-residency"), "VRAM 11,000 · RAM 0 · Disk ? · Cold 15,000");
   handlers.get("session_shutdown")();
   assert.throws(() => buildChatRegistry({ ...catalog, duplicate: catalog.glimmer }, lifecycle));
   assert.throws(() => verifyManagedChats({}), /Missing or incompatible/);
@@ -200,11 +202,11 @@ for (const [provider, entry] of managedChats) {
       assert.equal(cache(), tiers("105,050") + "\u00a0\u00a0131");
       if (provider === muse.provider) {
         const reading = measureQwen4RequestCache({ state: "prefill", prompt: 105181, computed: 105050,
-          vram_tokens: 105050, ram_tokens: 0, disk_saved_tokens: 0 });
+          vram_tokens: 105050, ram_tokens: 0, disk_saved_tokens: entry.capabilities.diskSnapshots ? undefined : 0 });
         assert.equal(cache(), formatQwen4RequestCache(theme, reading));
         assert.equal(cache(), formatCacheBreakdown(reading, undefined, undefined, theme, true));
         fire("message_update", { assistantMessageEvent: { [PROMPT_PROGRESS]: { total: 15000, cache: 0, processed: 0 } } });
-        assert.equal(cache(), "VRAM 0 · RAM 0 · Disk 0 · Cold [error]15,000");
+        assert.equal(cache(), entry.capabilities.diskSnapshots ? "VRAM 0 · RAM 0 · Disk ? · Cold [warning]15,000" : "VRAM 0 · RAM 0 · Disk 0 · Cold [error]15,000");
       }
       fire("message_update", { assistantMessageEvent: { partial: { usage } } });
       assert.equal(cache(), tiers("105,181") + "\u00a0".repeat(4) + "0");
@@ -297,7 +299,7 @@ test("only unavailable engine features with an explicit explanation can be waive
   const profiles = managedProfiles;
   const check = patch => buildChatRegistry({ ...catalog, glimmer: { ...catalog.glimmer, ...patch } }, profiles);
   for (const limitations of [null, [], {}, { diskSnapshots: " " }, { ...catalog.glimmer.limitations, compaction: "skip" }]) {
-    assert.throws(() => check({ limitations }), /limitation/);
+    assert.throws(() => check({ diskSnapshots: false, limitations }), /limitation/);
   }
   assert.throws(() => check({ speculativeDecoding: false }), /limitation/);
   assert.doesNotThrow(() => check({ speculativeDecoding: false,

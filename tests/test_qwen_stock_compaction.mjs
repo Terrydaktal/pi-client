@@ -65,12 +65,13 @@ test("Stream compaction uses the shared cache footer and resets it after abort",
   const progress = getStockCompactionProgress(h.ctx);
   progress.begin(model);
   progress.observeEvent({ [Symbol.for("qwen-r9700:prompt-progress:v1")]: { total: 8000, cache: 5000, processed: 6200 } });
-  assert.equal(cache(), "VRAM 6,200 · RAM 0 · Disk 0 · Cold 1,800");
+  const disk = managedChats.get(model.provider).capabilities.diskSnapshots === false ? "0" : "?";
+  assert.equal(cache(), `VRAM 6,200 · RAM 0 · Disk ${disk} · Cold 1,800`);
   const timing = Symbol.for("qwen-r9700:tool-cycle-provider:v1");
   progress.observeEvent({ partial: { usage: { input: 3000, cacheRead: 5000, cacheWrite: 0, output: 3 },
     [timing]: { generationStats: { last_round_ms: 28.375, acceptance_rate_3s: 0.7 } } } });
   assert.match(h.rows.at(-1), /round 28\.4 ms • acceptance 70\.0%/);
-  assert.equal(cache(), "VRAM 8,000 · RAM 0 · Disk 0 · Cold 0");
+  assert.equal(cache(), `VRAM 8,000 · RAM 0 · Disk ${disk} · Cold 0`);
   h.abort.abort();
   assert.equal(cache(), "VRAM ? · RAM ? · Disk ? · Cold ?");
 });

@@ -5,10 +5,9 @@ import { piBackendFor } from "./pi-backends.mjs";
 import { createQwen4CachePreview, formatQwen4CachePreview, formatQwen4RequestCache,
   measureQwen4RequestCache } from "./qwen4-cache-preview.mjs";
 import { readCacheReusePreviewState } from "./qwen-cache-reuse-preview.mjs";
-import { OUTPUT_IDLE_MS, createGenerationMeter, formatFinishedProgress, formatGenerationProgress, formatRequestProgress,
-  formatRunningTools, reportedOutputTokens, withContinuousUsage } from "./qwen-progress.mjs";
-import { formatGenerationStats, formatGpuBusy, formatPrefillRate, REQUEST_PHASE_LABELS,
-  requestPhaseStatus } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { OPEN_RESPONSE, silentResponse, OUTPUT_IDLE_MS, createGenerationMeter, formatFinishedProgress, formatGenerationProgress, formatRequestProgress,
+  formatRunningTools, samplePrefill, formatPrefillProgress, reportedOutputTokens, withContinuousUsage } from "./qwen-progress.mjs";
+import { formatGenerationStats, formatGpuBusy, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
 import { managedBackend, WAITING_FOR_API } from "./qwen-radiance-connection.mjs";
 import { formatCompactionCacheBreakdown } from "./qwen-cache-residency.mjs";
 import { getStockCompactionProgress } from "./qwen-stock-compaction.mjs";
@@ -21,7 +20,6 @@ import { PROMPT_PROGRESS } from "./qwen-transport-diagnostics.mjs";
 export { sessionLabel };
 
 const inventoryIntervalMs = 5000;
-const responseGraceMs = 30_000;
 const requestContexts = globalThis[Symbol.for("qwen.radiance.request.context")] ??= new Map();
 const nativeContexts = new Map();
 const pollingClients = new WeakMap();
@@ -90,29 +88,14 @@ function measurePrefill(previous, request) {
     prepared: Math.min(request.prompt, request.computed) - request.cached, elapsed: request.phase_elapsed_ms });
 }
 
-function samplePrefill(previous, sample) {
-  const { prepared, elapsed } = sample;
-  // Readmission can retain already computed tokens but reset the phase clock.
-  // Measure within one continuous prefill period using backend samples.
-  if (!previous || previous.id !== sample.id || previous.prompt !== sample.prompt || previous.cached !== sample.cached ||
-      previous.prepared > prepared || previous.elapsed > elapsed) {
-    return { ...sample, startPrepared: prepared, startElapsed: elapsed };
-  }
-  const { startPrepared, startElapsed } = previous;
-  const rate = prepared === previous.prepared ? previous.rate
-    : formatPrefillRate(prepared - startPrepared, elapsed - startElapsed);
-  return { ...sample, startPrepared, startElapsed, rate };
-}
-
 function progress(state, request, now) {
   const { phase, tools, startedAt, finishedAt, toolsFinishedAt, generation, progressLabel: label } = state;
   if (tools.size) return formatRunningTools([...tools.values()], now, label);
   if (finishedAt !== undefined) return formatFinishedProgress({ finishedAt, toolsFinishedAt, now, label });
   const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  const lastProgressAt = state.streamPrefillAt ?? state.headersAt;
-  if (lastProgressAt !== undefined && !request && !state.modelState &&
-      generation.firstDataAt === undefined && now - lastProgressAt >= responseGraceMs) {
-    return `${label} response open · no progress reported for ${Math.floor((now - lastProgressAt) / 1000)}s · Esc to stop`;
+  if (!request && !state.modelState && generation.firstDataAt === undefined) {
+    const warning = silentResponse(label, now, state.streamPrefillAt ?? state.headersAt);
+    if (warning) return warning;
   }
   const waiting = waitingForRequest(state, request, now);
   const load = nativeCacheLoadStatus(request?.cache_load_progress);
@@ -150,13 +133,9 @@ function progress(state, request, now) {
   if (prefill) {
     const { prompt, computed, cached, elapsed, rate } = prefill;
     const diskLoad = load?.progress.status === "loading" ? undefined : load;
-    const status = requestPhaseStatus({ requestPhase: { phase: "prefill", input_tokens: prompt,
-      computed_tokens: computed, cached_tokens: cached,
-      phase_elapsed_ms: elapsed } }, undefined, { diskLoad, prefillRate: rate });
-    const submit = request?.cache_load_progress?.restore_submit_ms;
-    const detail = number(submit) && cached > 0 ? `${status.detail} · cache restore submission ${(submit / 1000).toFixed(1)}s` : status.detail;
-    if (cached === 0) return `${label} ${status.phase} · ${detail}`;
-    return formatRequestProgress({ phase: `${status.phase} · ${detail}`, elapsedSeconds, label });
+    return formatPrefillProgress({ requestPhase: { phase: "prefill", input_tokens: prompt,
+      computed_tokens: computed, cached_tokens: cached, phase_elapsed_ms: elapsed } },
+      { label, elapsedSeconds, rate, diskLoad, submit: request?.cache_load_progress?.restore_submit_ms });
   }
   if (waiting?.detail) return `${label} ${waiting.phase} · ${waiting.detail} • ${elapsedSeconds}s`;
   const backendPhase = request?.state === "decode" ? `awaiting first model output · ${(phaseElapsed / 1000).toFixed(1)}s`
@@ -539,7 +518,7 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
   pi.on("after_provider_response", () => {
     if (!active?.requestOpen || active.generation.firstDataAt !== undefined) return;
     active.headersAt = performance.now();
-    active.phase = "backend response open; awaiting progress";
+    active.phase = OPEN_RESPONSE;
     render(active);
   });
   const phases = { thinking_delta: "reasoning", text_delta: "answer", toolcall_delta: "generating tool arguments" };
