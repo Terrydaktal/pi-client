@@ -17,8 +17,34 @@ const statusIndicatorUrl = pathToFileURL(
 ).href;
 const { InteractiveMode } = await import(interactiveModeUrl);
 const { initTheme } = await import(themeUrl);
-const { RetryStatusIndicator } = await import(statusIndicatorUrl);
+const { RetryStatusIndicator, WorkingStatusIndicator } = await import(statusIndicatorUrl);
 initTheme("dark");
+
+test("a wrapped generation status keeps the editor in place through tool calls", (t) => {
+	const ui = { requestRender() {} };
+	const reasoning = "Qwen reasoning: 1,266 tok • 253.4 t/s, 252.0 t/s avg • round 13.6 ms • acceptance 44.1% • first data 0.2s • 5s";
+	const tool = "Qwen running read_file 0s • model output ended";
+	for (const width of [64, 71]) {
+		const indicator = new WorkingStatusIndicator(ui, reasoning);
+		t.after(() => indicator.dispose());
+		const initial = indicator.render(width);
+		assert.equal(initial.length, 3);
+		indicator.setMessage(tool);
+		const shorter = indicator.render(width);
+		assert.equal(shorter.length, initial.length);
+		assert.ok(shorter[1].includes(tool));
+		assert.equal(shorter[2].trim(), "");
+		indicator.setMessage(reasoning);
+		assert.deepEqual(indicator.render(width), initial);
+		indicator.setMessage(tool);
+		assert.equal(indicator.render(160).length, 2);
+		assert.equal(indicator.render(width).length, 2);
+
+		const nextTurn = new WorkingStatusIndicator(ui, tool);
+		t.after(() => nextTurn.dispose());
+		assert.equal(nextTurn.render(width).length, 2);
+	}
+});
 
 function modeFixture(InteractiveMode) {
 	const mode = Object.create(InteractiveMode.prototype);

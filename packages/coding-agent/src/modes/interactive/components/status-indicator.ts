@@ -36,6 +36,9 @@ export class StatusIndicator extends Loader {
 }
 
 export class WorkingStatusIndicator extends StatusIndicator {
+	private progressWidth = 0;
+	private progressRows = 0;
+
 	constructor(ui: TUI, message: string, indicator?: WorkingIndicatorOptions, colorFn?: (text: string) => string) {
 		super(
 			"working",
@@ -45,6 +48,20 @@ export class WorkingStatusIndicator extends StatusIndicator {
 			message,
 			indicator,
 		);
+	}
+
+	override render(width: number): string[] {
+		const lines = super.render(width);
+		// A shorter tool label must not pull the editor up into the space
+		// used by wrapped generation statistics. Reserve only rows this
+		// indicator has actually used at the current terminal width.
+		if (width !== this.progressWidth) {
+			this.progressWidth = width;
+			this.progressRows = 0;
+		}
+		this.progressRows = Math.max(this.progressRows, lines.length);
+		while (lines.length < this.progressRows) lines.push("");
+		return lines;
 	}
 }
 
