@@ -4,7 +4,12 @@ set -euo pipefail
 cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/.."
 manifest=integrations/pi/client-manifest.json
 version=$(jq -er '.sdk.version' "$manifest")
-sdk=$(realpath -m -- "${QWEN_TEST_PI_ROOT:-$HOME/.local/share/qwen-r9700/pi/$version/node_modules/@earendil-works}")
+selection="${XDG_CONFIG_HOME:-$HOME/.config}/qwen-r9700/pi-radiance/client.json"
+install_root="$HOME/.local/share/qwen-r9700/pi"
+if [[ -z ${QWEN_TEST_PI_ROOT:-} && -f $selection ]]; then
+	install_root="$(jq -er '.runtimeRoot | select(startswith("/"))' "$selection")/install"
+fi
+sdk=$(realpath -m -- "${QWEN_TEST_PI_ROOT:-$install_root/$version/node_modules/@earendil-works}")
 receipt="$sdk/pi-coding-agent/coherence-build.json"
 if [[ ! -f "$sdk/pi-coding-agent/dist/core/sdk.js" || ! -f "$receipt" ]] ||
 	! jq -e --arg version "$version" '.schema == "coherence.pi.installed-build.v1" and .version == $version and .patches_verified == true' "$receipt" >/dev/null; then

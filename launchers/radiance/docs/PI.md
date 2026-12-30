@@ -116,6 +116,14 @@ root to install the SDK and desktop profile. The default install directory is
 the content-addressed desktop release selected by `desktop/current`.
 The release's `profile.json` records its files and hashes.
 
+For a [managed desktop release](../../../docs/PI.md#desktop-release-retention),
+run `launchers/radiance/scripts/install-pi-desktop` from the repository root.
+It stages the SDK and profile together, names the release from the verified
+fork version and updates its internal `bin/pi` link. Set `runtimeRoot` in the
+desktop configuration to the printed release directory. The next launch
+or `/restart` updates `current` and `previous` under `~/.local/share/pi-client/`.
+Keep the public `pi` command linked to the desktop launcher.
+
 The SDK's `coherence-build.json` sits beside the installed
 `@earendil-works/pi-coding-agent/package.json`. It records the compiled
 JavaScript inventory and verified source inputs. See [build and verification](../../../README.md#develop-and-package)

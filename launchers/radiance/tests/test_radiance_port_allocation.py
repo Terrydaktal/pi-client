@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import subprocess
 import time
@@ -152,6 +153,16 @@ done
     # The profile installer verifies the SDK even when the test CLI is a stub.
     if "QWEN_TEST_PI_ROOT" in os.environ:
         sdk = Path(os.environ["QWEN_TEST_PI_ROOT"]).resolve()
+    else:
+        from pi_client_paths import pi_client_root
+
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "qwen-r9700/pi-radiance/client.json"
+        install = (Path(json.loads(config.read_text())["runtimeRoot"]) / "install"
+                   if config.is_file() else Path.home() / ".local/share/qwen-r9700/pi")
+        manifest = pi_client_root() / "integrations/pi/client-manifest.json"
+        version = json.loads(manifest.read_text())["sdk"]["version"]
+        sdk = install / version / "node_modules/@earendil-works"
+    if sdk.is_dir():
         target = home / ".local/share/qwen-r9700/pi" / sdk.parent.parent.name / "node_modules"
         target.mkdir(parents=True)
         (target / "@earendil-works").symlink_to(sdk, target_is_directory=True)
@@ -160,21 +171,23 @@ done
     windows_tools.mkdir()
     (windows_tools / "index.mjs").write_text("export const fixture = true;")
     (windows_tools / "LICENSE").write_text("Test fixture")
+    environment = os.environ.copy()
+    for key in ("QWEN_PI_STAGED_ROOT", "COHERENCE_PI_CLIENT_ROOT", "QWEN_PI_DESKTOP_CONFIG"):
+        environment.pop(key, None)
+    environment.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                       PI_WINDOWS_SSH_TOOLS_ROOT=str(windows_tools))
     subprocess.check_output(
         [str(RADIANCE_LAUNCHER.with_name("install-pi-client-profile")),
          "--install-root", str(home / ".local/share/qwen-r9700/pi")],
-        env={**os.environ, "HOME": str(home), "PI_WINDOWS_SSH_TOOLS_ROOT": str(windows_tools)},
+        env=environment,
         timeout=15,
     )
 
     searchtool = tmp_path / "searchtool.mjs"
     searchtool.write_text("export default function () {}\n", encoding="utf-8")
 
-    environment = os.environ.copy()
     environment.update(
         {
-            "HOME": str(home),
-            "PI_WINDOWS_SSH_TOOLS_ROOT": str(windows_tools),
             "PATH": f"{fake_bin}:{environment['PATH']}",
             "FAKE_RADIANCE_SERVER": str(server),
             "XDG_RUNTIME_DIR": str(runtime_directory),

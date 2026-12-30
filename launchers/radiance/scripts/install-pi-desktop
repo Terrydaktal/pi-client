@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Stage and verify a versioned desktop build before selecting it in client.json."""
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from pi_release_retention import owned, publish_stage
+
+
+def main():
+    if len(sys.argv) != 1:
+        raise SystemExit("usage: install-pi-desktop")
+    os.umask(0o077)
+    scripts = Path(__file__).resolve().parent
+    base = Path.home() / ".local/share/pi-client"
+    releases = base / "releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    owned(base, directory=True)
+    owned(releases, directory=True)
+    stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=releases))
+    print(f"Staging in {stage}", file=sys.stderr)
+    subprocess.run([scripts / "install-pi-coding-agent", "--install-root", stage / "install",
+                    "--bin-dir", stage / "bin"], check=True, stdout=sys.stderr)
+    release = publish_stage(stage)
+    subprocess.run([release / "bin/pi", "--version"], check=True, stdout=sys.stderr)
+    print(release)
+
+
+if __name__ == "__main__":
+    main()

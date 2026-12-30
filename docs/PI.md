@@ -242,6 +242,35 @@ owned by your user and readable only by that user (for example mode `0600`).
 Use `--dry-run` to check which file is selected. Ctrl+O shows the full paths
 in the startup listing. Use `/restart` to load changes in an open session.
 
+### Desktop release retention
+
+Run `launchers/radiance/scripts/install-pi-desktop` to build a release under
+`~/.local/share/pi-client/releases/<fork-version>/` with its own `bin/pi` and
+`install/`. The installer checks the version against the installed package
+and build records, refuses to replace an existing version and prints the new
+directory. Building alone leaves the selected release unchanged.
+
+To activate a build, set `runtimeRoot` in `client.json` to the absolute directory
+printed by the installer. Normal startup and `/restart` record that selection
+in `~/.local/share/pi-client/history.json` and update the relative `current` and
+`previous` links beside it. The launcher requires a direct path in the config.
+To roll back, use the output of `readlink -f ~/.local/share/pi-client/previous`
+as `runtimeRoot` and restart Pi. The first selection has no previous build.
+
+The launcher uses selection order to decide which releases to keep.
+It keeps the selected build, the previously selected build and any builds still
+in use. A build that has never been selected stays untouched. The active build
+also keeps its current desktop profile, the newest other profile and profiles
+referenced by running sessions.
+
+During migration, `legacy` in the history lists the old release names that
+can retire once their sessions exit. The launcher checks process identities,
+startup receipts and pinned paths before invoking `~/.local/bin/trash`.
+Missing evidence or a failed Trash command defers cleanup. Pinned launches,
+explicit staging overrides and dry runs do not trigger cleanup.
+
+### Windows tools
+
 The Windows command and copy tools accept a `Host` alias from `~/.ssh/config`.
 Set `HostName`, `User`, `Port`, and `IdentityFile` there, then pass the alias as
 `host`. OpenSSH applies those settings when Pi omits user and port. Explicit

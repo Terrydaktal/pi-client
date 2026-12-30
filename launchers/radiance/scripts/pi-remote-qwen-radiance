@@ -727,6 +727,16 @@ def run(args, pi_args):
                          prefer_resident=not restart and not args.pinned_client_profile and not local_report_only(pi_args),
                          restart_session=restart.session if restart else None,
                          restart_model=restart.model if restart else None)
+        if DESKTOP_CONFIG and not args.pinned_client_profile and not local_report_only(pi_args):
+            selected = Path(config["environment"]["QWEN_PI_STAGED_ROOT"])
+            if selected.parent == Path.home() / ".local/share/pi-client/releases":
+                try:
+                    from pi_release_retention import retain
+                    retain(Path.home(), selected, desktop_client_config_path(), runtime / "pi/processes")
+                except BlockingIOError:
+                    pass  # Another launcher is refreshing the store.
+                except (ImportError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+                    print(f"Pi release cleanup deferred: {error}", file=sys.stderr)
         connection_args = argparse.Namespace(
             state=state, launcher=HELPER, remote=args.remote, local_port=port,
             remote_port=config["remote_port"], log_directory=state_root,

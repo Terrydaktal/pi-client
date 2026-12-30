@@ -39,7 +39,7 @@ def _offline_environment(tmp_path: Path, mode: str) -> tuple[dict[str, str], Pat
         }
     )
     fake_bin = tmp_path / "bin"
-    sdk = Path(os.environ.get("QWEN_TEST_PI_ROOT", Path.home() / f".local/share/qwen-r9700/pi-radiance/install/{SDK_VERSION}/node_modules/@earendil-works"))
+    sdk = home / f".local/share/qwen-r9700/pi/{SDK_VERSION}/node_modules/@earendil-works"
     (fake_bin / "core").symlink_to(sdk / "pi-coding-agent/dist/core", target_is_directory=True)
     _write_executable(
         fake_bin / "ssh",
@@ -848,6 +848,13 @@ def test_managed_pi_uses_the_package_version_without_running_the_cli(tmp_path: P
     environment, home, project = _offline_environment(tmp_path, "transport-offline")
     link = home / ".local/bin/pi"
     package = home / f".local/share/qwen-r9700/pi/{SDK_VERSION}/node_modules/@earendil-works/pi-coding-agent"
+    # The installer fixture links to the verified SDK. Never write synthetic
+    # package metadata or a stub CLI into that shared installation.
+    if package.parent.is_symlink():
+        sdk = package.parent.resolve(strict=True)
+        package.parent.unlink()
+        package.mkdir(parents=True)
+        shutil.copy2(sdk / "pi-coding-agent/coherence-build.json", package / "coherence-build.json")
     cli = package / SDK.get("entryPoint", "dist/cli.js")
     cli.parent.mkdir(parents=True)
     source = link.read_text().replace('if sys.argv[1:] == ["--version"]:',
