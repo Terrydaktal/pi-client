@@ -1146,12 +1146,25 @@ def test_launch_modes_share_the_authenticated_tunnel(tmp_path: Path, startup_fla
 
 @pytest.mark.parametrize("restart_model, backend_mode, print_mode", [
     (None, "online", False), ("legacy", "online", False), ("qwen38", "online", False), ("qwen4", "online", False),
-    ("other", "online", False), (None, "transport-stalled", False),
+    ("other", "online", False), ("qwen4-reexec", "online", False), (None, "transport-stalled", False),
     (None, "other-model-active", False), (None, "gpu-busy", False),
     (None, "backend-free", False), (None, "online", True),
 ])
 def test_normal_launch_returns_the_terminal_and_pis_exit_status(tmp_path, restart_model, backend_mode, print_mode):
     environment, home, project = _offline_environment(tmp_path, backend_mode)
+    launcher = RADIANCE_LAUNCHER
+    replace_supervisor = restart_model == "qwen4-reexec"
+    if replace_supervisor:
+        restart_model = "qwen4"
+        environment["COHERENCE_PI_CLIENT_ROOT"] = str(pi_client_root())
+        # Change only a private launcher copy while the first Pi child runs.
+        launcher = tmp_path / "supervisor/scripts" / RADIANCE_LAUNCHER.name
+        launcher.parent.mkdir(parents=True)
+        shutil.copy2(RADIANCE_LAUNCHER, launcher)
+        for sibling in RADIANCE_LAUNCHER.parent.iterdir():
+            if sibling.is_file() and sibling.name != launcher.name:
+                (launcher.parent / sibling.name).symlink_to(sibling)
+        environment["REEXEC_PROOF"] = str(tmp_path / "restarted")
     session = project / "saved chat.jsonl"
     session.write_text('{"type":"session","id":"synthetic-restart"}\n')
     environment.update(FAKE_PI_RESTART=restart_model or "", FAKE_PI_SESSION=str(session),
@@ -1215,6 +1228,15 @@ if restore:
     assert (Path(os.environ["PI_WINDOWS_SSH_TOOLS_ROOT"]) / "index.mjs").read_bytes().endswith(
         b"// Windows tool edited while Pi was open.\\n"
     )
+    # Even an unchanged launcher re-execs. The Linux process ID is preserved.
+    cmd = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\\x00")
+    assert cmd[-3:-1] == [b"--session", os.fsencode(record["session"])]
+    if model:
+        assert b"--model" not in cmd and b"--" not in cmd
+    else:
+        # Old restart records without a model must retain the explicit CLI choice.
+        assert b"--model" in cmd
+    assert "QWEN_PI_SUPERVISOR_RESTORE" not in os.environ
     Path(restore).unlink()
     print("PTY_PI_RESTARTED", flush=True)
     sys.exit(7)
@@ -1265,12 +1287,12 @@ sys.exit(7)
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(project)
-        arguments = [str(RADIANCE_LAUNCHER), "--no-install", "--", "--model", QWEN38_MODEL]
+        arguments = [str(launcher), "--no-install", "--", "--model", QWEN38_MODEL]
         if restart_model:
             arguments += ["--name", "Startup name", "startup prompt"]
         if print_mode:
             arguments += ["--print", "startup prompt"]
-        os.execve(RADIANCE_LAUNCHER, arguments, environment)
+        os.execve(launcher, arguments, environment)
     output = b""
     typed = False
     status = None
@@ -1286,6 +1308,10 @@ sys.exit(7)
             if not typed and b"PTY_PI_READY" in output:
                 if restart_model:
                     (checkout / "index.mjs").write_bytes(updated)
+                    if replace_supervisor:
+                        source = launcher.read_text().replace("    sys.exit(main())",
+                            '    Path(os.environ["REEXEC_PROOF"]).write_text(str(os.getpid()))\n    sys.exit(main())')
+                        launcher.write_text(source)
                 os.write(master, b"synthetic input\n")
                 typed = True
             child, result = os.waitpid(pid, os.WNOHANG)
@@ -1296,6 +1322,9 @@ sys.exit(7)
         assert status is not None and os.waitstatus_to_exitcode(status) == 7, output.decode(errors="replace")
         assert (b"PTY_PI_RESTARTED" in output) == bool(restart_model)
         if restart_model:
+            if replace_supervisor:
+                assert Path(environment["REEXEC_PROOF"]).read_text() == str(pid)
+                assert not list((tmp_path / "runtime").glob("pi-supervisor-*"))
             assert current.resolve() == previous
             assert (checkout / "index.mjs").read_bytes() == updated
             assert node_calls.read_text().splitlines() == ["resolve"] * (1 if restart_model in {"qwen38", "qwen4"} else 2)

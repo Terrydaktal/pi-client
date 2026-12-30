@@ -542,6 +542,10 @@ profile determine which are available.
   to select the current installed build and reopen the exact session and branch with its selected
   model, auth provider, and unsent editor text. `/restart <draft>` carries extra text. An unconsumed
   draft can be saved in a private recovery file. The restart path requires an idle chat.
+  On desktop, every `/restart` replaces the Python supervisor and Pi in the same tmux pane.
+  The supervisor releases its connections, tries to reclaim its local port and reads the
+  selected installation again. Its PID survives the restart because it uses `exec`.
+  The shared inference service and the loaded GPU model keep running.
 - **Detach one tmux viewer (extension, integration).** In a compatible shared pane, `/quit`
   and `/exit` detach only the viewer that submitted the command. Even an active turn
   continues for other viewers. Pi validates the pane token and viewer identity so a paste

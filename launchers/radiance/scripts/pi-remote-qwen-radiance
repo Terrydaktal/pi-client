@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 import shutil
@@ -20,7 +21,6 @@ from pathlib import Path
 
 from pi_client_source_root import client_source_root
 from pi_runtime_preload import SCRIPT as PRELOAD_SCRIPT
-from pi_runtime_preload import PreloadedPi
 
 SCRIPTS = Path(__file__).resolve().parent
 HELPER = SCRIPTS / "pi-radiance-launch-helper"
@@ -96,6 +96,7 @@ sys.path.insert(0, str(CLIENT_SCRIPTS))
 try:
     from pi_client_restart import (
         RestartHandoff,
+        _read_handoff,
         interactive_args,
         pi_options,
         restart_args,
@@ -106,6 +107,57 @@ finally:
 
 class LaunchError(Exception):
     pass
+
+
+SUPERVISOR_RESTORE = "QWEN_PI_SUPERVISOR_RESTORE"
+
+
+class SupervisorRestart(Exception):
+    """Unwind the listener, terminal and port lease before replacing Python."""
+
+
+def restart_supervisor(args, pi_args, restore, port):
+    environment = dict(os.environ)
+    if DESKTOP_CONFIG:
+        environment.pop("COHERENCE_PI_CLIENT_ROOT", None)
+        environment.pop("QWEN_PI_STAGED_ROOT", None)
+    environment[SUPERVISOR_RESTORE] = str(restore)
+    environment["QWEN_PI_RESTART_PORT"] = str(port)
+    argv = [sys.argv[0], "--no-install", *args.resume_options]
+    if args.no_backend_start:
+        argv.append("--reuse-existing")
+    # Keep the standard --session invocation replayable by ApplicationLauncher.
+    # The new supervisor restores the provider and model from the private record.
+    if len(pi_args) != 2 or pi_args[0] != "--session":
+        argv.append("--")
+    os.execve(sys.executable, [sys.executable, *argv, *pi_args], environment)
+
+
+def supervisor_restore(runtime, pi_args):
+    value = os.environ.pop(SUPERVISOR_RESTORE, None)
+    if not value:
+        return None, None
+    path = Path(value)
+    if (path.parent.parent != runtime or not path.parent.name.startswith("pi-supervisor-")
+            or path.name != "restore.json" or path.parent.is_symlink()):
+        raise LaunchError("invalid supervisor restart directory")
+    info = path.parent.stat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise LaunchError("unsafe supervisor restart directory")
+    restart = _read_handoff(path)
+    if not restart or pi_args[-2:] != ["--session", restart.session] or not Path(restart.session).is_file():
+        raise LaunchError("supervisor restart does not match the requested Pi session")
+    return path, restart
+
+
+def load_native_handler():
+    # The supervisor outlives Pi restarts. Pick up new deployment checks without
+    # replacing the module globals of another thread's live connection.
+    path = SCRIPTS / "pi_native_connection.py"
+    spec = importlib.util.spec_from_file_location("pi_native_connection", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.serve_connection
 
 
 class NativeConnectionRequest(socketserver.BaseRequestHandler):
@@ -132,8 +184,6 @@ class NativeConnectionRequest(socketserver.BaseRequestHandler):
             return
         self.request.settimeout(None)
 
-        from pi_native_connection import serve_connection
-
         with suppress(OSError), self.request.makefile("w", encoding="utf-8", newline="\n") as writer:
             reply = {"state": "exit"}
             try:
@@ -145,6 +195,7 @@ class NativeConnectionRequest(socketserver.BaseRequestHandler):
                         or type(request["startIfIdle"]) is not bool
                         or (request["reuseExisting"] and request["startIfIdle"])):
                     raise ValueError("invalid native backend connection request")
+                serve_connection = load_native_handler()
                 reply["code"] = serve_connection(
                     request, self.request, writer, self.server.stopping, models_file=self.server.models_file,
                 )
@@ -219,6 +270,7 @@ def options(arguments):
         "--pinned-sdk-fingerprint", "--pinned-extension",
     }
     launch_args = []
+    resume_options = []
     pi_args = []
     i = 0
     while i < len(arguments):
@@ -236,12 +288,18 @@ def options(arguments):
         if option in ("--", "--session", "--continue", "-c") or option.startswith("--session="):
             pi_args = arguments[i + (option == "--") :]
             break
+        start = i
         launch_args.append(option)
         i += 1
         if option in value_options and i < len(arguments):
             launch_args.append(arguments[i])
             i += 1
+        # Preserve explicit routing and thinking options in the order recorded
+        # by ApplicationLauncher. A restart drops any old profile pins.
+        if option.partition("=")[0] in {"--remote", "--local-port", "--thinking"}:
+            resume_options.extend(arguments[start:i])
     parsed = parser.parse_args(launch_args)
+    parsed.resume_options = resume_options
     if parsed.local_port is not None and not 1 <= parsed.local_port <= 65535:
         raise LaunchError("invalid local port")
     pin = (parsed.pinned_client_profile, parsed.pinned_pi_entry, parsed.pinned_sdk_fingerprint, parsed.pinned_extension)
@@ -308,11 +366,14 @@ def try_lease(directory, port):
 
 
 @contextmanager
-def port_lease(state_root, requested):
+def port_lease(state_root, requested, *, preferred=None):
     directory = state_root / "port-locks"
     private_directory(state_root)
     private_directory(directory)
-    for port in PORT_RANGE if requested is None else (requested,):
+    ports = PORT_RANGE if requested is None else (requested,)
+    if requested is None and preferred in PORT_RANGE:
+        ports = sorted(ports, key=lambda port: port != preferred)
+    for port in ports:
         descriptor, reason = try_lease(directory, port)
         if descriptor is not None:
             try:
@@ -546,7 +607,13 @@ def run(args, pi_args):
     if stat.S_IMODE(info.st_mode) != 0o700:
         raise LaunchError(f"connection runtime directory must have mode 0700: {runtime}")
 
-    with port_lease(state_root, args.local_port) as port, tempfile.TemporaryDirectory(
+    restore, restart = supervisor_restore(runtime, pi_args)
+    preferred = os.environ.pop("QWEN_PI_RESTART_PORT", "")
+    if restart:
+        pi_args = restart_args(pi_args, restart.session, restart.model, restart.api_key_provider)
+
+    previous_port = int(preferred) if restart and preferred.isdecimal() else None
+    with port_lease(state_root, args.local_port, preferred=previous_port) as port, tempfile.TemporaryDirectory(
         prefix="coherence.", dir=runtime,
     ) as directory:
         state = Path(directory) / "status.json"
@@ -561,7 +628,9 @@ def run(args, pi_args):
         else:
             print(f"Radiance local tunnel reserved: 127.0.0.1:{port} ({selection})", file=sys.stderr)
         config = prepare(args, port, state, pi_args,
-                         prefer_resident=not args.pinned_client_profile and not local_report_only(pi_args))
+                         prefer_resident=not restart and not args.pinned_client_profile and not local_report_only(pi_args),
+                         restart_session=restart.session if restart else None,
+                         restart_model=restart.model if restart else None)
         connection_args = argparse.Namespace(
             state=state, launcher=HELPER, remote=args.remote, local_port=port,
             remote_port=config["remote_port"], log_directory=state_root,
@@ -571,18 +640,19 @@ def run(args, pi_args):
             # Explicit /load goes through the model controller separately.
             allow_start=False,
         )
-        return run_session(args, config, connection_args, Connection, pi_args)
+        return run_session(args, config, connection_args, Connection, pi_args, restore=restore)
 
 
-def run_session(args, config, connection_args, connect, pi_args):
+def run_session(args, config, connection_args, connect, pi_args, *, restore=None):
     pi = None
-    preload = None
     interrupted = 0
     handoff = RestartHandoff(connection_args.state.parent)
+    if restore:
+        restore.replace(handoff.restore)
+        with suppress(OSError):
+            restore.parent.rmdir()
     qwen38_request = connection_args.state.parent / "connect-qwen38"
     native_socket = connection_args.state.parent / "native.sock"
-    native_server = None
-    new_session_auto = config["new_session_auto"]
 
     def stop(number, _frame):
         nonlocal interrupted
@@ -613,85 +683,74 @@ def run_session(args, config, connection_args, connect, pi_args):
                         if connection.record["state"] == "offline" and "error" in connection.record:
                             raise LaunchError(connection.record["error"])
 
-                while not interrupted:
-                    environment = {**os.environ, **config["environment"]}
-                    qwen38_request.unlink(missing_ok=True)
-                    environment["QWEN_PI_STARTUP_BACKEND"] = config["backend"]
-                    environment["QWEN_PI_STARTUP_FROM_RESIDENT"] = "1" if config.get("resident_model_selected") else "0"
-                    environment["QWEN_PI_STARTUP_IF_IDLE"] = "0"
-                    environment["QWEN_PI_NEW_SESSION_AUTO"] = "1" if new_session_auto else "0"
-                    environment["QWEN_PI_REUSE_EXISTING"] = "1"
-                    environment["QWEN_PI_BACKGROUND_BACKEND"] = "1" if background else "0"
-                    environment["QWEN_PI_LOCAL_REPORT_ONLY"] = "1" if local_report else "0"
-                    environment["QWEN_PI_QWEN38_REQUEST"] = str(qwen38_request)
-                    environment.pop("QWEN_PI_NATIVE_CONNECTION_SOCKET", None)
-                    if not local_report and "QWEN_PI_SERVICE_PROFILES" in config["environment"]:
-                        if native_server is None:
-                            native_server = native_listener.enter_context(native_connection_listener(native_socket))
-                        native_server.models_file = Path(environment["PI_CODING_AGENT_DIR"]) / "models.json"
-                        environment["QWEN_PI_NATIVE_CONNECTION_SOCKET"] = str(native_socket)
-                    development_root = Path.home() / "Dev"
-                    for package in ("grep2rg", "find2fd"):
-                        # The shell hook checks this path on each call, including after a rebuild.
-                        binary = development_root / package / "rust/target/release" / f"{package}-rust"
-                        environment.setdefault(f"{package.upper()}_RUST_BINARY", str(binary))
-                    environment["QWEN_PI_BUILD_PROFILE_FILES"] = json.dumps([
-                        *json.loads(config["environment"]["QWEN_PI_BUILD_PROFILE_FILES"]),
-                        str(HELPER),
-                        str(SCRIPTS / "pi-aimgr-monitor"),
-                        str(SCRIPTS / "pi_aimgr_telemetry.py"),
-                        str(SCRIPTS.parent / "client/aimgr_client.py"),
-                        str(SCRIPTS.parent / "client/worker_http.py"),
-                        str(SCRIPTS.parent / "client/aimgr-v1.json"),
-                        str(SCRIPTS / "pi_radiance_connection.py"),
-                        *([str(SCRIPTS / "pi_native_connection.py")] if native_server is not None else []),
-                        str(CLIENT_SCRIPTS / "pi_client_restart.py"),
-                        str(SCRIPTS / "pi-session-launch-model.mjs"),
-                        str(SCRIPTS / "pi_runtime_preload.py"),
-                        str(PRELOAD_SCRIPT),
-                    ])
-                    launch_environment = handoff.environment(environment)
-                    if preload is not None:
-                        pi = preload.activate(config["argv"], launch_environment)
-                        preload.close()
-                        preload = None
-                    if pi is None and not interrupted:
-                        pi = subprocess.Popen(config["argv"], env=launch_environment, stdin=tty)
-                    if pi is None:
-                        break
-                    while pi.poll() is None and not interrupted:
-                        # Other providers run independently of the legacy connection until a deliberate switch.
-                        if not local_report and (config["backend"] == "qwen38" or qwen38_request.exists()):
-                            connection.step()
-                        else:
-                            try:
-                                pi.wait(timeout=0.1)
-                            except subprocess.TimeoutExpired:
-                                pass
-                    if interrupted and pi.poll() is None:
-                        break
-                    returncode = pi.returncode
-                    pi = None
-                    restart = handoff.take(returncode)
-                    if interrupted:
-                        break
-                    if restart is None:
-                        return returncode if returncode >= 0 else 128 - returncode
-                    restart_options = argparse.Namespace(**{
-                        **vars(args), "no_install": True, "pinned_client_profile": None,
-                    })
-                    pi_args = restart_args(pi_args, restart.session, restart.model, restart.api_key_provider)
-                    if tty is not None and not rpc and "QWEN_PI_STAGED_ROOT" not in environment:
-                        with suppress(OSError, RuntimeError):
-                            preload = PreloadedPi(config["argv"][0], handoff.environment(environment), tty)
-                    config = prepare(restart_options, connection_args.local_port, connection_args.state,
-                                     pi_args, prefer_resident=False, restart_model=restart.model,
-                                     restart_session=restart.session)
-                return 128 + interrupted
+                environment = {**os.environ, **config["environment"]}
+                qwen38_request.unlink(missing_ok=True)
+                environment["QWEN_PI_STARTUP_BACKEND"] = config["backend"]
+                environment["QWEN_PI_STARTUP_FROM_RESIDENT"] = "1" if config.get("resident_model_selected") else "0"
+                # Pinned extensions from older releases still consult these flags.
+                environment["QWEN_PI_STARTUP_IF_IDLE"] = "0"
+                environment["QWEN_PI_NEW_SESSION_AUTO"] = "1" if config["new_session_auto"] else "0"
+                environment["QWEN_PI_REUSE_EXISTING"] = "1"
+                environment["QWEN_PI_BACKGROUND_BACKEND"] = "1" if background else "0"
+                environment["QWEN_PI_LOCAL_REPORT_ONLY"] = "1" if local_report else "0"
+                environment["QWEN_PI_QWEN38_REQUEST"] = str(qwen38_request)
+                environment.pop("QWEN_PI_NATIVE_CONNECTION_SOCKET", None)
+                native_server = None
+                if not local_report and "QWEN_PI_SERVICE_PROFILES" in config["environment"]:
+                    native_server = native_listener.enter_context(native_connection_listener(native_socket))
+                    native_server.models_file = Path(environment["PI_CODING_AGENT_DIR"]) / "models.json"
+                    environment["QWEN_PI_NATIVE_CONNECTION_SOCKET"] = str(native_socket)
+                development_root = Path.home() / "Dev"
+                for package in ("grep2rg", "find2fd"):
+                    # The shell hook checks this path on each call, including after a rebuild.
+                    binary = development_root / package / "rust/target/release" / f"{package}-rust"
+                    environment.setdefault(f"{package.upper()}_RUST_BINARY", str(binary))
+                environment["QWEN_PI_BUILD_PROFILE_FILES"] = json.dumps([
+                    *json.loads(config["environment"]["QWEN_PI_BUILD_PROFILE_FILES"]),
+                    str(HELPER),
+                    str(SCRIPTS / "pi-aimgr-monitor"),
+                    str(SCRIPTS / "pi_aimgr_telemetry.py"),
+                    str(SCRIPTS.parent / "client/aimgr_client.py"),
+                    str(SCRIPTS.parent / "client/worker_http.py"),
+                    str(SCRIPTS.parent / "client/aimgr-v1.json"),
+                    str(SCRIPTS / "pi_radiance_connection.py"),
+                    *([str(SCRIPTS / "pi_native_connection.py")] if native_server is not None else []),
+                    str(CLIENT_SCRIPTS / "pi_client_restart.py"),
+                    str(SCRIPTS / "pi-session-launch-model.mjs"),
+                    # Keep the ordered build receipt compatible with ApplicationLauncher.
+                    str(SCRIPTS / "pi_runtime_preload.py"),
+                    str(PRELOAD_SCRIPT),
+                ])
+                if interrupted:
+                    return 128 + interrupted
+                pi = subprocess.Popen(config["argv"], env=handoff.environment(environment), stdin=tty)
+                while pi.poll() is None and not interrupted:
+                    # Other providers run independently of the legacy connection until a deliberate switch.
+                    if not local_report and (config["backend"] == "qwen38" or qwen38_request.exists()):
+                        connection.step()
+                    else:
+                        try:
+                            pi.wait(timeout=0.1)
+                        except subprocess.TimeoutExpired:
+                            pass
+                if interrupted and pi.poll() is None:
+                    return 128 + interrupted
+                returncode = pi.returncode
+                pi = None
+                restart = handoff.take(returncode)
+                if interrupted:
+                    return 128 + interrupted
+                if restart is None:
+                    return returncode if returncode >= 0 else 128 - returncode
+                resume = restart_args(pi_args, restart.session, restart.model, restart.api_key_provider,
+                                      include_model=False)
+                # Keep the handoff outside the directory removed by run(). The
+                # supervisor must release its sockets and lease before exec.
+                directory = tempfile.mkdtemp(prefix="pi-supervisor-", dir=connection_args.state.parent.parent)
+                saved = handoff.restore.replace(Path(directory) / "restore.json")
+                raise SupervisorRestart(resume, saved, connection_args.local_port)
             finally:
                 try:
-                    if preload is not None:
-                        preload.close()
                     if pi is not None and pi.poll() is None:
                         pi.terminate()
                         try:
@@ -727,7 +786,15 @@ def main():
                 check=True, env={**os.environ, "COHERENCE_PI_CLIENT_ROOT": str(CLIENT_ROOT)},
             )
             return 0
-        return run(args, pi_args)
+        try:
+            return run(args, pi_args)
+        except SupervisorRestart as change:
+            resume_args, saved, port = change.args
+            try:
+                restart_supervisor(args, resume_args, saved, port)
+            except OSError:
+                print(f"Pi restart recovery file: {saved}", file=sys.stderr)
+                raise
     except KeyboardInterrupt:
         return 130
     except subprocess.CalledProcessError:

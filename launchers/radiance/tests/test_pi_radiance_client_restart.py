@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -20,6 +21,9 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "scripts/pi-remote-qwen-radianc
 
 def load_launcher(monkeypatch):
     monkeypatch.syspath_prepend(str(LAUNCHER.parent))
+    # Desktop config discovery exports these during module initialisation.
+    # Restore the caller's environment even when a test imports the real launcher.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     loader = importlib.machinery.SourceFileLoader(
         "pi_remote_qwen_radiance_test", str(LAUNCHER)
     )
@@ -27,6 +31,18 @@ def load_launcher(monkeypatch):
     launcher = importlib.util.module_from_spec(spec)
     loader.exec_module(launcher)
     return launcher
+
+
+def test_native_handler_refreshes_checks_without_changing_open_connections(tmp_path, monkeypatch):
+    monkeypatch.setenv("COHERENCE_PI_CLIENT_ROOT", str(pi_client_root()))
+    launcher = load_launcher(monkeypatch)
+    monkeypatch.setattr(launcher, "SCRIPTS", tmp_path)
+    source = tmp_path / "pi_native_connection.py"
+    source.write_text("layout = 'old'\ndef serve_connection(): return layout\n")
+    first = launcher.load_native_handler()
+    source.write_text("layout = 'current'\ndef serve_connection(): return layout\n")
+    assert launcher.load_native_handler()() == "current"
+    assert first() == "old"
 
 
 def test_native_listener_handles_a_keep_backend_command_pipelined_with_handshake(tmp_path, monkeypatch):
@@ -46,7 +62,7 @@ def test_native_listener_handles_a_keep_backend_command_pipelined_with_handshake
         writer.flush()
         return 0
 
-    monkeypatch.setitem(sys.modules, "pi_native_connection", SimpleNamespace(serve_connection=serve_connection))
+    monkeypatch.setattr(launcher, "load_native_handler", lambda: serve_connection)
     with tempfile.TemporaryDirectory(prefix="pi-native.") as directory:
         path = Path(directory) / "native.sock"
         with launcher.native_connection_listener(path) as server:
@@ -65,6 +81,7 @@ def test_native_listener_handles_a_keep_backend_command_pipelined_with_handshake
                     assert not reader.read()
 
 
+@pytest.mark.parametrize("with_model", [False, True])
 @pytest.mark.parametrize(
     ("explicit_staging", "explicit_recovery"),
     [
@@ -74,7 +91,7 @@ def test_native_listener_handles_a_keep_backend_command_pipelined_with_handshake
     ],
 )
 def test_radiance_restart_selects_the_current_desktop_client(
-    tmp_path, monkeypatch, explicit_staging, explicit_recovery
+    tmp_path, monkeypatch, explicit_staging, explicit_recovery, with_model
 ):
     client_root = pi_client_root()
     old_stage = tmp_path / "old client"
@@ -118,6 +135,8 @@ def test_radiance_restart_selects_the_current_desktop_client(
     session = tmp_path / "saved chat.jsonl"
     session.touch()
     record = {"session": str(session), "draft": "Unsent fixture draft\nSecond line"}
+    if with_model:
+        record["model"] = {"provider": "qwen4-r9700", "id": "qwen4-35b-a3b-uncensored"}
     prepared = []
     launched = []
 
@@ -151,7 +170,6 @@ def test_radiance_restart_selects_the_current_desktop_client(
         restore.unlink()
         return SimpleNamespace(returncode=7, poll=lambda: 7)
 
-    preload = Mock(return_value=Mock(activate=Mock(return_value=None)))
     connection = Mock()
     monkeypatch.setattr(
         launcher,
@@ -160,14 +178,45 @@ def test_radiance_restart_selects_the_current_desktop_client(
     )
     monkeypatch.setattr(launcher, "select_launch_model", Mock())
     monkeypatch.setattr(launcher, "terminal", lambda: nullcontext((sys.stdin, None)))
-    monkeypatch.setattr(launcher, "PreloadedPi", preload)
 
     args, pi_args = launcher.options(
-        ["--no-install", "--no-backend-start", "--", "Start fixture"]
+        ["--no-install", "--no-backend-start", "--thinking", "xhigh", "--", "Start fixture"]
     )
-    location = SimpleNamespace(state=tmp_path / "status.json", local_port=8012)
+    directory = tmp_path / "connection"
+    directory.mkdir()
+    location = SimpleNamespace(state=directory / "status.json", local_port=8012)
     initial = launcher.prepare(args, location.local_port, location.state, pi_args)
-    assert launcher.run_session(args, initial, location, connection, pi_args) == 7
+    with pytest.raises(launcher.SupervisorRestart) as raised:
+        launcher.run_session(args, initial, location, connection, pi_args)
+    resume, saved, port = raised.value.args
+    assert port == location.local_port
+    assert "Start fixture" not in resume
+    assert resume[-2:] == ["--session", str(session)]
+    assert saved.stat().st_mode & 0o777 == 0o600
+    execute = Mock()
+    monkeypatch.setattr(launcher.os, "execve", execute)
+    launcher.restart_supervisor(args, resume, saved, port)
+    _, argv, env = execute.call_args.args
+    assert ("QWEN_PI_STAGED_ROOT" in env) == explicit_staging
+    assert env[launcher.SUPERVISOR_RESTORE] == str(saved)
+    assert argv[2:] == ["--no-install", "--thinking", "xhigh", "--reuse-existing", "--session", str(session)]
+    assert "--" not in argv and "--model" not in argv and "--provider" not in argv
+    assert env["QWEN_PI_RESTART_PORT"] == "8012"
+    args, resume = launcher.options(argv[2:])
+    assert args.no_backend_start and args.no_install
+    monkeypatch.setenv(launcher.SUPERVISOR_RESTORE, str(saved))
+    with pytest.raises(launcher.LaunchError, match="does not match"):
+        launcher.supervisor_restore(tmp_path, ["--session", "other"])
+    monkeypatch.setenv(launcher.SUPERVISOR_RESTORE, str(saved))
+    restore, request = launcher.supervisor_restore(tmp_path, resume)
+    assert request.model == (("qwen4-r9700", "qwen4-35b-a3b-uncensored") if with_model else None)
+    resume = launcher.restart_args(resume, request.session, request.model, request.api_key_provider)
+    assert launcher.SUPERVISOR_RESTORE not in launcher.os.environ
+    resumed_config = launcher.prepare(args, location.local_port, location.state, resume,
+                              prefer_resident=False, restart_model=request.model,
+                              restart_session=request.session)
+    assert launcher.run_session(args, resumed_config, location, connection, resume, restore=restore) == 7
+    assert not saved.exists()
 
     first_stage, restart_stage = (
         (explicit_stage, explicit_stage) if explicit_staging else (old_stage, new_stage)
@@ -192,5 +241,5 @@ def test_radiance_restart_selects_the_current_desktop_client(
             recovery_override if explicit_recovery else new_stage / "recovery.json"
         )
         assert launched[-1][1]["PI_QWEN_RECOVERY_CONFIG"] == str(recovery)
-    preload.assert_not_called()
-    connection.assert_called_once()
+    assert connection.call_count == 2
+    assert connection.return_value.close.call_count == 2

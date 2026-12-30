@@ -172,7 +172,7 @@ def interactive_args(args):
     return not export and mode not in {"json", "rpc"}
 
 
-def restart_args(args, session, model=None, api_key_provider=None):
+def restart_args(args, session, model=None, api_key_provider=None, *, include_model=True):
     """Resume an exact session while retaining the Pi launch configuration."""
     result = []
     for option, value in pi_options(args):
@@ -190,7 +190,7 @@ def restart_args(args, session, model=None, api_key_provider=None):
         result.append(option)
         if value is not None:
             result.append(value)
-    if model:
+    if model and include_model:
         provider, model_id = model
         # Pi strips an explicit provider prefix once, so a literal ID can include it too.
         result.extend(["--provider", provider, "--model", f"{provider}/{model_id}"])
