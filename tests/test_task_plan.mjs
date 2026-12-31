@@ -209,6 +209,11 @@ test("commands persist mode without inference; clear keeps mode; model cannot sw
   assert.deepEqual([...h.tools.keys()], ["manage_task_plan"]);
   await tool.execute("plan-create", { action: "create", goal: "Synthetic", steps: [{ title: "Inspect" }] }, undefined, undefined, h.ctx);
   assert.ok(taskPlanState(h.ctx).plan);
+  assert.deepEqual(h.statuses.at(-1), ["qwen-plan", "Read-only"]);
+  await command("execute", h.ctx);
+  assert.ok(taskPlanState(h.ctx).plan);
+  assert.deepEqual(h.statuses.at(-1), ["qwen-plan", undefined]);
+  await command("on", h.ctx);
   await command("clear", h.ctx); assert.equal(taskPlanState(h.ctx).plan, null); assert.equal(taskPlanState(h.ctx).mode, "plan");
   await command("execute", h.ctx); assert.equal(taskPlanState(h.ctx).mode, "execute");
   await command("on", h.ctx); assert.equal(taskPlanState(h.ctx).mode, "plan");

@@ -306,9 +306,11 @@ export class FooterComponent implements Component {
 		const thinkingLevel = state.model?.reasoning ? state.thinkingLevel || "off" : "";
 		const thinking = thinkingLevel === "off" ? "thinking off" : thinkingLevel;
 		const statuses: string[] = [];
+		const plan = extensionStatuses.get("qwen-plan");
+		if (plan) statuses.push(theme.fg(plan === "Read-only" ? "warning" : "error", sanitizeStatusText(plan)));
 		if (status?.text) statuses.push(theme.fg("dim", sanitizeStatusText(status.text)));
 		for (const [key, text] of extensionStatuses) {
-			if (key === "qwen-gpu-temperature" || key.endsWith("-cache-residency")) continue;
+			if (key === "qwen-gpu-temperature" || key === "qwen-plan" || key.endsWith("-cache-residency")) continue;
 			statuses.push(theme.fg("dim", sanitizeStatusText(text)));
 		}
 		const routed = this.session.routedModel;

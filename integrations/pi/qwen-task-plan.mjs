@@ -623,7 +623,7 @@ export function installTaskPlan(pi, { maxContextChars = process.env.QWEN_PI_PLAN
   const maxChars = contextBudget(maxContextChars);
   const persist = (state) => pi.appendEntry(TASK_PLAN_ENTRY, state);
   const updateStatus = (ctx, state) => {
-    const status = !state ? "plan: recovery required" : state.mode === "plan" ? "plan: read only" : state.plan ? "task plan" : undefined;
+    const status = !state ? "Plan recovery required" : state.mode === "plan" ? "Read-only" : undefined;
     ctx.ui?.setStatus?.("qwen-plan", status);
   };
   const definition = { name: TOOL_NAME, label: "Persistent task plan",
@@ -676,7 +676,7 @@ export function installTaskPlan(pi, { maxContextChars = process.env.QWEN_PI_PLAN
         next.mode === "plan" ? "Read-only plan mode enabled. Existing jobs keep running and can be cancelled by their owner. /plan execute resumes execution."
           : "Execution mode enabled.", "info");
     } });
-  for (const event of ["session_start", "session_tree", "session_compact"]) pi.on(event, (_event, ctx) => {
+  for (const event of ["session_start", "session_switch", "session_tree", "session_compact"]) pi.on(event, (_event, ctx) => {
     if (event === "session_start") {
       const active = pi.getActiveTools(), tools = active.filter((name) => name !== LEGACY_TOOL_NAME);
       if (!tools.includes(TOOL_NAME)) tools.push(TOOL_NAME);

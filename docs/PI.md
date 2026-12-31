@@ -43,7 +43,9 @@ recent transcript. Pi shows **Earlier transcript** when this view omits rows.
 | `/load` while idle | Request the selected model and check readiness | Can hand the shared GPU over from another worker |
 | Send a message | Check the selected worker before generation | No automatic handover |
 
-The footer shows the selected model and thinking level followed by at most one backend message.
+The footer shows the chat's selected model, thinking level, optional execution
+mode and at most one backend message, in that order. A saved plan stays silent.
+`Read-only` and `Plan recovery required` indicate restrictions on execution.
 
 | Selected model colour | Meaning | Example after the thinking level |
 | --- | --- | --- |
