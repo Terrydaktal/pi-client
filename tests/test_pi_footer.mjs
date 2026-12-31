@@ -6,6 +6,11 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { managedChats } from "../integrations/pi/pi-backends.mjs";
+import { CHAT_STATUS_EVENT, chatStatus, installChatFooter } from "../integrations/pi/aimgr-status.mjs";
+import { publicModelId } from "../integrations/pi/aimgr-models.mjs";
+import { connection } from "../integrations/pi/backend-connection.mjs";
+import { EventEmitter } from "node:events";
+import { setImmediate as settle } from "node:timers/promises";
 import { startCompactionProgress, clearCompactionProgress } from "../integrations/pi/qwen-radiance-compaction-progress.mjs";
 import installRequestProgress from "../integrations/pi/qwen-progress.mjs";
 import { formatCacheBreakdown } from "../integrations/pi/qwen-cache-residency.mjs";
@@ -164,6 +169,93 @@ test("installed footer uses the same layout and provider-scoped cache readings f
   session.state.model.id = "sibling";
   assert.ok(!footer.render(1000)[0].includes(theme.fg("error", "sibling")));
 });
+
+for (const [provider, entry] of managedChats) {
+  test("managed model status renders once with consistent colours and ordering for " + provider, async t => {
+    const mod = path => import(pathToFileURL(join(root, path)));
+    const { FooterComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/footer.js");
+    const { initTheme, theme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+    const { stripTerminalSequences: strip, visibleWidth } = await mod("pi-tui/dist/index.js");
+    initTheme("dark", false);
+    const model = { id: entry.id, provider: entry.provider ?? provider, api: "openai-completions", reasoning: true,
+      baseUrl: entry.baseUrls?.[0] ?? connection.origin + "/v1", contextWindow: 100000 };
+    const sessionManager = { getSessionId: () => "footer", getEntryCount: () => 0, getEntries: () => [],
+      getCwd: () => "/test", getLeafId: () => null, getSessionName: () => undefined };
+    const statuses = new Map();
+    const footer = new FooterComponent({ state: { model, thinkingLevel: "xhigh" }, sessionManager,
+      getContextUsage: () => ({ tokens: 100, contextWindow: 100000, percent: 0.1 }),
+      modelRuntime: { isUsingSubscription: () => false } }, {
+      getGitBranch: () => undefined, getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 2,
+    });
+    const ctx = { mode: "tui", model, sessionManager, ui: { theme,
+      setStatus: (key, text) => text ? statuses.set(key, text) : statuses.delete(key),
+      setModelStatus: (...args) => footer.setModelStatus(...args) } };
+    const events = new EventEmitter(), handlers = new Map();
+    const snapshot = (state, extra = {}) => ({ schema: "urn:aimgr:telemetry:v1", worker_status: {
+      [entry.worker]: { state, model_id: publicModelId(entry.id), device: "gpu", ...extra },
+      sidecar: { kind: "clip", model_id: "example-clip", device: "cpu", state: "generating" },
+    } });
+    const calls = [];
+    installChatFooter({ events, on: (name, fn) => handlers.set(name, fn) }, async url => {
+      calls.push(url);
+      return Response.json(connection.management ? snapshot("ready") : { data: [{ id: model.id }] });
+    });
+    const fire = (name, payload = {}) => handlers.get(name)(payload, ctx);
+    const push = event => events.emit(CHAT_STATUS_EVENT, { model, ...event });
+    const report = sample => push({ status: chatStatus(sample, entry.worker, model.id) });
+    t.after(() => fire("session_shutdown"));
+    fire("session_start");
+    await settle();
+    assert.deepEqual(calls, [connection.origin + (connection.management ? "/v1/manager/telemetry?detail=workers" : "/v1/models")]);
+    const name = entry.id.replace(/-public-snapshot-candidate$/, "");
+    function check(tone, suffix = "") {
+      const line = footer.render(1000)[0], text = strip(line);
+      assert.ok(text.endsWith(name + " · xhigh" + suffix), text);
+      const colour = key => foregroundAt(theme.fg(key, "x"), 0, strip);
+      assert.equal(foregroundAt(line, text.indexOf(name), strip), colour(tone), text);
+      assert.equal(foregroundAt(line, text.indexOf("xhigh"), strip), colour("dim"));
+      for (const width of [39, 80, 160]) {
+        const rows = footer.render(width);
+        assert.ok(rows.every(row => visibleWidth(row) <= width));
+        assert.equal(rows.map(strip).join("").replaceAll(" ", ""), text.replaceAll(" ", ""));
+      }
+    }
+    check("dim");
+    for (const [state, tone, label] of [
+      ["offline", "error", "Unloaded"], ["starting", "warning", "Loading"], ["warming", "warning", "Warming up"],
+      ["unloading", "warning", "Unloading"], ["draining", "warning", "Draining"], ["parked", "error", "Parked"],
+      ["failed", "error", "Load failed"], ["unreachable", "warning", "Worker unreachable"], ["unknown", "warning", "Status unknown"],
+    ]) {
+      report(snapshot(state));
+      check(tone, " · " + label);
+    }
+    const other = snapshot("offline");
+    other.worker_status.another = { model: "another-model", state: "ready", device: "gpu" };
+    report(other);
+    check("error", " · Loaded: another-model");
+    statuses.set("qwen-plan", "Read-only");
+    check("error", " · Read-only · Loaded: another-model");
+    push({ operation: "load" });
+    check("warning", " · Read-only · Waiting for GPU");
+    report(snapshot("loading"));
+    check("warning", " · Read-only · Loading");
+    push({ operation: undefined });
+    await settle();
+    statuses.set("qwen-plan", "Plan recovery required");
+    check("dim", " · Plan recovery required");
+    statuses.delete("qwen-plan");
+    other.worker_status[entry.worker].state = "ready";
+    report(other);
+    check("dim");
+    report(snapshot("generating", { waiting: 2 }));
+    check("dim", " · GPU busy · 2 queued");
+    fire("agent_start");
+    check("dim");
+    fire("agent_end");
+    await settle();
+    check("dim");
+  });
+}
 
 async function compactionFooterFixture(t, { inMemory = false, postCompaction = false } = {}) {
   const mod = path => import(pathToFileURL(join(root, path)));

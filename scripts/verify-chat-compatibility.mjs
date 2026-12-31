@@ -111,6 +111,8 @@ async function replay() {
   check("pi_client_commands", "restart anchors the selected older branch without changing model context");
   check("qwen4_telemetry", (relay ? "relay" : "aimgr") + " shows the serving model instead of a Qwen connection and cache failure");
   if (!relay) {
+    check("aimgr_models", "the send check and footer agree on ambiguous, changing and conflicting manager evidence");
+    check("aimgr_models", "brief telemetry gaps keep the footer steady while submission still checks readiness");
     check("qwen4_telemetry", "working message shows only this chat's native prompt, output and cache reuse");
     check("qwen4_telemetry", "continuous usage drives the same exact counts and decode timing before and between content chunks");
     check("radiance_backend", "a new GPU worker shares the display and suppresses conflicting stats");
@@ -132,6 +134,7 @@ async function replay() {
   const catalog = read(join(integration, "managed-chats.json"));
   for (const [provider, entry] of managedChats) {
     check("aimgr_models", "managed selection and status for " + provider);
+    check("pi_footer", "managed model status renders once with consistent colours and ordering for " + provider);
     check("pi_streaming_render", provider + " renders the same block backgrounds, spacing and timings during streaming and replay");
     check("transport_diagnostics_sdk", "Pi updates message and tool receipts while streaming and persists final timings (" + provider + ")");
     if (process.env.AIMGR_GATE_STREAMS && catalog[entry.worker].preset) {
