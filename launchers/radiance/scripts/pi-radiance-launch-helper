@@ -516,6 +516,7 @@ readonly archive_search_extension="$archive_search_directory/index.mjs"
 readonly searchtool_extension=${QWEN_PI_SEARCHTOOL_EXTENSION:-${search_tools_root:-$tools_root/pi-web-tools}/web-search/index.ts}
 readonly formal_english_audit_extension="$tools_root/pi-formal-english-audit/src/formal_english_audit/assets/formal-english-audit.ts"
 readonly youtube_extension="$tools_root/pi-youtube-tools/index.mjs"
+readonly firefox_agent="$tools_root/firefox-agent"
 readonly windows_checkout=${PI_WINDOWS_SSH_TOOLS_ROOT-$tools_root/pi-windows-tools}
 readonly history_program="$client_root/scripts/pi-session-history"
 
@@ -600,6 +601,10 @@ else
 			extra_tool_options+=(--extension "$extension")
 		fi
 	done
+	if [[ -f $firefox_agent/pi.mjs ]] && tool_available "" "$firefox_agent/pi.mjs" \
+		"$firefox_agent"/bridge/{amazon,client,collect,jobs,orders,pool,tools,wire,workbook}.mjs "$firefox_agent/bridge/report.py"; then
+		extra_tool_options+=(--extension "$firefox_agent/pi.mjs")
+	fi
 	if [[ -v PI_WINDOWS_SSH_TOOLS_ROOT || -e $windows_checkout || -L $windows_checkout ]]; then
 		[[ $windows_checkout == /* ]] || die 'PI_WINDOWS_SSH_TOOLS_ROOT must be an absolute path'
 		tool_available required "$windows_checkout/index.mjs"
