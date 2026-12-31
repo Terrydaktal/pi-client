@@ -108,6 +108,25 @@ test("installed footer uses the same layout and provider-scoped cache readings f
       assert.deepEqual(splitModel.map(stripTerminalSequences), [expected.slice(0, splitAt), expected.slice(splitAt)],
         "breaking inside the model preserves its exact name and the surrounding spacing");
       assert.equal(foregroundAt(splitModel[1], 0, stripTerminalSequences), dimForeground);
+      const red = foregroundAt(theme.fg("error", "x"), 0, stripTerminalSequences);
+      const selected = { provider, id: modelName };
+      assert.equal(footer.setModelStatus(selected, { tone: "error" }), true);
+      assert.equal(footer.setModelStatus(selected, { tone: "error" }), false, "a repeated observation needs no repaint");
+      const unloaded = footer.render(splitWidth);
+      assert.deepEqual(unloaded.map(stripTerminalSequences), splitModel.map(stripTerminalSequences));
+      assert.equal(foregroundAt(unloaded[0], modelStart, stripTerminalSequences), red);
+      assert.equal(foregroundAt(unloaded[1], 0, stripTerminalSequences), red);
+      assert.equal(foregroundAt(unloaded[1], modelName.length - 7, stripTerminalSequences), dimForeground);
+      const line = footer.render(1000)[0];
+      assert.equal(foregroundAt(line, modelStart, stripTerminalSequences), red);
+      assert.equal(foregroundAt(line, expected.indexOf("xhigh"), stripTerminalSequences), dimForeground);
+      assert.equal(footer.setModelStatus({ ...selected, id: "sibling" }, undefined), false);
+      assert.equal(footer.setModelStatus({ ...selected, provider: "unrelated" }, undefined), false);
+      footer.setModelStatus(selected, undefined);
+      assert.deepEqual(footer.render(1000), rendered, "missing evidence clears red");
+      footer.setModelStatus(selected, { tone: "error" });
+      footer.setModelStatus(selected, { tone: "dim" });
+      assert.deepEqual(footer.render(1000), rendered, "loading the model restores the usual colour");
     });
   }
 
@@ -137,6 +156,13 @@ test("installed footer uses the same layout and provider-scoped cache readings f
   assert.ok(renamed.includes(" · qwen3.8-27b-uncensored-mxfp4 ·"));
   assert.ok(!renamed.includes("public-snapshot-candidate"));
   assert.equal(session.state.model.id, originalModelId);
+  footer.setModelStatus(session.state.model, { tone: "error" });
+  assert.ok(footer.render(1000)[0].includes(theme.fg("error", "qwen3.8-27b-uncensored-mxfp4")));
+  session.state.model.provider = "other";
+  assert.ok(!footer.render(1000)[0].includes(theme.fg("error", originalModelId)));
+  session.state.model.provider = "qwen-r9700";
+  session.state.model.id = "sibling";
+  assert.ok(!footer.render(1000)[0].includes(theme.fg("error", "sibling")));
 });
 
 async function compactionFooterFixture(t, { inMemory = false, postCompaction = false } = {}) {

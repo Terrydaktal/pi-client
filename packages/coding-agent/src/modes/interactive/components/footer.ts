@@ -2,10 +2,10 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { type Component, sliceByColumn, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
-import type { ContextUsage } from "../../../core/extensions/types.ts";
+import type { ContextUsage, ModelFooterStatus } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
 import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../core/usage-totals.ts";
-import { getModelDisplayId } from "../model-search.ts";
+import { getModelDisplayId, type ModelSearchItem } from "../model-search.ts";
 import { theme } from "../theme/theme.ts";
 
 /**
@@ -74,6 +74,7 @@ export class FooterComponent implements Component {
 	private session: AgentSession;
 	private footerData: ReadonlyFooterDataProvider;
 	private sessionStats?: SessionStats;
+	private modelStatus?: ModelSearchItem & ModelFooterStatus;
 
 	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
@@ -82,6 +83,20 @@ export class FooterComponent implements Component {
 
 	setSession(session: AgentSession): void {
 		this.session = session;
+		this.modelStatus = undefined;
+	}
+
+	setModelStatus(model: ModelSearchItem, status: ModelFooterStatus | undefined): boolean {
+		const current = this.modelStatus;
+		const matches = current?.provider === model.provider && current.id === model.id;
+		if (status) {
+			if (matches && current.tone === status.tone && current.text === status.text) return false;
+			this.modelStatus = { provider: model.provider, id: model.id, tone: status.tone, text: status.text };
+		} else {
+			if (!matches) return false;
+			this.modelStatus = undefined;
+		}
+		return true;
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
@@ -283,12 +298,19 @@ export class FooterComponent implements Component {
 
 		const styledStats = statsParts.map((part) => (part === "·" ? part : theme.fg("dim", part))).join(" ");
 		const modelName = sanitizeStatusText(getModelDisplayId(state.model) || "no-model");
+		const status =
+			this.modelStatus && this.modelStatus.provider === provider && this.modelStatus.id === state.model?.id
+				? this.modelStatus
+				: undefined;
+		const modelColor = status?.tone ?? "dim";
 		const thinkingLevel = state.model?.reasoning ? state.thinkingLevel || "off" : "";
 		const thinking = thinkingLevel === "off" ? "thinking off" : thinkingLevel;
-		const statuses = Array.from(extensionStatuses.entries())
-			.filter(([key]) => key !== "qwen-gpu-temperature" && !key.endsWith("-cache-residency"))
-			.sort(([a], [b]) => a.localeCompare(b))
-			.map(([, text]) => theme.fg("dim", sanitizeStatusText(text)));
+		const statuses: string[] = [];
+		if (status?.text) statuses.push(theme.fg("dim", sanitizeStatusText(status.text)));
+		for (const [key, text] of extensionStatuses) {
+			if (key === "qwen-gpu-temperature" || key.endsWith("-cache-residency")) continue;
+			statuses.push(theme.fg("dim", sanitizeStatusText(text)));
+		}
 		const routed = this.session.routedModel;
 		const separator = routed ? " • " : " · ";
 		const thinkingStatus = thinking ? `${separator}${sanitizeStatusText(thinking)}` : "";
@@ -304,10 +326,9 @@ export class FooterComponent implements Component {
 		// The model can use the rest of the current row even when its whole name would fit on a new row.
 		const head =
 			remaining > 0 && visibleWidth(modelName) > remaining ? sliceByColumn(modelName, 0, remaining, true) : "";
-		if (head) rows.push(`${last} ${theme.fg("dim", head)}`);
-		const ending = [theme.fg("dim", modelName.slice(head.length) + thinkingStatus + routeStatus), ...statuses].join(
-			" · ",
-		);
+		if (head) rows.push(`${last} ${theme.fg(modelColor, head)}`);
+		const tail = theme.fg(modelColor, modelName.slice(head.length));
+		const ending = [tail + theme.fg("dim", thinkingStatus + routeStatus), ...statuses].join(" · ");
 		return rows.concat(wrapTextWithAnsi(head ? ending : `${last} ${ending}`, footerWidth));
 	}
 }

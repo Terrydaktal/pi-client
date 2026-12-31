@@ -166,6 +166,12 @@ export interface KeybindingHints {
 	keyHint(keybinding: Keybinding, description: string): string;
 }
 
+/** A single observation updates both the selected model and its footer message. */
+export interface ModelFooterStatus {
+	tone: "dim" | "warning" | "error";
+	text?: string;
+}
+
 /**
  * UI context for extensions to request interactive UI.
  * Each mode (interactive, RPC, print) provides its own implementation.
@@ -188,6 +194,9 @@ export interface ExtensionUIContext {
 
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;
+
+	/** Pass undefined to retire this selection's observation on a switch or shutdown. */
+	setModelStatus?(model: Pick<AnyModel, "provider" | "id">, status: ModelFooterStatus | undefined): void;
 
 	/** Set the working/loading message shown during streaming. Call with no argument to restore default. */
 	setWorkingMessage(message?: string): void;
