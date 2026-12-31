@@ -243,7 +243,7 @@ def test_radiance_launcher_passes_desktop_search_engine_paths_to_pi(tmp_path: Pa
     assert result.returncode == 0, result.stderr
     assert (home / "search-engines").read_text(encoding="utf-8").splitlines() == [
         str(custom_grep),
-        str(home / "Dev/find2fd/rust/target/release/find2fd-rust"),
+        str(home / "Dev/filesystem/find2fd/rust/target/release/find2fd-rust"),
     ]
 
 

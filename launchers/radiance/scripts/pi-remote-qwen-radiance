@@ -812,7 +812,7 @@ def run_session(args, config, connection_args, connect, pi_args, *, restore=None
                     native_server = native_listener.enter_context(native_connection_listener(native_socket))
                     native_server.models_file = Path(environment["PI_CODING_AGENT_DIR"]) / "models.json"
                     environment["QWEN_PI_NATIVE_CONNECTION_SOCKET"] = str(native_socket)
-                development_root = Path.home() / "Dev"
+                development_root = Path.home() / "Dev" / "filesystem"
                 for package in ("grep2rg", "find2fd"):
                     # The shell hook checks this path on each call, including after a rebuild.
                     binary = development_root / package / "rust/target/release" / f"{package}-rust"

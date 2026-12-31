@@ -87,8 +87,9 @@ def snapshot(sources: dict[str, Path]) -> tuple[dict[str, bytes], dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--grep-root", type=Path, default=Path.home() / "Dev/grep2rg")
-    parser.add_argument("--find-root", type=Path, default=Path.home() / "Dev/find2fd")
+    search_root = Path.home() / "Dev" / "filesystem"
+    parser.add_argument("--grep-root", type=Path, default=search_root / "grep2rg")
+    parser.add_argument("--find-root", type=Path, default=search_root / "find2fd")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     files, manifest = snapshot({"grep2rg": args.grep_root, "find2fd": args.find_root})
