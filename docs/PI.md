@@ -43,8 +43,23 @@ recent transcript. Pi shows **Earlier transcript** when this view omits rows.
 | `/load` while idle | Request the selected model and check readiness | Can hand the shared GPU over from another worker |
 | Send a message | Check the selected worker before generation | No automatic handover |
 
+The footer shows the selected model and thinking level followed by at most one backend message.
+
+| Selected model colour | Meaning | Example after the thinking level |
+| --- | --- | --- |
+| Normal | Ready on the GPU | Empty when idle, or `GPU busy · 2 queued` for another chat |
+| Yellow | Loading, unloading, draining, or readiness unconfirmed | `Warming up`, `Worker unreachable`, `Status unknown` |
+| Red | Unloaded, parked, failed or a different model is serving | `Unloaded`, `Load failed`, `Loaded: muse-glimmer-1.5-30b-abliterated` |
+
+The colour applies only to the model name, including when it wraps. Other
+GPU deployments can coexist with a ready model. The spinner reports this
+chat's own progress. Use `/backend` for placement and `/backend details`
+for diagnostics. A brief missed reading gets a second check before the
+footer changes. Sending always checks fresh data. Chat-only connections
+can only report the information available through the relay.
+
 For example, if a saved chat selects Qwen4 while Muse Glimmer occupies the
-GPU, opening it keeps both choices intact. On submission Pi reports the
+GPU, opening it keeps both choices intact and shows Qwen4 in red. On submission Pi reports the
 selected model, required engine and any confirmed loaded engine and model.
 The blocked draft stays available. Run `/load`, wait for confirmation and
 send it again. Loading never submits the draft. If the status is unknown,

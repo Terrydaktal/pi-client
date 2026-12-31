@@ -28,7 +28,7 @@ export async function readNativeHealth(origin, modelId, { fetchImpl = fetch, tim
   }
   const health = await readCacheReusePreviewResult(response, { includeErrors: true }).catch(() => undefined);
   if (typeof health?.model === "string" && health.model !== modelId) {
-    return { apiAvailable: false, text: "Backend API reports a different model" };
+    return { apiAvailable: false, modelMismatch: true, text: "Backend API reports a different model" };
   }
   if (health?.model === modelId) {
     if (response.ok && health.status === "ok") return { apiAvailable: true, text: "API ready" };

@@ -504,6 +504,36 @@ test("footer shows a reported warmup immediately after the backend was ready", a
   handlers.get("session_shutdown")();
 });
 
+test("a failed legacy health probe needs fresh manager evidence to mark a model unloaded", async t => {
+  const { path } = await fixture(t);
+  environment(t, { QWEN_RADIANCE_CONNECTION_STATE: path });
+  const handlers = new Map(), readings = [];
+  const selected = { ...model, baseUrl: "http://127.0.0.1:18000/v1" };
+  let refresh, clock = Date.now();
+  const snapshot = { schema: "urn:aimgr:telemetry:v1", observed_at_ms: clock, worker_status: {
+    qwen38: { state: "offline" }, glimmer: { device: "gpu", state: "ready" },
+  } };
+  const manager = t.mock.method(globalThis, "fetch", async () => Response.json(snapshot));
+  installRadianceConnection({ registerProvider() {}, on: (name, handler) => handlers.set(name, handler) }, {
+    read: async () => ({ state: "offline", failure_kind: "health_failed" }),
+    setIntervalFn: callback => { refresh = callback; return 1; }, clearIntervalFn() {}, now: () => clock,
+  });
+  handlers.get("session_start")({}, { model: selected, ui: {
+    setModelLoaded: (current, loaded) => readings.push([current.id, loaded]),
+  } });
+  await new Promise(setImmediate);
+  assert.deepEqual(readings.at(-1), [model.id, false]);
+  refresh();
+  await new Promise(setImmediate);
+  assert.equal(manager.mock.callCount(), 1);
+  snapshot.observed_at_ms -= 20_000;
+  clock += 5_001;
+  refresh();
+  await new Promise(setImmediate);
+  assert.deepEqual(readings.at(-1), [model.id, undefined]);
+  handlers.get("session_shutdown")();
+});
+
 test("footer reports observed stages, connection failures and controlled operations", async (t) => {
   const { path } = await fixture(t);
   environment(t, { QWEN_RADIANCE_CONNECTION_STATE: path });
@@ -517,8 +547,13 @@ test("footer reports observed stages, connection failures and controlled operati
     streamSimpleOpenAICompletions() {}, read: async () => record,
     setIntervalFn: (callback) => { refresh = callback; return 1; }, clearIntervalFn() {}, now: () => clock,
   });
-  handlers.get("session_start")({}, { ui: { setStatus: (key, value) => statuses.push([key, value]) } });
+  const readings = [];
+  handlers.get("session_start")({}, { model, ui: {
+    setStatus: (key, value) => statuses.push([key, value]),
+    setModelLoaded: (selected, loaded) => readings.push([selected.id, loaded]),
+  } });
   await new Promise(setImmediate);
+  assert.deepEqual(readings.at(-1), [model.id, true]);
   const reportOperation = events.get(BACKEND_OPERATION_EVENT);
   const reportGpu = events.get(BACKEND_GPU_STATUS_EVENT);
   reportGpu("GPU busy · 1 queued");
@@ -546,11 +581,13 @@ test("footer reports observed stages, connection failures and controlled operati
   refresh();
   await new Promise(setImmediate);
   assert.equal(statuses.at(-1)[1], "Backend stopped");
+  assert.deepEqual(readings.at(-1), [model.id, false]);
   reportOperation("Loading model and preparing GPU");
   assert.equal(statuses.at(-1)[1], "Loading model and preparing GPU");
   record = { state: "offline", failure_kind: "health_failed" };
   refresh();
   await new Promise(setImmediate);
+  assert.deepEqual(readings.at(-1), [model.id, undefined]);
   assert.equal(statuses.at(-1)[1], "Loading model and preparing GPU");
   reportOperation(undefined);
   assert.equal(statuses.at(-1)[1], "Backend health check failed");

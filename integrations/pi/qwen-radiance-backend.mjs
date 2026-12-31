@@ -1,6 +1,6 @@
 import { connection, relayLabel } from "./backend-connection.mjs";
 import { chatProfile } from "./aimgr-models.mjs";
-import { readManager, readChatStatus, relayOrigin, workerStateFor, withModelIds } from "./aimgr-status.mjs";
+import { CHAT_STATUS_EVENT, chatStatus, hasChatStatus, readManager, readChatStatus, relayOrigin, withModelIds } from "./aimgr-status.mjs";
 import { chatUrl, isAimgr } from "./qwen-api.mjs";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -176,6 +176,14 @@ export default function installBackend(pi, {
   let pending;
   let visible;
   let lastKnown;
+  function publish(ctx, event) {
+    if (hasChatStatus(ctx, ctx.model)) pi.events?.emit?.(CHAT_STATUS_EVENT, { model: ctx.model, ...event });
+  }
+  function reportLevel(ctx, snapshot, worker) {
+    const status = chatStatus(snapshot, worker, ctx.model.id);
+    publish(ctx, { status });
+    return status.state === "failed" ? "error" : status.tone === "warning" ? "warning" : "info";
+  }
   const monitors = new Set();
   const dispose = (monitor) => {
     if (monitor.disposed) return;
@@ -183,6 +191,7 @@ export default function installBackend(pi, {
     if (monitor.timer !== undefined) clearIntervalFn(monitor.timer);
     monitor.ctx.signal?.removeEventListener?.("abort", monitor.cancel);
     if (pending === monitor && !monitor.failed) pi.events?.emit(BACKEND_OPERATION_EVENT, undefined);
+    if (pending === monitor) publish(monitor.ctx, { operation: undefined });
     if (visible === monitor) {
       monitor.ctx.ui.setWidget?.(BACKEND_PROGRESS_KEY, undefined);
       visible = undefined;
@@ -216,9 +225,8 @@ export default function installBackend(pi, {
             snapshot.observed_at_ms <= wall() + 1000) {
           const endpoint = await readRoute(origin) || origin;
           if (ctx.signal?.aborted || ctx.model?.id !== modelId || localTelemetryOrigin(ctx.model) !== origin) return;
-          const state = workerStateFor(snapshot, profile.managedBackend);
           return notifyReport(ctx, backendSnapshotDetails(ctx, snapshot, endpoint, { details, now: wall() }),
-            state === "failed" ? "error" : state === "unreachable" ? "warning" : "info");
+            reportLevel(ctx, snapshot, profile.managedBackend));
         }
       }
       if (details && profile?.managedBackend) {
@@ -236,9 +244,8 @@ export default function installBackend(pi, {
           relayOrigin(origin) ? relayLabel() : origin && readRoute(origin),
         ]);
         if (ctx.signal?.aborted || ctx.model?.id !== modelId || localTelemetryOrigin(ctx.model) !== origin) return;
-        const state = workerStateFor(gateway, chat.managedBackend);
         return notifyReport(ctx, chatBackendDetails(ctx, chat, gateway, route || origin || "No local endpoint"),
-          state === "failed" ? "error" : state ? "info" : "warning");
+          reportLevel(ctx, gateway, chat.managedBackend));
       }
       if (ctx.model && !profile?.managedBackend) {
         return ctx.ui.notify("This model is not managed by aimgr.", "info");
@@ -248,23 +255,29 @@ export default function installBackend(pi, {
         if (action === "stop") {
           const backend = managedBackend();
           if (!backend?.stopNative) return ctx.ui.notify(`/backend stop is unavailable for ${label}.`, "warning");
+          publish(ctx, { operation: "unload" });
           try {
             await backend.stopNative(ctx.model, { signal: ctx.signal });
             if (!ctx.signal?.aborted) ctx.ui.notify(`${label} · Stopped`, "info");
           } catch (error) {
             if (!ctx.signal?.aborted) ctx.ui.notify(`${label} · ${statusLabel(error.stderr?.trim() || error.message, 300)}`, "error");
+          } finally {
+            publish(ctx, { operation: undefined });
           }
           return;
         }
         if (action === "start") {
           const backend = managedBackend();
           if (!backend?.startNative) return ctx.ui.notify(`${label} startup is unavailable in this Pi session.`, "error");
+          publish(ctx, { operation: "load" });
           try {
             await backend.startNative(ctx.model, { signal: ctx.signal });
           } catch (error) {
             if (ctx.signal?.aborted) return;
             const detail = backend.nativeStatus?.(ctx.model) ?? error.message;
             return ctx.ui.notify(`${label} · ${statusLabel(detail, 300)}`, error.reason ? "warning" : "error");
+          } finally {
+            publish(ctx, { operation: undefined });
           }
           if (ctx.signal?.aborted) return;
         }
@@ -308,7 +321,10 @@ export default function installBackend(pi, {
       let local, gateway, route;
       try {
         if (monitor.disposed) return;
-        if (mutation) pi.events?.emit(BACKEND_OPERATION_EVENT, startingStage);
+        if (mutation) {
+          publish(ctx, { operation: action === "start" ? "load" : "unload" });
+          pi.events?.emit(BACKEND_OPERATION_EVENT, startingStage);
+        }
         let report;
         if (mutation) report = validateBackendReport(await run(action));
         else {

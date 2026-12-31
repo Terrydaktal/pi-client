@@ -1,5 +1,5 @@
 import { chatUrl, isAimgr } from "./qwen-api.mjs";
-import { readChatStatus, workerFooter, relayOrigin } from "./aimgr-status.mjs";
+import { CHAT_STATUS_EVENT, hasChatStatus, modelLoaded, readChatStatus, workerFooter, workerLoaded, relayOrigin } from "./aimgr-status.mjs";
 import { randomBytes } from "node:crypto";
 import { piBackendFor } from "./pi-backends.mjs";
 import { createQwen4CachePreview, formatQwen4CachePreview, formatQwen4RequestCache,
@@ -297,16 +297,20 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
         ui.setStatus(state.statusKey, cache);
       }
     }
-    const managed = state.managedConnection === "systemd-fleet";
-    const managedStatus = managed ? managedBackend()?.nativeStatus?.(state.model, { apiAvailable: state.serverAvailable }) : undefined;
-    const backend = state.alternateChat ?? (state.modelState ? state.health.text : undefined) ?? managedStatus ??
-      (state.serverAvailable === undefined ? WAITING_FOR_API : !state.serverAvailable
-      ? state.health.text
-      : !compacting && !state.agentRunning && !phase && state.serverStats?.requests?.some?.(row => row?.state === "decode" && row.session_id !== state.label)
-        ? formatGpuBusy(state.serverStats.waiting) : undefined);
+    let backend = !compacting && !state.agentRunning && !phase &&
+      state.serverStats?.requests?.some?.(row => row?.state === "decode" && row.session_id !== state.label)
+      ? formatGpuBusy(state.serverStats.waiting) : undefined;
+    // Direct engine profiles have no aimgr monitor.
+    if (!state.sharedStatus) {
+      const managedStatus = state.managedConnection === "systemd-fleet"
+        ? managedBackend()?.nativeStatus?.(state.model, { apiAvailable: state.serverAvailable }) : undefined;
+      backend = state.alternateChat ?? (state.modelState ? state.health.text : undefined) ?? managedStatus ??
+        (state.serverAvailable === undefined ? WAITING_FOR_API : !state.serverAvailable ? state.health.text : backend);
+    }
     if (backend !== state.backend) {
       state.backend = backend;
-      ui.setStatus(state.connectionKey, backend);
+      if (state.sharedStatus) pi.events?.emit?.(CHAT_STATUS_EVENT, { model: state.model, activity: backend });
+      else ui.setStatus(state.connectionKey, backend);
     }
     if (compacting || !phase) return;
     const message = progress(state, request, performance.now());
@@ -325,8 +329,9 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     clearInterval(state.timer);
     state.controller.abort();
     state.preview?.reset();
+    if (!state.sharedStatus) state.ui.setModelLoaded?.(state.model, undefined);
     if (state.footer !== undefined) state.ui.setStatus(state.statusKey, undefined);
-    if (state.backend !== undefined) state.ui.setStatus(state.connectionKey, undefined);
+    if (state.backend !== undefined && !state.sharedStatus) state.ui.setStatus(state.connectionKey, undefined);
     if (state.working) state.ui.setWorkingMessage();
   }
 
@@ -372,22 +377,24 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     try {
       const live = state.requestOpen || getStockCompactionProgress(state.ctx)?.running;
       const freshness = urgent ? 0 : live ? pollMs / 2 : inventoryIntervalMs;
-      const { stats, health, alternateChat } = await pollWorker(fetchImpl, statsUrl, freshness, async () => {
+      const { stats, health, alternateChat, loaded } = await pollWorker(fetchImpl, statsUrl, freshness, async () => {
         const received = await readNativeSample(statsUrl, fetchImpl);
-        if (received?.model === state.modelId) return { stats: received };
+        if (received?.model === state.modelId) return { stats: received, loaded: true };
         // The frontend serves health while the model is unloaded.
         const health = await readNativeHealth(state.origin, state.modelId, { fetchImpl });
         // A stopped Qwen worker can report 503, or 502 through a relay. Only
         // suppress that failure when the gateway confirms a different chat.
-        if (!health.apiAvailable && [502, 503].includes(health.httpStatus) &&
+        if (!state.sharedStatus && !health.apiAvailable && [502, 503].includes(health.httpStatus) &&
             (isAimgr(state.origin) || relayOrigin(state.origin))) {
           const worker = piBackendFor(state.model)?.managedBackend;
           const gateway = worker && await readChatStatus(state.origin, worker, fetchImpl);
-          return { health, alternateChat: workerFooter(gateway, worker) };
+          return { health, alternateChat: workerFooter(gateway, worker), loaded: workerLoaded(gateway, worker, state.modelId) };
         }
-        return { health };
+        const status = health.modelState ?? (health.apiAvailable ? "ready" : undefined);
+        return { health, loaded: health.modelMismatch ? false : modelLoaded(status) };
       });
       if (state !== active) return;
+      if (!state.sharedStatus) state.ui.setModelLoaded?.(state.model, loaded);
       getStockCompactionProgress(state.ctx)?.observeRequestStats(stats);
       state.serverStats = stats;
       state.sample.stats = generation === state.requestGeneration ? stats : undefined;
@@ -434,6 +441,7 @@ export default function install(pi, { fetchImpl = fetch, pollMs = 250, previewPr
     stop();
     const { managedConnection, cachePreview, progressLabel = "Pi" } = piBackendFor(selected);
     const state = { ctx, sessionManager, ui: ctx.ui, model: selected, modelId, provider, origin, label, managedConnection, progressLabel,
+      sharedStatus: hasChatStatus(ctx, selected),
       statusKey: `${provider}-cache-residency`, connectionKey: `${provider}-backend-connection`,
       controller: new AbortController(), sample: {}, grammarWarmRetryAt: 0,
       generation: createGenerationMeter(), requestGeneration: 0, tools: new Map(), inventoryAt: 0, idlePollAt: 0 };

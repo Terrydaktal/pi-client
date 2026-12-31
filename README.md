@@ -138,7 +138,10 @@ module loaded by a client profile. **Profile** means a choice of tools, prompts,
   [Connection](integrations/pi/qwen-radiance-connection.mjs)
 - **Select and load models independently (extension, Pi source, integration).** On desktop and
   Opsec, `/model` saves the chat's selection. Opening a saved chat and choosing a model leave the
-  GPU worker alone. Before sending, Pi verifies that the selected model is loaded. On a mismatch
+  GPU worker alone. The footer uses the normal colour for a ready model, yellow during transitions
+  or uncertain availability, and red for a confirmed mismatch, unloaded model or failure.
+  The [shared status check](integrations/pi/aimgr-status.mjs) drives the footer and checks
+  the selected deployment again before sending. On a mismatch
   Pi keeps the draft and shows the required and loaded engines and models. Run `/load` to request
   the selected model on the shared GPU, then send the message again.
   Loading never sends a draft. With automatic selection enabled, a fresh desktop chat prefers

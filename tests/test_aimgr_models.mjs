@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
-import { chatStatus, installChatFooter, requireLoadedChat, workerFooter, workerLoaded, readManager } from "../integrations/pi/aimgr-status.mjs";
+import { CHAT_STATUS_EVENT, chatStatus, installChatFooter, requireLoadedChat, workerFooter, workerLoaded, readManager } from "../integrations/pi/aimgr-status.mjs";
 import installModelSwitch from "../integrations/pi/qwen-model-switch.mjs";
 import { managedBackend } from "../integrations/pi/qwen-radiance-connection.mjs";
 import { loadChatWorker } from "../integrations/pi/aimgr-models.mjs";
@@ -50,18 +50,18 @@ test("/load rejects busy, unconfirmed and incorrectly routed responses", async (
 
 test("GPU labels reflect confirmed owners and lifecycle changes only", () => {
   const snapshot = { worker_status: {
-    qwen4: { state: "offline" }, whisper: { device: "gpu", state: "ready" },
+    qwen4: { state: "offline", device: "gpu" }, whisper: { device: "gpu", state: "ready" },
     glimmer: { device: "gpu", state: "parked" }, clip: { device: "cpu", state: "ready" },
   } };
-  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 inactive · GPU: Whisper");
+  assert.equal(workerFooter(snapshot, "qwen4"), "Loaded: Whisper");
   snapshot.worker_status.whisper.state = "offline";
-  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 unloaded");
+  assert.equal(workerFooter(snapshot, "qwen4"), "Unloaded");
   snapshot.worker_status.qwen4.state = "loading";
-  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 · Loading");
+  assert.equal(workerFooter(snapshot, "qwen4"), "Loading");
   snapshot.worker_status.qwen4.state = "ready";
   assert.equal(workerFooter(snapshot, "qwen4"), undefined);
   snapshot.draining = ["qwen4"];
-  assert.equal(workerFooter(snapshot, "qwen4"), "Qwen4 · Draining");
+  assert.equal(workerFooter(snapshot, "qwen4"), "Draining");
 });
 
 test("stale manager samples never identify a GPU owner", async () => {
@@ -114,14 +114,58 @@ test("the send check and footer agree on ambiguous, changing and conflicting man
     assert.equal(observed.text, text);
     assert.equal(observed.ready, !guidance);
   }
+  const switchTo = { transition: { glimmer: "loading" }, worker_status: {
+    glimmer: { state: "offline" }, qwen4: { state: "draining", device: "gpu" } } };
+  assert.equal(workerFooter(switchTo, "glimmer"), "Waiting for GPU");
+  switchTo.worker_status.qwen4.state = "unloading";
+  assert.equal(workerFooter(switchTo, "glimmer"), "Unloading previous model");
+  switchTo.worker_status.glimmer.state = "warming";
+  assert.equal(workerFooter(switchTo, "glimmer"), "Warming up");
+});
+
+test("brief telemetry gaps keep the footer steady while submission still checks readiness", async t => {
+  let tick, now = 100_000, online = true, send, current;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", fn => { tick = fn; return 99; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  const model = { ...muse, baseUrl: connection.origin + "/v1", api: "openai-completions" };
+  const hooks = new Map();
+  const request = async () => {
+    if (!online) throw new TypeError("disconnected");
+    return Response.json({ schema: "urn:aimgr:telemetry:v1", worker_status: {
+      glimmer: { state: "ready", device: "gpu" },
+    } });
+  };
+  installChatFooter({ on: (key, fn) => hooks.set(key, fn),
+    events: { on(key, fn) { if (key === CHAT_STATUS_EVENT) send = fn; } } }, request);
+  hooks.get("session_start")({}, { mode: "tui", model, ui: { setStatus() {}, setModelStatus(_, value) { current = value; } } });
+  t.after(() => hooks.get("session_shutdown")());
+  await settle();
+  assert.equal(current.tone, "dim");
+  online = false;
+  await tick();
+  assert.equal(current.tone, "dim");
+  await assert.rejects(requireLoadedChat(model, undefined, request), /Cannot verify GPU/);
+  now += 1501;
+  await tick();
+  assert.equal(current.tone, "warning");
+  assert.equal(current.text, "aimgr unreachable");
+  send({ model, transport: "SSH disconnected" });
+  assert.equal(current.text, "SSH disconnected");
+  send({ model, transport: undefined });
+  online = true;
+  await tick();
+  assert.equal(current.tone, "dim");
+  assert.equal(current.text, undefined);
 });
 
 test("the Muse footer clears on switch and ignores a late response", async t => {
-  const handlers = new Map(), values = [];
+  const handlers = new Map(), values = [], loaded = [];
   let tick, pending;
   t.mock.method(globalThis, "setInterval", fn => { tick = fn; return 99; });
   t.mock.method(globalThis, "clearInterval", () => {});
-  const ctx = { mode: "tui", ui: { setStatus: (_, text) => values.push(text) },
+  const ctx = { mode: "tui", ui: { setStatus: (_, text) => values.push(text),
+    setModelStatus: (model, value) => loaded.push([model.id, value?.tone, value?.text]) },
     model: { ...muse, api: "openai-completions", baseUrl: "http://127.0.0.1:18000/v1" } };
   const response = () => Response.json({ schema: "urn:aimgr:telemetry:v1", worker_status: {
     glimmer: { state: "offline" }, qwen4: { device: "gpu", state: "ready" }
@@ -130,13 +174,19 @@ test("the Muse footer clears on switch and ignores a late response", async t => 
   installChatFooter({ on: (name, handler) => handlers.set(name, handler) }, fetcher);
   handlers.get("session_start")({}, ctx);
   await settle();
-  assert.deepEqual(values, ["Muse Glimmer 1.5 inactive · GPU: Qwen4"]);
+  assert.deepEqual(loaded.at(-1), [muse.id, "error", "Loaded: qwen4-35b-a3b-uncensored"]);
   fetcher.mock.mockImplementation(() => new Promise(resolve => { pending = resolve; }));
   const delayed = tick();
-  handlers.get("model_select")({ model: { ...ctx.model, ...qwen4 } }, ctx);
-  pending(response());
+  const oldResponse = pending;
+  handlers.get("model_select")({ model: { ...ctx.model, ...qwen4, baseUrl: managedChats.get(qwen4.provider).baseUrls[0] } }, ctx);
+  oldResponse(response());
   await delayed;
-  assert.deepEqual(values, ["Muse Glimmer 1.5 inactive · GPU: Qwen4", undefined]);
+  assert.deepEqual(values, []);
+  assert.deepEqual(loaded.slice(-2), [[muse.id, undefined, undefined], [qwen4.id, "warning", undefined]]);
+  pending(response());
+  await settle();
+  assert.deepEqual(loaded.at(-1), [qwen4.id, "dim", undefined]);
+  handlers.get("session_shutdown")();
 });
 
 import { readFileSync } from "node:fs";
@@ -205,21 +255,23 @@ for (const [provider, entry] of managedChats) {
   for (const baseUrl of entry.baseUrls) {
     test("shared cache footer · " + provider + " · " + baseUrl, async t => {
       const handlers = new Map(), values = new Map();
-      t.mock.method(globalThis, "setInterval", () => 99);
+      let refresh, loaded, serving = entry.id;
+      t.mock.method(globalThis, "setInterval", fn => { refresh = fn; return 99; });
       t.mock.method(globalThis, "clearInterval", () => {});
       const model = { provider, id: entry.id, api: "openai-completions", baseUrl };
       const theme = { fg: (color, text) => "[" + color + "]" + text };
       const usage = { input: 239, cacheRead: 104942, cacheWrite: 0, output: 717 };
       const message = { role: "assistant", provider, model: model.id, usage };
       const branch = [{ type: "message", message }];
-      const ctx = { mode: "tui", ui: { theme, setStatus: (key, text) => values.set(key, text) }, model,
+      const ctx = { mode: "tui", ui: { theme, setStatus: (key, text) => values.set(key, text),
+        setModelStatus: (selected, value) => { assert.equal(selected.id, entry.id); loaded = value && value.tone === "dim"; } }, model,
         sessionManager: { getBranch: () => branch, getSessionFile: () => "fixture", getSessionId: () => "session" } };
       installChatFooter({ on: (name, handler) => handlers.set(name, handler) }, async (url, options) => {
         if (options?.method === "POST") {
           assert.match(JSON.parse(options.body).session_id, /^coherence-[a-f0-9]{64}$/);
           return Response.json({ input_tokens: 100, matched_tokens: 80, disk_saved_tokens: 75, ram_tokens: 42, vram_tokens: 2 });
         }
-        return Response.json({ data: [{ id: model.id }] });
+        return Response.json({ data: [{ id: serving }] });
       });
       const fire = (name, event) => handlers.get(name)(event, ctx);
       const cache = () => values.get(provider + "-cache-residency");
@@ -229,6 +281,7 @@ for (const [provider, entry] of managedChats) {
       const tiers = n => "VRAM " + (known ? n : cpu ? "0" : "?") + " · RAM " + (cpu ? n : known ? "0" : "?") + " · Disk " + disk + " · Cold ";
       fire("session_start", {});
       await settle();
+      assert.equal(loaded, true);
       assert.equal(cache(), tiers("105,181") + "0 · last measured");
       fire("before_provider_request", { payload: { stream: true, model: model.id } });
       assert.equal(cache(), formatQwen4RequestCache(theme));
@@ -265,7 +318,14 @@ for (const [provider, entry] of managedChats) {
       fire("session_switch", {});
       await settle();
       assert.equal(cache(), "VRAM ? · RAM ? · Disk ? · Cold ?");
+      serving = [...managedChats.values()].find(other => other.id !== entry.id).id;
+      await refresh();
+      assert.equal(loaded, false);
+      serving = entry.id;
+      await refresh();
+      assert.equal(loaded, true);
       fire("session_shutdown");
+      assert.equal(loaded, undefined);
       assert.equal(cache(), undefined);
     });
   }
@@ -334,9 +394,9 @@ for (const [provider, { id, worker, capabilities, label, baseUrls }] of managedC
       await hooks.get("session_shutdown")({ reason: "quit" });
     }
     const status = state => workerFooter({ worker_status: { [worker]: { state, device: "gpu" } } }, worker);
-    assert.equal(status("offline"), label + " unloaded");
+    assert.equal(status("offline"), "Unloaded");
     assert.equal(status("ready"), undefined);
-    assert.equal(status("failed"), label + " failed · check /backend status");
+    assert.equal(status("failed"), "Load failed");
   });
 }
 

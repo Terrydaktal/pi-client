@@ -260,6 +260,8 @@ test("idle cache status explains the backend's structured image error and clears
 
 test("an unloaded model hides unverified cache counts without trying to load it", async (t) => {
   const h = harness(t);
+  const readings = [];
+  h.ctx.ui.setModelLoaded = (model, loaded) => readings.push([model.id, loaded]);
   let state = "cold";
   h.data["/stats"] = () => new Response("", { status: 409 });
   h.data["/health"] = () => Response.json({ model: id, status: state }, { status: 503 });
@@ -267,12 +269,14 @@ test("an unloaded model hides unverified cache counts without trying to load it"
   assert.equal(h.connections.at(-1), "Waiting for backend API");
   await settle();
   assert.equal(h.connections.at(-1), "Model unloaded");
+  assert.deepEqual(readings, [[id, false]]);
   assert.equal(h.statuses.at(-1), undefined);
   assert.deepEqual(h.paths, ["/stats", "/health"]);
   state = "loading";
   h.emit("before_provider_request", { payload: { model: id, stream: true } });
   await settle();
   assert.equal(h.connections.at(-1), "Loading model and preparing GPU");
+  assert.deepEqual(readings.at(-1), [id, false]);
   assert.match(h.messages.at(-1), /^Qwen loading model and preparing GPU •/);
 });
 
@@ -852,6 +856,8 @@ for (const [name, port, prefix, status] of [connection.management ? ["aimgr", 18
     }) }));
     const h = harness(t, "saved", model);
     const stats = prefix + "/stats", health = prefix + "/health", models = (prefix || "/v1") + "/models";
+    const readings = [];
+    h.ctx.ui.setModelLoaded = (selected, loaded) => readings.push([selected.id, loaded]);
     h.data[stats] = undefined;
     h.data[health] = () => new Response("", { status });
     const muse = { id: "muse-glimmer-1.5-30b-abliterated" };
@@ -859,25 +865,29 @@ for (const [name, port, prefix, status] of [connection.management ? ["aimgr", 18
     h.emit("session_start");
     await settle();
     assert.deepEqual(h.paths, prefix ? [stats, health, "/v1/manager/telemetry", models] : [stats, health, models]);
-    assert.equal(h.connections.at(-1), "Qwen4 inactive · GPU: Muse Glimmer 1.5");
+    assert.equal(h.connections.at(-1), "Loaded: muse-glimmer-1.5-30b-abliterated");
+    assert.deepEqual(readings.at(-1), [id, false]);
     assert.equal(h.statuses.at(-1), undefined);
     for (const data of [[{ id }], [muse, { id }], [{ id: "unrecognized" }], []]) {
       h.data[models] = { data };
       now += 5_001;
       await h.tick();
       assert.match(h.connections.at(-1), /Backend API unavailable/);
+      assert.deepEqual(readings.at(-1), [id, data.length === 1 && data[0].id === id ? true : undefined]);
       assert.equal(h.statuses.at(-1), undefined);
     }
     h.data[models] = { data: [{ id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" }] };
     now += 5_001;
     await h.tick();
-    assert.equal(h.connections.at(-1), "Qwen4 inactive · GPU: Qwen3.8");
+    assert.equal(h.connections.at(-1), "Loaded: qwen3.8-27b-uncensored");
+    assert.deepEqual(readings.at(-1), [id, false]);
     assert.equal(h.statuses.at(-1), undefined);
     h.data[stats] = { model: id, requests: [] };
     now += 5_001;
     await h.tick();
     assert.equal(h.connections.at(-1), undefined);
     assert.ok(!h.statuses.at(-1)?.includes("offline"));
+    assert.deepEqual(readings.at(-1), [id, true]);
     assert.equal(h.paths.filter(path => path === models).length, 6);
   });
 }

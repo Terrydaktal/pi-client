@@ -34,6 +34,18 @@ export function workerStateFor(gateway, worker) {
   return row?.worker_state ?? row?.state;
 }
 
+// A busy GPU can hold several workers. Only the selected worker's state
+// or a confirmed serving model can tell us to colour its name.
+export function modelLoaded(state) {
+  if (loaded.has(state)) return true;
+  if (inactive.has(state) || ["failed", "starting", "loading", "warming"].includes(state)) return false;
+}
+
+export const CHAT_STATUS_EVENT = "pi-chat-status";
+export function hasChatStatus(ctx, model) {
+  return ctx.mode === "tui" && !!ctx.ui?.setModelStatus && !!chatProfile(model) && !!localTelemetryOrigin(model);
+}
+
 // Decide whether this exact chat can send using a single, fresh observation.
 // Presentation, admission and /backend all use this decision. Hardware load
 // alone says nothing about *which* model is available on a shared GPU.
@@ -247,21 +259,105 @@ export async function requireLoadedChat(model, signal, fetchImpl = fetch, observ
 }
 
 export function workerFooter(gateway, selected) {
-  const state = workerStateFor(gateway, selected);
-  const name = workerNames.get(selected);
-  if (!name) return;
-  if (state === "failed") return name + " failed · check /backend status";
-  if (changing.has(state)) return name + " · " + modelStates.get(state);
-  if (!inactive.has(state)) return;
-  const owners = gpuWorkers(gateway, selected).map(([worker]) => workerNames.get(worker)).filter(Boolean);
-  const status = state === "parked" ? "parked" : owners.length || state === "inactive" ? "inactive" : "unloaded";
-  return name + " " + status + (owners.length ? " · GPU: " + owners.join(", ") : "");
+  if (!gateway) return;
+  return chatStatus(gateway, selected).text;
 }
 
-// Standard chat profiles have no Radiance cache or scheduler poller. Retire
-// the previous poll on model changes, even if its HTTP request is unfinished.
+// Each session has a single owner for the coloured name and trailing status.
+// Engine extensions contribute activity and transport evidence, never extra
+// messages. A new selection invalidates every outstanding observation.
+function watchStatus(ctx, model, worker, fetchImpl, onStatus) {
+  const ui = ctx.ui;
+  let disposed = false, revision = 0, pending = false, retry, operation, transport, activity;
+  let working = ctx.isIdle?.() === false, current, lostAt;
+  const waiting = text => ({ tone: "warning", text });
+  function render() {
+    let value = current ?? waiting();
+    if (operation === "unload") value = waiting("Unloading");
+    else if (operation === "load" && !changing.has(value.state)) {
+      value = waiting(value.text?.startsWith("Loaded: ") ? "Waiting for GPU" : "Loading");
+    } else if (transport && (value.ready || value.state === "unknown")) value = waiting(transport);
+    else if (value.ready) value = { tone: "dim", text: working ? undefined : activity || value.text };
+    ui.setModelStatus?.(model, value);
+  }
+  function schedule(ms) {
+    clearTimeout(retry);
+    retry = setTimeout(refresh, ms);
+    retry.unref?.();
+  }
+  function accept(status, authoritative = false) {
+    clearTimeout(retry);
+    const uncertain = status.state === "unknown" || status.state === "unreachable";
+    if (uncertain && current && !authoritative) {
+      lostAt ??= Date.now();
+      const grace = 1500 - (Date.now() - lostAt);
+      if (grace > 0) { schedule(grace); return; }
+    }
+    lostAt = undefined;
+    current = status;
+    if (!status.ready) activity = undefined;
+    onStatus(status);
+    render();
+    if (operation || changing.has(status.state)) schedule(750);
+  }
+  async function refresh() {
+    if (disposed || pending) return;
+    pending = true;
+    const started = revision;
+    try {
+      const { status } = await observeChat(worker, model.id, fetchImpl);
+      if (disposed || revision !== started) return;
+      accept(status);
+    } finally {
+      pending = false;
+      if (!disposed && started !== revision && (!current || operation)) void refresh();
+    }
+  }
+  function update(event) {
+    if (disposed || !event || (event.model && (event.model.id !== model.id || event.model.provider !== model.provider))) return;
+    if ("working" in event) {
+      working = event.working;
+      activity = undefined;
+      if (!working && current?.ready) {
+        current = { ...current, text: undefined };
+        void refresh();
+      }
+    }
+    if ("activity" in event) activity = event.activity;
+    if ("transport" in event) transport = event.transport;
+    if ("operation" in event) {
+      operation = event.operation;
+      revision++;
+      clearTimeout(retry);
+      if (operation) schedule(300);
+      else {
+        current = undefined;
+        activity = undefined;
+        void refresh();
+      }
+    }
+    if (event.status) {
+      revision++;
+      accept(event.status, true);
+    } else render();
+  }
+  const timer = setInterval(refresh, 5000);
+  timer.unref?.();
+  render();
+  void refresh();
+  return { update, stop() {
+    disposed = true;
+    clearInterval(timer);
+    clearTimeout(retry);
+    ui.setModelStatus?.(model, undefined);
+  } };
+}
+
 export function installChatFooter(pi, fetchImpl = fetch) {
-  let stop, meter;
+  let stop, meter, monitor;
+  pi.events?.on?.(CHAT_STATUS_EVENT, event => monitor?.update(event));
+  pi.on("agent_start", () => monitor?.update({ working: true }));
+  pi.on("agent_end", () => monitor?.update({ working: false }));
   const resetCache = () => meter?.clear();
   pi.on("before_provider_request", ({ payload }) => meter?.begin(payload));
   pi.on("message_update", ({ assistantMessageEvent: update }) => {
@@ -279,18 +375,28 @@ export function installChatFooter(pi, fetchImpl = fetch) {
   });
   pi.on("session_before_compact", resetCache);
   pi.on("session_compact", resetCache);
-  const key = "aimgr-chat";
   function bind(event, ctx) {
     stop?.();
     stop = undefined;
     const model = event?.model ?? ctx.model;
     const profile = chatProfile(model);
-    if (ctx.mode !== "tui" || !profile || profile.managedConnection !== "aimgr-chat") return;
+    if (ctx.mode !== "tui" || !profile) return;
     const origin = localTelemetryOrigin(model);
-    if (!relayOrigin(origin) && !isAimgr(origin)) return;
-    let disposed = false, loading = false, last, lastCache;
+    if (!origin || (!connection.management && !relayOrigin(origin))) return;
+    let disposed = false, lastCache, onStatus;
     const cacheKey = model.provider + "-cache-residency";
     const ui = ctx.ui;
+    monitor = watchStatus(ctx, model, profile.managedBackend, fetchImpl, status => onStatus?.(status));
+    stop = () => {
+      disposed = true;
+      monitor.stop();
+      monitor = undefined;
+      if (meter) setCache(undefined);
+      meter = undefined;
+    };
+    // Only stream-based models need this cache meter. Other adapters retain
+    // their own measured KV counters, separate from model readiness.
+    if (profile.managedConnection !== "aimgr-chat") return;
     const setCache = text => {
       if (text !== lastCache) ui.setStatus(cacheKey, text);
       lastCache = text;
@@ -359,35 +465,14 @@ export function installChatFooter(pi, fetchImpl = fetch) {
       (row.type === "message" && row.message?.role === "assistant"))?.message;
     const recentUsage = recent?.provider === model.provider && recent.model === model.id ? recent.usage : undefined;
     let first = true;
-    async function refresh() {
-      if (disposed || loading) return;
-      loading = true;
-      try {
-        const snapshot = await readChatStatus(origin, profile.managedBackend, fetchImpl);
-        if (disposed) return;
-        const text = snapshot ? workerFooter(snapshot, profile.managedBackend) : "Model status unavailable";
-        if (!meter.open) {
-          if (text) setCache(undefined);
-          else if (first && lastCache === undefined) meter.usage(recentUsage, true);
-          else if (lastCache === undefined) setCache(unknown);
-        }
-        first = false;
-        if (text !== last) ui.setStatus(key, text);
-        last = text;
-      } finally {
-        loading = false;
+    onStatus = status => {
+      if (!meter.open) {
+        if (!status.ready) setCache(undefined);
+        else if (first && lastCache === undefined) meter.usage(recentUsage, true);
+        else if (lastCache === undefined) setCache(unknown);
       }
-    }
-    const timer = setInterval(refresh, 5000);
-    timer.unref?.();
-    stop = () => {
-      disposed = true;
-      setCache(undefined);
-      meter = undefined;
-      clearInterval(timer);
-      if (last) ui.setStatus(key, undefined);
+      first = false;
     };
-    void refresh();
   }
   for (const event of ["session_start", "session_switch", "model_select"]) pi.on(event, bind);
   pi.on("session_shutdown", () => { stop?.(); stop = undefined; });

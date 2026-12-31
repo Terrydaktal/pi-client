@@ -1,4 +1,4 @@
-import { requireLoadedChat } from "./aimgr-status.mjs";
+import { CHAT_STATUS_EVENT, requireLoadedChat } from "./aimgr-status.mjs";
 import { chatProfile, loadChatWorker } from "./aimgr-models.mjs";
 import { connection } from "./backend-connection.mjs";
 import { chatUrl } from "./qwen-api.mjs";
@@ -14,7 +14,6 @@ import { managedBackendKey, recentGpuInUse, requireRadianceConnection } from "./
 const exec = promisify(execFile);
 const connectionReady = "COHERENCE_QWEN4_CONNECTION_READY";
 const connectionState = "COHERENCE_QWEN4_CONNECTION_STATE ";
-const statusKey = "qwen-model-switch";
 const handoffKey = Symbol.for("coherence.qwen4.connection-handoff");
 
 const replacesSession = (reason) => reason === "new" || reason === "resume" || reason === "fork" || reason === "reload";
@@ -196,7 +195,8 @@ export default function installModelSwitch(pi, {
     if (request) writeFileSync(request, "", { flag: "a", mode: 0o600 });
   },
   connect = (...args) => connectService(...args, connectionSocket),
-  checkLoaded = requireLoadedChat,
+  checkLoaded = (model, signal) => requireLoadedChat(model, signal, fetch,
+    status => pi.events?.emit?.(CHAT_STATUS_EVENT, { model, status })),
   loadWorker = loadChatWorker,
   healthy = serviceHealthy,
   requireQwen38 = requireRadianceConnection,
@@ -439,7 +439,7 @@ export default function installModelSwitch(pi, {
         return ctx.ui.notify("Wait for the current operation to finish before loading a model.", "warning");
       }
       loading = true;
-      ctx.ui.setStatus?.(statusKey, `Loading ${model.id}`);
+      pi.events?.emit?.(CHAT_STATUS_EVENT, { model, operation: "load" });
       try {
         if (shuttingDown) throw new Error("Pi is closing");
         if (!connection.management || !backend(model)) {
@@ -465,7 +465,7 @@ export default function installModelSwitch(pi, {
         if (!shuttingDown) ctx.ui.notify(`${label(model)} load failed. ${errorText(error)}`, "error");
       } finally {
         loading = false;
-        if (!shuttingDown) ctx.ui.setStatus?.(statusKey, undefined);
+        if (!shuttingDown) pi.events?.emit?.(CHAT_STATUS_EVENT, { model, operation: undefined });
       }
     },
   });
@@ -509,14 +509,11 @@ export default function installModelSwitch(pi, {
       }, () => {});
       return;
     }
-    ctx.ui?.setStatus?.(statusKey, `Connecting to ${label(model)}`);
     try {
       await handoff.draining;
       await attach();
     } catch (error) {
       if (!shuttingDown) ctx.ui?.notify?.(`${label(model)} connection failed. ${errorText(error)}`, "error");
-    } finally {
-      if (!shuttingDown) ctx.ui?.setStatus?.(statusKey, undefined);
     }
   });
   pi.on("session_shutdown", async ({ reason } = {}) => {

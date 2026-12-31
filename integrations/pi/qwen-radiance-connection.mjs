@@ -1,4 +1,4 @@
-import { readManager, workerFooter } from "./aimgr-status.mjs";
+import { CHAT_STATUS_EVENT, hasChatStatus, readManager, workerFooter, workerLoaded } from "./aimgr-status.mjs";
 import { isAimgr, chatUrl } from "./qwen-api.mjs";
 import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
@@ -311,9 +311,11 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
       },
     ) });
   }
-  let timer, revision = 0, lastReadyAt, ctx, operationStage, gpuStatus, lastStatus;
+  let timer, revision = 0, lastReadyAt, ctx, boundModel, operationStage, gpuStatus, lastStatus;
   let connectionStatus = managed ? WAITING_FOR_API : undefined;
+  let sharedStatus = false, transport;
   const show = () => {
+    if (sharedStatus) return;
     const value = operationStage ?? connectionStatus ?? gpuStatus;
     if (ctx && value !== lastStatus) {
       ctx.ui?.setStatus?.(CONNECTION_STATUS_KEY, value);
@@ -326,10 +328,15 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
   });
   pi.events?.on(BACKEND_GPU_STATUS_EVENT, (value) => {
     gpuStatus = value;
+    if (sharedStatus) pi.events?.emit?.(CHAT_STATUS_EVENT, { model: boundModel, activity: value });
     show();
   });
   const stop = () => {
     revision++;
+    if (!sharedStatus && boundModel) ctx?.ui?.setModelLoaded?.(boundModel, undefined);
+    sharedStatus = false;
+    transport = undefined;
+    boundModel = undefined;
     if (managed) observeCachePreviewConnection(undefined);
     if (timer !== undefined) clearIntervalFn(timer);
     timer = undefined;
@@ -345,10 +352,12 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
     }
     stop();
     ctx = context;
+    sharedStatus = hasChatStatus(ctx, model);
     show();
     if (!managed) return;
+    boundModel = model;
     const active = revision;
-    let workerStatus, nextStatusCheck = 0;
+    let workerStatus, resident, nextStatusCheck = 0;
     let inFlight = false;
     const refresh = async () => {
       if (inFlight) return;
@@ -360,6 +369,16 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
         const observedAt = now();
         if (!record && lastReadyAt !== undefined && observedAt - lastReadyAt < 1500) return;
         observeCachePreviewConnection(record);
+        if (sharedStatus) {
+          const reason = record?.failure_kind;
+          const next = reason === "tunnel_failed" || reason === "authentication_failed" ? "SSH disconnected" :
+            reason === "host_unreachable" ? "Host unreachable" : undefined;
+          if (transport !== next) {
+            transport = next;
+            pi.events?.emit?.(CHAT_STATUS_EVENT, { model, transport });
+          }
+          return;
+        }
         const verifiedAt = record?.last_ready_at_unix_ms;
         if (Number.isSafeInteger(verifiedAt) && verifiedAt > 0 && verifiedAt <= observedAt) {
           lastReadyAt = Math.max(lastReadyAt ?? 0, verifiedAt);
@@ -367,25 +386,37 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
           lastReadyAt = observedAt;
         }
         if (record?.state === "ready") {
+          resident = true;
           workerStatus = undefined;
           nextStatusCheck = 0;
           if (connectionStatus !== undefined && operationStage === "Backend start failed") operationStage = undefined;
           connectionStatus = undefined;
         } else if (record?.state === "checking") {
+          resident = undefined;
+          nextStatusCheck = 0;
           connectionStatus = backendStageLabel(record.stage) ?? WAITING_FOR_API;
         } else {
           if (record?.failure_kind === "backend_stopped" && operationStage === "Backend stop failed") operationStage = undefined;
-          const inactive = ["gpu_busy", "backend_stopped", "other_model_active"].includes(record?.failure_kind);
-          if (inactive && isAimgr(model?.baseUrl)) {
+          const stopped = ["backend_stopped", "other_model_active"].includes(record?.failure_kind);
+          // A worker displaced after authentication can leave a healthy
+          // tunnel behind. Only aimgr can disambiguate that health failure.
+          const checkWorker = stopped || ["gpu_busy", "health_failed"].includes(record?.failure_kind);
+          if (checkWorker && isAimgr(model?.baseUrl)) {
             if (observedAt >= nextStatusCheck) {
               const gateway = await readManager(new URL(model.baseUrl).origin, fetch, 1000);
               if (active !== revision) return;
               workerStatus = workerFooter(gateway, "qwen38");
+              resident = workerLoaded(gateway, "qwen38", model.id) ?? (stopped ? false : undefined);
               nextStatusCheck = observedAt + 5000;
             }
-          } else workerStatus = undefined;
+          } else {
+            resident = stopped ? false : undefined;
+            workerStatus = undefined;
+            nextStatusCheck = 0;
+          }
           connectionStatus = workerStatus ?? formatUnavailableStatus(record, observedAt);
         }
+        if (model) ctx.ui?.setModelLoaded?.(model, resident);
         show();
       } finally { inFlight = false; }
     };
