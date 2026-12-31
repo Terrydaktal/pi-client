@@ -9,7 +9,13 @@ export function chatProfile(model) {
 }
 
 export function chatWorker(id) {
-  return [...managedChats.values()].find(entry => entry.id === id)?.worker;
+  return [...managedChats.values()].find(entry => entry.id === id || publicModelId(entry.id) === id)?.worker;
+}
+
+// This older profile stores its wire ID in Pi sessions. aimgr's deployment
+// catalogue exposes the public ID. Never strip arbitrary model suffixes.
+export function publicModelId(id) {
+  return id === "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate" ? "qwen3.8-27b-uncensored" : id;
 }
 
 // Only /load may use the management route or the relay's restricted selector.

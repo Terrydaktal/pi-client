@@ -1,4 +1,4 @@
-import { workerIdentity, workerModelId, workerNames, modelStates, workerStateFor, deviceDeployments, gpuWorkers, expectedInactivity, relayOrigin } from "./aimgr-status.mjs";
+import { chatStatus, workerIdentity, workerModelId, workerNames, modelStates, workerStateFor, deviceDeployments, gpuWorkers, expectedInactivity, relayOrigin } from "./aimgr-status.mjs";
 import { chatWorker } from "./aimgr-models.mjs";
 import { chatUrl } from "./qwen-api.mjs";
 import { constants, closeSync, openSync, fstatSync, readSync } from "node:fs";
@@ -426,9 +426,13 @@ export function backendSnapshotDetails(ctx, gateway, endpoint, { details = false
   if (!gateway.listingOnly && integer(gateway.scheduler?.queued)) {
     lines.push("Scheduler: " + count(gateway.scheduler.queued) + " queued");
   }
-  const selected = gateway.worker_status[chatWorker(ctx.model.id)] ??
+  const key = chatWorker(ctx.model.id);
+  const selected = gateway.worker_status[key] ??
     Object.entries(gateway.worker_status).find(([, row]) => row?.model === ctx.model.id)?.[1];
-  if (selected?.state === "unreachable") lines.push("Selected worker: Unreachable");
+  const status = chatStatus(gateway, key, ctx.model.id);
+  if (status.state === "unreachable") lines.push("Selected worker: Unreachable");
+  if (selected && ["unknown", "mismatch", "cpu"].includes(status.state)) lines.push("Selected worker: " + status.text);
+  if (status.state === "failed" && !selected?.failure) lines.push("Selected worker: Failed");
   if (selected?.failure) lines.push("Selected worker failure: " + selected.failure);
   if (details) {
     managerDiagnostics(lines, gateway, now);
@@ -515,7 +519,7 @@ function residentLines(name, row, state, transitioning = false) {
 function managerLines(profile, modelId, gateway, observed, stats, connection) {
   const selected = profile.managedBackend;
   const current = gateway?.worker_status?.[selected];
-  const workerState = workerStateFor(gateway, selected);
+  const workerState = chatStatus(gateway, selected, modelId).state;
   let lifecycle = observed ?? workerState;
   if (lifecycle === "ready" && ["ready", "generating"].includes(workerState)) {
     if (integer(current.in_flight)) lifecycle = current.in_flight ? "generating" : "idle";

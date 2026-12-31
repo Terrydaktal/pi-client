@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
-import { installChatFooter, workerFooter, readManager } from "../integrations/pi/aimgr-status.mjs";
+import { chatStatus, installChatFooter, requireLoadedChat, workerFooter, workerLoaded, readManager } from "../integrations/pi/aimgr-status.mjs";
 import installModelSwitch from "../integrations/pi/qwen-model-switch.mjs";
 import { managedBackend } from "../integrations/pi/qwen-radiance-connection.mjs";
 import { loadChatWorker } from "../integrations/pi/aimgr-models.mjs";
@@ -67,6 +67,53 @@ test("GPU labels reflect confirmed owners and lifecycle changes only", () => {
 test("stale manager samples never identify a GPU owner", async () => {
   const data = { schema: "urn:aimgr:telemetry:v1", observed_at_ms: Date.now() - 15000 };
   assert.equal(await readManager("http://127.0.0.1:18000", async () => Response.json(data)), undefined);
+});
+
+test("model load colour follows the selected deployment even on a shared GPU", () => {
+  const row = { device: "gpu", state: "idle", model: muse.id };
+  const snapshot = { worker_status: { glimmer: row, whisper: { device: "gpu", state: "running" } } };
+  const loaded = () => workerLoaded(snapshot, "glimmer", muse.id);
+  assert.equal(loaded(), true);
+  assert.equal(workerLoaded(snapshot, "glimmer", "another-model"), false);
+  assert.equal(workerLoaded(snapshot, "absent", "another-model"), undefined);
+  for (const state of ["ready", "running", "generating", "idle"]) {
+    row.state = state;
+    assert.equal(loaded(), true);
+  }
+  for (const state of ["inactive", "offline", "stopped", "cold", "parked", "unloaded", "failed"]) {
+    row.state = state;
+    assert.equal(loaded(), false);
+  }
+  row.state = "unreachable";
+  row.worker_state = "offline";
+  assert.equal(loaded(), undefined);
+  assert.equal(workerLoaded(undefined, "glimmer", muse.id), undefined);
+  assert.equal(workerLoaded({ worker_status: { glimmer: { state: "loading" } } }, "glimmer", muse.id), undefined);
+});
+
+test("the send check and footer agree on ambiguous, changing and conflicting manager evidence", async () => {
+  const model = { ...muse, baseUrl: connection.origin + "/v1", api: "openai-completions" };
+  for (const [row, tone, text, guidance] of [
+    [{ state: "ready" }, "dim", undefined],
+    [{ state: "generating", waiting: 2 }, "dim", "GPU busy · 2 queued"],
+    [{ state: "ready", model: "wrong-model" }, "error", "Loaded: wrong-model", /Run \/load/],
+    [{ state: "ready", device: "cpu" }, "error", "Loaded on CPU", /Run \/load/],
+    [{ state: "unreachable", worker_state: "offline" }, "warning", "Worker unreachable", /Cannot verify GPU/],
+    [{ state: "loading", worker_state: "offline" }, "warning", "Loading", /Wait for the GPU/],
+    [{ state: "warming" }, "warning", "Warming up", /Wait for the GPU/],
+    [{ state: "ready", device: "auto" }, "warning", "Status unknown", /Cannot verify GPU/],
+    [{ state: "offline" }, "error", "Unloaded", /Run \/load/],
+  ]) {
+    const snapshot = { schema: "urn:aimgr:telemetry:v1", worker_status: { glimmer: { device: "gpu", ...row } } };
+    let observed;
+    const check = requireLoadedChat(model, undefined, async () => Response.json(snapshot), value => { observed = value; });
+    if (guidance) await assert.rejects(check, guidance);
+    else await check;
+    assert.deepEqual(observed, chatStatus(snapshot, "glimmer", model.id));
+    assert.equal(observed.tone, tone);
+    assert.equal(observed.text, text);
+    assert.equal(observed.ready, !guidance);
+  }
 });
 
 test("the Muse footer clears on switch and ignores a late response", async t => {

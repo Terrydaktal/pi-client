@@ -6,7 +6,7 @@ import { PROMPT_PROGRESS, streamKvCache } from "./qwen-transport-diagnostics.mjs
 import { managedChatFor, managedChats } from "./pi-backends.mjs";
 import { chatUrl, isAimgr } from "./qwen-api.mjs";
 import { localTelemetryOrigin, nativeSessionLabel, readNativeSample } from "./qwen-native-telemetry.mjs";
-import { chatProfile, chatWorker } from "./aimgr-models.mjs";
+import { chatProfile, chatWorker, publicModelId } from "./aimgr-models.mjs";
 
 export const workerNames = new Map([
   ...[...managedChats.values()].map(({ worker, label }) => [worker, label]), ["whisper", "Whisper"],
@@ -20,7 +20,7 @@ export const modelStates = new Map([
   ["closing", "Unloading"], ["unloading", "Unloading"], ["stopping", "Stopping"], ["failed", "Failed"],
 ]);
 
-const inactive = new Set(["inactive", "offline", "stopped", "cold", "unloaded", "parked"]);
+const inactive = new Set(["inactive", "offline", "stopped", "cold", "unloaded", "parked", "suspended"]);
 const changing = new Set(["draining", "warming", "starting", "loading", "closing", "unloading", "stopping"]);
 const loaded = new Set(["ready", "running", "generating", "idle"]);
 
@@ -28,7 +28,59 @@ export function workerStateFor(gateway, worker) {
   if (Array.isArray(gateway?.draining) && gateway.draining.includes(worker)) return "draining";
   const row = gateway?.worker_status?.[worker];
   const transition = gateway?.transition?.[worker];
-  return changing.has(transition) ? transition : row?.worker_state ?? row?.state;
+  if (transition === "loading" && row?.state === "warming") return "warming";
+  if (changing.has(transition)) return transition;
+  if (row?.state === "unreachable" || row?.state === "failed" || changing.has(row?.state)) return row.state;
+  return row?.worker_state ?? row?.state;
+}
+
+// Decide whether this exact chat can send using a single, fresh observation.
+// Presentation, admission and /backend all use this decision. Hardware load
+// alone says nothing about *which* model is available on a shared GPU.
+export function chatStatus(gateway, worker, modelId = byWorker.get(worker)?.id) {
+  const row = gateway?.worker_status?.[worker];
+  const state = workerStateFor(gateway, worker);
+  const waiting = (text, phase = state) => ({ state: phase, ready: false, tone: "warning", text });
+  const stopped = (text, phase = state) => ({ state: phase, ready: false, tone: "error", text });
+  if (changing.has(state)) {
+    if (state === "warming") return waiting("Warming up");
+    if (state === "loading" || state === "starting") {
+      const others = Object.entries(gateway.worker_status ?? {}).filter(([key, info]) =>
+        key !== worker && info?.device === "gpu");
+      if (others.some(([key]) => ["closing", "stopping", "unloading"].includes(workerStateFor(gateway, key)))) {
+        return waiting("Unloading previous model");
+      }
+      if (others.some(([key]) => workerStateFor(gateway, key) === "draining")) return waiting("Waiting for GPU");
+      return waiting("Loading");
+    }
+    return waiting(state === "draining" ? "Draining" : "Unloading");
+  }
+  if (state === "unreachable") return waiting("Worker unreachable");
+  if (state === "failed") return stopped("Load failed");
+  if (state === "parked" || state === "suspended") return stopped("Parked", "parked");
+  if (inactive.has(state)) {
+    const owners = gpuWorkers(gateway, worker);
+    const chats = owners.filter(([name, info]) => info.kind === "chat" || byWorker.has(name));
+    const ids = (chats.length ? chats : owners).map(([name, info]) => publicModelId(workerModelId(name, info)) || workerNames.get(name))
+      .filter(Boolean);
+    return stopped(ids.length ? "Loaded: " + ids.join(", ") : "Unloaded", "unloaded");
+  }
+  if (!loaded.has(state)) return waiting("Status unknown", "unknown");
+  const actual = workerModelId(worker, row);
+  if (actual && modelId && publicModelId(actual) !== publicModelId(modelId)) {
+    return stopped("Loaded: " + publicModelId(actual), "mismatch");
+  }
+  if (row?.device !== "gpu") return row?.device === "cpu" ? stopped("Loaded on CPU", "cpu") : waiting("Status unknown", "unknown");
+  const stats = gateway?.workers?.[worker] ?? gateway?.models?.[publicModelId(actual)];
+  const busy = state === "generating" || row.executing_gpu === true || row.in_flight > 0 || stats?.active > 0;
+  const queue = row.waiting ?? stats?.queued;
+  const suffix = Number.isSafeInteger(queue) && queue > 0 ? " · " + queue + " queued" : "";
+  return { state, ready: true, tone: "dim", text: busy ? "GPU busy" + suffix : undefined };
+}
+
+export function workerLoaded(gateway, worker, modelId) {
+  const status = chatStatus(gateway, worker, modelId);
+  return status.tone === "warning" ? undefined : status.ready;
 }
 
 export function gpuWorkers(gateway, selected) {
@@ -81,7 +133,16 @@ export async function readChatStatus(origin, selected, fetchImpl) {
   if (!relay && (!connection.management || !isAimgr(origin))) return;
   if (!relay) {
     const gateway = await readManager(origin, fetchImpl, 1200);
-    if (workerStateFor(gateway, selected)) return gateway;
+    const lifecycle = workerStateFor(gateway, selected);
+    if (lifecycle) {
+      // The compact manager feed intentionally omits weight IDs. Only resolve
+      // a non-chat GPU occupant when its name is needed for an unloaded chat.
+      const owners = inactive.has(lifecycle) && gpuWorkers(gateway, selected);
+      if (owners?.length && !owners.some(([key]) => byWorker.has(key))) {
+        return withModelIds(gateway, origin, fetchImpl, "gpu");
+      }
+      return gateway;
+    }
   }
   const listing = await readNativeSample(chatUrl(origin, "models"), fetchImpl, 900);
   if (!Array.isArray(listing?.data) || listing.data.length !== 1) return;
@@ -93,17 +154,17 @@ export async function readChatStatus(origin, selected, fetchImpl) {
 }
 
 const byWorker = new Map([...managedChats.values()].map(entry => [entry.worker, entry]));
-const display = value => typeof value === "string" && value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, 180);
+const display = value => typeof value === "string" && value.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "").trim().slice(0, 180);
 export function workerModelId(worker, row) {
-  return display(row?.model) || byWorker.get(worker)?.id;
+  return display(row?.model_id) || display(row?.model) || byWorker.get(worker)?.id;
 }
 
 // Resolve missing IDs only for confirmed residents outside Pi's chat
 // catalogue. A weights listing alone says nothing about what is loaded.
-export async function withModelIds(snapshot, origin, fetchImpl) {
+export async function withModelIds(snapshot, origin, fetchImpl, device) {
   if (!snapshot || snapshot.listingOnly || !origin || !connection.management || relayOrigin(origin)) return snapshot;
   const missing = Object.entries(snapshot.worker_status ?? {}).filter(([key, row]) =>
-    (row?.device === "gpu" || row?.device === "cpu") && loaded.has(workerStateFor(snapshot, key)) &&
+    (row?.device === "gpu" || row?.device === "cpu") && (!device || row.device === device) && loaded.has(workerStateFor(snapshot, key)) &&
     !row.model_id && !workerModelId(key, row));
   if (!missing.length) return snapshot;
   const inventory = await readNativeSample(origin + "/v1/manager/models?view=weights", fetchImpl, 900);
@@ -141,27 +202,43 @@ export function engineLabel(worker, row) {
   return identity.engine === "Unknown" ? identity.upstream : identity.engine;
 }
 
-// An unscoped model listing is the only residency information the relay exposes.
-// Never use the saved preference, a stale footer or a list of installed models.
-export async function requireLoadedChat(model, signal, fetchImpl = fetch) {
+// An HTTP error proves we reached an endpoint. A malformed snapshot or
+// ambiguous model list cannot establish either a disconnection or a load.
+async function observeChat(worker, modelId, fetchImpl) {
+  let connected = false;
+  const snapshot = await readChatStatus(connection.origin, worker, async (...args) => {
+    const response = await fetchImpl(...args);
+    connected = true;
+    return response;
+  });
+  const status = chatStatus(snapshot, worker, modelId);
+  if (!connected && !snapshot) status.text = connection.management ? "aimgr unreachable" : "Relay unreachable";
+  return { status, snapshot };
+}
+
+// Always take a fresh observation for submission, even during the footer's
+// brief grace period. A saved preference never proves a worker is running.
+export async function requireLoadedChat(model, signal, fetchImpl = fetch, observe) {
   const entry = managedChatFor(model);
   if (!entry) return;
   if (!chatProfile(model)) throw new Error("The selected model does not match the installed aimgr profile.");
   signal?.throwIfAborted();
-  const snapshot = await readChatStatus(connection.origin, entry.worker, fetchImpl);
+  const { status, snapshot } = await observeChat(entry.worker, model.id, fetchImpl);
   signal?.throwIfAborted();
-  const state = workerStateFor(snapshot, entry.worker);
+  observe?.(status);
+  const { state, ready, text } = status;
   const selected = snapshot?.worker_status?.[entry.worker];
-  if (loaded.has(state) && selected?.device === "gpu") return;
-  const owners = gpuWorkers(snapshot, entry.worker);
-  const empty = !state ? "Unknown" : "None";
+  if (ready) return;
+  const owners = gpuWorkers(snapshot, state === "mismatch" ? undefined : entry.worker);
+  const uncertain = state === "unknown" || state === "unreachable";
+  const empty = uncertain ? "Unknown" : "None";
   const engines = owners.map(([key, row]) => engineLabel(key, row));
   const models = owners.map(([key, row]) => workerModelId(key, row) || workerNames.get(key) || display(key));
-  const instruction = !state ? "Cannot verify GPU status. Check /backend status. Use /load if the selected model is unloaded." :
+  const instruction = uncertain ? "Cannot verify GPU status. Check /backend status, then retry." :
     changing.has(state) ? "Wait for the GPU transition to finish, then retry." :
       "Run /load to load the selected model onto the GPU, then resend your message.";
   throw new Error([
-    "Selected model: " + entry.id + " · " + (modelStates.get(state) ?? "Status unknown"),
+    "Selected model: " + entry.id + " · " + (modelStates.get(state) ?? (state === "mismatch" ? "Unloaded" : text)),
     "Required engine: " + engineLabel(entry.worker, selected),
     "Loaded engine: " + (engines.join(", ") || empty),
     "Loaded model: " + (models.join(", ") || empty),
